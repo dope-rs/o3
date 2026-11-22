@@ -4,7 +4,6 @@ use std::{mem, ops};
 
 pub use batch::Batch;
 use batch::reserved::Reserved;
-pub use cursor::Cursor;
 pub use error::Error;
 pub use slot::{Slot, vacant::Vacant};
 
@@ -19,7 +18,6 @@ use crate::depot::{
 mod error;
 
 mod batch;
-mod cursor;
 pub mod phase;
 mod slot;
 

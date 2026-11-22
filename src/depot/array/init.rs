@@ -2,7 +2,7 @@
 
 use std::{iter, marker, mem, ops, ptr, slice};
 
-use crate::depot::{array, array::prefix, capacity};
+use crate::depot::{array, array::copy, capacity};
 
 /// A borrowed prefix whose initialized positions retain one invariant identity.
 pub struct Prefix<'a, 'id, T, const N: usize> {
@@ -282,7 +282,7 @@ impl<'a, T> IntoIter<'a, T> {
         unsafe { self.entries.assume_init_mut() }
     }
 
-    pub(super) fn drain<const N: usize>(source: &'a mut prefix::Prefix<T, N>) -> Self {
+    pub(super) fn drain<const N: usize>(source: &'a mut copy::Vec<T, N>) -> Self {
         let len = mem::replace(&mut source.len, array::Len::ZERO);
         Self {
             entries: len.prefix_mut(&mut source.entries),

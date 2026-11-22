@@ -2,8 +2,6 @@
 
 use std::{mem, num, ops, ptr};
 
-use prefix::Prefix;
-
 use crate::mem::{Lease, lease};
 
 pub mod bits;
@@ -11,7 +9,6 @@ pub mod copy;
 mod index;
 pub use index::Index;
 pub mod init;
-mod prefix;
 pub mod sorted;
 
 /// A length proven to fit the fixed capacity `N`.
@@ -149,7 +146,7 @@ impl<const N: usize> From<Len<N>> for usize {
 /// Exclusive proof for the exact next position in one inline vector.
 #[must_use = "a vector vacancy must be filled or abandoned"]
 pub struct Vacant<'a, T, const N: usize> {
-    raw: &'a mut Prefix<T, N>,
+    raw: &'a mut copy::Vec<T, N>,
     slot: Vacancy<N>,
 }
 
@@ -169,7 +166,7 @@ impl<T, const N: usize> Vacant<'_, T, N> {
 /// An inline vector with a fixed capacity and an owned initialized prefix.
 #[repr(transparent)]
 pub struct Vec<T, const N: usize> {
-    raw: Prefix<T, N>,
+    raw: copy::Vec<T, N>,
 }
 
 /// A consuming iterator that owns the unread suffix of an [`Vec`].
@@ -213,20 +210,20 @@ impl<T, const N: usize> crate::mem::Return for Withdrawn<'_, T, N> {
 impl<T, const N: usize> Vec<T, N> {
     pub const fn new() -> Self {
         Self {
-            raw: Prefix::empty(),
+            raw: copy::Vec::empty(),
         }
     }
 
     pub fn from_one(value: T) -> Self {
         Self {
-            raw: Prefix::single(value),
+            raw: copy::Vec::single(value),
         }
     }
 
     pub fn from_fn(len: Len<N>, f: impl FnMut(Vacancy<N>) -> T) -> Self {
-        Self {
-            raw: Prefix::fill(len, f),
-        }
+        let mut values = Self::new();
+        values.raw.init(len, f);
+        values
     }
 
     /// Maps one bounded source into this destination while retaining its borrow.
@@ -235,7 +232,7 @@ impl<T, const N: usize> Vec<T, N> {
         source: &'a copy::Vec<U, N>,
         make: impl FnMut(Vacancy<N>, &'a U) -> T,
     ) {
-        self.raw.map_from(&source.raw, make);
+        self.raw.map_from(source, make);
     }
 
     pub fn push(&mut self, value: T) -> Result<(), T> {
@@ -253,7 +250,7 @@ impl<T, const N: usize> Vec<T, N> {
 
     /// Returns the initialized-prefix length with its fixed capacity attached.
     pub const fn extent(&self) -> Len<N> {
-        self.raw.len
+        self.raw.extent()
     }
 
     /// Transfers the initialized prefix while retaining its original backing.
@@ -275,7 +272,7 @@ impl<T, const N: usize> Default for Vec<T, N> {
 impl<T, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
         Self {
-            raw: Prefix::from_array(values),
+            raw: copy::Vec::from_array(values),
         }
     }
 }
@@ -311,7 +308,7 @@ impl<T, const N: usize> IntoIterator for Vec<T, N> {
 
 impl<T, const N: usize> Drop for Vec<T, N> {
     fn drop(&mut self) {
-        self.raw.drop_all();
+        drop(self.drain());
     }
 }
 

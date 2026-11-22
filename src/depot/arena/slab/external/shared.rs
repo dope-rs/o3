@@ -11,32 +11,13 @@ use crate::depot::{
 };
 
 impl<'a, T, G: external::Generation, Tag> Borrowed<'a, T, G, Tag> {
-    pub fn key(&self) -> external::Key<G, Tag> {
-        external::Key::new(
-            self.inner.entry.index(),
-            self.inner.entry.value().generation,
-        )
-    }
-
-    pub(super) fn try_epoch(self, epoch: G) -> Result<Self, errors::Lookup<G, Tag, ()>> {
-        let actual = self.inner.entry.value().generation;
-        if actual != epoch {
-            let key = external::Key::new(self.inner.entry.index(), epoch);
-            return Err(errors::Lookup::Generation { key, actual });
-        }
+    fn try_key(self, key: external::Key<G, Tag>) -> Result<Self, errors::Lookup<G, Tag, ()>> {
+        key.check(self.entry.value().generation)?;
         Ok(self)
     }
 
     pub fn take(self) -> T {
-        self.inner.remove().value
-    }
-
-    pub fn discard(self) {
-        self.inner.discard();
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.inner.entry.value_mut().value
+        self.entry.remove().value
     }
 }
 
@@ -51,7 +32,7 @@ impl<'a, T, G: external::Generation, Tag>
     pub fn try_entry(
         self,
     ) -> Result<Borrowed<'a, T, G, Tag>, lookup::Error<(), convert::Infallible>> {
-        Ok(slab::Cell::current(self.into_native())?.into())
+        Ok(slab::Cell::current(self.into_native())?.with_state(external::Logical))
     }
 
     pub fn try_key(self, epoch: G) -> Result<Borrowed<'a, T, G, Tag>, errors::Lookup<G, Tag, ()>> {
@@ -59,7 +40,7 @@ impl<'a, T, G: external::Generation, Tag>
         let current = self
             .try_entry()
             .map_err(|cause| errors::Lookup::Physical { key, cause })?;
-        current.try_epoch(epoch)
+        current.try_key(key)
     }
 
     fn into_native(self) -> Allocated<'a, T, G, Tag> {
@@ -113,7 +94,7 @@ impl<T, G: external::Generation, Tag> Storage<T, G, Tag> {
     ) -> Result<Borrowed<'_, T, G, Tag>, errors::Lookup<G, Tag, ()>> {
         self.try_entry_at(key.index())
             .map_err(|cause| errors::Lookup::Physical { key, cause })?
-            .try_epoch(key.generation())
+            .try_key(key)
     }
 
     /// Acquires the logical identity currently occupying one physical slot.
@@ -121,7 +102,10 @@ impl<T, G: external::Generation, Tag> Storage<T, G, Tag> {
         &self,
         index: u32,
     ) -> Result<Borrowed<'_, T, G, Tag>, lookup::Error<(), convert::Infallible>> {
-        Ok(self.inner.try_entry_at(index)?.into())
+        Ok(self
+            .inner
+            .try_entry_at(index)?
+            .with_state(external::Logical))
     }
 }
 
@@ -129,7 +113,14 @@ impl<T, G: external::Generation, Tag> Storage<T, G, Tag> {
 type Pending<'a, T, G> = entries::Pending<'a, external::Stamped<T, G>, 1, entries::Interior<true>>;
 type Busy<'a, T, G> = entries::Busy<'a, external::Stamped<T, G>, 1, entries::Interior<true>>;
 pub type Vacancy<'a, T, G, Tag = ()> = external::Vacant<Pending<'a, T, G>, Tag, true, G>;
-pub type Borrowed<'a, T, G, Tag = ()> = external::Borrowed<Busy<'a, T, G>, Tag, true>;
+pub type Borrowed<'a, T, G, Tag = ()> =
+    slab::entry::Slot<Busy<'a, T, G>, Tag, true, external::Logical>;
+
+const _: () = {
+    type Slot = Borrowed<'static, u64, crate::base::num::Epoch>;
+    assert!(size_of::<Slot>() == 2 * size_of::<usize>());
+    assert!(size_of::<Option<Slot>>() == size_of::<Slot>());
+};
 
 /// Physical allocation proof is retained before checking logical generation.
 type Allocated<'a, T, G, Tag> = crate::depot::raw::Proof<

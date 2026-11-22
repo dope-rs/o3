@@ -122,12 +122,18 @@ fn issued_cancel_advances() {
     assert_eq!(fresh.index(), stale.index());
     let entry = issued.occupy(7);
     assert_eq!(entry.key(), fresh);
+    let actual = fresh.generation();
+    let busy = slab.try_entry(fresh).err().expect("borrowed slot");
+    assert_eq!(
+        busy.into_parts(),
+        (fresh, key::Observation::Busy { actual, borrow: () })
+    );
     drop(entry);
-    assert!(matches!(
-        slab.try_entry(stale),
-        Err(key::Error::Generation { key, actual })
-            if key == stale && actual == fresh.generation()
-    ));
+    let seen = key::Observation::Generation { actual };
+    assert!(
+        slab.try_entry(stale)
+            .is_err_and(|error| error.into_parts() == (stale, seen))
+    );
     assert_eq!(slab.update(fresh, |value| *value), Some(7));
 }
 

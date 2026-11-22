@@ -54,23 +54,13 @@ where
         unsafe { &mut *self.slot.value_ptr() }
     }
 
-    fn retire(self) {
+    fn detach(self) -> entries::Pending<'a, T, MAX, M, PARTITIONS, P, S> {
         let busy = mem::ManuallyDrop::new(self);
-        busy.detach();
-        entries::Pending {
-            plane: busy.plane,
-            core: busy.core,
-            slot: busy.slot,
-        }
-        .reject();
-    }
-
-    fn detach(&self) {
-        let pos = self.slot.position.get();
+        let pos = busy.slot.position.get();
         // SAFETY: Busy retains an initialized member of this exact dense prefix.
-        let len = unsafe { num::NonZero::<u32>::new_unchecked(self.core.len.get()) };
+        let len = unsafe { num::NonZero::<u32>::new_unchecked(busy.core.len.get()) };
         let tail = len.get() - 1;
-        let view = &self.core.slots;
+        let view = &busy.core.slots;
         if pos != tail {
             // SAFETY: distinct positions retain distinct live slots in this initialized
             // prefix. The removed suffix is unread until insertion overwrites it.
@@ -82,18 +72,23 @@ where
                 view.as_ref().get_unchecked(last as usize).position.set(pos);
             }
         }
-        self.core.len.set(tail);
+        busy.core.len.set(tail);
+        entries::Pending {
+            plane: busy.plane,
+            core: busy.core,
+            slot: busy.slot,
+        }
     }
 
     pub(in crate::depot) fn remove(self) -> T {
         let value = unsafe { self.slot.take_value() };
-        self.retire();
+        self.detach().reject();
         value
     }
 
     pub(in crate::depot) fn discard(self) {
         unsafe { self.slot.drop_value() };
-        self.retire();
+        self.detach().reject();
     }
 }
 
@@ -106,22 +101,15 @@ where
     pub(in crate::depot) fn withdraw(
         self,
     ) -> (
-        entries::Pending<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P, S>,
+        entries::Issued<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P, S>,
         T,
     ) {
         // SAFETY: this Exclusive guard owns the initialized slot's sole take authority.
         // Its loan passes to Pending; Exclusive's Drop does not access the slot.
         let value = unsafe { self.slot.take_value() };
-        self.detach();
-        self.slot.state.set(slab::State::Reserved);
-        (
-            entries::Pending {
-                plane: self.plane,
-                core: self.core,
-                slot: self.slot,
-            },
-            value,
-        )
+        let pending = self.detach();
+        pending.slot.state.set(slab::State::Reserved);
+        (pending.issue(), value)
     }
 
     pub(in crate::depot) fn project<Q>(
@@ -181,23 +169,11 @@ impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool>
 where
     cycle::Mode<RECYCLE>: Policy,
 {
-    pub fn key(&self) -> key::Handle<Tag, MAX> {
-        key::Handle::new(self.entry.index(), self.entry.generation())
-    }
-
     pub fn value(&self) -> &T {
         self.entry.value()
     }
 
     pub fn value_mut(&mut self) -> &mut T {
         self.entry.value_mut()
-    }
-
-    pub fn remove(self) -> T {
-        self.entry.remove()
-    }
-
-    pub fn discard(self) {
-        self.entry.discard();
     }
 }

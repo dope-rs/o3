@@ -27,20 +27,7 @@ impl<T, const N: usize, C: crate::depot::raw::Count> Fifo<T, N, C> {
         &mut self,
         index: usize,
     ) -> Result<Option<Vacancy<'_, T, N, L, C>>, Error<C>> {
-        const { assert!(L < N) };
-        use crate::depot::raw::LaneStore as _;
-
-        let capacity = self.capacity();
-        if index >= capacity.count().get() {
-            return Err(Error { index, capacity });
-        }
-        // SAFETY: the original store's immutable extent proved this node's bound.
-        let index = unsafe { links::Index::new_usize(index) };
-        let node = unsafe { self.nodes().get_unchecked(index.get()) };
-        if node.hook.is_linked(index) {
-            return Ok(None);
-        }
-        Ok(Some(unsafe { tagged::Vacant::detached(self, index) }))
+        entry::optional(self.vacant::<L>(index))
     }
 
     pub fn vacant<const L: usize>(
@@ -58,7 +45,8 @@ impl<T, const N: usize, C: crate::depot::raw::Count> Fifo<T, N, C> {
             store: self,
             index: unsafe { links::Index::new_usize(index) },
         };
-        tagged::Vacant::try_new::<C>(position)
+        // SAFETY: an unlinked value slot in this exclusive FIFO may be initialized.
+        unsafe { tagged::Vacant::try_new::<C>(position) }
     }
     pub fn pop_front<const L: usize>(&mut self) -> Option<T> {
         tagged::Endpoint::constant::<L>(self).pop_front()
@@ -110,4 +98,4 @@ const _: () = {
 
 /// The vacant slot retains its selected static lane and exact owner loan.
 type Vacancy<'a, T, const N: usize, const L: usize, C> =
-    tagged::Vacant<lanes::Position<'a, T, N, L, C>>;
+    tagged::Vacant<lanes::Position<'a, T, N, L, C>, false>;

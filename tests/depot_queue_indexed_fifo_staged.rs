@@ -25,69 +25,37 @@ use o3::depot::{
 
 #[test]
 fn keeps_key_and_order() {
-    let result = staged::Table::<u64, String, (String, u64)>::try_new(4);
-    let mut table = result.expect("the four-slot ordered table must allocate");
+    let mut table = staged::Table::<u64, String, (String, u64)>::try_new(3).expect("table");
+    for (index, key, value) in [(2, 22, "second"), (0, 10, "first")] {
+        table
+            .vacant(index)
+            .expect("vacant")
+            .insert(key, value.into());
+    }
+    let mut front = table.front().expect("first queued");
+    assert_eq!((front.index(), *front.key()), (2, 22));
+    let value = mem::take(front.as_mut());
+    assert!(front.set_parked((value, 7)).is_empty());
+    let (key, (value, tag)) = table.parked(2).expect("first parked");
+    assert_eq!((*key, value.as_str(), *tag), (22, "second", 7));
 
-    let Entry::Vacant(entry) = table.entry(2).expect("fixture slot must exist") else {
-        panic!("the second fixture index must be vacant");
-    };
-    entry.insert(22, String::from("second"));
-    let entry = table
-        .vacant(0)
-        .expect("the first fixture index must be vacant");
-    entry.insert(10, String::from("first"));
-
-    let front = table.front().expect("queued front");
+    let next = table.front().expect("second queued");
+    assert_eq!(next.index(), 0);
+    let (parked, value) = next.park((String::new(), 6));
+    assert_eq!(value, "first");
+    let (vacant, fields) = parked.remove();
+    assert_eq!(fields, (10, (String::new(), 6)));
+    let reused = vacant.push_back(11, String::from("reused"));
     assert_eq!(
-        (front.index(), *front.key(), front.as_ref().as_str()),
-        (2, 22, "second")
+        (reused.index(), reused.take()),
+        (0, (11, String::from("reused")))
     );
 
-    let Entry::Queued(mut entry) = table.entry(2).expect("fixture slot must exist") else {
-        panic!("the second fixture slot must be queued");
+    let Entry::Parked(last) = table.entry(2).expect("represented") else {
+        panic!("first slot must still be parked");
     };
-    let value = mem::take(entry.as_mut());
-    assert_eq!(*entry.key(), 22);
-    let queued = entry.set_parked((value, 7));
-    assert!(queued.is_empty());
-    assert!(matches!(
-        table.get(2),
-        Some(State::Parked { key }) if *key == 22
-    ));
-    let (key, parked) = table.parked(2).expect("the second slot is parked");
-    assert_eq!((*key, parked.0.as_str(), parked.1), (22, "second", 7));
-    assert_eq!(table.front().map(|entry| entry.index()), Some(0));
-
-    let Entry::Parked(entry) = table.entry(2).expect("fixture slot must exist") else {
-        panic!("the second fixture slot must be parked");
-    };
-    let parked = entry.take();
-    assert_eq!(parked, (22, (String::from("second"), 7)));
-    let Entry::Queued(entry) = table.entry(0).expect("fixture slot must exist") else {
-        panic!("the first fixture slot must be queued");
-    };
-    let queued = entry.take();
-    assert_eq!(queued, (10, String::from("first")));
+    assert_eq!(last.take(), (22, (String::from("second"), 7)));
     assert!(table.is_empty());
-}
-
-#[test]
-fn parks_before_return() {
-    let result = staged::Table::<u8, String, usize>::try_new(1);
-    let mut table = result.expect("the one-slot parking table must allocate");
-    let entry = table
-        .vacant(0)
-        .expect("the park fixture slot must be vacant");
-    entry.insert(9, String::from("queued"));
-    let Entry::Queued(entry) = table.entry(0).expect("fixture slot must exist") else {
-        panic!("the park fixture slot must be queued");
-    };
-    let value = entry.as_ref().len();
-    assert_eq!(*entry.key(), 9);
-    let (entry, queued) = entry.park(value);
-    assert_eq!(queued, "queued");
-    let gone = entry.take();
-    assert_eq!(gone, (9, 6));
 }
 
 #[test]
@@ -395,6 +363,23 @@ fn moves_replace_to_back() {
     assert_eq!(queue.pop_front(), Some("other"));
     assert_eq!(queue.pop_front(), Some("new"));
     assert!(queue.entry(2).is_none());
+}
+
+#[test]
+fn drops_remaining_fifo_values_in_order() {
+    let order = Cell::new(Some(0));
+    let mut queue = fifo::List::<common::Order<'_>>::try_new(4).expect("queue");
+    for (index, digit) in [(3, 1), (2, 2), (0, 3)] {
+        queue
+            .vacant_entry(index)
+            .expect("vacant slot")
+            .push_back(common::Order(&order, digit));
+    }
+    let first = queue.pop_front().expect("first value");
+    drop(queue);
+    assert_eq!(order.get(), Some(23));
+    drop(first);
+    assert_eq!(order.get(), Some(231));
 }
 
 #[test]

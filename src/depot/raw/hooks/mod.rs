@@ -35,8 +35,7 @@ pub unsafe trait Hooks {
         index: links::Index,
     ) -> links::Detached<'a> {
         // SAFETY: the caller retains this exact front, chain, and hook store.
-        let change = unsafe { crate::depot::raw::Pop::at(chain, self, index) };
-        crate::depot::raw::Removal::commit(change)
+        unsafe { chain.pop(self, index) }.0
     }
 
     /// # Safety
@@ -79,7 +78,7 @@ pub unsafe trait Hooks {
     /// # Safety
     /// This detached hook and the chain's reciprocal endpoints belong to this exact store.
     unsafe fn push(&self, detached: links::Detached<'_>, chain: &links::Chain) {
-        unsafe { detached.push(chain, self) }
+        unsafe { chain.push(self, detached) }
     }
 
     /// # Safety
@@ -149,11 +148,7 @@ unsafe impl<T> Hooks for [Node<T>] {
 }
 
 mod endpoint;
-mod member;
-mod mutation;
 pub(in crate::depot) use endpoint::{EndpointHook, EndpointWord, Neighbor};
-pub(in crate::depot) use member::Removal;
-pub(in crate::depot) use mutation::{Detach, Insert, Pop, Splice};
 
 mod lanes;
-pub(in crate::depot) use lanes::{LaneInit, LaneStore, LaneUndo};
+pub(in crate::depot) use lanes::{LaneStore, LaneUndo};

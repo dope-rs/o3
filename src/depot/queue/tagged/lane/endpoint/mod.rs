@@ -18,7 +18,7 @@ use crate::{
 /// A represented endpoint tied to its immutable owner.
 /// `Initialized<Endpoint<&S, Option<links::Index>>>` names this owner's head below `u32::MAX`.
 /// The full source loan preserves the head, topology and every reachable initialized hook.
-pub struct Endpoint<O, K = (), const INITIALIZED: bool = true> {
+pub struct Endpoint<O, K = ()> {
     store: O,
     endpoint: NonZero<u32>,
     key: K,
@@ -99,7 +99,7 @@ impl<'a, S: crate::depot::raw::TagStore> Iterator for Endpoint<&'a S, Option<lin
     }
 }
 
-impl<O: ops::Deref, K, const INITIALIZED: bool> AsRef<O::Target> for Endpoint<O, K, INITIALIZED>
+impl<O: ops::Deref, K> AsRef<O::Target> for Endpoint<O, K>
 where
     O::Target: crate::depot::raw::TagStore,
 {
@@ -108,17 +108,13 @@ where
     }
 }
 
-impl<O: ops::DerefMut, K, const INITIALIZED: bool> Endpoint<O, K, INITIALIZED>
+impl<O: ops::DerefMut, K> Endpoint<O, K>
 where
     O::Target: crate::depot::raw::TagStore,
 {
     /// # Safety
-    /// The node belongs to this exact exclusively borrowed owner and its payload
-    /// initialization matches READY.
-    pub(in crate::depot) unsafe fn at<const READY: bool>(
-        self,
-        key: links::Index,
-    ) -> Endpoint<O, links::Index, READY> {
+    /// The key names a node in this exact exclusively borrowed owner.
+    pub(in crate::depot) unsafe fn at(self, key: links::Index) -> Endpoint<O, links::Index> {
         Endpoint {
             store: self.store,
             endpoint: self.endpoint,
@@ -202,9 +198,8 @@ impl<S: crate::depot::raw::LaneStore> Endpoint<&mut S> {
         let index = tagged::raw::Head::first(self.head())?;
         let endpoint = self.endpoint;
         // SAFETY: the exact endpoint's current front retains its exclusive owner through removal.
-        let vacant = unsafe {
-            tagged::Linked::new(self.reborrow_mut().at::<true>(index)).unlink_front(endpoint)
-        };
+        let vacant =
+            unsafe { tagged::Linked::new(self.reborrow_mut().at(index)).unlink_front(endpoint) };
         Some((index.get(), unsafe { vacant.take() }))
     }
 }
@@ -213,19 +208,7 @@ impl<T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw
     tagged::Endpoint<&mut runtime::Fifo<T, C, L, H>>
 {
     pub fn entry(&mut self, index: usize) -> Entry<'_, T, C, L, H> {
-        let capacity = self.as_ref().capacity();
-        if index >= capacity.count().get() {
-            return Err(Error { index, capacity });
-        }
-        // SAFETY: the retained lane owner proved this initialized hook's bound.
-        let index = unsafe { links::Index::new_usize(index) };
-        let node =
-            unsafe { depot::raw::LaneStore::nodes(self.as_ref()).get_unchecked(index.get()) };
-        if node.hook.is_linked(index) {
-            return Ok(None);
-        }
-        let entry = unsafe { self.reborrow_mut().at::<false>(index) };
-        Ok(Some(unsafe { tagged::Vacant::new(entry) }))
+        entry::optional(self.vacant(index))
     }
 
     pub fn vacant(&mut self, index: usize) -> Result<Vacancy<'_, T, C, L, H>, entry::Error<C>> {
@@ -234,17 +217,13 @@ impl<T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw
             return Err(entry::Error::Index { index, capacity });
         }
         // SAFETY: the original exclusive owner initializes every node within capacity.
-        let entry = unsafe {
-            self.reborrow_mut()
-                .at::<false>(links::Index::new_usize(index))
-        };
-        tagged::Vacant::try_new::<C>(entry)
+        let entry = unsafe { self.reborrow_mut().at(links::Index::new_usize(index)) };
+        // SAFETY: an unlinked value slot in this exclusive FIFO may be initialized.
+        unsafe { tagged::Vacant::try_new::<C>(entry) }
     }
 }
 
-impl<S: crate::depot::raw::TagStore, const INITIALIZED: bool>
-    Endpoint<&mut S, links::Index, INITIALIZED>
-{
+impl<S: crate::depot::raw::TagStore> Endpoint<&mut S, links::Index> {
     pub(in crate::depot) fn parts(&self) -> (Endpoint<&S>, links::Index) {
         (
             Endpoint {
@@ -258,10 +237,9 @@ impl<S: crate::depot::raw::TagStore, const INITIALIZED: bool>
 }
 
 /// A vacant lane slot keeps its unique runtime FIFO loan until publication.
-type Vacancy<'a, T, C, L, H> = tagged::Vacant<Position<'a, T, C, L, H, false>>;
+type Vacancy<'a, T, C, L, H> = tagged::Vacant<Position<'a, T, C, L, H>, false>;
 
-type Position<'a, T, C, L, H, const INITIALIZED: bool = true> =
-    Endpoint<&'a mut runtime::Fifo<T, C, L, H>, links::Index, INITIALIZED>;
+type Position<'a, T, C, L, H> = Endpoint<&'a mut runtime::Fifo<T, C, L, H>, links::Index>;
 
 impl<'a, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
     Vacancy<'a, T, C, L, H>

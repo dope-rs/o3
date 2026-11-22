@@ -147,7 +147,7 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>>
             // SAFETY: this vacancy retained the exclusive table borrow and the
             // original hook, so its two neighbors still bound the same gap.
             unsafe {
-                crate::depot::raw::Detach::restore(lane.get(self.queues), slot.table(), index);
+                lane.get(self.queues).restore(slot.table(), index);
             }
         }
         Slot::new(slot, self.queues)

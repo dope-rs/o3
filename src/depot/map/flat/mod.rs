@@ -24,7 +24,12 @@ impl<V> Table<V> {
     ) -> (&mut V, C) {
         let (table, context) = source.into_inner();
         // SAFETY: the consumed admission retains logical and directory capacity.
-        let entry = unsafe { map::raw::Probe::vacant(table, hash) };
+        let bucket = unsafe { table.table.vacant(hash) };
+        let entry = map::Vacancy {
+            owner: table,
+            bucket,
+            phase: hash,
+        };
         (entry.insert(value), context)
     }
 
@@ -35,7 +40,7 @@ impl<V> Table<V> {
     ) -> (Entry<'_, V>, C) {
         let (table, context) = source.into_inner();
         // SAFETY: the consumed admission retains logical and directory capacity.
-        let entry = match unsafe { map::raw::Probe::spare(table, hash, matches) } {
+        let entry = match unsafe { map::raw::spare(table, hash, matches) } {
             Ok(entry) => map::Entry::Vacant(entry),
             Err(entry) => map::Entry::Occupied(entry),
         };
@@ -47,8 +52,16 @@ impl<V> Table<V> {
     ) -> (map::Found<&mut Self>, C) {
         let (table, context, hash, matches) = source.into_inner();
         // SAFETY: the same consumed proof binds this directory, hash, matcher and live context.
+        let bucket = unsafe {
+            map::raw::member(&table.table, hash, |bucket| {
+                matches(table.table.payload(&bucket))
+            })
+        };
         (
-            unsafe { map::raw::Probe::member(table, hash, matches) },
+            map::Found {
+                owner: table,
+                bucket,
+            },
             context,
         )
     }
@@ -66,7 +79,7 @@ impl<V> Table<V> {
     }
 
     pub fn get(&self, hash: u64, matches: impl Fn(&V) -> bool) -> Option<&V> {
-        map::raw::Probe::find(self, hash, matches)
+        map::raw::find(self, hash, matches)
     }
 
     pub fn get_mut(&mut self, hash: u64, matches: impl Fn(&V) -> bool) -> Option<&mut V> {
@@ -74,7 +87,7 @@ impl<V> Table<V> {
     }
 
     pub fn entry(&mut self, hash: u64, matches: impl Fn(&V) -> bool) -> Option<Entry<'_, V>> {
-        match map::raw::Probe::new(self, hash, matches).entry() {
+        match map::raw::entry(self, hash, matches) {
             map::Entry::Occupied(occupied) => Some(Entry::Occupied(occupied)),
             map::Entry::Vacant(vacant) => vacant.map(Entry::Vacant),
         }
@@ -85,7 +98,7 @@ impl<V> Table<V> {
         hash: u64,
         matches: impl Fn(&V) -> bool,
     ) -> Option<map::Found<&mut Table<V>>> {
-        map::raw::Probe::find(self, hash, matches)
+        map::raw::find(self, hash, matches)
     }
 
     pub fn try_insert(
@@ -94,7 +107,7 @@ impl<V> Table<V> {
         value: V,
         matches: impl Fn(&V) -> bool,
     ) -> Result<(), errors::Insert<V>> {
-        match map::raw::Probe::reserve(self, hash, matches) {
+        match map::raw::reserve(self, hash, matches) {
             map::Entry::Occupied(()) => Err(errors::Insert::Occupied(value)),
             map::Entry::Vacant(None) => Err(errors::Insert::Full(value)),
             map::Entry::Vacant(Some(vacant)) => {
@@ -201,7 +214,6 @@ const _: () = {
     assert!(mem::size_of::<Table<()>>() == 5 * mem::size_of::<usize>());
     assert!(mem::align_of::<Table<()>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Option<Table<()>>>() == mem::size_of::<Table<()>>());
-    assert!(mem::size_of::<map::raw::Probe<&mut Table<u64>>>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<map::Found<&mut Table<u64>>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<map::Vacancy<&mut Table<u64>, u64>>() == 3 * mem::size_of::<usize>());
 };

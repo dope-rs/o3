@@ -9,18 +9,13 @@ pub(in crate::depot::queue::group) struct Branch {
 
 impl Branch {
     pub(in crate::depot::queue::group::map) fn insert(
-        parent: Option<&mut Self>,
-        root: &mut Link,
+        edge: &mut Link,
         mask: mask::Mask,
         branch: Node<BranchTag>,
         owner: Node<Tag>,
         key: u64,
     ) -> Self {
-        let link = Link::Branch(branch);
-        let old = match parent {
-            Some(parent) => mem::replace(parent.child_mut(key), link),
-            None => mem::replace(root, link),
-        };
+        let old = mem::replace(edge, Link::Branch(branch));
         let added = Link::Owner(owner);
         let children = if mask.contains(key) {
             (old, added)

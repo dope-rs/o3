@@ -27,19 +27,6 @@ unsafe impl<T, const N: usize, C: crate::depot::raw::Count> crate::depot::raw::L
     }
 }
 
-// SAFETY: the transition is called only after writing this exact detached payload.
-unsafe impl<'a, T, const N: usize, const L: usize, C: crate::depot::raw::Count>
-    crate::depot::raw::LaneInit for lanes::Position<'a, T, N, L, C>
-{
-    type Ready = lanes::Position<'a, T, N, L, C, true>;
-    unsafe fn ready(self) -> Self::Ready {
-        lanes::Position {
-            store: self.store,
-            index: self.index,
-        }
-    }
-}
-
 // SAFETY: construction retains the allocation's validated immutable shape and initializes every hook.
 unsafe impl<T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
     crate::depot::raw::TagStore for runtime::Fifo<T, C, L, H>
@@ -67,18 +54,6 @@ unsafe impl<T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagg
     }
 }
 
-// SAFETY: the exact runtime lane, node, and exclusive owner survive initialization.
-unsafe impl<'a, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
-    crate::depot::raw::LaneInit
-    for tagged::Endpoint<&'a mut runtime::Fifo<T, C, L, H>, links::Index, false>
-{
-    type Ready = tagged::Endpoint<&'a mut runtime::Fifo<T, C, L, H>, links::Index>;
-    unsafe fn ready(self) -> Self::Ready {
-        let index = self.parts().1;
-        unsafe { self.at(index) }
-    }
-}
-
 // SAFETY: the initialized lane proof retains this exact owner's live payload.
 unsafe impl<'a, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
     crate::depot::raw::Project<links::Index, links::Chain> for &'a runtime::Fifo<T, C, L, H>
@@ -90,9 +65,7 @@ unsafe impl<'a, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: 
     }
 }
 
-mod init;
 mod store;
 mod undo;
-pub(in crate::depot) use init::LaneInit;
 pub(in crate::depot) use store::LaneStore;
 pub(in crate::depot) use undo::LaneUndo;

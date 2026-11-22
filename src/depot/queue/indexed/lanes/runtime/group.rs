@@ -67,7 +67,7 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head, const 
                 let (hash, value) = prepare(value);
                 // SAFETY: the consumed group proves this exact node detached and uninitialized.
                 let index = unsafe { links::Index::new_usize(first.get() + offset) };
-                let entry = unsafe { owner.bucket_mut(hash).at::<false>(index) };
+                let entry = unsafe { owner.bucket_mut(hash).at(index) };
                 unsafe { tagged::Vacant::new(entry) }.insert::<true>(value);
             }
         }

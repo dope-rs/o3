@@ -1,19 +1,17 @@
 use std::{mem, num::NonZero};
 
-pub use error::Error;
-pub use stale::Stale;
+pub use error::{Error, Stale};
 
 use crate::depot::{arena::slab::external, capacity};
 
 pub mod cycle;
 mod error;
 pub(in crate::depot) mod handle;
-mod stale;
 
 /// The physical observation paired with the original branded key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Observation<const MAX: u32 = { u32::MAX }, B = (), R = ()> {
-    Index { capacity: capacity::Count },
+pub enum Observation<const MAX: u32 = { u32::MAX }, B = (), R = (), C = capacity::Count> {
+    Index { capacity: C },
     Free { actual: Generation<MAX> },
     Reserved { actual: Generation<MAX> },
     Retired { actual: Generation<MAX>, retired: R },

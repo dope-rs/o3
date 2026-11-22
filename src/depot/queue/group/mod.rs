@@ -74,8 +74,7 @@ pub struct Front<'a, V, const LANES: usize> {
 
 impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
     pub fn get(&self) -> &V {
-        let entry: &Entry<V> = self.entry.bind(&self.ledger.entries).into();
-        &entry.value
+        &self.entry.bind(&self.ledger.entries).value
     }
 
     pub fn remove(self) -> V {
@@ -83,7 +82,7 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
     }
 
     fn pop(self) -> (u64, V) {
-        let entry = self.entry.bind(&mut self.ledger.entries).into().remove();
+        let entry = self.entry.bind(&mut self.ledger.entries).remove();
         let owner = self.ledger.map.get(&entry.owner).key;
         self.ledger
             .map
@@ -93,11 +92,7 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
     }
 
     pub fn take(self) -> (V, Vacancy<'a, V, LANES>) {
-        let (entry, slot) = self
-            .entry
-            .bind(&mut self.ledger.entries)
-            .into()
-            .take(self.lane);
+        let (entry, slot) = self.entry.bind(&mut self.ledger.entries).take(self.lane);
         let (_, index) = slot.into_owner();
         self.ledger
             .map
@@ -182,8 +177,7 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
     pub fn get(&self, owner: u64, lane: Index<LANES>) -> Option<&V> {
         let owner = self.map.find(owner)?;
         let key = lane.get(&owner.heads).as_ref()?;
-        let entry: &Entry<V> = key.bind(&self.entries).into();
-        Some(&entry.value)
+        Some(&key.bind(&self.entries).value)
     }
 
     pub fn visit_owner(&self, owner: u64, lane: Index<LANES>, mut visit: impl FnMut(&V)) {
@@ -192,7 +186,7 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
         };
         let mut next = lane.get(&owner.heads).as_ref();
         while let Some(key) = next {
-            let entry: &Entry<V> = key.bind(&self.entries).into();
+            let entry = key.bind(&self.entries);
             visit(&entry.value);
             next = entry.owner_next.as_ref();
         }
@@ -314,10 +308,6 @@ const _: () = {
 };
 
 mod batch;
-
-/// One initialized slot in this ledger's tagged entry store.
-type Slot<'a, V, const N: usize> =
-    slab::Slot<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::Hook, N, capacity::Count<N>>;
 
 /// One reserved slot retaining its admission or restoration phase.
 type Vacant<'a, V, const N: usize, P> =

@@ -161,51 +161,14 @@ fn retains_runtime_owner() {
     use lanes::runtime::shared;
     use o3::base::cell::region;
 
+    type Owner<'a> = &'a mut runtime::Fifo<u32>;
+    type Head<'a> = tagged::Endpoint<Owner<'a>>;
+    type Slot<'a> = tagged::Vacant<tagged::Endpoint<Owner<'a>, links::Index>, false>;
     let words = 2 * size_of::<usize>();
-    assert_eq!(
-        size_of::<
-            o3::depot::queue::tagged::Endpoint<
-                &'_ mut o3::depot::queue::indexed::lanes::runtime::Fifo<u32>,
-            >,
-        >(),
-        words
-    );
-    assert_eq!(
-        size_of::<
-            Option<
-                o3::depot::queue::tagged::Endpoint<
-                    &'_ mut o3::depot::queue::indexed::lanes::runtime::Fifo<u32>,
-                >,
-            >,
-        >(),
-        words
-    );
-    assert_eq!(
-        size_of::<
-            o3::depot::queue::tagged::Vacant<
-                o3::depot::queue::tagged::Endpoint<
-                    &'_ mut o3::depot::queue::indexed::lanes::runtime::Fifo<u32>,
-                    links::Index,
-                    false,
-                >,
-            >,
-        >(),
-        words
-    );
-    assert_eq!(
-        size_of::<
-            Option<
-                o3::depot::queue::tagged::Vacant<
-                    o3::depot::queue::tagged::Endpoint<
-                        &'_ mut o3::depot::queue::indexed::lanes::runtime::Fifo<u32>,
-                        links::Index,
-                        false,
-                    >,
-                >,
-            >,
-        >(),
-        words
-    );
+    assert_eq!(size_of::<Head>(), words);
+    assert_eq!(size_of::<Option<Head>>(), words);
+    assert_eq!(size_of::<Slot>(), words);
+    assert_eq!(size_of::<Option<Slot>>(), words);
     region::Token::scope(|mut token| {
         let left =
             shared::Fifo::<u32>::try_from(capacity::Count::new(2), capacity::Count::new(2), &token);

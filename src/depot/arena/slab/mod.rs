@@ -21,20 +21,16 @@ pub mod storage;
 mod cell;
 mod entry;
 mod slots;
-pub use entry::{
-    Slot as Borrowed, Slot as Occupied, Slot as Staged, Slot as Vacant, Slot as Withdrawn,
-    anchor::Anchor, anchored::Anchored,
-};
+pub use entry::{anchor::Anchor, anchored::Anchored};
+pub type Occupied<B, Tag = (), const ROOT: bool = true> = entry::Slot<B, Tag, ROOT>;
+pub use Occupied as Borrowed;
+pub use Occupied as Staged;
+pub use Occupied as Vacant;
+pub use Occupied as Withdrawn;
 
 /// One issued identity retaining its reserved slot until installation or retirement.
 pub type Reserved<'a, T, Tag = (), const MAX: u32 = { u32::MAX }, const RECYCLE: bool = false> =
-    Vacant<
-        crate::mem::Lease<
-            entries::Pending<'a, T, MAX, entries::Interior<RECYCLE>>,
-            crate::mem::lease::Open,
-        >,
-        Tag,
-    >;
+    Vacant<entries::Issued<'a, T, MAX, entries::Interior<RECYCLE>>, Tag>;
 
 /// Why no identity can currently be reserved from a slab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,10 +117,8 @@ where
         self: Pin<&mut Self>,
     ) -> Option<slab::Anchor<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
         let store = self.into_ref().get_ref();
-        Some(slab::Anchor {
-            entry: store.core.free()?,
-            tag: marker::PhantomData,
-        })
+        // SAFETY: the retained store came from this exclusive pinned loan.
+        Some(unsafe { slab::Anchor::pinned(store.core.free()?) })
     }
 
     pub fn anchor(
@@ -133,10 +127,8 @@ where
     ) -> Option<slab::Anchored<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
         let store = self.into_ref().get_ref();
         let entry = entries::Occupied::key(&store.core, parts.index(), parts.generation())?;
-        Some(slab::Anchored {
-            entry: entry.take(),
-            tag: marker::PhantomData,
-        })
+        // SAFETY: this live slot is borrowed from the original pinned store.
+        Some(unsafe { slab::Anchored::pinned(entry.take()) })
     }
 }
 
@@ -335,29 +327,21 @@ pub enum State<B, R> {
     Retired(R),
 }
 
-/// The exact refusal of one admitted slot.
-#[derive(Debug)]
-pub(in crate::depot::arena::slab) enum Refusal<B, R> {
-    Free,
-    Reserved,
-    Retired(R),
-    Stale,
-    Busy(B),
-}
-
 impl<B, R> State<B, R> {
     /// Classifies one admitted slot, retaining the live-borrow witness for its caller.
-    pub(in crate::depot::arena::slab) fn classify<const MAX: u32>(
+    fn classify<const MAX: u32, C>(
         self,
         actual: key::Generation<MAX>,
         expected: key::Generation<MAX>,
-    ) -> Result<(), Refusal<B, R>> {
+    ) -> Result<(), key::Observation<MAX, B, R, C>> {
+        use key::Observation;
+
         match self {
-            Self::Free => Err(Refusal::Free),
-            Self::Reserved => Err(Refusal::Reserved),
-            Self::Retired(retired) => Err(Refusal::Retired(retired)),
-            Self::Busy(borrow) => Err(Refusal::Busy(borrow)),
-            Self::Occupied if actual != expected => Err(Refusal::Stale),
+            Self::Free => Err(Observation::Free { actual }),
+            Self::Reserved => Err(Observation::Reserved { actual }),
+            Self::Retired(retired) => Err(Observation::Retired { actual, retired }),
+            Self::Busy(borrow) => Err(Observation::Busy { actual, borrow }),
+            Self::Occupied if actual != expected => Err(Observation::Generation { actual }),
             Self::Occupied => Ok(()),
         }
     }

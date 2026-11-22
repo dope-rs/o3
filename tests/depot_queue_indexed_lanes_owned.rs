@@ -128,18 +128,9 @@ fn fifo_layout_is_affine() {
 
 #[test]
 fn proofs_commit_once() {
+    type Position<'a> = lanes::Position<'a, Affine, 2, 0, capacity::Count>;
     assert_eq!(
-        std::mem::size_of::<
-            o3::depot::queue::tagged::Vacant<
-                o3::depot::queue::indexed::lanes::Position<
-                    '_,
-                    Affine,
-                    2,
-                    0,
-                    o3::depot::capacity::Count,
-                >,
-            >,
-        >(),
+        std::mem::size_of::<o3::depot::queue::tagged::Vacant<Position, false>>(),
         2 * std::mem::size_of::<usize>()
     );
     assert_eq!(

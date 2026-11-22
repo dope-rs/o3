@@ -106,8 +106,7 @@ pub(super) fn insert<V, const LANES: usize>(
         .replace(map::Node::inserted(key))
     {
         Some(previous) => {
-            let mut previous: group::Slot<'_, V, LANES> = previous.bind(core).into();
-            previous.as_mut().owner_next = Some(map::Node::inserted(key));
+            previous.bind(core).as_mut().owner_next = Some(map::Node::inserted(key));
         }
         None => *lane.get_mut(&mut entry.heads) = Some(map::Node::inserted(key)),
     }

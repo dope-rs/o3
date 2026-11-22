@@ -1,9 +1,10 @@
 //! Indexed FIFO with a key retained across queued and parked payload phases.
 
-use std::{marker, mem, num};
+use std::{mem, num};
 
 pub use entry::Entry;
-pub use member::Member;
+pub(in crate::depot) use member::Position;
+pub use member::{Member, Slot};
 pub(in crate::depot) use phase::Phase;
 pub use state::State;
 pub use table::Table;
@@ -24,15 +25,6 @@ mod table;
 /// No access may overlap any derived entry or slot, including callback reentry.
 #[derive(Debug)]
 pub struct Exclusive;
-
-/// One represented slot and the facts retained by its exclusive phase.
-#[must_use]
-pub struct Slot<'a, K, Q, P, S, I: crate::depot::raw::Compact = u32> {
-    pub(in crate::depot) owner: &'a staged::Table<K, Q, P, I>,
-    pub(in crate::depot) index: links::Index,
-    pub(in crate::depot) phase: S,
-    pub(in crate::depot) loan: marker::PhantomData<&'a mut staged::Table<K, Q, P, I>>,
-}
 
 /// The queued payload phase retaining its exact predecessor.
 #[repr(transparent)]
@@ -58,8 +50,7 @@ impl<'a, K, Q, P, S: crate::depot::raw::StagedPhase<Q, P>, I: crate::depot::raw:
         Some(Self {
             owner,
             index,
-            phase: S::new(index),
-            loan: marker::PhantomData,
+            phase: member::Held(S::new(index)),
         })
     }
 
@@ -73,8 +64,7 @@ impl<'a, K, Q, P, S: crate::depot::raw::StagedPhase<Q, P>, I: crate::depot::raw:
             Self {
                 owner,
                 index,
-                phase: S::new(node.previous.get()),
-                loan: marker::PhantomData,
+                phase: member::Held(S::new(node.previous.get())),
             },
             context,
         )

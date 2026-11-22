@@ -74,17 +74,14 @@ impl<K: crate::depot::raw::Address, P> Fifo<K, P> {
         let owner = head.source();
         let source = &owner.fifo().raw;
         let target = &owner.target().raw;
-        // SAFETY: KeyJoin retains shared reads of both exact disjoint chains.
-        let first = S::link(unsafe { head.as_ref() });
-        let last = target.last().map(|index| {
-            // SAFETY: Join retains the distinct destination's live endpoint.
-            S::link(unsafe { crate::depot::raw::Proof::new((owner, index)) })
+        let join = target.last().map(|index| {
+            // SAFETY: Join retains the initialized endpoints of both distinct chains.
+            let first = S::link(unsafe { head.as_ref() });
+            let last = S::link(unsafe { crate::depot::raw::Proof::new((owner, index)) });
+            (&first.raw, index, &last.raw)
         });
         // SAFETY: Join retains these disjoint reciprocal chains and their exact endpoints.
-        unsafe {
-            crate::depot::raw::Splice::new(target, source, &first.raw, last.map(|link| &link.raw))
-        }
-        .commit();
+        unsafe { target.splice(source, *head.key(), join) };
     }
 }
 

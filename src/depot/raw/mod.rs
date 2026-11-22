@@ -97,9 +97,7 @@ pub unsafe trait Word: Copy + Eq {
     unsafe fn from_offset(offset: usize) -> Self;
 }
 
-pub(in crate::depot) use hooks::{
-    Detach, EndpointHook, EndpointWord, Insert, Neighbor, Pop, Removal, Splice,
-};
+pub(in crate::depot) use hooks::{EndpointHook, EndpointWord, Neighbor};
 mod arena;
 pub use arena::Arena;
 mod words;
@@ -419,7 +417,7 @@ pub(in crate::depot) use arena::{
     IndexedBlock, IndexedHook, IndexedMeta, IndexedState, PoolMutable, PoolPolicy, QueueBlock,
     QueueSlot, SlabCapacity, SlabLinks, SlabSlot, StagedNode, StagedPhase, StagedState,
 };
-pub(in crate::depot) use hooks::{LaneInit, LaneStore, LaneUndo};
+pub(in crate::depot) use hooks::{LaneStore, LaneUndo};
 
 mod entry;
 mod links;

@@ -112,15 +112,19 @@ where
         key: key::Handle<Tag, MAX>,
     ) -> Lookup<Self, Tag, MAX, M> {
         let slots = &core.slots;
-        let slot = slots.get(key.index()).ok_or(key::Error::Index {
-            key,
-            capacity: slots.count(),
-        })?;
+        let Some(slot) = slots.get(key.index()) else {
+            return Err(key::Error::new(
+                key,
+                key::Observation::Index {
+                    capacity: slots.count(),
+                },
+            ));
+        };
         let actual = <M::Cycle as Policy>::generation(slot.generation.get());
         slot.state
             .get()
             .classify(actual, key.generation())
-            .map_err(|refusal| key::Error::refused(key, actual, refusal))?;
+            .map_err(|seen| key::Error::new(key, seen))?;
         Ok(Self { core, slot })
     }
 
@@ -141,7 +145,7 @@ impl<'a, T, const MAX: u32> Occupied<'a, T, MAX, entries::Exclusive<false>, 1> {
         slot.state
             .get()
             .classify(actual, key.as_inner().generation())
-            .map_err(|refusal| key::Stale::refused(key, actual, refusal))?;
+            .map_err(|seen| (key, seen))?;
         Ok(Self { core, slot })
     }
 }

@@ -5,17 +5,21 @@ use crate::depot::{
     queue::{links, tagged},
 };
 
-/// Exclusive detached membership of an initialized entry.
-pub struct Vacant<E: crate::depot::raw::TagEntry>(E);
+/// Exclusive detached membership. An unwritten slot can only be filled or abandoned.
+pub struct Vacant<E: crate::depot::raw::TagEntry, const INITIALIZED: bool = true>(E);
 
-impl<E: crate::depot::raw::TagEntry> Vacant<E> {
+impl<E: crate::depot::raw::TagEntry, const INITIALIZED: bool> Vacant<E, INITIALIZED> {
     /// # Safety
-    /// The entry has just been initialized detached or consumed from Linked::unlink.
+    /// The entry owns this detached slot. Its payload is initialized exactly when INITIALIZED.
     pub(in crate::depot) unsafe fn new(entry: E) -> Self {
         Self(entry)
     }
+}
 
-    pub(in crate::depot) fn try_new<C>(entry: E) -> Result<Self, entry::Error<C>> {
+impl<E: crate::depot::raw::TagEntry> Vacant<E, false> {
+    /// # Safety
+    /// A detached hook in this exclusive entry denotes an unwritten payload.
+    pub(in crate::depot) unsafe fn try_new<C>(entry: E) -> Result<Self, entry::Error<C>> {
         use tagged::hook::Link;
 
         let index = entry.index();
@@ -31,7 +35,9 @@ impl<E: crate::depot::raw::TagEntry> Vacant<E> {
         }
         Ok(Self(entry))
     }
+}
 
+impl<E: crate::depot::raw::TagEntry> Vacant<E> {
     pub fn entry(&self) -> &E {
         &self.0
     }
@@ -118,22 +124,22 @@ where
     }
 }
 
-impl<E: crate::depot::raw::LaneInit> tagged::Vacant<E>
+impl<E: crate::depot::raw::TagTarget> tagged::Vacant<E, false>
 where
     E::Store: crate::depot::raw::LaneStore,
 {
     pub(in crate::depot) fn insert_linked<const FRONT: bool>(
         self,
         value: <E::Store as crate::depot::raw::LaneStore>::Item,
-    ) -> tagged::Linked<E::Ready> {
+    ) -> tagged::Linked<E> {
         // SAFETY: vacancy retains the exact exclusive payload and protects its hook.
         unsafe {
-            (*<E::Store as crate::depot::raw::LaneStore>::node(self.entry())
+            (*<E::Store as crate::depot::raw::LaneStore>::node(&self.0)
                 .value
                 .get())
             .write(value)
         };
-        let entry = unsafe { self.into_inner().ready() };
-        unsafe { tagged::Vacant::new(entry) }.push::<FRONT>()
+        // SAFETY: the write initialized this exact payload while its hook stayed detached.
+        unsafe { Vacant::new(self.0) }.push::<FRONT>()
     }
 }

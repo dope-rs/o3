@@ -15,7 +15,7 @@ pub(in crate::depot) struct StagedNode<K, Q, P> {
 
 impl<K, Q, P> StagedNode<K, Q, P> {
     pub(in crate::depot) fn of<'a, S, I: crate::depot::raw::Compact>(
-        slot: &staged::Slot<'a, K, Q, P, S, I>,
+        slot: &staged::Position<'a, K, Q, P, S, I>,
     ) -> &'a Self {
         // SAFETY: Slot retains this represented position and its original owner.
         unsafe { Self::at(slot.owner, slot.index) }

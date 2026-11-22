@@ -11,7 +11,10 @@ type Removal<'a, K, Q, P, I, V> = (Slot<'a, K, Q, P, (), I>, (K, V));
 impl<'a, K, Q, P, S, I: Compact> Slot<'a, K, Q, P, S, I> {
     /// # Safety
     /// This slot's node is detached and owns the fully initialized destination fields.
-    unsafe fn link<D: StagedPhase<Q, P>>(&self, node: &StagedNode<K, Q, P>) -> D {
+    unsafe fn link<D: StagedPhase<Q, P>>(
+        self,
+        node: &StagedNode<K, Q, P>,
+    ) -> Slot<'a, K, Q, P, D, I> {
         let state = self.owner.nodes.state();
         let previous;
         let next;
@@ -46,12 +49,12 @@ impl<'a, K, Q, P, S, I: Compact> Slot<'a, K, Q, P, S, I> {
         } else {
             Phase::Parked
         });
-        D::new(previous)
+        unsafe { self.into_phase(D::new(previous)) }
     }
 }
 
 impl<'a, K, Q, P, I: Compact> Slot<'a, K, Q, P, (), I> {
-    fn install(self, key: K, value: Q) -> Queued {
+    pub fn push_back(self, key: K, value: Q) -> Slot<'a, K, Q, P, Queued, I> {
         let node = StagedNode::of(&self);
         let count = &self.owner.nodes.state().occupied;
         // SAFETY: this vacancy owns both uninitialized fields and proves count < capacity.
@@ -63,17 +66,8 @@ impl<'a, K, Q, P, I: Compact> Slot<'a, K, Q, P, (), I> {
         }
     }
 
-    pub fn push_back(self, key: K, value: Q) -> Slot<'a, K, Q, P, Queued, I> {
-        Slot {
-            owner: self.owner,
-            index: self.index,
-            loan: self.loan,
-            phase: self.install(key, value),
-        }
-    }
-
     pub fn insert(self, key: K, value: Q) {
-        self.install(key, value);
+        let _ = self.push_back(key, value);
     }
 }
 
@@ -83,7 +77,7 @@ impl<'a, K, Q, P, S: StagedPhase<Q, P>, I: Compact> Slot<'a, K, Q, P, S, I> {
     unsafe fn unlink(&self, node: &StagedNode<K, Q, P>) {
         let state = self.owner.nodes.state();
         let next = node.next.get();
-        let previous = self.phase.previous();
+        let previous = self.phase.0.previous();
         let first = previous == self.index;
         if first {
             let head = if S::QUEUED {
@@ -115,14 +109,7 @@ impl<'a, K, Q, P, S: StagedPhase<Q, P>, I: Compact> Slot<'a, K, Q, P, S, I> {
             let prior = node.value_ptr::<S>().read();
             node.value_ptr::<D>().write(value);
             self.unlink(node);
-            let phase = self.link::<D>(node);
-            let slot = Slot {
-                owner: self.owner,
-                index: self.index,
-                phase,
-                loan: self.loan,
-            };
-            (slot, prior)
+            (self.link::<D>(node), prior)
         }
     }
 
@@ -141,17 +128,11 @@ impl<'a, K, Q, P, S: StagedPhase<Q, P>, I: Compact> Slot<'a, K, Q, P, S, I> {
 
     pub fn remove(self) -> Removal<'a, K, Q, P, I, S::Value> {
         // SAFETY: the consumed slot moves both detached fields before returning the vacancy.
-        let fields = unsafe {
+        unsafe {
             let node = self.retire();
-            (node.key_ptr().read(), node.value_ptr::<S>().read())
-        };
-        let slot = Slot {
-            owner: self.owner,
-            index: self.index,
-            phase: (),
-            loan: self.loan,
-        };
-        (slot, fields)
+            let fields = (node.key_ptr().read(), node.value_ptr::<S>().read());
+            (self.into_phase(()), fields)
+        }
     }
 
     pub fn take(self) -> (K, S::Value) {
