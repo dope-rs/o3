@@ -82,7 +82,7 @@ impl<T> Store<T> {
         self.available.set(self.available.get().wrapping_add(count));
     }
 
-    pub(in crate::depot::arena::linked) fn try_reserve(
+    pub(in crate::depot::arena::linked) fn check(
         &self,
         count: capacity::Count,
     ) -> Result<(), capacity::Shortage> {
@@ -94,8 +94,12 @@ impl<T> Store<T> {
                 available: room as usize,
             });
         }
-        self.available.set(room.wrapping_sub(count.raw()));
         Ok(())
+    }
+
+    pub(in crate::depot::arena::linked) fn debit(&self, count: capacity::Count) {
+        self.available
+            .set(self.available.get().wrapping_sub(count.raw()));
     }
 
     /// # Safety
@@ -111,8 +115,11 @@ impl<T> Store<T> {
         (index, node)
     }
 
-    pub(super) fn recycle(&self, index: u32, node: &slots::Node<T>) {
+    pub(super) fn recycle(&self, index: u32, node: &slots::Node<T>, refund: bool) {
         node.next.set(self.free.replace(index));
+        if refund {
+            self.refund(1);
+        }
     }
 
     /// # Safety
@@ -120,10 +127,7 @@ impl<T> Store<T> {
     pub(crate) unsafe fn take<Tag, const TRACK: bool>(&self, index: slots::Index<Tag>) -> T {
         let node = unsafe { self.slot(index.raw()) };
         let value = unsafe { (&*node.value.get()).assume_init_read() };
-        self.recycle(index.raw(), node);
-        if TRACK {
-            self.refund(1);
-        }
+        self.recycle(index.raw(), node, TRACK);
         value
     }
 
@@ -189,7 +193,7 @@ impl<T> Store<T> {
     }
 }
 
-impl<T> linked::Sealed<T> for Store<T> {}
+impl<T> linked::Sealed<T> for &Store<T> {}
 
 impl<T, Tag> slots::Reserve<'_, T, Tag> {
     /// # Safety
@@ -200,6 +204,28 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
         source: &Store<T>,
         links: fifo::ends::Exclusive<slots::Index<Tag>>,
     ) -> fifo::ends::Exclusive<slots::Index<Tag>> {
+        // SAFETY: the entire input is transferred and the output ends at its last moved node.
+        unsafe {
+            self.move_through(
+                source,
+                links.head_raw(),
+                links.tail_raw(),
+                slots::Index::NONE,
+            )
+        }
+    }
+
+    /// # Safety
+    /// The caller owns the inclusive nonempty source run in a distinct store and retains
+    /// its suffix independently. The reservation covers exactly the run. A present
+    /// successor transfers one detached live singleton from the destination store.
+    pub(crate) unsafe fn move_through(
+        self,
+        source: &Store<T>,
+        head: slots::Index<Tag>,
+        stop: slots::Index<Tag>,
+        successor: slots::Index<Tag>,
+    ) -> fifo::ends::Exclusive<slots::Index<Tag>> {
         let reserve = mem::ManuallyDrop::new(self);
         let store = reserve.store;
         let end = Store::<T>::END;
@@ -208,8 +234,9 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
         let mut free = store.free.get();
         let fresh = store.initialized.get();
         let first = if free == end { fresh } else { free };
-        let head = links.head_raw().raw();
-        let stop = links.tail_raw().raw();
+        let head = head.raw();
+        let stop = stop.raw();
+        let after = successor.raw();
         let mut read = head;
         let (last, tail) = 'moved: {
             if free != end {
@@ -220,8 +247,8 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
                     unsafe { from.value.get().copy_to_nonoverlapping(to.value.get(), 1) };
                     let next = to.next.get();
                     if read == stop {
-                        if next != end {
-                            to.next.set(end);
+                        if next != after {
+                            to.next.set(after);
                         }
                         store.free.set(next);
                         break 'moved (free, &from.next);
@@ -244,7 +271,7 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
                 unsafe {
                     output.add(index as usize).write(Node {
                         value: cell::UnsafeCell::new(from.value.get().read()),
-                        next: cell::Cell::new(if read == stop { end } else { next }),
+                        next: cell::Cell::new(if read == stop { after } else { next }),
                     })
                 };
                 if read == stop {
@@ -259,13 +286,16 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
         tail.set(source.free.replace(head));
         source.refund(reserve.remaining);
         // SAFETY: both ends now delimit all transferred values in the destination store.
-        unsafe {
-            fifo::ends::Exclusive::from_ends(slots::Index::new(first), slots::Index::new(last))
-        }
+        let tail = if after == end {
+            slots::Index::new(last)
+        } else {
+            successor
+        };
+        unsafe { fifo::ends::Exclusive::from_ends(slots::Index::new(first), tail) }
     }
 }
 
-impl<T> linked::Source<T> for Store<T> {
+impl<T> linked::Source<T> for &Store<T> {
     fn store(&self) -> &Store<T> {
         self
     }

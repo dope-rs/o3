@@ -13,10 +13,7 @@ pub unsafe trait Store: AsRef<[u8]> + Sized {
     where
         Self: buffer::raw::Source,
     {
-        let prefix = buffer::raw::Selection::new(self, max);
-        let len = prefix.len();
-        prefix.consume();
-        len
+        buffer::bytes::scope::Range::select_max::<true, _>(self, max)
     }
 
     /// Returns a canonical empty owner, or `None` to restrict the current owner

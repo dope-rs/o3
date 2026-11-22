@@ -1,4 +1,4 @@
-use std::{borrow::BorrowMut, marker, mem::MaybeUninit, ptr};
+use std::{borrow::BorrowMut, marker, mem::MaybeUninit, ptr, slice};
 
 use crate::buffer::{self, write, write::consume};
 
@@ -59,6 +59,15 @@ impl<'a, L: BorrowMut<usize>> Slice<'a, L> {
         self.capacity - self.len()
     }
 
+    fn spare_parts(&mut self) -> (&mut usize, &mut [MaybeUninit<u8>]) {
+        let len = self.len.borrow_mut();
+        // SAFETY: this writer retains its entire exclusive range and its disjoint count.
+        let out = unsafe {
+            slice::from_raw_parts_mut(self.base.as_ptr().add(*len).cast(), self.capacity - *len)
+        };
+        (len, out)
+    }
+
     /// Lends this writer's actual progress without lending its identity.
     pub fn reborrow(&mut self) -> Slice<'_, &mut usize> {
         Slice::from_parts(self.base, self.len.borrow_mut(), self.capacity)
@@ -106,16 +115,7 @@ impl<L: BorrowMut<usize>> write::Sink for Slice<'_, L> {
     type Error = consume::Error;
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        use buffer::raw::SliceExt as _;
-
-        let start = self.len();
-        let len = consume::Error::checked_end(0, self.capacity - start, &slices)?;
-        // SAFETY: admission retains this complete suffix and its disjoint sources.
-        unsafe {
-            slices.copy_to(self.base.as_ptr().add(start));
-        }
-        *self.len.borrow_mut() = start + len;
-        Ok(())
+        write::try_append(self.spare_parts(), slices)
     }
 }
 
@@ -125,14 +125,7 @@ impl<L: BorrowMut<usize>> write::Init for Slice<'_, L> {
         &mut self,
         source: &I,
     ) -> Result<(), consume::Error> {
-        let len = source.len();
-        let start = self.len();
-        consume::Error::check(len, self.capacity - start)?;
-        // SAFETY: admission retains this exclusive suffix; the source initializes
-        // its exact stable length before the local count publishes those bytes.
-        unsafe { source.initialize(self.base.as_ptr().add(start).cast()) };
-        *self.len.borrow_mut() = start + len;
-        Ok(())
+        write::try_initialize(self.spare_parts(), source)
     }
 }
 

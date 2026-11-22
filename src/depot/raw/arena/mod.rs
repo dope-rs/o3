@@ -93,7 +93,7 @@ impl<T, Tag> Arena<T, Tag> {
     /// # Safety
     /// `state` owns one acyclic live partition in this exact node set.
     pub unsafe fn queue<'a>(&'a self, state: &'a mut fifo::Fifo<Tag>) -> slots::Bound<'a, T, Tag> {
-        unsafe { state.queue(&self.inner) }
+        unsafe { state.bind(&self.inner) }
     }
 }
 

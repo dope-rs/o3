@@ -27,12 +27,12 @@ impl<'pool> Slice<'pool> {
 
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: this exclusive initialized span owns the checked visible range.
-        unsafe { buffer::raw::range(self.span.entry().data(), self.start as usize, self.len()) }
+        unsafe { buffer::raw::range(self.span.data(), self.start as usize, self.len()) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: no other writable capability survives this slot's acquisition.
-        unsafe { buffer::raw::range_mut(self.span.entry().data(), self.start as usize, self.len()) }
+        unsafe { buffer::raw::range_mut(self.span.data(), self.start as usize, self.len()) }
     }
 
     pub fn try_frame(
@@ -63,7 +63,7 @@ impl<'pool> Slice<'pool> {
         let start = self.start - prefix.len() as u32;
         // SAFETY: the first admission proves this exact source fits the exclusive slot.
         unsafe {
-            buffer::raw::SliceExt::copy_to(prefix, self.span.entry().data().add(start as usize));
+            buffer::raw::SliceExt::copy_to(prefix, self.span.data().add(start as usize));
         }
         Ok(borrowed::Frame {
             start,

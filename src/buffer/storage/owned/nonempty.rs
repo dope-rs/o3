@@ -3,10 +3,10 @@ use std::{num::NonZero, ops};
 use crate::{
     alloc,
     buffer::{
-        self,
-        write::{Append, Sink as _},
+        self, hold, resident, segments, storage,
+        write::{Append, Sink as _, consume},
     },
-    mem::Rejected,
+    mem::{Rejected, rc},
 };
 
 /// Zero-length byte extent.
@@ -19,6 +19,12 @@ pub struct Zero;
 pub struct NonEmpty<T>(T);
 
 impl<T: buffer::raw::Source> NonEmpty<T> {
+    /// # Safety
+    /// This exact source must expose a nonempty visible extent.
+    pub(in crate::buffer) unsafe fn assume(value: T) -> Self {
+        Self(value)
+    }
+
     pub fn try_new(value: T) -> Result<Self, Rejected<T, Zero>> {
         if value.as_ref().is_empty() {
             return Err(Rejected::new(value, Zero));
@@ -28,6 +34,10 @@ impl<T: buffer::raw::Source> NonEmpty<T> {
 }
 
 impl<T> NonEmpty<T> {
+    pub const fn get_ref(&self) -> &T {
+        &self.0
+    }
+
     pub fn into_storage(self) -> T {
         self.0
     }
@@ -91,6 +101,11 @@ impl ops::DerefMut for NonEmpty<Vec<u8>> {
 }
 
 impl<T: AsRef<[u8]>> NonEmpty<T> {
+    pub(in crate::buffer) fn chunk(&self) -> buffer::raw::Chunk<'_> {
+        // SAFETY: this owner retains the complete admitted nonempty span.
+        unsafe { buffer::raw::Chunk::new(self.as_ref()) }
+    }
+
     pub fn len(&self) -> NonZero<usize> {
         // SAFETY: admission requires a stable source, and every exposed mutation
         // preserves at least one byte on this exact owner.
@@ -108,7 +123,142 @@ unsafe impl<T> buffer::raw::Convert<T> for NonEmpty<T> {
     }
 }
 
+impl<'d, const N: usize> From<&'d [u8; N]> for NonEmpty<resident::Shared<'d>> {
+    fn from(bytes: &'d [u8; N]) -> Self {
+        const { assert!(N != 0) };
+        Self(resident::Shared::from(bytes.as_slice()))
+    }
+}
+
+impl<T: buffer::raw::Segment> NonEmpty<T> {
+    pub fn try_clone(&self) -> Result<Self, rc::Error> {
+        NonEmpty(buffer::View::new(&self.0)).try_retain()
+    }
+
+    pub(in crate::buffer) fn tail(&mut self, amount: usize) -> Option<segments::Tail<'_, T>> {
+        segments::Tail::new(&mut self.0, amount)
+    }
+
+    /// # Safety
+    /// The amount is strictly below this owner's length and the edge was retained from its backing.
+    pub(in crate::buffer) unsafe fn split_retained(
+        &mut self,
+        amount: NonZero<usize>,
+        edge: T::Backing,
+    ) -> Self {
+        let extent = unsafe { self.0.extent() };
+        let prefix = unsafe { extent.restrict(0..amount.get()) };
+        *extent = unsafe { extent.restrict(amount.get()..extent.len()) };
+        Self(unsafe { storage::Shared::from_extent(edge, prefix) }.into())
+    }
+}
+
+impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<resident::Shared<'d>> {
+    fn from(owner: NonEmpty<storage::Shared>) -> Self {
+        Self(resident::Shared::from(owner.0))
+    }
+}
+
+impl NonEmpty<resident::Shared<'_>> {
+    pub fn try_owned(self) -> Result<NonEmpty<storage::Shared>, Self> {
+        self.0.try_owned().map(NonEmpty).map_err(Self)
+    }
+}
+
+impl<'a, T: buffer::raw::Segment> NonEmpty<buffer::View<'a, T>> {
+    pub(in crate::buffer) fn clamp(source: &'a T, start: usize, end: usize) -> Option<Self> {
+        let bytes = source.as_ref();
+        let end = end.min(bytes.len());
+        if start >= end {
+            return None;
+        }
+        Some(Self(buffer::View {
+            source,
+            bytes: &bytes[start..end],
+        }))
+    }
+
+    pub(in crate::buffer) fn try_retain(&self) -> Result<NonEmpty<T>, rc::Error> {
+        T::try_share(self).map(NonEmpty)
+    }
+}
+
+impl<S: buffer::raw::Segment> buffer::View<'_, S> {
+    /// Retains this already-validated range without allocating or copying.
+    pub fn try_retain(self) -> Result<S, rc::Error> {
+        if self.is_empty() {
+            return Ok(S::EMPTY);
+        }
+        S::try_share(&NonEmpty(self))
+    }
+}
+
+impl buffer::raw::Seal for storage::Shared {
+    type Backing = Option<storage::regions::Tag>;
+    type Retention = ();
+
+    const EMPTY: Self = Self::new();
+
+    fn try_copy(
+        source: Result<buffer::raw::Slices<'_, 1>, consume::Error>,
+        (): &Self::Retention,
+    ) -> Result<NonEmpty<Self>, hold::CopyError> {
+        let source = source
+            .map_err(storage::AllocError::Capacity)
+            .map_err(hold::CopyError::Storage)?;
+        let value = source
+            .try_owned()
+            .map_err(storage::AllocError::Exhausted)
+            .map_err(hold::CopyError::Storage)?
+            .into_shared();
+        Ok(NonEmpty(value))
+    }
+}
+
+impl<'d> buffer::raw::Seal for resident::Shared<'d> {
+    type Backing = resident::State<'d>;
+    type Retention = Option<resident::Budget<'d>>;
+
+    const EMPTY: Self = Self::new();
+
+    fn try_copy(
+        source: Result<buffer::raw::Slices<'_, 1>, consume::Error>,
+        domain: &Self::Retention,
+    ) -> Result<NonEmpty<Self>, hold::CopyError> {
+        let source = source
+            .map_err(resident::AllocError::Capacity)
+            .map_err(hold::CopyError::Resident)?;
+        let budget = domain
+            .as_ref()
+            .ok_or(hold::CopyError::Authority(resident::BindError::Unbound))?;
+        let value = source
+            .try_copy(budget)
+            .map_err(resident::AllocError::from)
+            .map_err(hold::CopyError::Resident)?
+            .into_shared();
+        Ok(NonEmpty(value))
+    }
+}
+
 const _: () = {
     assert!(size_of::<NonEmpty<Vec<u8>>>() == size_of::<Vec<u8>>());
     assert!(size_of::<Option<NonEmpty<Vec<u8>>>>() == size_of::<Option<Vec<u8>>>());
+    assert!(
+        size_of::<NonEmpty<resident::Shared<'static>>>() == size_of::<resident::Shared<'static>>()
+    );
+    assert!(
+        align_of::<NonEmpty<resident::Shared<'static>>>()
+            == align_of::<resident::Shared<'static>>()
+    );
+    assert!(
+        size_of::<Option<NonEmpty<resident::Shared<'static>>>>()
+            == size_of::<Option<resident::Shared<'static>>>()
+    );
+    assert!(size_of::<NonEmpty<storage::Shared>>() == size_of::<storage::Shared>());
+    assert!(align_of::<NonEmpty<storage::Shared>>() == align_of::<storage::Shared>());
+    assert!(size_of::<Option<NonEmpty<storage::Shared>>>() == size_of::<Option<storage::Shared>>());
+    assert!(
+        size_of::<NonEmpty<buffer::View<'static, storage::Shared>>>()
+            == size_of::<buffer::View<'static, storage::Shared>>()
+    );
 };

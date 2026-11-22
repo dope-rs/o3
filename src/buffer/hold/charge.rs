@@ -47,6 +47,13 @@ impl Charge {
         }
     }
 
+    pub(in crate::buffer) fn count_member<T: buffer::raw::Segment>(&mut self, owner: &T) {
+        if buffer::Residency::resident(owner) != 0 {
+            self.logical_bytes += owner.as_ref().len();
+            self.owners += 1;
+        }
+    }
+
     /// Combines two charges without erasing the first overflowing component.
     pub const fn try_add(self, other: Self) -> Result<Self, Overflow> {
         let (logical, overflow) = self.logical_bytes.overflowing_add(other.logical_bytes);
@@ -79,16 +86,12 @@ impl Charge {
 impl<T: buffer::raw::Segment> From<&segments::Chain<T>> for Charge {
     #[inline(always)]
     fn from(chain: &segments::Chain<T>) -> Self {
-        let mut logical = 0usize;
-        let mut owners = 0usize;
+        let mut charge = Self::default();
         for owner in chain.segments() {
-            if buffer::Residency::resident(owner) != 0 {
-                let len = owner.as_ref().len();
-                logical += len;
-                owners += 1;
-            }
+            charge.count_member(owner);
         }
-        Self::from_commit(logical, buffer::Residency::resident(chain), owners)
+        charge.resident_bytes = buffer::Residency::resident(chain);
+        charge
     }
 }
 

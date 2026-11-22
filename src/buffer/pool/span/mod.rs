@@ -138,7 +138,7 @@ impl pool::Span<owners::Plain<pool::Layout>, pool::Owned, state::Uninit> {
         let start = self.len();
         let len = source.len().get();
         Error::check(len as usize, self.capacity().get() as usize - start)?;
-        let target = self.entry().data();
+        let target = self.data();
         // SAFETY: admission retains every source and this exact exclusive suffix.
         unsafe { buffer::raw::SliceExt::copy_to(source.slices(), target.add(start)) };
         self.len += len;
@@ -159,7 +159,7 @@ impl<'d> pool::Span<owners::Resident<'d>> {
         let tail = match consume::Error::check(added, capacity - cursor.len()) {
             Ok(()) => {
                 let start = cursor.len();
-                let target = cursor.entry().data();
+                let target = cursor.data();
                 let end = start + added;
                 // SAFETY: admission retains the exact suffix and every disjoint source.
                 unsafe { src.copy_to(target.add(start)) };
@@ -170,8 +170,8 @@ impl<'d> pool::Span<owners::Resident<'d>> {
         };
         let len = cursor.len() - *head as usize;
         consume::Error::check(added, capacity - len).map_err(Cause::Capacity)?;
-        if cursor.entry().is_unique() {
-            let data = cursor.entry().data();
+        if cursor.is_unique() {
+            let data = cursor.data();
             let start = mem::take(head) as usize;
             // SAFETY: the exclusive slot is unique and both ranges remain within its initialized extent.
             unsafe { ptr::copy(data.add(start), data, len) };

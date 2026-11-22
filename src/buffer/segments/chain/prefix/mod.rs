@@ -1,208 +1,247 @@
-use std::mem;
-
-use shape::{Shape, Split};
-use topology::{Original, Topology};
+use std::{
+    borrow::{Borrow, BorrowMut},
+    mem,
+    num::NonZero,
+};
 
 use crate::{
     buffer,
     buffer::{
-        segments,
-        segments::{Chain, Handle as _, Pool, assembly::total, handles},
+        raw::Retain as _,
+        segments::{
+            self, Chain, Handle as _, Key, Pool,
+            assembly::total,
+            chain::edit::Promotion,
+            handles::{self, Occupied},
+        },
+        storage,
+        write::consume,
     },
-    depot,
-    depot::{arena::linked::slots, capacity},
+    depot::{
+        arena::linked::{fifo::ends, slots},
+        capacity,
+        raw::Proof,
+    },
+    mem::rc,
 };
 
-mod shape;
-mod topology;
+trait Destination<T: buffer::raw::Segment>: Sized {
+    type Output: BorrowMut<Chain<T>>;
+
+    fn try_open(self, pool: &Pool<T>) -> Result<Self::Output, rc::Error>;
+    /// # Safety
+    /// The key names the complete partition retained by the exclusive source.
+    unsafe fn try_whole(
+        self,
+        source: (Occupied, &mut Chain<T>),
+    ) -> Result<Self::Output, segments::Error>;
+}
+
+impl<T: buffer::raw::Segment> Destination<T> for () {
+    type Output = Chain<T>;
+
+    fn try_open(self, pool: &Pool<T>) -> Result<Self::Output, rc::Error> {
+        pool.try_chain()
+    }
+
+    unsafe fn try_whole(
+        self,
+        (_, source): (Occupied, &mut Chain<T>),
+    ) -> Result<Self::Output, segments::Error> {
+        let empty = self
+            .try_open(&source.handle)
+            .map_err(segments::Error::Retain)?;
+        Ok(mem::replace(source, empty))
+    }
+}
+
+impl<T: buffer::raw::Segment> Destination<T> for &mut Chain<T> {
+    type Output = Self;
+
+    fn try_open(self, _: &Pool<T>) -> Result<Self, rc::Error> {
+        Ok(self)
+    }
+
+    unsafe fn try_whole(self, source: (Occupied, &mut Chain<T>)) -> Result<Self, segments::Error> {
+        let same = self.is_same(source.1);
+        unsafe { Chain::join_from(same, (self.key.state(), &mut *self), source) }
+            .map_err(|error| error.into_error())?;
+        Ok(self)
+    }
+}
 
 impl<T: buffer::raw::Segment> Chain<T> {
     pub fn try_take(&mut self, amount: usize) -> Result<Self, segments::Error> {
-        if amount == self.len() {
-            let empty = Self::new(self.handle.try_clone().map_err(segments::Error::Retain)?);
-            return Ok(mem::replace(self, empty));
-        }
-        let shape = Shape::try_new(self, amount)?;
-        let mut target = Self::new(shape.source.try_clone().map_err(segments::Error::Retain)?);
-        Projection::try_new(&mut target, shape)?.try_commit()?;
-        Ok(target)
+        self.try_transfer(amount, ())
     }
 
     pub fn try_move_to(&mut self, target: &mut Self, amount: usize) -> Result<(), segments::Error> {
-        if amount == self.len() {
-            return super::edit::Relation::new((target, self))
-                .try_commit()
-                .map_err(|error| error.into_error());
-        }
-        let shape = Shape::try_new(self, amount)?;
-        Projection::try_new(target, shape)?.try_commit()
-    }
-}
-
-/// Exclusive access to the byte prefix of one retained chain.
-struct Projection<'a, T> {
-    target: Original<'a, T>,
-    shape: Shape<'a, T>,
-    count: segments::Count,
-    len: usize,
-    resident: usize,
-    different_pool: bool,
-}
-
-struct Drain<'a, T: buffer::raw::Segment> {
-    source: Topology<'a, T>,
-    full: segments::Count,
-    split: Option<Split<'a, T>>,
-}
-
-impl<'a, T: buffer::raw::Segment> Projection<'a, T> {
-    fn try_new(
-        target: &'a mut Chain<T, Pool<T>>,
-        shape: Shape<'a, T>,
-    ) -> Result<Self, segments::Error> {
-        let target = Original::new(&target.handle, &mut target.key, |index| {
-            // SAFETY: the exclusive target key owns its live single node.
-            let owner = unsafe { handles::nodes(&target.handle).value(index) };
-            (owner.len().get(), buffer::Residency::resident(owner))
-        });
-        let different_pool = !target.handle().is_same(shape.source);
-        let (current, base_len, base_mem) = target.total();
-        let count = total::Error::count(current, shape.count())?;
-        let len = total::Error::logical(base_len, shape.amount)?;
-        let resident = total::Error::resident(base_mem, shape.projected_resident)?;
-        Ok(Self {
-            target,
-            shape,
-            count,
-            len,
-            resident,
-            different_pool,
-        })
+        self.try_transfer(amount, target).map(|_| ())
     }
 
-    fn try_commit(self) -> Result<(), segments::Error> {
-        if self.shape.amount == 0 {
-            return Ok(());
-        }
-        let store = handles::nodes(self.target.handle());
-        let reserve = slots::Input::try_new(store, self)?;
-        let (nodes, mut output) = reserve.try_start()?;
-        let source = nodes.run(|claim, value| {
-            unsafe { claim.insert(value).append(&mut output.body.links) };
-        });
-        source.restore();
-        output.restore();
-        Ok(())
-    }
-}
-
-// SAFETY: the exclusive shape retains exactly the selected full nodes and split owner.
-unsafe impl<'a, T: buffer::raw::Segment> depot::raw::Input<segments::Item<T>>
-    for Projection<'a, T>
-{
-    type Item = segments::Item<T>;
-    type Error = segments::Error;
-    type Context = Topology<'a, T>;
-    type Output = Topology<'a, T>;
-
-    fn count(&self) -> capacity::Count {
-        capacity::Count::new(if self.different_pool {
-            self.shape.count().into_raw()
-        } else {
-            u32::from(self.shape.split.is_some())
-        })
-    }
-
-    fn reject(self, error: capacity::Shortage) -> Self::Error {
-        segments::Error::SegmentCapacity(error)
-    }
-}
-
-// SAFETY: topology admission precedes any node transfer and retains both owners.
-unsafe impl<T: buffer::raw::Segment> depot::raw::TryStart<segments::Item<T>> for Projection<'_, T> {
-    fn try_start(
-        mut self,
-    ) -> Result<
-        (
-            impl depot::raw::Exact<Item = segments::Item<T>, Output = Self::Output>,
-            Self::Context,
-        ),
-        Self::Error,
-    > {
-        let input = handles::nodes(self.shape.source);
-        let original = Original::new(self.shape.source, self.shape.key, |index| {
-            let owner = match &self.shape.split {
-                Some(split) => split.tail.as_ref(),
-                // SAFETY: a whole single node has no outstanding partial borrow.
-                None => unsafe { input.value(index) }.as_ref(),
-            };
-            (owner.as_ref().len(), buffer::Residency::resident(owner))
-        });
-        let (mut source, mut target) = Topology::try_pair(
-            original,
-            self.target,
-            self.shape.remains,
-            self.count,
-            &self.different_pool,
-        )?;
-        let output = handles::nodes(target.body.handle);
-        if !self.different_pool {
-            while self.shape.full != segments::Count::EMPTY {
-                let index = source.body.links.head_raw();
-                let index = unsafe { source.body.links.detach_store(input, index) };
-                unsafe { target.body.links.append_store(output, index) };
-                self.shape.full = segments::Count::new(self.shape.full.into_raw().wrapping_sub(1));
+    fn try_transfer<D: Destination<T>>(
+        &mut self,
+        amount: usize,
+        destination: D,
+    ) -> Result<D::Output, segments::Error> {
+        let Some(amount) = NonZero::new(amount) else {
+            return destination
+                .try_open(&self.handle)
+                .map_err(segments::Error::Retain);
+        };
+        let Some(source_key) = self.key.state() else {
+            return Err(segments::Error::Boundary(consume::Error::new(amount, 0)));
+        };
+        // SAFETY: the untouched source owns the partition named by this key.
+        let state = unsafe { self.occupied_at(&source_key) };
+        let room = state.len();
+        match amount.get().cmp(&room) {
+            // SAFETY: this source still owns exactly the partition examined above.
+            std::cmp::Ordering::Equal => {
+                return unsafe { destination.try_whole((source_key, self)) };
             }
+            std::cmp::Ordering::Greater => {
+                return Err(segments::Error::Boundary(consume::Error::new(amount, room)));
+            }
+            std::cmp::Ordering::Less => {}
         }
-        source.body.len -= self.shape.amount;
-        source.body.resident -= self.shape.full_resident;
-        target.body.len = self.len;
-        target.body.resident = self.resident;
-        Ok((
-            Drain {
-                source,
-                full: self.shape.full,
-                split: self.shape.split,
-            },
-            target,
-        ))
-    }
-}
+        let total = state.count();
+        let first = state.head();
+        let input = handles::nodes(&self.handle);
+        let mut index_after = first;
+        let mut last = slots::Index::NONE;
+        let mut full = segments::Count::EMPTY;
+        let mut full_resident = 0usize;
+        let mut rest = amount;
+        let (frontier, backing, added_resident) = loop {
+            // SAFETY: positive admitted bytes remain in the source's exclusive partition.
+            let owner = unsafe { &mut *input.value_ptr(index_after) };
+            let len = owner.len();
+            let measured = full_resident.wrapping_add(buffer::Residency::resident(owner));
+            if rest < len {
+                let region: &storage::Shared<T::Backing> = Borrow::borrow(owner.get_ref());
+                let backing = region
+                    .owner()
+                    .try_retain()
+                    .map_err(segments::Error::Retain)?;
+                break (owner, Some(backing), measured);
+            }
+            full = segments::Count::new(full.into_raw().wrapping_add(1));
+            full_resident = measured;
+            last = index_after;
+            // SAFETY: this node belongs to the unchanged source and a nonempty suffix follows.
+            index_after = unsafe { input.next(index_after) };
+            let Some(next) = NonZero::new(rest.get() - len.get()) else {
+                break (owner, None, measured);
+            };
+            rest = next;
+        };
+        let mut destination = destination
+            .try_open(&self.handle)
+            .map_err(segments::Error::Retain)?;
+        {
+            let target = destination.borrow_mut();
+            let split_count = u32::from(backing.is_some());
+            let prior = target.key.state();
+            // SAFETY: prior was decoded from this exclusively borrowed target.
+            let (current, len, resident) = unsafe { target.totals_at(prior.as_ref()) };
+            let added = segments::Count::new(full.into_raw().wrapping_add(split_count));
+            let count = total::Error::count(current, added)?;
+            let len = total::Error::logical(len, amount.get())?;
+            let resident = total::Error::resident(resident, added_resident)?;
+            let same = self.handle.is_same(&target.handle);
+            let output = handles::nodes(&target.handle);
+            let needed = if same { split_count } else { added.into_raw() };
+            let mut reserve = slots::Reserve::try_new(output, capacity::Count::new(needed))
+                .map_err(segments::Error::SegmentCapacity)?;
+            let source_table = handles::descriptors(&self.handle);
+            let target_table = handles::descriptors(&target.handle);
+            let mut source_descriptor = match source_key {
+                Occupied::Multi(index) => Some(index),
+                Occupied::Single(_) => None,
+            };
+            let remains = segments::Count::new(total.into_raw() - full.into_raw());
+            let promotion = if count.is_many() && !matches!(prior, Some(Occupied::Multi(_))) {
+                let donor = if same && remains == segments::Count::ONE {
+                    source_descriptor.take()
+                } else {
+                    None
+                };
+                Some(match donor {
+                    Some(index) => {
+                        self.key = Key::single(index_after);
+                        // SAFETY: the source now owns its suffix directly. Its live descriptor is free to transfer.
+                        Promotion::Occupied(unsafe { source_table.detached(index) })
+                    }
+                    None => Promotion::Vacant(
+                        target_table
+                            .vacant()
+                            .ok_or(segments::Error::ChainCapacity(capacity::Shortage::ONE))?,
+                    ),
+                })
+            } else {
+                None
+            };
 
-impl<T: buffer::raw::Segment> Iterator for Drain<'_, T> {
-    type Item = segments::Item<T>;
+            if let Some(index) = source_descriptor {
+                if let segments::Kind::Many(count) = remains.kind() {
+                    let desc = unsafe { &mut *source_table.value_ptr(index) };
+                    if !full.is_empty() {
+                        // SAFETY: this same nonempty suffix retains the original tail.
+                        desc.links = unsafe {
+                            ends::Exclusive::from_ends(index_after, desc.links.tail_raw())
+                        };
+                        desc.totals.count = count.nonzero();
+                        desc.totals.resident -= full_resident;
+                    }
+                    desc.totals.len -= amount.get();
+                } else {
+                    self.key = Key::single(index_after);
+                    // SAFETY: this original descriptor has transferred its live nodes and sole return right.
+                    drop(unsafe { source_table.detached(index) });
+                }
+            }
+            let split = match backing {
+                Some(backing) => {
+                    // SAFETY: only rest < len retained this edge, from this unchanged exclusive node.
+                    let prefix = unsafe { frontier.split_retained(rest, backing) };
+                    // SAFETY: both pool cases debited one node for this retained prefix.
+                    let live = slots::Reserve::claim(unsafe { Proof::new(&mut reserve) }, prefix);
+                    unsafe { live.into_index() }
+                }
+                None => slots::Index::NONE,
+            };
+            let moved = if full.is_empty() {
+                // SAFETY: the positive amount consisted solely of this admitted split node.
+                unsafe { ends::Exclusive::from_ends(split, split) }
+            } else if same {
+                // SAFETY: the measured whole run and optional new singleton belong to this store.
+                unsafe { input.set_next(last, split) };
+                let tail = if split == slots::Index::NONE {
+                    last
+                } else {
+                    split
+                };
+                unsafe { ends::Exclusive::from_ends(first, tail) }
+            } else {
+                // SAFETY: the suffix has its own key and the remaining debit exactly covers the whole run.
+                unsafe { reserve.move_through(input, first, last, split) }
+            };
 
-    fn next(&mut self) -> Option<segments::Item<T>> {
-        let store = handles::nodes(self.source.body.handle);
-        if self.full != segments::Count::EMPTY {
-            let index = self.source.body.links.head_raw();
-            self.full = segments::Count::new(self.full.into_raw().wrapping_sub(1));
-            return Some(unsafe { self.source.body.links.pop::<_, true>(store, index) });
+            // SAFETY: at least one measured node was added and the total was checked.
+            let count = unsafe { NonZero::new_unchecked(count.into_raw()) };
+            let totals = segments::Totals {
+                count,
+                len,
+                resident,
+            };
+            // SAFETY: the completed admissions retain this target, its promotion, and the moved nodes.
+            unsafe {
+                target
+                    .key
+                    .append(&target.handle, prior, promotion, moved, totals)
+            };
         }
-        let split = self.split.take()?;
-        split.tail.commit();
-        Some(split.prefix)
+        Ok(destination)
     }
 }
-
-// SAFETY: every iteration consumes exactly one selected full node or the sole split.
-unsafe impl<'a, T: buffer::raw::Segment> depot::raw::Exact for Drain<'a, T> {
-    type Output = Topology<'a, T>;
-    fn remaining(&self) -> capacity::Count {
-        capacity::Count::new(
-            self.full
-                .into_raw()
-                .wrapping_add(u32::from(self.split.is_some())),
-        )
-    }
-    unsafe fn finish(self) -> Self::Output {
-        self.source
-    }
-}
-
-const _: () = {
-    use buffer::{resident, storage};
-
-    assert!(size_of::<Projection<'static, storage::Shared>>() == 19 * size_of::<usize>());
-    assert!(size_of::<Projection<'static, resident::Shared<'static>>>() == 20 * size_of::<usize>());
-};

@@ -1,10 +1,28 @@
-use std::ops;
+use std::{borrow::Borrow, fmt, ops};
 
 use crate::{
     buffer,
-    buffer::{resident, segments, segments::Seal, storage, storage::regions, write::consume},
+    buffer::{
+        hold, segments,
+        storage::{self, regions},
+        write::consume,
+    },
     mem::rc,
 };
+pub trait Seal:
+    Sized + Borrow<regions::Shared<Self::Backing>> + From<regions::Shared<Self::Backing>>
+{
+    type Backing: super::Retain;
+    type Retention: Default + fmt::Debug;
+
+    const EMPTY: Self;
+
+    fn try_copy(
+        source: Result<buffer::raw::Slices<'_, 1>, consume::Error>,
+        domain: &Self::Retention,
+    ) -> Result<storage::NonEmpty<Self>, hold::CopyError>;
+}
+
 /// Retained bytes that narrow without copying their payload.
 /// # Safety
 /// Shared access preserves the range, and consuming advances its exact prefix.
@@ -14,6 +32,8 @@ pub unsafe trait Segment:
     /// # Safety
     /// Preserve this owner's exact initialized extent and its original backing.
     unsafe fn extent(&mut self) -> &mut regions::Extent;
+
+    fn try_share(view: &storage::NonEmpty<buffer::View<'_, Self>>) -> Result<Self, rc::Error>;
 
     fn try_clone(&self) -> Result<Self, rc::Error> {
         buffer::View::new(self).try_retain()
@@ -36,7 +56,7 @@ pub unsafe trait Segment:
 
     /// Retains at most `limit` leading bytes without copying the payload.
     fn prefix(mut self, limit: usize) -> Self {
-        buffer::raw::Selection::new(&mut self, limit).commit();
+        buffer::bytes::scope::Range::select_max::<false, _>(&mut self, limit);
         self
     }
 
@@ -58,18 +78,18 @@ pub unsafe trait Segment:
         Some(self)
     }
 }
-// SAFETY: shared storage changes its visible range only through exclusive access.
-unsafe impl Segment for storage::Shared {
+// SAFETY: the sealed owner retains the exact extent while shared. Exclusive projection
+// only narrows it, and a retained view duplicates the same backing and admitted range.
+unsafe impl<O> Segment for regions::Shared<O>
+where
+    O: regions::End + buffer::Residency + super::Retain,
+    Self: Seal,
+{
     unsafe fn extent(&mut self) -> &mut regions::Extent {
-        // SAFETY: the caller preserves this exact owner and initialized subrange.
         unsafe { self.extent_mut() }
     }
-}
 
-// SAFETY: resident storage retains its range and domain until exclusive mutation.
-unsafe impl Segment for resident::Shared<'_> {
-    unsafe fn extent(&mut self) -> &mut regions::Extent {
-        // SAFETY: the caller preserves this exact owner and initialized subrange.
-        unsafe { self.region.extent_mut() }
+    fn try_share(view: &storage::NonEmpty<buffer::View<'_, Self>>) -> Result<Self, rc::Error> {
+        view.get_ref().try_clone()
     }
 }

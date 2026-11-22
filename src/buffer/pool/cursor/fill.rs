@@ -23,7 +23,7 @@ impl<'a, const CAP: usize, const LEFT: usize> Fill<'a, CAP, LEFT> {
         const { assert!(MAX <= LEFT && NEXT == LEFT - MAX) }
         let target = &mut self.target.lease;
         // SAFETY: Fill retains the exact suffix admitted by this static transition.
-        let pointer = unsafe { target.entry().data().add(target.len()) };
+        let pointer = unsafe { target.data().add(target.len()) };
         let input = owners::Measured::slice(source.as_slice());
         let len = input.len();
         // The static transition admits this suffix without touching earlier returned slices.

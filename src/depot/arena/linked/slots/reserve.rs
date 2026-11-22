@@ -18,12 +18,20 @@ impl<'a, T, Tag> Reserve<'a, T, Tag> {
         store: &'a slots::Store<T>,
         count: capacity::Count,
     ) -> Result<Self, capacity::Shortage> {
-        store.try_reserve(count)?;
-        Ok(Self {
+        store.check(count)?;
+        // SAFETY: this store just admitted the complete count.
+        Ok(unsafe { Self::new(store, count) })
+    }
+
+    /// # Safety
+    /// This exact store currently has at least `count` available slots.
+    pub(crate) unsafe fn new(store: &'a slots::Store<T>, count: capacity::Count) -> Self {
+        store.debit(count);
+        Self {
             store,
             remaining: count.raw(),
             domain: marker::PhantomData,
-        })
+        }
     }
 
     /// Consumes one proved outstanding reservation without repeating admission.
@@ -33,13 +41,16 @@ impl<'a, T, Tag> Reserve<'a, T, Tag> {
     ) -> slots::Live<T, &'a slots::Store<T>, Tag> {
         let reserve = proof.into_inner();
         reserve.remaining = reserve.remaining.wrapping_sub(1);
-        unsafe { slots::Vacant::claim(reserve.store) }.insert(value)
+        unsafe { slots::Live::claim(reserve.store, value) }
     }
 
     /// Returns this exact store's vacant slot to the traversal's reserved capacity.
     pub fn recycle(proof: Vacancy<'_, 'a, Self, T, Tag>) {
         let (reserve, slot) = proof.into_inner();
-        slot.recycle();
+        // SAFETY: this proof transfers the slot back to this traversal's reserved count.
+        let (store, index) = unsafe { slot.into_raw_parts() };
+        let index = index.raw();
+        store.recycle(index, unsafe { store.slot(index) }, false);
         reserve.remaining = reserve.remaining.wrapping_add(1);
     }
 }

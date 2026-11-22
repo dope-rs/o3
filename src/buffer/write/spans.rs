@@ -1,4 +1,4 @@
-use std::num;
+use std::{mem::MaybeUninit, num, slice};
 
 use crate::buffer::{self, write, write::consume::Error};
 
@@ -43,19 +43,16 @@ impl<'target> write::Spare<'target> {
 }
 
 impl<'writer, 'target> Writer<'writer, 'target> {
-    fn remaining(&self) -> usize {
-        (self.limit - self.len) as usize
-    }
-
-    pub(in crate::buffer) fn suffix(&mut self) -> (*mut u8, usize) {
+    fn spare_parts(&mut self) -> (&mut u32, &mut [MaybeUninit<u8>]) {
         let start = self.spare.len() + self.len as usize;
-        (self.spare.pointer.as_ptr().cast(), start)
-    }
-
-    /// # Safety
-    /// Exactly `copied` admitted bytes were initialized in this writer's suffix.
-    pub(in crate::buffer) unsafe fn extend(&mut self, copied: usize) {
-        self.len += copied as u32;
+        // SAFETY: the parent retains its original suffix throughout this local stage.
+        let out = unsafe {
+            slice::from_raw_parts_mut(
+                self.spare.pointer.as_ptr().add(start),
+                (self.limit - self.len) as usize,
+            )
+        };
+        (&mut self.len, out)
     }
 
     pub fn commit(self) {
@@ -65,15 +62,7 @@ impl<'writer, 'target> Writer<'writer, 'target> {
 
 impl write::Init for Writer<'_, '_> {
     fn try_init<I: buffer::raw::Initializer + ?Sized>(&mut self, source: &I) -> Result<(), Error> {
-        let len = source.len();
-        Error::check(len, self.remaining())?;
-        let (target, start) = self.suffix();
-        // SAFETY: admission fits the source's stable length in this exclusive
-        // suffix; its retained sources are disjoint from the writer's storage.
-        unsafe { source.initialize(target.add(start).cast()) };
-        // SAFETY: Initializer initialized exactly the admitted prefix before publication.
-        unsafe { self.extend(len) };
-        Ok(())
+        write::try_initialize(self.spare_parts(), source)
     }
 }
 
@@ -81,17 +70,7 @@ impl write::Sink for Writer<'_, '_> {
     type Error = Error;
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        use buffer::raw::SliceExt as _;
-
-        let len = Error::checked_end(0, self.remaining(), &slices)?;
-        let (target, start) = self.suffix();
-        // SAFETY: admission retains every source and its exclusive suffix;
-        // copying them initializes exactly the bytes published to this writer.
-        unsafe {
-            slices.copy_to(target.add(start));
-            self.extend(len);
-        }
-        Ok(())
+        write::try_append(self.spare_parts(), slices)
     }
 }
 

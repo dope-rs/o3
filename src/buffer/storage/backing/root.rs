@@ -11,7 +11,6 @@ pub(in crate::buffer) enum Root<'a, 'd> {
     Resident(&'a crate::buffer::raw::Header<resident::Budget<'d>>),
     Accounted(&'a owners::Account<'d>),
     Provided(&'a usize),
-    Charged(&'a owners::Slot<owners::Charged<'d>>),
 }
 
 impl<'a, 'd> Root<'a, 'd> {
@@ -29,7 +28,6 @@ impl<'a, 'd> Root<'a, 'd> {
             Self::Resident(owner) => ptr::from_ref(owner).cast(),
             Self::Accounted(owner) => ptr::from_ref(owner).cast(),
             Self::Provided(owner) => ptr::from_ref(owner).cast(),
-            Self::Charged(owner) => ptr::from_ref(owner).cast(),
         }
     }
 
@@ -46,13 +44,6 @@ impl<'a, 'd> Root<'a, 'd> {
             Self::Resident(owner) => owner.capacity().get() as usize,
             Self::Accounted(owner) => owner.bytes(),
             Self::Provided(capacity) => *capacity,
-            Self::Charged(owner) => {
-                // SAFETY: the charged edge retains this exact active slot.
-                unsafe {
-                    owners::capacity_of::<owners::Charged<'d>>(ptr::NonNull::from(owner).cast())
-                }
-                .get() as usize
-            }
         }
     }
 }

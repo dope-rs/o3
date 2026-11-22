@@ -102,14 +102,13 @@ impl View<'_, resident::Shared<'_>> {
         if self.is_empty() {
             return Ok(Some(storage::Shared::new()));
         }
-        let owner = match self.source.region.owner() {
-            resident::State::Owned(owner) => Some(owner.try_clone()?),
-            resident::State::Static => None,
-            resident::State::Slice
-            | resident::State::Resident(_)
-            | resident::State::Accounted(_)
-            | resident::State::Provided(_)
-            | resident::State::Pool(_) => return Ok(None),
+        let owner = match &self.source.owner().0 {
+            resident::Kind::Owned(owner) => Some(owner.try_clone()?),
+            resident::Kind::Static => None,
+            resident::Kind::Slice
+            | resident::Kind::Resident(_)
+            | resident::Kind::Accounted(_)
+            | resident::Kind::Provided(_) => return Ok(None),
         };
         // SAFETY: this view retains the exact source borrow and validated slice;
         // the selected independent edge keeps that same immutable extent live.
@@ -126,7 +125,7 @@ impl<S: ?Sized> consume::Consume for View<'_, S> {
         self.bytes.len()
     }
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        raw::Selection::try_new(self, amount).map(raw::Selection::consume)
+        bytes::scope::Range::try_consume(self, amount)
     }
 
     fn consume_max(&mut self, max: usize) -> usize {

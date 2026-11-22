@@ -53,19 +53,14 @@ impl<'pool, T, const TRACK: bool> Front<'_, 'pool, T, TRACK> {
     }
 
     pub fn pop(self) -> T {
-        unsafe {
-            self.fifo
-                .links
-                .pop::<_, TRACK>(&self.fifo.arena.inner, self.index)
-        }
+        let (slots::Borrow(store), index) = unsafe { self.detach().into_raw_parts() };
+        unsafe { store.take::<_, TRACK>(index) }
     }
 
     pub fn detach(self) -> slots::Live<T, slots::Borrow<'pool, T, TRACK>> {
-        unsafe {
-            self.fifo
-                .links
-                .detach(slots::Borrow(&self.fifo.arena.inner), self.index)
-        }
+        let store = &self.fifo.arena.inner;
+        unsafe { self.fifo.links.unlink(store, self.index) };
+        unsafe { slots::Live::detached(slots::Borrow(store), self.index) }
     }
 }
 
@@ -117,12 +112,8 @@ impl<'pool, T, const TRACK: bool> Fifo<'pool, T, TRACK> {
 impl<'fifo, 'pool, T, const TRACK: bool> slots::Vacant<T, &'fifo mut Fifo<'pool, T, TRACK>> {
     /// Initializes and publishes this reserved node into its original FIFO.
     pub fn push_back(self, value: T) {
-        let mut live = self.insert(value);
-        let index = live.index();
-        // SAFETY: publication changes only the retained FIFO's queue state.
-        let fifo = unsafe { live.owner_mut() };
+        let (fifo, index) = unsafe { self.insert(value).into_raw_parts() };
         unsafe { fifo.links.append_end(&fifo.arena.inner, index) };
-        unsafe { live.publish() };
     }
 }
 

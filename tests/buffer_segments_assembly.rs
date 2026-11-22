@@ -43,7 +43,7 @@ const _: () = {
                 o3::mem::Rejected<
                     (
                         segments::Many<storage::Shared>,
-                        segments::Item<storage::Shared>
+                        storage::NonEmpty<storage::Shared>
                     ),
                     assembly::Error,
                 >,
@@ -51,6 +51,24 @@ const _: () = {
         >() == 9 * size_of::<usize>()
     );
 };
+
+#[test]
+fn initial_allocation_returns_pair() {
+    let first = try_item(b"left").expect("first owner");
+    let last = try_item(b"right").expect("last owner");
+    let pointers = [first.as_ptr(), last.as_ptr()];
+    let rejected = Tracker::fail_after(0, || segments::Many::try_from((first, last)))
+        .expect_err("metadata allocation");
+    let (pair, error) = rejected.into_parts();
+    assert_eq!(error, assembly::Error::Metadata(alloc::Error::Exhausted));
+    let many = segments::Many::try_from(pair).expect("original pair");
+    assert!(
+        many.as_chain()
+            .segments()
+            .map(|owner| owner.as_slice().as_ptr())
+            .eq(pointers)
+    );
+}
 
 #[test]
 fn joins_without_allocation() {
@@ -96,7 +114,7 @@ fn keeps_insert_cause() {
             .as_chain()
             .segments()
             .map(|owner| owner.as_slice().as_ptr())
-            .chain([item.as_slice().as_ptr()])
+            .chain([item.as_ptr()])
             .collect::<Vec<_>>();
         let before = pool.available();
         let (result, hot) = Tracker::measure(|| {
@@ -131,7 +149,7 @@ fn keeps_insert_cause() {
                 .map(|owner| owner.as_slice())
                 .eq([b"first".as_slice(), b"second"])
         );
-        assert_eq!(item.as_slice(), b"last");
+        assert_eq!(item.as_ref(), b"last");
         let (chain, allocs) = Tracker::count(|| {
             if front {
                 segments::Many::try_from((item, chain)).expect("fallback assembly")
@@ -406,9 +424,6 @@ fn preserves_empty_owner() {
     Slice::try_with(&mut owner, 0..0, Store::restrict).expect("retain empty range");
     let pointer = owner.as_slice().as_ptr();
     let (result, counts) = Tracker::counts(|| {
-        let owner = segments::Item::new(owner)
-            .break_value()
-            .expect("empty owner remains unadmitted");
         let owner = chain
             .try_push(owner)
             .expect("empty admission")

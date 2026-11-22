@@ -7,8 +7,8 @@ pub use lanes::Lanes;
 
 use crate::{
     base::cell::region,
-    depot::{arena::linked::slots, capacity, queue::pool},
-    mem::{Lease, Return, credit, lease},
+    depot::{capacity, queue::pool},
+    mem::{credit, raw::Balance},
 };
 
 mod lanes;
@@ -107,27 +107,23 @@ impl<'a, 'd, T, S> Binding<'a, 'd, T, S> {
         unsafe { &(*self.slot.get()).state.held }
     }
 
-    pub fn reserve(self) -> Result<Permit<'a, 'd, T, S>, fair::Cause<usize>> {
-        let state = self.held();
-        let held = state.get();
-        let shared = self.owner.inner.store.available.get();
-        let balance = crate::mem::raw::Balance::new([held.raw()], [shared]);
-        let [required] = balance.demand([1], [1]);
-        if required > shared {
-            return Err(fair::Cause::Exhausted {
-                axis: fair::Axis::at::<0>(),
-                required: 1,
-                available: 0,
-            });
-        }
-        // SAFETY: each lane retains its first slot, and the remaining shared
-        // demand was admitted above. Total storage fits u32, so success cannot
-        // overflow held; both counters still describe the original allocation.
-        let balance = unsafe { balance.acquire_raw([1], [1]) };
+    fn balance(self) -> Balance<1, usize> {
+        Balance::new(
+            [self.held().get().get()],
+            [self.owner.inner.store.available()],
+        )
+    }
+
+    fn set_balance(self, balance: Balance<1, usize>) {
         let ([held], [shared]) = balance.into_parts();
-        state.set(capacity::Count::new(held));
-        self.owner.inner.store.available.set(shared);
-        Ok(Permit::new(self))
+        // Both admitted counts are bounded by this allocation's u32 capacity.
+        self.held().set(capacity::Count::new(held as u32));
+        self.owner.inner.store.available.set(shared as u32);
+    }
+
+    pub fn reserve(self) -> Result<Permit<'a, 'd, T, S>, fair::Cause<usize>> {
+        self.set_balance(self.balance().try_acquire([1], [1])?);
+        Ok(Permit { binding: self })
     }
 
     pub fn take_front(
@@ -145,13 +141,13 @@ impl<'a, 'd, T, S> Binding<'a, 'd, T, S> {
     where
         'a: 't,
     {
-        let index = self.lane_mut(token).slot.queue.front_index()?;
+        let index = self.lane_mut(token).slot.queue.links.head()?;
         Some(move || {
             let lane = self.lane_mut(token);
             // SAFETY: the exclusive token retained this unchanged head. No lane
             // reference survived admission, so independent ledger changes remain valid.
             let value = unsafe { lane.slot.queue.pop::<_, false>(lane.store, index) };
-            (value, Permit::new(self))
+            (value, Permit { binding: self })
         })
     }
 }
@@ -167,68 +163,38 @@ impl<T, S> Clone for Binding<'_, '_, T, S> {
 /// One unused queue slot entitlement bound to its original fair lane.
 #[must_use = "a fair queue reservation must be published or returned"]
 pub struct Permit<'a, 'd, T, S = ()> {
-    lease: Lease<Refund<'a, 'd, T, S>, lease::Open>,
-}
-
-struct Refund<'a, 'd, T, S> {
     binding: Binding<'a, 'd, T, S>,
 }
 
 impl<'a, 'd, T, S> Permit<'a, 'd, T, S> {
-    fn new(binding: Binding<'a, 'd, T, S>) -> Self {
-        Self {
-            lease: Lease::open(Refund { binding }, ()),
-        }
-    }
-
     pub fn state_mut<'b>(
         &'b self,
         token: &'b mut region::Token<region::Identity<'d>>,
     ) -> &'b mut S {
-        &mut self.lease.sink().binding.lane_mut(token).into_state().value
+        &mut self.binding.lane_mut(token).into_state().value
     }
 
     pub fn push_back(self, token: &mut region::Token<region::Identity<'d>>, value: T) {
-        self.into_claim(token).append(value);
+        self.publish::<false>(token, value);
     }
 
     /// Restores a deferred head using its retained fair-lane entitlement.
     pub fn push_front(self, token: &mut region::Token<region::Identity<'d>>, value: T) {
-        crate::mem::Return::return_item(self.into_claim(token), value);
+        self.publish::<true>(token, value);
     }
 
-    fn into_claim<'t>(
-        self,
-        token: &'t mut region::Token<region::Identity<'d>>,
-    ) -> slots::Vacant<T, slots::Bound<'t, T, (), false>>
-    where
-        'a: 't,
-    {
-        let (Refund { binding }, ()) = self.lease.into_parts();
-        let lane = binding.lane_mut(token);
-        // SAFETY: the exclusive token retains the original fair lane and its
-        // untracked slot policy; the fair ledger owns this affine entitlement.
-        let owner = unsafe { lane.slot.queue.bind(lane.store) };
-        // SAFETY: this affine permit owns one unused slot in this exact allocation.
-        unsafe { slots::Vacant::reserve(owner) }
+    fn publish<const FRONT: bool>(self, token: &mut region::Token<region::Identity<'d>>, value: T) {
+        let binding = mem::ManuallyDrop::new(self).binding;
+        // SAFETY: the consumed permit transfers its unit to this lane's ready value.
+        unsafe { binding.lane_mut(token).insert_at::<FRONT>(value) };
     }
 }
 
-impl<T, S> Return for Refund<'_, '_, T, S> {
-    type Item = ();
-
-    fn return_item(self, (): ()) {
+impl<T, S> Drop for Permit<'_, '_, T, S> {
+    fn drop(&mut self) {
         let binding = self.binding;
-        let state = binding.held();
-        let held = state.get();
-        let shared = binding.owner.inner.store.available.get();
-        // SAFETY: this affine refund owns exactly one held unit in the original
-        // lane. Returning it cannot exceed the allocation's shared capacity.
-        let balance =
-            unsafe { crate::mem::raw::Balance::new([held.raw()], [shared]).release_raw([1], [1]) };
-        let ([held], [shared]) = balance.into_parts();
-        state.set(capacity::Count::new(held));
-        binding.owner.inner.store.available.set(shared);
+        // SAFETY: the unpublished permit owns one held unit in its issuing lane.
+        binding.set_balance(unsafe { binding.balance().release_raw([1], [1]) });
     }
 }
 

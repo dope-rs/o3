@@ -9,12 +9,6 @@ pub trait Length: Seal + marker::Copy {
 
     fn from_usize(value: usize) -> Self;
     fn into_usize(self) -> usize;
-
-    /// # Safety
-    /// The sum must fit this length representation and therefore `usize`.
-    unsafe fn add(self, amount: usize) -> Self {
-        Self::from_usize(self.into_usize() + amount)
-    }
 }
 
 impl Length for u8 {

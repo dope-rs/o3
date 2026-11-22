@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{mem, num::NonZero};
+use std::mem;
 
 use common::{
     alloc::system::Tracker,
@@ -40,8 +40,9 @@ fn resumes_after_whole_owner_removal() {
     let segments::Shape::Many(owners) = chain.into_shape() else {
         panic!("many");
     };
-    let bytes = NonZero::new(owners.front().as_slice().len()).expect("nonempty owner");
-    let (segments::Nonempty::Many(rest), _) = owners.discard() else {
+    let mut owners = segments::Pooled::from(owners);
+    let (bytes, _) = owners.discard_before(2).expect("covered first owner");
+    let segments::Members::Many(rest) = owners.members() else {
         panic!("many");
     };
     // SAFETY: one whole head was removed; the same chain retains every suffix node and byte.
@@ -90,6 +91,16 @@ fn snapshots_retain_owners() {
         }
         assert!(pool.is_idle());
     }
+}
+
+#[test]
+fn retains_full_page_ranges() {
+    let page = storage::Shared::try_copy(b"_ab_cde").expect("page");
+    let spans = [(1u16, 3), (4, 7)];
+    let plan = ranges::Set::try_new(&page, &spans, 5).expect("ranges");
+    let retained = plan.try_retain().expect("retained page");
+    drop(page);
+    assert!(retained.segments().eq([b"ab".as_slice(), b"cde"]));
 }
 
 #[test]
@@ -220,6 +231,10 @@ fn transfers_every_boundary() {
                             .try_push(resident::Shared::from(owner))
                             .as_ref()
                             .expect("required fixture outcome");
+                    }
+                    if !same {
+                        try_fill(&mut target, &values).expect("recyclable destination slots");
+                        target.clear();
                     }
                     try_fill(&mut target, &values[..present]).expect("fixture segments fit");
                     let ranges: Vec<_> = source

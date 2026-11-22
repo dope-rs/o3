@@ -7,7 +7,7 @@ pub use domain::{
     errors::AllocError,
     reuse::Reuse,
 };
-pub(in crate::buffer) use shared::state::State;
+pub(in crate::buffer) use shared::state::{Kind, State};
 pub use shared::{Shared, exact::Exact};
 
 pub mod bound;

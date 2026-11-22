@@ -1,12 +1,13 @@
-use crate::{
-    buffer,
-    buffer::segments::{Item, Many, Shape},
+use crate::buffer::{
+    self,
+    segments::{Many, Shape},
+    storage::NonEmpty,
 };
 
 /// Physical owners proved to contain at least one byte.
 #[must_use = "consume or release these owners"]
-pub enum Nonempty<T: buffer::raw::Segment, S: buffer::raw::Unary<T> = Item<T>> {
-    One(S),
+pub enum Nonempty<T: buffer::raw::Segment> {
+    One(NonEmpty<T>),
     Many(Many<T>),
 }
 
@@ -20,7 +21,7 @@ impl<T: buffer::raw::Segment> Nonempty<T> {
 
     pub fn front(&self) -> &T {
         match self {
-            Self::One(owner) => owner.as_ref(),
+            Self::One(owner) => owner.get_ref(),
             Self::Many(owners) => owners.front(),
         }
     }

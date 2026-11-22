@@ -14,6 +14,7 @@ use crate::{
             handles::{Descriptor, Key, Parts},
             queue,
         },
+        storage::NonEmpty,
     },
     depot::{capacity, raw::Input as _},
     mem::rc,
@@ -140,10 +141,8 @@ impl<T> Pool<T> {
         };
         let handle = self.try_clone().map_err(segments::Error::Retain)?;
         let mut links = ends::Exclusive::empty();
-        let (len, resident) = match reserve.start().0.try_run(|claim, owner| {
-            // SAFETY: the reservation supplies detached nodes from this exact store.
-            unsafe { claim.insert(owner).append(&mut links) };
-        }) {
+        // SAFETY: the empty partition belongs to nodes; rejection leaves its live prefix here.
+        let (len, resident) = match unsafe { reserve.try_append(&mut links) } {
             Ok(totals) => totals,
             Err(error) => {
                 // SAFETY: the rejected reservation owns precisely this initialized prefix.
@@ -157,13 +156,13 @@ impl<T> Pool<T> {
             State::Many { count, claim } => {
                 let live = claim.insert(Descriptor {
                     links,
-                    count: count.nonzero(),
-                    len,
-                    resident_bytes: resident,
+                    totals: segments::Totals {
+                        count: count.nonzero(),
+                        len,
+                        resident,
+                    },
                 });
-                let key = Key::multi(live.index());
-                unsafe { live.publish() };
-                key
+                Key::multi(unsafe { live.into_index() })
             }
         };
         let mut sequence = segments::Chain::new(handle);
@@ -200,11 +199,10 @@ impl<'d> Pool<resident::Shared<'d>> {
         let owner = source.try_into()?;
         let mut chain = segments::Chain::new(handle);
         // SAFETY: the admitted source is nonempty and Retain preserves its exact extent.
-        let item = unsafe { segments::Item::assume(owner) };
+        let item = unsafe { NonEmpty::assume(owner) };
         let live = node.insert(item);
-        chain.key = Key::single(live.index());
         // SAFETY: this chain's retained pool edge owns the exact inserted node.
-        unsafe { live.publish() };
+        chain.key = Key::single(unsafe { live.into_index() });
         Ok(chain)
     }
 }

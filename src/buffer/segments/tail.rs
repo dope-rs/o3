@@ -1,10 +1,6 @@
 use std::{marker, num::NonZero};
 
-use crate::{
-    buffer,
-    buffer::{segments, storage},
-    mem::rc,
-};
+use crate::{buffer, buffer::storage, mem::rc};
 /// A strict prefix bound retaining its exclusive owner until consumption.
 pub(in crate::buffer) struct Tail<'a, T, N = usize> {
     source: &'a mut T,
@@ -29,7 +25,7 @@ impl<'a, T: buffer::raw::Segment> Tail<'a, T> {
 
 impl<'a, T: buffer::raw::Segment> Tail<'a, T, NonZero<usize>> {
     pub(in crate::buffer) fn positive(
-        source: &'a mut segments::Item<T>,
+        source: &'a mut storage::NonEmpty<T>,
         amount: NonZero<usize>,
     ) -> Option<Self> {
         let tail = source.tail(amount.get())?;

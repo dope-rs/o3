@@ -60,27 +60,11 @@ const _: () = {
     assert!(size_of::<Edge<owners::Resident<'static>>>() == size_of::<usize>());
 };
 
-impl<K: crate::buffer::raw::Backing, M> regions::End for Edge<K, M> {
-    const EMPTY: Option<Self> = Some(None);
-}
-
 impl<K: crate::buffer::raw::Backing, M> buffer::Residency for owners::Edge<K, M> {
     fn resident(&self) -> usize {
         self.as_ref().map_or(0, |owner| {
             // SAFETY: Edge retains this exact active pool-slot prefix.
             unsafe { owners::capacity_of::<K>(owner.ptr.cast()) }.get() as usize
         })
-    }
-}
-
-impl<'d> Owner<owners::Charged<'d>, pool::Owned> {
-    pub(in crate::buffer) fn root(&self) -> buffer::storage::backing::Root<'_, 'd> {
-        // SAFETY: this owner retains the exact initialized charged slot.
-        let slot = unsafe {
-            self.ptr
-                .cast::<owners::Slot<owners::Charged<'d>>>()
-                .as_ref()
-        };
-        buffer::storage::backing::Root::Charged(slot)
     }
 }
