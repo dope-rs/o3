@@ -1,21 +1,41 @@
-use crate::depot::queue::group::map;
+use crate::depot::queue::{group::map, links};
 
-pub(in crate::depot::queue::group::map) fn select<'a, const LANES: usize>(
-    source: &'a map::Branches<LANES>,
-    root: &map::Node<map::BranchTag>,
-    key: u64,
-) -> (&'a map::Node<map::Tag>, map::Place) {
-    let mut index = root.bind(source).key().0;
-    let mut parent = None;
-    loop {
-        // SAFETY: each branch link is initialized in this retained, unchanged source.
-        let branch: &map::Branch = unsafe { crate::depot::raw::Proof::new((source, index)) }.into();
-        match branch.child(key) {
-            map::Link::Owner(owner) => return (owner, (index, parent)),
-            map::Link::Branch(branch) => {
-                parent = Some(index);
-                index = branch.bind(source).key().0;
+impl map::Link {
+    #[inline(always)]
+    pub(super) fn leaf<'a, const LANES: usize>(
+        &'a self,
+        branches: &'a map::Branches<LANES>,
+        key: u64,
+    ) -> (&'a map::Node<map::Tag>, Option<map::Place>) {
+        let mut node = match self {
+            Self::Owner(owner) => return (owner, None),
+            Self::Branch(node) => node,
+        };
+        let mut parent = None;
+        loop {
+            let branch: &map::Branch = node.bind(branches);
+            match branch.child(key) {
+                Self::Owner(owner) => return (owner, Some((node.index(), parent))),
+                Self::Branch(child) => {
+                    parent = Some(node.index());
+                    node = child;
+                }
             }
+        }
+    }
+
+    pub(super) fn edge<'a, const LANES: usize>(
+        &'a mut self,
+        branches: &'a mut map::Branches<LANES>,
+        parent: Option<links::Index>,
+        key: u64,
+    ) -> &'a mut Self {
+        match parent {
+            Some(index) => map::Node::<map::BranchTag>::new(index)
+                .bind(branches)
+                .into_mut()
+                .child_mut(key),
+            None => self,
         }
     }
 }

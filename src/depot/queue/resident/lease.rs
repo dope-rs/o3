@@ -1,63 +1,57 @@
 //! Private linear lease shared by resident completion registries.
 
-use std::{cell::Cell, marker::PhantomData};
+use std::{cell::Cell, convert::Infallible, marker::PhantomData};
 
-use crate::depot::queue::resident::{Key, raw::View};
+use crate::depot::queue::resident::{Key, Lanes, handoff::Cancel};
 
-pub trait Target {
-    type Parked;
+pub trait GrantIndex: Sized {
+    fn from_lane(lane: usize) -> Option<Self>;
+}
 
-    fn detached_grant<T>(_view: View<'_, T>, _index: usize) -> Option<Self::Parked> {
+impl GrantIndex for Infallible {
+    fn from_lane(_: usize) -> Option<Self> {
         None
     }
-
-    fn retire(&self, key: Key);
 }
+
+impl GrantIndex for usize {
+    fn from_lane(lane: usize) -> Option<Self> {
+        Some(lane)
+    }
+}
+
+type Binding<'a, W, G, P, L> = (&'a Lanes<W, G, P, L>, Key);
 
 /// Two-word ownership of one slot in an exactly borrowed target.
 /// The invariant reference retains the original registration lifetime and !Sync.
 #[repr(transparent)]
-pub struct Lease<'target, T: Target + ?Sized> {
-    active: Option<(&'target T, Key)>,
-    target: PhantomData<Cell<&'target T>>,
+pub struct Lease<'target, W, G, P: GrantIndex, L> {
+    pub(super) active: Option<Binding<'target, W, G, P, L>>,
+    target: PhantomData<Cell<Binding<'target, W, G, P, L>>>,
 }
 
-impl<'target, T: Target + ?Sized> Lease<'target, T> {
+impl<W, G, P: GrantIndex, L> Lease<'_, W, G, P, L> {
     pub const fn new() -> Self {
         Self {
             active: None,
             target: PhantomData,
         }
     }
-
-    pub(super) fn active(&mut self) -> Option<(&'target T, &mut Key)> {
-        let (target, key) = self.active.as_mut()?;
-        Some((*target, key))
-    }
-
-    pub(super) fn set(&mut self, target: &'target T, key: Key) {
-        self.active = Some((target, key));
-    }
-
-    pub(super) fn detach(&mut self) {
-        self.active = None;
-    }
-
-    pub(super) fn is_bound(&self) -> bool {
-        self.active.is_some()
-    }
 }
 
-impl<T: Target + ?Sized> Default for Lease<'_, T> {
+impl<W, G, P: GrantIndex, L> Default for Lease<'_, W, G, P, L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Target + ?Sized> Drop for Lease<'_, T> {
+impl<W, G, P: GrantIndex, L> Drop for Lease<'_, W, G, P, L> {
     fn drop(&mut self) {
-        if let Some((target, key)) = self.active {
-            target.retire(key);
+        if let Some((target, key)) = self.active
+            && let Cancel::Grant(entry) = target.remove(key)
+        {
+            // SAFETY: this lease owns the parked grant. Move it before Drop can reenter.
+            drop(unsafe { entry.take_grant() });
         }
     }
 }

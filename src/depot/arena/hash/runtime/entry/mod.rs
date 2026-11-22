@@ -112,7 +112,7 @@ impl<'a, T, Tag> entry::Live<'a, T, Tag, Staged> {
         T: AsRef<Q>,
     {
         // SAFETY: this staged value proves indexed < live <= capacity < buckets.
-        unsafe { map::raw::Probe::spare(self, hash, |value| value.as_ref() == key) }
+        unsafe { map::raw::spare(self, hash, |value| value.as_ref() == key) }
     }
 
     fn remove(mut self) -> T {

@@ -34,6 +34,6 @@ impl<T, Tag> Registry<T, Tag> {
         hash: u64,
         eq: impl Fn(&T) -> bool,
     ) -> Option<entry::Live<'_, T, Tag, entry::Indexed>> {
-        crate::depot::map::raw::Probe::find(&mut self.core, hash, eq)
+        crate::depot::map::raw::find(&mut self.core, hash, eq)
     }
 }

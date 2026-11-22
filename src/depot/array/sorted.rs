@@ -2,12 +2,12 @@
 
 use std::{mem, ptr};
 
-use crate::depot::array::prefix::Prefix;
+use crate::depot::array::copy;
 
 /// An ordered inline set with no allocation or drop glue.
 #[repr(transparent)]
 pub struct Set<T: Copy, const N: usize> {
-    prefix: Prefix<T, N>,
+    prefix: copy::Vec<T, N>,
 }
 
 /// A rejected set member and the exact observed conflict or capacity.
@@ -26,7 +26,7 @@ impl<T: Copy + Ord, const N: usize> Default for Set<T, N> {
 impl<T: Copy + Ord, const N: usize> Set<T, N> {
     pub const fn new() -> Self {
         Self {
-            prefix: Prefix::empty(),
+            prefix: copy::Vec::new(),
         }
     }
 

@@ -6,10 +6,11 @@ pub use pinned::{Anchor, Anchored, Pinned};
 use crate::{
     base::num,
     depot::{
-        arena::slab::{self, entries, external, storage::Plane},
+        arena::slab::{self, entries, entry::Slot, external, storage::Plane},
         capacity,
         index::Initialized,
         queue::links,
+        raw::Proof,
     },
     mem::lease,
 };
@@ -87,6 +88,14 @@ impl<G: Generation, Tag> Key<G, Tag> {
     pub const fn generation(self) -> G {
         self.generation
     }
+
+    fn check<B>(self, actual: G) -> Result<(), errors::Lookup<G, Tag, B>> {
+        if self.generation == actual {
+            Ok(())
+        } else {
+            Err(errors::Lookup::Generation { key: self, actual })
+        }
+    }
 }
 
 impl<G: Generation, Tag> Clone for Key<G, Tag> {
@@ -150,9 +159,12 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
         (stamp.generation == key.generation()).then_some(&stamp.value)
     }
 
-    pub fn current(&'a self, index: u32) -> Option<(&'a T, Key<G, Tag>)> {
-        let stamp = self.inner.value_at(index)?;
-        Some((&stamp.value, Key::new(index, stamp.generation)))
+    pub fn current(physical: Proof<(&'a Self, u32), capacity::Physical>) -> Option<Key<G, Tag>> {
+        let (owner, index) = physical.into_inner();
+        // SAFETY: this eager store constructed every slot header in its fixed extent.
+        let header = unsafe { Proof::new((&owner.inner.core, index)) };
+        let stamp = entries::Core::try_occupied(header).ok()?.read();
+        Some(Key::new(index, stamp.generation))
     }
 
     /// Projects an admitted payload while retaining its exact owner, index, and predicate.
@@ -167,8 +179,11 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
     }
 
     pub fn key_at(&'a self, index: u32) -> Option<Key<G, Tag>> {
-        let stamp = self.inner.value_at(index)?;
-        Some(Key::new(index, stamp.generation))
+        if index >= self.capacity().raw() {
+            return None;
+        }
+        // SAFETY: this index is in the immutable extent of the borrowed owner.
+        Self::current(unsafe { Proof::new((self, index)) })
     }
 }
 
@@ -182,11 +197,8 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
             .inner
             .try_entry_at(key.index())
             .map_err(|cause| errors::Lookup::Physical { key, cause })?;
-        let actual = inner.get().generation;
-        if actual != key.generation() {
-            return Err(errors::Lookup::Generation { key, actual });
-        }
-        Ok(external::Occupied::from(inner))
+        key.check(inner.get().generation)?;
+        Ok(inner.with_state(Logical))
     }
 
     pub fn occupied(
@@ -194,7 +206,7 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
         key: Key<G, Tag>,
     ) -> Option<OccupiedSlot<'a, T, G, Tag, PARTITIONS>> {
         let inner = self.inner.entry_at(key.index())?;
-        (inner.get().generation == key.generation()).then_some(external::Occupied::from(inner))
+        (inner.get().generation == key.generation()).then_some(inner.with_state(Logical))
     }
 
     /// Borrows the current occupied owner at one physical position.
@@ -203,7 +215,7 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
         index: u32,
     ) -> Option<OccupiedSlot<'a, T, G, Tag, PARTITIONS>> {
         let inner = self.inner.entry_at(index)?;
-        Some(external::Occupied::from(inner))
+        Some(inner.with_state(Logical))
     }
 
     pub fn get_mut(&'a mut self, key: Key<G, Tag>) -> Option<&'a mut T> {
@@ -219,36 +231,35 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> OccupiedSlot<'a, T, G, 
         let live =
             unsafe { live.map(|((owner, context), index)| ((&mut owner.inner, context), index)) };
         let (inner, context) = slab::Occupied::from_live(live);
-        (inner.into(), context)
+        (inner.with_state(Logical), context)
+    }
+}
+
+impl<T, G: Generation, Tag, M: entries::Mode, const N: usize, P>
+    Slot<Busy<'_, T, G, M, N, P>, Tag, true, Logical>
+{
+    pub fn key(&self) -> Key<G, Tag> {
+        Key::new(self.entry.index(), self.entry.value().generation)
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.entry.value_mut().value
     }
 }
 
 impl<'a, T, G: Generation, Tag, const PARTITIONS: usize, P>
     OccupiedSlot<'a, T, G, Tag, PARTITIONS, P>
 {
-    pub fn key(&self) -> Key<G, Tag> {
-        Key::new(self.inner.key().index(), self.inner.get().generation)
-    }
-
     pub fn get(&self) -> &T {
-        &self.inner.get().value
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.inner.get_mut().value
+        &self.entry.value().value
     }
 
     pub fn into_mut(self) -> &'a mut T {
-        &mut self.inner.into_mut().value
+        &mut self.entry.into_mut().value
     }
 
     pub fn remove(self) -> T {
-        self.inner.remove().value
-    }
-
-    /// Destroys the resident value and retires its physical identity.
-    pub fn discard(self) {
-        self.inner.discard();
+        self.entry.remove().value
     }
 
     /// Retires the value or restores its exact physical and logical identity.
@@ -256,24 +267,13 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize, P>
         self,
         take: impl FnOnce(T) -> Result<R, (T, E)>,
     ) -> Result<R, (Self, E)> {
-        let (
-            vacant,
-            Stamped {
-                generation: epoch,
-                value,
-            },
-        ) = self.inner.take();
-        match take(value) {
+        let (vacant, stamp) = self.entry.withdraw();
+        match take(stamp.value) {
             Ok(result) => Ok(result),
-            Err((value, error)) => Err((
-                vacant
-                    .insert(Stamped {
-                        generation: epoch,
-                        value,
-                    })
-                    .into(),
-                error,
-            )),
+            Err((value, error)) => {
+                let entry = vacant.into_parts().0.install(Stamped { value, ..stamp });
+                Err((Self::from_parts(entry, Logical), error))
+            }
         }
     }
 
@@ -281,9 +281,10 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize, P>
         live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<Q>>,
     ) -> (Key<G, Tag>, &T) {
         // SAFETY: the logical phase retains the native root's exact exclusive loan.
-        let live = unsafe { live.map(|(owner, index)| (&owner.inner, index)) };
-        let (key, stamp) = slab::Occupied::project(live);
-        (Key::new(key.index(), stamp.generation), &stamp.value)
+        let index = *live.key();
+        let live = unsafe { live.map(|(owner, index)| (&owner.entry, index)) };
+        let (_, stamp) = entries::Busy::project(live);
+        (Key::new(index.raw(), stamp.generation), &stamp.value)
     }
 }
 
@@ -331,11 +332,9 @@ impl<'a, T, G: external::Generation, Tag, const PARTITIONS: usize>
     }
 }
 
-mod borrowed;
-mod occupied;
-mod staged;
-mod vacant;
-pub use self::{borrowed::Borrowed, occupied::Occupied, staged::Staged, vacant::Vacant};
+pub(super) use slab::entry::Logical;
+pub type Staged<B, Tag = (), const ROOT: bool = true> = Slot<B, Tag, ROOT, Logical>;
+pub use slab::entry::Slot as Vacant;
 
 /// Exclusive physical phases retain the exact stamped payload and partition domain.
 type Live<'a, T, G, Tag, C, P, const N: usize> =
@@ -344,7 +343,7 @@ type Busy<'a, T, G, M, const N: usize, P = ()> = entries::Busy<'a, Stamped<T, G>
 type Pending<'a, T, G, const N: usize> =
     entries::Pending<'a, Stamped<T, G>, 1, entries::Exclusive<true>, N>;
 pub type OccupiedSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
-    Occupied<slab::Occupied<Busy<'a, T, G, entries::Exclusive<true>, N, P>, Tag>>;
+    Slot<Busy<'a, T, G, entries::Exclusive<true>, N, P>, Tag, true, Logical>;
 pub type VacantSlot<'a, T, G, Tag = (), const N: usize = 1> =
     Vacant<Pending<'a, T, G, N>, Tag, true, G>;
 pub type StagedSlot<'a, T, G, Tag = (), const N: usize = 1> =

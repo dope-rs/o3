@@ -11,7 +11,6 @@ use crate::depot::{
 mod entry;
 mod nodes;
 pub mod staged;
-mod store;
 
 /// A fixed-capacity FIFO whose physical index is supplied by the caller.
 pub struct List<T = (), I: crate::depot::raw::Compact = u32> {
@@ -43,7 +42,7 @@ impl<T> List<T> {
         let queue = Self::try_count(count)?;
         let index = links::Index::from(NonZero::<u32>::MIN);
         // SAFETY: the retained nonzero count admits this initialized vacant slot.
-        let entry = unsafe { queue.store.at(index) };
+        let entry = unsafe { queue.store.at(index.get()) };
         Slot::<_, fifo::Vacant> {
             entry,
             phase: marker::PhantomData,
@@ -62,17 +61,25 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         count: C,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            store: fifo::Store::try_count(count.count())?,
+            store: fifo::Store::try_count(count.count(), || ())?,
             index: marker::PhantomData,
         })
     }
 
     pub fn pop_front(&mut self) -> Option<T> {
-        Some(self.store.front_entry()?.take().1)
+        Some(self.pop_head()?.1)
+    }
+
+    pub(in crate::depot::queue::indexed) fn pop_head(&mut self) -> Option<(links::Index, T)> {
+        let index = self.store.chain::<0>().first()?;
+        // SAFETY: this exclusive loan retains the original initialized head.
+        Some((index, unsafe {
+            self.store.at(index.get()).take_head::<0>(index)
+        }))
     }
 
     pub fn len(&self) -> usize {
-        self.store.len()
+        self.store.chain::<0>().len()
     }
 
     pub fn capacity(&self) -> usize {
@@ -80,22 +87,26 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.store.state().is_empty()
+        self.store.chain::<0>().is_empty()
     }
 
     pub fn entry(&mut self, index: I) -> Option<Entry<'_, T, I>> {
-        let entry = self.store.get(index.into_raw() as usize)?;
-        Some(if !entry.index().is_linked(&entry.slot().hook) {
-            Entry::Vacant(Slot {
-                entry,
-                phase: marker::PhantomData,
-            })
-        } else {
-            Entry::Occupied(Slot {
-                entry,
-                phase: marker::PhantomData,
-            })
-        })
+        let raw = index.into_raw();
+        let entry = self.store.get(raw as usize)?;
+        // SAFETY: the retained physical slot is below the compact sentinel.
+        Some(
+            if !entry.linked::<0>(unsafe { links::Index::new_raw(raw) }) {
+                Entry::Vacant(Slot {
+                    entry,
+                    phase: marker::PhantomData,
+                })
+            } else {
+                Entry::Occupied(Slot {
+                    entry,
+                    phase: marker::PhantomData,
+                })
+            },
+        )
     }
 
     pub fn vacant_entry(&mut self, index: I) -> Option<fifo::Slot<'_, T, fifo::Vacant, I>> {
@@ -125,22 +136,22 @@ pub struct Slot<'a, T, P, I: crate::depot::raw::Compact = u32> {
 
 impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Vacant, I> {
     pub fn push_back(self, value: T) {
-        let store = self.entry.store();
-        unsafe { store.state().link_back(store, self.entry.index()) };
-        unsafe { *self.entry.slot().value.get() = mem::MaybeUninit::new(value) };
+        // SAFETY: this exclusive capability retains the vacant slot and its exact owner.
+        unsafe {
+            self.entry
+                .write_back::<0, false>(self.entry.position(), value)
+        };
     }
 }
 
 impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Occupied, I> {
     pub fn get(&self) -> &T {
-        let node = self.entry.slot();
-        unsafe { (*node.value.get()).assume_init_ref() }
+        unsafe { (*self.entry.value::<0>()).assume_init_ref() }
     }
 
     pub fn remove(self) -> (Slot<'a, T, fifo::Vacant, I>, T) {
-        let store = self.entry.store();
-        unsafe { store.state().unlink(store, self.entry.index()).idle() };
-        let value = unsafe { (*self.entry.slot().value.get()).assume_init_read() };
+        unsafe { self.entry.unlink::<0>(self.entry.position()) };
+        let value = unsafe { (*self.entry.value::<0>()).assume_init_read() };
         (
             Slot {
                 entry: self.entry,
@@ -151,9 +162,8 @@ impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Occupied, I> {
     }
 
     pub fn clear(self) {
-        let store = self.entry.store();
-        unsafe { store.state().unlink(store, self.entry.index()).idle() };
-        unsafe { (*self.entry.slot().value.get()).assume_init_drop() };
+        unsafe { self.entry.unlink::<0>(self.entry.position()) };
+        unsafe { (*self.entry.value::<0>()).assume_init_drop() };
     }
 }
 

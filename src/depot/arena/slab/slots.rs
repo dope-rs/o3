@@ -47,14 +47,13 @@ impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
             .enumerate()
             .filter_map(move |(index, slot)| {
                 match slot.state.get() {
-                    slab::State::Occupied => Some(slab::Entry::Occupied(slab::Occupied {
-                        entry: entries::Busy {
+                    slab::State::Occupied => {
+                        Some(slab::Entry::Occupied(slab::Occupied::new(entries::Busy {
                             core,
                             slot,
                             plane: marker::PhantomData,
-                        },
-                        tag: marker::PhantomData,
-                    })),
+                        })))
+                    }
                     slab::State::Free => {
                         // SAFETY: this unique visit proved the original slot's free membership.
                         let free = unsafe { entries::Free::new(core, slot, index as u32) };

@@ -31,7 +31,7 @@ unsafe fn join<'a, T, const G: usize>(
     block: &'a Block<T>,
     groups: &'a [links::Cycle; G],
     index: links::Index,
-) -> round::Join<'a, [raw::Node<T>], [raw::Node<links::Chain>]> {
+) -> round::NodeJoin<'a, T> {
     let lanes = block.tail();
     round::Join {
         hooks: block.as_ref(),
@@ -91,7 +91,7 @@ impl<T, const G: usize, const N: usize> Lanes<T, G, N> {
     pub(in crate::depot::queue::round) unsafe fn join(
         &self,
         index: links::Index,
-    ) -> round::Join<'_, [raw::Node<T>], [raw::Node<links::Chain>]> {
+    ) -> round::NodeJoin<'_, T> {
         unsafe { join(&self.block, &self.groups, index) }
     }
 

@@ -112,22 +112,26 @@ impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Tabl
         if source == target {
             return 0;
         }
+        let source = source.get(&self.queues);
+        let Some(head) = source.first() else { return 0 };
+        // SAFETY: the source head identifies this initialized node for the entire transfer.
+        let first = unsafe { self.values.value(head) };
+        let mut node = first;
         let mut moved = 0;
-        let mut next = source.get(&self.queues).first();
-        while let Some(index) = next {
-            // SAFETY: the original queue proves this exact initialized member.
-            let node = unsafe { self.values.value(index) };
-            next = node.hook.next_index();
+        loop {
             node.lane.set(Some(target));
             moved += 1;
+            let Some(next) = node.hook.next_index() else {
+                break;
+            };
+            node = unsafe { self.values.value(next) };
         }
-        if moved != 0 {
-            unsafe {
-                target
-                    .get(&self.queues)
-                    .append(source.get(&self.queues), &self.values);
-            }
-        }
+        let target = target.get(&self.queues);
+        let join = target
+            .last()
+            .map(|last| (&first.hook, last, &unsafe { self.values.value(last) }.hook));
+        // SAFETY: the distinct source and target still retain their original reciprocal endpoints.
+        unsafe { target.splice(source, head, join) };
         moved
     }
 

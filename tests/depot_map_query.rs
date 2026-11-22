@@ -10,7 +10,7 @@ fn bounds_raw_queries() {
     for (plan, width) in [(map::Plan::fixed::<0>(), 0), (map::Plan::fixed::<1>(), 2)] {
         let mut table = Directory::try_new(plan).expect("raw directory");
         for value in 0..width {
-            let (entry, hash) = match map::raw::Probe::reserve(&mut table, 1, |_| false) {
+            let (entry, hash) = match map::raw::reserve(&mut table, 1, |_| false) {
                 map::Entry::Vacant(vacant) => vacant,
                 map::Entry::Occupied(()) => None,
             }
@@ -22,7 +22,7 @@ fn bounds_raw_queries() {
 
         let visits = Cell::new(0);
         assert!(
-            map::raw::Probe::find(&mut table, 1, |value| {
+            map::raw::find(&mut table, 1, |value| {
                 assert_eq!(*value, visits.get());
                 visits.set(visits.get() + 1);
                 false
@@ -31,13 +31,12 @@ fn bounds_raw_queries() {
         );
         assert_eq!(visits.get(), width);
         assert!(matches!(
-            map::raw::Probe::reserve(&mut table, 1, |_| false),
+            map::raw::reserve(&mut table, 1, |_| false),
             map::Entry::Vacant(None)
         ));
         if width != 0 {
             assert_eq!(
-                map::raw::Probe::find(&mut table, 1, |value| *value == 1)
-                    .map(|entry| entry.copied().1),
+                map::raw::find(&mut table, 1, |value| *value == 1).map(|entry| entry.copied().1),
                 Some(1)
             );
         }

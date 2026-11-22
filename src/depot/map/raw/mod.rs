@@ -1,7 +1,8 @@
 use std::{marker, mem, num, ptr};
 
-pub use probe::Probe;
-pub(in crate::depot::map) use probe::{Candidate, Directory, Shift, State};
+pub(in crate::depot::map) use probe::{Candidate, Directory, Shift};
+pub(crate) use probe::{entry, spare, try_entry, try_find};
+pub use probe::{find, reserve};
 
 use crate::{
     alloc,
@@ -9,39 +10,68 @@ use crate::{
 };
 mod probe;
 
+pub(in crate::depot::map) type Bucket = map::Entry<Occupied, Vacant>;
+
 pub(in crate::depot::map) fn scan<D: Directory, E, const SPARE: bool>(
     owner: &D,
     hash: u64,
-    matches: impl Fn(map::raw::Occupied) -> Result<bool, E>,
-) -> Result<State, E> {
+    matches: impl Fn(Occupied) -> Result<bool, E>,
+) -> Result<Option<Bucket>, E> {
+    let width = owner.buckets();
+    if width == 0 {
+        return Ok(None);
+    }
+    let mask = width - 1;
     if SPARE {
-        if owner.buckets() == 0 {
-            return Ok(State::Full);
+        // SAFETY: SPARE retains a vacancy in this nonempty directory.
+        return unsafe { scan_spare(owner, hash, mask, matches) }.map(Some);
+    }
+    let start = hash as usize & mask;
+    let mut index = start;
+    loop {
+        if let Some(entry) = unsafe { at(owner, index, hash, &matches) }? {
+            return Ok(Some(entry));
         }
-        let mut scan = probe::Scan::<_, true>::new(owner, hash);
-        try_match(matches, || match scan.next() {
-            map::Entry::Occupied(bucket) => State::Occupied(bucket),
-            map::Entry::Vacant(bucket) => State::Vacant(bucket),
-        })
-    } else {
-        let mut scan = probe::Scan::<_, false>::new(owner, hash);
-        try_match(matches, || scan.next())
+        index = (index + 1) & mask;
+        if index == start {
+            return Ok(None);
+        }
     }
 }
 
-fn try_match<E>(
-    matches: impl Fn(map::raw::Occupied) -> Result<bool, E>,
-    mut next: impl FnMut() -> State,
-) -> Result<State, E> {
+/// # Safety
+/// The mask is the nonempty directory's bucket count minus one; it retains a vacancy.
+unsafe fn scan_spare<D: Directory, E>(
+    owner: &D,
+    hash: u64,
+    mask: usize,
+    matches: impl Fn(Occupied) -> Result<bool, E>,
+) -> Result<Bucket, E> {
+    let mut index = hash as usize & mask;
     loop {
-        let bucket = match next() {
-            State::Occupied(bucket) => bucket,
-            end => return Ok(end),
-        };
-        if matches(bucket)? {
-            return Ok(State::Occupied(bucket));
+        if let Some(entry) = unsafe { at(owner, index, hash, &matches) }? {
+            return Ok(entry);
         }
+        index = (index + 1) & mask;
     }
+}
+
+/// # Safety
+/// The index is in this directory.
+unsafe fn at<D: Directory, E>(
+    owner: &D,
+    index: usize,
+    hash: u64,
+    matches: &impl Fn(Occupied) -> Result<bool, E>,
+) -> Result<Option<Bucket>, E> {
+    Ok(match unsafe { owner.candidate(index, hash) } {
+        Candidate::Vacant => Some(map::Entry::Vacant(unsafe { Vacant::new(index) })),
+        Candidate::Occupied => {
+            let bucket = unsafe { Occupied::new(index) };
+            matches(bucket)?.then_some(map::Entry::Occupied(bucket))
+        }
+        Candidate::Skip => None,
+    })
 }
 
 /// # Safety
@@ -51,20 +81,16 @@ pub(in crate::depot::map) unsafe fn member<D: Directory>(
     hash: u64,
     matches: impl Fn(map::raw::Occupied) -> bool,
 ) -> map::raw::Occupied {
-    let mut index = hash as usize & owner.buckets().wrapping_sub(1);
+    let mask = owner.buckets() - 1;
+    let mut index = hash as usize & mask;
     loop {
-        let current = index;
-        index = (index + 1) & owner.buckets().wrapping_sub(1);
-        if !matches!(
-            unsafe { owner.candidate(current, hash) },
-            Candidate::Occupied
-        ) {
-            continue;
+        if let Candidate::Occupied = unsafe { owner.candidate(index, hash) } {
+            let bucket = unsafe { Occupied::new(index) };
+            if matches(bucket) {
+                return bucket;
+            }
         }
-        let bucket = unsafe { map::raw::Occupied::new(current) };
-        if matches(bucket) {
-            return bucket;
-        }
+        index = (index + 1) & mask;
     }
 }
 
@@ -294,6 +320,17 @@ impl<P> Table<P> {
 }
 
 impl<P> Table<P> {
+    /// # Safety
+    /// This nonempty directory retains a vacant bucket.
+    pub(in crate::depot::map) unsafe fn vacant(&self, hash: u64) -> Vacant {
+        let mask = self.buckets - 1;
+        let mut index = hash as usize & mask;
+        while unsafe { self.is_occupied(index) } {
+            index = (index + 1) & mask;
+        }
+        unsafe { Vacant::new(index) }
+    }
+
     /// # Safety
     /// `index` must identify a bucket in this table.
     pub(crate) unsafe fn is_occupied(&self, index: usize) -> bool {

@@ -43,10 +43,7 @@ unsafe impl<'a, T: Copy, P, const N: usize> crate::depot::raw::Project<usize>
     type Output = shared::Slot<'a, T, P, N>;
 
     unsafe fn project(self, index: usize) -> Self::Output {
-        shared::Slot {
-            fifo: self,
-            // SAFETY: Project admits an initialized physical node in this exact owner.
-            node: unsafe { self.nodes.get_unchecked(index) },
-        }
+        // SAFETY: Project admits an initialized physical node in this exact owner.
+        unsafe { self.at(index) }
     }
 }

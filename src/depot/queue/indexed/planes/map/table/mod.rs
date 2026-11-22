@@ -66,22 +66,21 @@ impl<K, V, const N: usize> Table<K, V, N> {
         let place = Place::try_new(self, index, key)?;
         let key = key.as_ref();
         // SAFETY: Place retains installed < capacity < buckets under this exclusive loan.
-        unsafe { map::raw::Probe::spare(place, hash, |value| value.as_ref() == key) }
-            .map(Into::into)
+        unsafe { map::raw::spare(place, hash, |value| value.as_ref() == key) }.map(Into::into)
     }
 
     pub fn get<Q: Eq + ?Sized>(&self, hash: u64, key: &Q) -> Option<&Record<K, V>>
     where
         K: AsRef<Q>,
     {
-        map::raw::Probe::find(self, hash, |stored| stored.as_ref() == key)
+        map::raw::find(self, hash, |stored| stored.as_ref() == key)
     }
 
     pub fn entry<Q: Eq + ?Sized>(&mut self, hash: u64, key: &Q) -> Option<Occupied<'_, K, V, N>>
     where
         K: AsRef<Q>,
     {
-        map::raw::Probe::find(self, hash, |stored| stored.as_ref() == key)
+        map::raw::find(self, hash, |stored| stored.as_ref() == key)
     }
 
     pub fn at(&self, index: usize) -> Option<&Record<K, V>> {

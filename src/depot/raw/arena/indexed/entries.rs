@@ -1,11 +1,6 @@
-use std::marker;
-
 use slab::phase;
 
-use crate::depot::{
-    index::Initialized,
-    queue::{indexed::slab, links, tagged},
-};
+use crate::depot::queue::{indexed::slab, links, tagged};
 
 // SAFETY: Slab retains the initialized metadata allocation and exact N-head domain.
 unsafe impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
@@ -64,54 +59,6 @@ unsafe impl<
     }
 }
 
-// SAFETY: the phantom Handle retains the typed domain; the live proof
-// keeps this compact index initialized in the exact source until projection.
-unsafe impl<
-    'a,
-    T,
-    Tag,
-    const MAX: u32,
-    H: crate::depot::raw::IndexedHook,
-    const N: usize,
-    C: crate::depot::raw::Count,
-> crate::depot::raw::Project<&Typed<Tag, MAX>> for &'a slab::Slab<T, Tag, MAX, H, N, C>
-{
-    type Output = &'a T;
-    unsafe fn project(self, (index, _): &Typed<Tag, MAX>) -> Self::Output {
-        unsafe { crate::depot::raw::Proof::<(_, _), Initialized<H>>::new((self, *index)) }.into()
-    }
-}
-
-// SAFETY: the typed live proof retains the exact initialized index and exclusive source.
-unsafe impl<
-    'a,
-    T,
-    Tag,
-    const MAX: u32,
-    H: crate::depot::raw::IndexedHook,
-    const N: usize,
-    C: crate::depot::raw::Count,
-> crate::depot::raw::Project<&Typed<Tag, MAX>> for &'a mut slab::Slab<T, Tag, MAX, H, N, C>
-{
-    type Output = slab::Slot<'a, T, Tag, MAX, H, N, C>;
-    unsafe fn project(self, (index, _): &Typed<Tag, MAX>) -> Self::Output {
-        unsafe { crate::depot::raw::Proof::<(_, _), Initialized<H>>::new((self, *index)) }.into()
-    }
-}
-
-// SAFETY: the consumed path proof retains both distinct initialized positions
-// under their exact allocation's exclusive borrow.
-unsafe impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
-    crate::depot::raw::Project<(links::Index, Option<links::Index>)>
-    for &'a mut slab::Slab<T, Tag, MAX, links::Hook, 0, C>
-{
-    type Output = slab::Cursor<'a, T, Tag, MAX, C>;
-
-    unsafe fn project(self, (index, parent): (links::Index, Option<links::Index>)) -> Self::Output {
-        unsafe { slab::Cursor::new(crate::depot::raw::Proof::new((self, index)).into(), parent) }
-    }
-}
-
 // SAFETY: this private phase retains initialized payload and metadata under the exclusive allocation borrow.
 unsafe impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
     crate::depot::raw::TagEntry
@@ -128,6 +75,3 @@ unsafe impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         &unsafe { self.core.block.metadata.add(self.index.get()).as_ref() }.hook
     }
 }
-
-/// A compact initialized slot whose phantom handle fixes its slab domain.
-type Typed<Tag, const MAX: u32> = (links::Index, marker::PhantomData<slab::Handle<Tag, MAX>>);

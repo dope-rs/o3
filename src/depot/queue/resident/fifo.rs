@@ -5,8 +5,7 @@ use std::{convert::Infallible, marker, mem, num};
 use crate::depot::queue::resident;
 
 /// Bounded FIFO value slots with a constructor-proved lane extent.
-pub type Fifo<W, L = num::NonZero<usize>> =
-    resident::Lanes<resident::raw::Entry<W>, resident::Plain, L>;
+pub type Fifo<W, L = num::NonZero<usize>> = resident::Lanes<W, Infallible, Infallible, L>;
 
 /// The invariant identity of one FIFO's immutable lane extent.
 pub struct Scope<'scope> {
@@ -74,7 +73,8 @@ impl<'scope> TryFrom<Index<'scope>> for Compact<'scope> {
 }
 
 /// Linear ownership of one slot, including after its value has been taken.
-pub type Registration<'target, W, L = num::NonZero<usize>> = resident::Lease<'target, Fifo<W, L>>;
+pub type Registration<'target, W, L = num::NonZero<usize>> =
+    resident::Lease<'target, W, Infallible, Infallible, L>;
 
 pub type Reject = resident::Reject<Infallible>;
 
@@ -88,10 +88,7 @@ impl<W, L> Fifo<W, L> {
         if self.is_draining() {
             return None;
         }
-        let entry = self.take::<true>()?;
-        // SAFETY: the removed linked entry was initialized by try_keep and
-        // remains reserved by its registration while this value is consumed.
-        Some(unsafe { entry.take() })
+        self.take::<true>()
     }
 }
 
@@ -138,28 +135,17 @@ impl<'scope, W> Fifo<W, Scope<'scope>> {
 
 impl<W, L> Registration<'_, W, L> {
     pub fn is_active(&self) -> bool {
-        self.is_bound()
+        self.active.is_some()
     }
 
     /// Retires this slot. If its value was taken, returns the next value in its lane.
     /// During draining, retires without taking a successor.
     pub fn cancel(&mut self) -> Option<W> {
-        let (fifo, key) = self.active()?;
-        let key = *key;
-        self.detach();
-        let lane = fifo.remove(key)?;
-        if fifo.is_draining() {
-            return None;
+        let (fifo, key) = self.active.take()?;
+        if matches!(fifo.remove(key), resident::handoff::Cancel::Empty) && !fifo.is_draining() {
+            return fifo.at(key.lane).take_one();
         }
-        fifo.at(lane).take_one()
-    }
-}
-
-impl<W, L> resident::Target for Fifo<W, L> {
-    type Parked = Infallible;
-
-    fn retire(&self, key: resident::Key) {
-        let _ = self.remove(key);
+        None
     }
 }
 

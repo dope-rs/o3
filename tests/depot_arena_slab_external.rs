@@ -203,11 +203,16 @@ fn stale_after_wrap() {
 fn exclusive_cancel_epoch() {
     let mut slab = (Exclusive::<u32, Generation>::try_new(capacity::Count::new(2)))
         .expect("two exclusive slab slots must fit");
-    {
+    let index = {
         let free = (slab.try_grant_in(1..2)).expect("the indexed slot must initially be vacant");
         let free = free.reserve();
-        assert_eq!(free.key().generation(), Generation::MIN);
-    }
+        let key = free.key();
+        assert_eq!(key.generation(), Generation::MIN);
+        std::hint::black_box(key.index())
+    };
+    // SAFETY: the reservation came from this slab, whose physical extent survives cancellation.
+    assert!(Exclusive::current(unsafe { Proof::new((&slab, index)) }).is_none());
+    assert!(slab.key_at(std::hint::black_box(2)).is_none());
 
     let key = (slab.try_grant_in(1..2)).expect("the cancelled reservation must restore its slot");
     let key = {
@@ -217,8 +222,13 @@ fn exclusive_cancel_epoch() {
         key
     };
     assert_eq!(key.generation().get(), 2);
-    assert!((slab.current(1)) == (Some((&7, key))));
+    // SAFETY: replacing the occupant leaves the original slot in the same extent.
+    assert_eq!(
+        Exclusive::current(unsafe { Proof::new((&slab, index)) }),
+        Some(key)
+    );
     let value = (slab.get_mut(key)).expect("current key remains live");
+    assert_eq!(*value, 7);
     *value = 9;
     let entry = (slab.occupied(key)).expect("current entry remains live");
     assert_eq!(entry.get(), &9);

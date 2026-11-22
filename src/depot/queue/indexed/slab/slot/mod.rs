@@ -125,7 +125,9 @@ impl<
         spare.cancel();
         value
     }
-    pub(super) fn into_spare(mut self) -> (T, Vacant<'a, T, Tag, MAX, H, N, C, phase::Vacant>) {
+    pub(in crate::depot::queue) fn into_spare(
+        mut self,
+    ) -> (T, Vacant<'a, T, Tag, MAX, H, N, C, phase::Vacant>) {
         // SAFETY: the consumed detached phase owns one initialized value.
         let value = unsafe { (&*self.value()).assume_init_read() };
         self.state_mut().len -= 1;

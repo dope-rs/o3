@@ -1,15 +1,13 @@
 use cycle::Policy;
 
-use crate::{
-    depot::{
-        arena::slab::{
-            self, entries,
-            key::{self, cycle},
-        },
-        index::Initialized,
-        queue::links,
+use crate::depot::{
+    arena::slab::{
+        self, entries, entry,
+        key::{self, cycle},
+        storage,
     },
-    mem::lease,
+    index::Initialized,
+    queue::links,
 };
 
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
@@ -31,15 +29,41 @@ where
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, P, const ROOT: bool>
-    slab::Occupied<entries::Busy<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>, Tag, ROOT>
-where
-    cycle::Mode<RECYCLE>: Policy,
+impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, P, const ROOT: bool>
+    slab::Occupied<entries::Busy<'_, T, MAX, M, N, P>, Tag, ROOT>
 {
     pub fn key(&self) -> key::Handle<Tag, MAX> {
         key::Handle::new(self.entry.index(), self.entry.generation())
     }
 
+    pub fn remove(self) -> T {
+        self.entry.remove()
+    }
+}
+
+impl<
+    T,
+    Tag,
+    const MAX: u32,
+    M: entries::Mode,
+    const N: usize,
+    P,
+    S: storage::Storage,
+    const ROOT: bool,
+    K,
+> entry::Slot<entries::Busy<'_, T, MAX, M, N, P, S>, Tag, ROOT, K>
+{
+    /// Drops the value in place and returns its slot to the free list or retirement.
+    pub fn discard(self) {
+        self.entry.discard();
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, P, const ROOT: bool>
+    slab::Occupied<entries::Busy<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>, Tag, ROOT>
+where
+    cycle::Mode<RECYCLE>: Policy,
+{
     pub fn get(&self) -> &T {
         self.entry.value()
     }
@@ -55,18 +79,7 @@ where
     /// Withdraws the value while retaining its owner, identity, and operation plane.
     pub fn take(self) -> Withdrawn<'a, T, Tag, P, MAX, RECYCLE, PARTITIONS, ROOT> {
         let (pending, value) = self.entry.withdraw();
-        (
-            slab::Withdrawn::new(crate::mem::Lease::open(pending, ())),
-            value,
-        )
-    }
-
-    pub fn remove(self) -> T {
-        self.entry.remove()
-    }
-
-    pub fn discard(self) {
-        self.entry.discard();
+        (slab::Withdrawn::new(pending), value)
     }
 }
 
@@ -107,10 +120,7 @@ type Withdrawn<
     const ROOT: bool,
 > = (
     slab::Withdrawn<
-        crate::mem::Lease<
-            entries::Pending<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>,
-            lease::Open,
-        >,
+        entries::Issued<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>,
         Tag,
         ROOT,
     >,

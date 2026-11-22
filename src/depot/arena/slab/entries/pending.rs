@@ -11,7 +11,7 @@ use crate::{
         },
         queue::links,
     },
-    mem::{Lease, lease},
+    mem::Lease,
 };
 
 pub struct Pending<
@@ -42,6 +42,10 @@ where
 
     pub(in crate::depot::arena::slab) fn generation(&self) -> key::Generation<MAX> {
         <M::Cycle as Policy>::generation(self.slot.generation.get())
+    }
+
+    pub(super) fn issue(self) -> entries::Issued<'a, T, MAX, M, PARTITIONS, P, S> {
+        Lease::open(self, ())
     }
 
     /// Initializes the reservation and publishes its dense position.
@@ -132,17 +136,6 @@ where
 impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, const ROOT: bool>
     slab::Vacant<entries::Pending<'a, T, MAX, M, PARTITIONS>, Tag, ROOT>
 {
-    pub(in crate::depot::arena::slab) fn with_state<S>(
-        self,
-        state: S,
-    ) -> external::Vacant<Pending<'a, T, MAX, M, PARTITIONS>, Tag, ROOT, S> {
-        external::Vacant {
-            entry: self.entry,
-            state,
-            tag: self.tag,
-        }
-    }
-
     pub fn insert(self, value: T) -> key::Handle<Tag, MAX> {
         let key = key::Handle::new(self.entry.index().raw(), self.entry.generation());
         self.commit(value);
@@ -156,12 +149,17 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, cons
     pub fn stage(
         self,
         value: T,
-    ) -> slab::Staged<
-        crate::mem::Lease<entries::Busy<'a, T, MAX, M, PARTITIONS>, lease::Open>,
-        Tag,
-        ROOT,
-    > {
-        slab::Staged::new(Lease::open(self.entry.install(value), ()))
+    ) -> slab::Staged<entries::Installed<'a, T, MAX, M, PARTITIONS>, Tag, ROOT> {
+        slab::Staged::new(self.entry.stage(value))
+    }
+}
+
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize> Pending<'a, T, MAX, M, N> {
+    pub(in crate::depot::arena::slab) fn stage(
+        self,
+        value: T,
+    ) -> entries::Installed<'a, T, MAX, M, N> {
+        Lease::open(self.install(value), ())
     }
 }
 
@@ -172,7 +170,7 @@ where
 {
     /// Issues this identity; dropping before installation retires its generation.
     pub fn reserve(self) -> slab::Reserved<'a, T, Tag, MAX, RECYCLE> {
-        slab::Vacant::new(Lease::open(self.entry, ()))
+        slab::Vacant::new(self.entry.issue())
     }
 
     pub fn occupy(
@@ -226,10 +224,7 @@ impl<'a, T, G: external::Generation, Tag>
 /// An issued slot awaiting restoration; dropping it retires the original identity.
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, P, const ROOT: bool>
     slab::Withdrawn<
-        crate::mem::Lease<
-            entries::Pending<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>,
-            lease::Open,
-        >,
+        entries::Issued<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>,
         Tag,
         ROOT,
     >
@@ -250,26 +245,9 @@ where
 }
 
 const _: () = {
-    assert!(
-        size_of::<
-            slab::Withdrawn<
-                crate::mem::Lease<entries::Pending<'static, u64>, crate::mem::lease::Open>,
-            >,
-        >() == 2 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<
-            Option<
-                slab::Withdrawn<
-                    crate::mem::Lease<entries::Pending<'static, u64>, crate::mem::lease::Open>,
-                >,
-            >,
-        >() == size_of::<
-            slab::Withdrawn<
-                crate::mem::Lease<entries::Pending<'static, u64>, crate::mem::lease::Open>,
-            >,
-        >()
-    );
+    type Slot = slab::Withdrawn<entries::Issued<'static, u64>>;
+    assert!(size_of::<Slot>() == 2 * size_of::<usize>());
+    assert!(size_of::<Option<Slot>>() == size_of::<Slot>());
 };
 
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, const ROOT: bool>
@@ -296,10 +274,7 @@ where
         self,
         build: impl FnOnce(links::Index) -> T,
     ) -> slab::Staged<
-        crate::mem::Lease<
-            entries::Busy<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS>,
-            lease::Open,
-        >,
+        entries::Installed<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS>,
         Tag,
         ROOT,
     > {

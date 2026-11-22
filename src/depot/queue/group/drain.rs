@@ -50,13 +50,12 @@ impl<V, const LANES: usize> Drop for Drain<'_, V, LANES> {
 
 impl<V, const LANES: usize> Item<'_, '_, V, LANES> {
     pub fn get(&self) -> &V {
-        let entry: &group::Entry<V> = self.entry.bind(&self.drain.ledger.entries).into();
-        &entry.value
+        &self.entry.bind(&self.drain.ledger.entries).value
     }
 
     pub fn remove(self) -> V {
         let drain = self.drain;
-        let entry = self.entry.bind(&mut drain.ledger.entries).into().remove();
+        let entry = self.entry.bind(&mut drain.ledger.entries).remove();
         drain
             .ledger
             .map

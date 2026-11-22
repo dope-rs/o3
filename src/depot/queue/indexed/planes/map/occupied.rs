@@ -104,10 +104,7 @@ impl<'a, K, V, const N: usize, const P: usize> Occupied<'a, K, V, N, phase::Fron
         let owner = &*self.owner;
         let hooks = Hooks { owner, plane: P };
         // SAFETY: this phase retains the exact front and its original plane.
-        crate::depot::raw::Removal::commit(unsafe {
-            crate::depot::raw::Pop::at(&owner.queues[P], &hooks, self.index)
-        })
-        .idle();
+        unsafe { owner.queues[P].pop(&hooks, self.index) }.0.idle();
         Occupied::new(self.owner, self.index)
     }
 }

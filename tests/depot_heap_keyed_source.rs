@@ -122,16 +122,10 @@ fn retains_generations() {
             assert_eq!(*entry.into_mut(), 3);
             assert!(records.contains(next));
             assert!(!records.contains(first_id));
-            let error = {
-                let result = records.try_entry(first_id);
-                assert!(result.is_err(), "superseded source");
-                match result {
-                    Err(error) => error,
-                    Ok(_) => return,
-                }
-            };
-            assert!(matches!(error, key::Stale::Generation { key, actual }
-                if key == first_id && actual == next.as_inner().generation()));
+            assert!(
+                matches!(records.try_entry(first_id), Err((key, key::Observation::Generation { actual }))
+                if key == first_id && actual == next.as_inner().generation())
+            );
         });
         assert_eq!(allocs, [0; 4]);
     });
@@ -145,12 +139,12 @@ fn classifies_bound_state() {
         let key = first.key();
         first.discard();
         assert!(
-            matches!(records.try_entry(key), Err(key::Stale::Free { key: seen, actual })
+            matches!(records.try_entry(key), Err((seen, key::Observation::Free { actual }))
             if seen == key && actual.get() == 2)
         );
         mem::forget(records.try_vacant().expect("next reservation"));
         assert!(
-            matches!(records.try_entry(key), Err(key::Stale::Reserved { key: seen, actual })
+            matches!(records.try_entry(key), Err((seen, key::Observation::Reserved { actual }))
             if seen == key && actual.get() == 2)
         );
 
@@ -159,7 +153,7 @@ fn classifies_bound_state() {
         let key = last.key();
         last.discard();
         assert!(
-            matches!(records.try_entry(key), Err(key::Stale::Retired { key: seen, actual })
+            matches!(records.try_entry(key), Err((seen, key::Observation::Retired { actual, retired: () }))
             if seen == key && actual == key.as_inner().generation())
         );
     });

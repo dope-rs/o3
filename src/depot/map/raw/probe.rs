@@ -2,18 +2,6 @@ use std::convert::Infallible;
 
 use crate::depot::map;
 
-pub struct Probe<Q> {
-    owner: Q,
-    state: State,
-    hash: u64,
-}
-
-pub(in crate::depot::map) enum State {
-    Occupied(map::raw::Occupied),
-    Vacant(map::raw::Vacant),
-    Full,
-}
-
 /// Physical access retained by one scalar directory owner.
 /// # Safety
 /// The extent is zero or a power of two at most 2^31; occupied buckets retain initialized same-owner records and stable identities under shared loans. Hashes select placement, not initialization.
@@ -85,216 +73,122 @@ unsafe impl<P> Directory for map::raw::Table<P> {
     }
 }
 
-/// A scalar scan retains the exact directory whose occupied buckets it reads.
-pub(super) struct Scan<'a, D, const SPARE: bool> {
-    table: &'a D,
+/// # Safety
+/// The retained owner has a nonempty directory with a vacant bucket until consumption.
+pub(crate) unsafe fn spare<Q: map::raw::Query>(
+    owner: Q,
     hash: u64,
-    index: usize,
-    left: usize,
-}
-
-impl<'a, D: Directory, const SPARE: bool> Scan<'a, D, SPARE> {
-    pub(super) fn new(table: &'a D, hash: u64) -> Self {
-        Self {
-            table,
-            hash,
-            index: hash as usize & table.buckets().wrapping_sub(1),
-            left: table.buckets(),
-        }
-    }
-}
-
-impl<D: Directory> Scan<'_, D, false> {
-    pub(super) fn next(&mut self) -> State {
-        while self.left != 0 {
-            self.left -= 1;
-            match self.step() {
-                Some(map::Entry::Occupied(bucket)) => return State::Occupied(bucket),
-                Some(map::Entry::Vacant(bucket)) => return State::Vacant(bucket),
-                None => {}
-            }
-        }
-        State::Full
-    }
-}
-
-impl<D: Directory> Scan<'_, D, true> {
-    /// The retained owner guarantees termination at a vacant bucket.
-    pub(super) fn next(&mut self) -> map::Entry<map::raw::Occupied, map::raw::Vacant> {
-        loop {
-            if let Some(entry) = self.step() {
-                return entry;
-            }
-        }
-    }
-}
-
-impl<D: Directory, const SPARE: bool> Scan<'_, D, SPARE> {
-    fn step(&mut self) -> Option<map::Entry<map::raw::Occupied, map::raw::Vacant>> {
-        let index = self.index;
-        // SAFETY: a nonempty scan starts and advances within its retained extent.
-        let kind = unsafe { self.table.candidate(index, self.hash) };
-        if matches!(kind, Candidate::Vacant) {
-            return Some(map::Entry::Vacant(unsafe { map::raw::Vacant::new(index) }));
-        }
-        self.index = (index + 1) & self.table.buckets().wrapping_sub(1);
-        matches!(kind, Candidate::Occupied)
-            .then(|| map::Entry::Occupied(unsafe { map::raw::Occupied::new(index) }))
-    }
-}
-
-impl<Q: map::raw::Query> Probe<Q> {
-    /// # Safety
-    /// The retained owner has a nonempty directory with a vacant bucket until consumption.
-    pub(crate) unsafe fn vacant(owner: Q, hash: u64) -> map::Vacancy<Q, u64> {
-        let mut scan = Scan::<_, true>::new(owner.table(), hash);
-        loop {
-            if let map::Entry::Vacant(bucket) = scan.next() {
-                return map::Vacancy {
-                    owner,
-                    bucket,
-                    phase: hash,
-                };
-            }
-        }
-    }
-
-    /// # Safety
-    /// The retained owner has a nonempty directory with a vacant bucket until consumption.
-    pub(crate) unsafe fn spare(
-        owner: Q,
-        hash: u64,
-        matches: impl Fn(&Q::Value) -> bool,
-    ) -> Result<map::Vacancy<Q, u64>, Q::Occupied> {
-        let mut scan = Scan::<_, true>::new(owner.table(), hash);
-        loop {
-            let bucket = match scan.next() {
-                map::Entry::Occupied(bucket) => bucket,
-                map::Entry::Vacant(bucket) => {
-                    return Ok(map::Vacancy {
-                        owner,
-                        bucket,
-                        phase: hash,
-                    });
-                }
-            };
-            if matches(Q::value(map::Found {
+    matches: impl Fn(&Q::Value) -> bool,
+) -> Result<map::Vacancy<Q, u64>, Q::Occupied> {
+    let table = owner.table();
+    let entry = unsafe {
+        super::scan_spare(table, hash, table.buckets - 1, |bucket| {
+            Ok::<_, Infallible>(matches(Q::value(map::Found {
                 owner: &owner,
                 bucket,
-            })) {
-                drop(matches);
-                return Err(Q::occupied(map::Found { owner, bucket }));
-            }
+            })))
+        })
+    }
+    .unwrap_or_else(|never| match never {});
+    match entry {
+        map::Entry::Occupied(bucket) => {
+            drop(matches);
+            Err(Q::occupied(map::Found { owner, bucket }))
         }
-    }
-
-    /// # Safety
-    /// An occupied entry in this exact owner has `hash` and satisfies `matches` until returned.
-    pub(crate) unsafe fn member(
-        owner: Q,
-        hash: u64,
-        matches: impl Fn(&Q::Value) -> bool,
-    ) -> map::Found<Q> {
-        let bucket = unsafe {
-            map::raw::member(owner.table(), hash, |bucket| {
-                matches(Q::value(map::Found {
-                    owner: &owner,
-                    bucket,
-                }))
-            })
-        };
-        map::Found { owner, bucket }
-    }
-
-    pub(crate) fn new(owner: Q, hash: u64, matches: impl Fn(&Q::Value) -> bool) -> Self {
-        let state = Self::scan(&owner, hash, &matches);
-        Self { owner, state, hash }
-    }
-
-    fn scan(owner: &Q, hash: u64, matches: &impl Fn(&Q::Value) -> bool) -> State {
-        match Self::try_scan(owner, hash, &|value| Ok::<_, Infallible>(matches(value))) {
-            Ok(state) => state,
-            Err(error) => match error {},
-        }
-    }
-
-    pub(crate) fn try_new<E>(
-        owner: Q,
-        hash: u64,
-        matches: impl Fn(&Q::Value) -> Result<bool, E>,
-    ) -> Result<Self, E> {
-        let state = Self::try_scan(&owner, hash, &matches)?;
-        Ok(Self { owner, state, hash })
-    }
-
-    fn try_scan<E>(
-        owner: &Q,
-        hash: u64,
-        matches: &impl Fn(&Q::Value) -> Result<bool, E>,
-    ) -> Result<State, E> {
-        let matches = |bucket| matches(Q::value(map::Found { owner, bucket }));
-        if Q::SPARE {
-            map::raw::scan::<_, _, true>(owner.table(), hash, matches)
-        } else {
-            map::raw::scan::<_, _, false>(owner.table(), hash, matches)
-        }
-    }
-
-    pub fn find(owner: Q, hash: u64, matches: impl Fn(&Q::Value) -> bool) -> Option<Q::Occupied> {
-        let State::Occupied(bucket) = Self::scan(&owner, hash, &matches) else {
-            return None;
-        };
-        Some(Q::occupied(map::Found { owner, bucket }))
-    }
-
-    pub(crate) fn try_find<E>(
-        owner: Q,
-        hash: u64,
-        matches: impl Fn(&Q::Value) -> Result<bool, E>,
-    ) -> Result<Option<Q::Occupied>, E> {
-        let State::Occupied(bucket) = Self::try_scan(&owner, hash, &matches)? else {
-            return Ok(None);
-        };
-        Ok(Some(Q::occupied(map::Found { owner, bucket })))
+        map::Entry::Vacant(bucket) => Ok(map::Vacancy {
+            owner,
+            bucket,
+            phase: hash,
+        }),
     }
 }
 
-impl<Q: map::raw::Insertion> Probe<Q> {
-    pub(crate) fn entry(self) -> map::Entry<Q::Occupied, Option<Q::Vacant>> {
-        match self.state {
-            State::Occupied(bucket) => map::Entry::Occupied(Q::occupied(map::Found {
-                owner: self.owner,
-                bucket,
-            })),
-            State::Vacant(bucket) => map::Entry::Vacant(Q::vacant(
-                map::Vacancy {
-                    owner: self.owner,
-                    bucket,
-                    phase: (),
-                },
-                self.hash,
-            )),
-            State::Full => map::Entry::Vacant(None),
-        }
+fn query<Q: map::raw::Query, E>(
+    owner: &Q,
+    hash: u64,
+    matches: impl Fn(&Q::Value) -> Result<bool, E>,
+) -> Result<Option<super::Bucket>, E> {
+    let matches = |bucket| matches(Q::value(map::Found { owner, bucket }));
+    if Q::SPARE {
+        super::scan::<_, _, true>(owner.table(), hash, matches)
+    } else {
+        super::scan::<_, _, false>(owner.table(), hash, matches)
     }
+}
 
-    pub fn reserve(
-        owner: Q,
-        hash: u64,
-        matches: impl Fn(&Q::Value) -> bool,
-    ) -> map::Entry<(), Option<Q::Vacant>> {
-        match Self::scan(&owner, hash, &matches) {
-            State::Occupied(_) => map::Entry::Occupied(()),
-            State::Vacant(bucket) => map::Entry::Vacant(Q::vacant(
-                map::Vacancy {
-                    owner,
-                    bucket,
-                    phase: (),
-                },
-                hash,
-            )),
-            State::Full => map::Entry::Vacant(None),
+pub fn find<Q: map::raw::Query>(
+    owner: Q,
+    hash: u64,
+    matches: impl Fn(&Q::Value) -> bool,
+) -> Option<Q::Occupied> {
+    try_find(owner, hash, move |value| {
+        Ok::<_, Infallible>(matches(value))
+    })
+    .unwrap_or_else(|never| match never {})
+}
+
+pub(crate) fn try_find<Q: map::raw::Query, E>(
+    owner: Q,
+    hash: u64,
+    matches: impl Fn(&Q::Value) -> Result<bool, E>,
+) -> Result<Option<Q::Occupied>, E> {
+    let Some(map::Entry::Occupied(bucket)) = query(&owner, hash, &matches)? else {
+        return Ok(None);
+    };
+    Ok(Some(Q::occupied(map::Found { owner, bucket })))
+}
+
+pub(crate) fn entry<Q: map::raw::Insertion>(
+    owner: Q,
+    hash: u64,
+    matches: impl Fn(&Q::Value) -> bool,
+) -> map::Entry<Q::Occupied, Option<Q::Vacant>> {
+    try_entry(owner, hash, move |value| {
+        Ok::<_, Infallible>(matches(value))
+    })
+    .unwrap_or_else(|never| match never {})
+}
+
+pub(crate) fn try_entry<Q: map::raw::Insertion, E>(
+    owner: Q,
+    hash: u64,
+    matches: impl Fn(&Q::Value) -> Result<bool, E>,
+) -> Result<map::Entry<Q::Occupied, Option<Q::Vacant>>, E> {
+    let entry = query(&owner, hash, &matches)?;
+    drop(matches);
+    Ok(match entry {
+        Some(map::Entry::Occupied(bucket)) => {
+            map::Entry::Occupied(Q::occupied(map::Found { owner, bucket }))
         }
+        Some(map::Entry::Vacant(bucket)) => map::Entry::Vacant(bucket.admit(owner, hash)),
+        None => map::Entry::Vacant(None),
+    })
+}
+
+pub fn reserve<Q: map::raw::Insertion>(
+    owner: Q,
+    hash: u64,
+    matches: impl Fn(&Q::Value) -> bool,
+) -> map::Entry<(), Option<Q::Vacant>> {
+    let entry = query(&owner, hash, |value| Ok::<_, Infallible>(matches(value)))
+        .unwrap_or_else(|never| match never {});
+    match entry {
+        Some(map::Entry::Occupied(_)) => map::Entry::Occupied(()),
+        Some(map::Entry::Vacant(bucket)) => map::Entry::Vacant(bucket.admit(owner, hash)),
+        None => map::Entry::Vacant(None),
+    }
+}
+
+impl map::raw::Vacant {
+    fn admit<Q: map::raw::Insertion>(self, owner: Q, hash: u64) -> Option<Q::Vacant> {
+        Q::vacant(
+            map::Vacancy {
+                owner,
+                bucket: self,
+                phase: (),
+            },
+            hash,
+        )
     }
 }
 
@@ -302,9 +196,5 @@ const _: () = {
     assert!(size_of::<map::raw::Occupied>() == size_of::<u32>());
     assert!(size_of::<Option<map::raw::Occupied>>() == size_of::<map::raw::Occupied>());
     assert!(size_of::<map::raw::Vacant>() == size_of::<u32>());
-    assert!(size_of::<State>() == size_of::<u64>());
-    assert!(
-        size_of::<Probe<&map::flat::Table<u64>>>()
-            == size_of::<(&map::flat::Table<u64>, u64, u64)>()
-    );
+    assert!(size_of::<Option<super::Bucket>>() == size_of::<u64>());
 };

@@ -11,19 +11,6 @@ impl Detached<'_> {
         self.index
     }
 
-    /// Appends this detached hook to its owner's reciprocal chain.
-    /// # Safety
-    /// This hook and the chain's reciprocal endpoints belong to `hooks`.
-    pub(in crate::depot) unsafe fn push<H: crate::depot::raw::Hooks + ?Sized>(
-        self,
-        chain: &links::Chain,
-        hooks: &H,
-    ) {
-        // SAFETY: the caller retains the same store and reciprocal endpoints.
-        let change = unsafe { crate::depot::raw::Insert::<()>::from_vacant(chain, hooks, self) };
-        change.commit();
-    }
-
     pub fn idle(self) {
         self.hook.previous.set(self.index.raw());
         self.hook.next.set(links::Index::END);
