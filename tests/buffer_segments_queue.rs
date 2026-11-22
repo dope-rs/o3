@@ -160,17 +160,18 @@ fn restores_projection() {
             .expect("two copied bytes");
         let mut retain = hold::Retention::<resident::Shared<'_>>::default();
         retain.try_bind(budget).expect("copy authority");
-        let mut queue = queue::Fifo::try_with(queue::Capacity::new(Count::new(74), Count::new(3)))
+        let mut queue = queue::Fifo::try_with(queue::Capacity::new(Count::new(76), Count::new(4)))
             .expect("source queue");
         for owner in [
             resident::Shared::from(b"abcdefgh".as_slice()),
             resident::Shared::from(b"ij".as_slice()),
-            resident::Shared::from(Shared::try_copy(&[b'k'; 64]).expect("owned source")),
+            resident::Shared::from(b"kl".as_slice()),
+            resident::Shared::from(Shared::try_copy(&[b'm'; 64]).expect("owned source")),
         ] {
             queue.try_push(owner).as_ref().expect("source owner");
         }
         let pool = segments::Pool::try_new(segments::Plan {
-            segments: 4,
+            segments: 5,
             chains: 1,
         })
         .expect("projected metadata");
@@ -179,7 +180,7 @@ fn restores_projection() {
             .try_push(resident::Shared::from(b"x".as_slice()))
             .expect("independent chain");
         let available = pool.available();
-        let slice = queue.get(0..12).expect("one share and two copies");
+        let slice = queue.get(0..14).expect("one unread owner after failure");
         let error = slice
             .try_bound(&pool, &retain, hold::Policy::new(8, 2))
             .expect_err("second copy exceeds the unchanged budget");
@@ -191,16 +192,16 @@ fn restores_projection() {
         ));
         assert_eq!(budget.resident(), 0);
         assert!(pool.available() == available);
-        let mut bytes = [0; 12];
+        let mut bytes = [0; 14];
         queue::Array::try_new(&queue.cursor(), 0)
             .expect("unchanged source range")
             .copy(&mut bytes);
-        assert_eq!(&bytes, b"abcdefghijkk");
+        assert_eq!(&bytes, b"abcdefghijklmm");
 
         let shared = slice
             .try_bound(&pool, &retain, hold::Policy::share())
             .expect("all metadata was returned");
-        assert_eq!(shared.count().into_raw(), 3);
+        assert_eq!(shared.count().into_raw(), 4);
         assert_eq!(pool.available().segments, 0);
         assert_eq!(pool.available().chains, 0);
         drop(shared);

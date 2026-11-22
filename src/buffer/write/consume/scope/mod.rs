@@ -40,7 +40,8 @@ impl<'input, R: buffer::Source> Input<'input, R> {
             brand: marker::PhantomData,
         });
         if let Some(end) = end {
-            R::consume(buffer::raw::Consumed::new(source, end));
+            // SAFETY: only this input could issue the returned end, before the exclusive borrow resumes.
+            R::consume(unsafe { buffer::raw::Consumed::from_parts(source, end) });
         }
         value
     }

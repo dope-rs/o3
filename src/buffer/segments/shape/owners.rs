@@ -1,17 +1,15 @@
 use std::iter;
 
-use crate::{
-    buffer,
-    buffer::{
-        segments,
-        segments::{Item, Shape},
-    },
+use crate::buffer::{
+    self,
+    segments::{self, Shape},
+    storage::NonEmpty,
 };
 
 /// Borrowed owners of one exact physical shape.
 pub enum Owners<'a, T> {
     Empty,
-    One(&'a Item<T>),
+    One(&'a NonEmpty<T>),
     Many(segments::Iter<'a, T>),
 }
 
@@ -33,7 +31,7 @@ impl<'a, T: 'a> Iterator for Owners<'a, T> {
             Self::One(owner) => {
                 let owner = *owner;
                 *self = Self::Empty;
-                Some(owner.as_ref())
+                Some(owner.get_ref())
             }
             Self::Many(owners) => owners.next(),
         }

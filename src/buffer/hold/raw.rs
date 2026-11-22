@@ -97,9 +97,9 @@ unsafe impl<'d> Retain<'d> for storage::Shared<provided::Owner<'d>> {
 }
 
 // SAFETY: The immutable view clones its original owner and preserves its exact range.
-unsafe impl<'d, O: buffer::raw::Retain + buffer::Residency + Unpin> Retain<'d>
-    for storage::Shared<O>
+unsafe impl<'d, O> Retain<'d> for storage::Shared<Option<O>>
 where
+    Option<O>: buffer::raw::Retain + buffer::Residency + Unpin,
     Self: Into<resident::Shared<'d>>,
 {
     fn resident<'a>(plan: &Self::View<'a>) -> usize

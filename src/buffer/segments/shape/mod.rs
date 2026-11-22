@@ -2,13 +2,13 @@ use crate::buffer;
 pub(in crate::buffer::segments) mod nonempty;
 pub(in crate::buffer::segments) mod owners;
 
-use crate::buffer::segments::{Count, Item, Many};
+use crate::buffer::segments::{Count, Many};
 
 /// Physical owner cardinality preserved through consuming classification.
 #[derive(Debug)]
 pub enum Shape<T: buffer::raw::Segment> {
     Empty,
-    One(Item<T>),
+    One(buffer::storage::NonEmpty<T>),
     Many(Many<T>),
 }
 
@@ -16,7 +16,7 @@ impl<T: buffer::raw::Segment> Shape<T> {
     pub fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::One(owner) => owner.as_ref().as_ref().len(),
+            Self::One(owner) => owner.len().get(),
             Self::Many(owners) => owners.len().get(),
         }
     }
@@ -29,14 +29,14 @@ impl<T: buffer::raw::Segment> Shape<T> {
         match self {
             Self::Empty => Count::EMPTY,
             Self::One(_) => Count::ONE,
-            Self::Many(owners) => buffer::raw::Total::count(&owners),
+            Self::Many(owners) => Count::new(buffer::raw::Sequence::totals(&owners).count.get()),
         }
     }
 
     pub fn contiguous(&self) -> Option<&[u8]> {
         match self {
             Self::Empty => Some(&[]),
-            Self::One(owner) => Some(owner.as_ref().as_ref()),
+            Self::One(owner) => Some(owner.as_ref()),
             Self::Many(_) => None,
         }
     }

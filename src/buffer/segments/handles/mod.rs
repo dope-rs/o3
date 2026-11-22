@@ -1,4 +1,4 @@
-use std::{mem, num::NonZero};
+use std::mem;
 
 use handle::Handle;
 use header::Header;
@@ -20,14 +20,12 @@ use crate::{
 #[repr(C)]
 pub(in crate::buffer::segments) struct Descriptor {
     pub(in crate::buffer::segments) links: ends::Exclusive<slots::Index>,
-    pub(in crate::buffer::segments) count: NonZero<u32>,
-    pub(in crate::buffer::segments) len: usize,
-    pub(in crate::buffer::segments) resident_bytes: usize,
+    pub(in crate::buffer::segments) totals: segments::Totals,
 }
 
 struct Parts<T> {
     bundle: Fields<T>,
-    nodes: slots::Capacity<segments::Item<T>>,
+    nodes: slots::Capacity<storage::NonEmpty<T>>,
     descriptors: slots::Capacity<Descriptor>,
 }
 
@@ -37,7 +35,7 @@ impl<T> Parts<T> {
         required: segments::Count,
     ) -> Result<Self, crate::alloc::Overflow> {
         let count = required.into_raw() as usize;
-        let capacity = alloc::raw::Layout::<slots::Node<segments::Item<T>>>::reserve(
+        let capacity = alloc::raw::Layout::<slots::Node<storage::NonEmpty<T>>>::reserve(
             current.into_raw() as usize,
             count,
         )
@@ -61,7 +59,7 @@ impl<T> Parts<T> {
         let nodes = slots::Capacity::new(plan.segments)?;
         let desc = slots::Capacity::new(plan.chains)?;
         let bundle = alloc::raw::Bundle::try_root::<Header<T>>(1)?
-            .try_tail::<slots::Node<segments::Item<T>>>(nodes.len())?
+            .try_tail::<slots::Node<storage::NonEmpty<T>>>(nodes.len())?
             .try_tail::<slots::Node<Descriptor>>(desc.len())?;
         Ok(Self {
             bundle,
@@ -141,7 +139,7 @@ impl From<slots::Index> for Key {
 
 pub(in crate::buffer::segments) fn nodes<T, H: Handle<T>>(
     handle: &H,
-) -> &slots::Store<segments::Item<T>> {
+) -> &slots::Store<storage::NonEmpty<T>> {
     &handle.header().nodes
 }
 
@@ -159,26 +157,26 @@ const _: () = {
     assert!(!mem::needs_drop::<Key>());
     assert!(!mem::needs_drop::<&'static Header<()>>());
     assert!(
-        size_of::<slots::Node<segments::Item<storage::Shared>>>()
+        size_of::<slots::Node<storage::NonEmpty<storage::Shared>>>()
             == size_of::<slots::Node<storage::Shared>>()
     );
     assert!(
-        align_of::<slots::Node<segments::Item<storage::Shared>>>()
+        align_of::<slots::Node<storage::NonEmpty<storage::Shared>>>()
             == align_of::<slots::Node<storage::Shared>>()
     );
     assert!(
-        size_of::<slots::Node<segments::Item<resident::Shared<'static>>>>()
+        size_of::<slots::Node<storage::NonEmpty<resident::Shared<'static>>>>()
             == size_of::<slots::Node<resident::Shared<'static>>>()
     );
     assert!(
-        align_of::<slots::Node<segments::Item<resident::Shared<'static>>>>()
+        align_of::<slots::Node<storage::NonEmpty<resident::Shared<'static>>>>()
             == align_of::<slots::Node<resident::Shared<'static>>>()
     );
 };
 
 type Fields<T> = alloc::raw::Bundle<
     alloc::raw::Tail<
-        alloc::raw::Tail<alloc::raw::Layout<Header<T>>, slots::Node<segments::Item<T>>>,
+        alloc::raw::Tail<alloc::raw::Layout<Header<T>>, slots::Node<storage::NonEmpty<T>>>,
         slots::Node<Descriptor>,
     >,
 >;

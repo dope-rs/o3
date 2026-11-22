@@ -106,7 +106,7 @@ fn classifies_without_copy() {
         segments::Shape::Empty | segments::Shape::Many(_) => None,
     }
     .expect("single classification retains the nonempty item");
-    assert_eq!(owner.as_slice().as_ptr(), ptr);
+    assert_eq!(owner.as_ptr(), ptr);
 
     let mut multi = (pool.try_chain()).expect("metadata edge must fit");
     let first =

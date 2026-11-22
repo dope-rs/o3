@@ -1,17 +1,17 @@
 pub mod common;
 
-use std::{cell, mem, pin::Pin, ptr};
+use std::{cell, mem, pin::Pin, ptr, rc::Rc};
 
 use common::{
     alloc::system::Tracker,
     depot::{
-        arena::pool::Pinned,
+        arena::{linked::RoomAtDrop, pool::Pinned},
         model::drops::{Aligned, Tracked},
         queue::{Error, Source},
     },
 };
 use o3::{
-    depot::{self, arena::linked::slots, queue::pool, raw::Proof},
+    depot::{self, arena::linked::fifo, queue::pool, raw::Proof},
     mem::Return as _,
 };
 
@@ -488,7 +488,7 @@ fn fifos_share_nodes() {
 fn lanes_pack_states() {
     const CAPACITY: usize = 4;
     const LANES: usize = 2;
-    const BYTES: usize = CAPACITY * 32 + LANES * mem::size_of::<slots::State>();
+    const BYTES: usize = CAPACITY * 32 + LANES * mem::size_of::<fifo::Fifo>();
 
     let plan = (pool::Plan::new(CAPACITY, LANES))
         .expect("four node slots and two lanes must fit the u32 domain");
@@ -517,15 +517,15 @@ fn lanes_pack_states() {
 
 #[test]
 fn detached_front_keeps_address_and_credit() {
-    let drops = [cell::Cell::new(Some(0)), cell::Cell::new(Some(0))];
-    let arena = depot::raw::Arena::<Tracked<'_>>::try_new(2usize).expect("two nodes");
+    let room = [cell::Cell::new(None), cell::Cell::new(None)];
+    let arena = Rc::new(depot::raw::Arena::try_new(2usize).expect("two nodes"));
     let (retained, address) = {
         let mut queue = arena.fifo();
-        for index in 0..2 {
+        for observed in &room {
             queue
                 .vacant()
                 .expect("unused slot")
-                .push_back(Tracked::try_new(index, &drops).expect("drop counter exists"));
+                .push_back(RoomAtDrop(Rc::downgrade(&arena), observed));
         }
         let front = std::hint::black_box(queue.front().expect("nonempty queue"));
         let address = ptr::from_ref(front.get());
@@ -534,9 +534,9 @@ fn detached_front_keeps_address_and_credit() {
         (retained, address)
     };
     assert_eq!(ptr::from_ref(retained.get()), address);
-    assert_eq!(drops.each_ref().map(cell::Cell::get), [Some(0), Some(1)]);
+    assert_eq!(room.each_ref().map(cell::Cell::get), [None, Some(1)]);
     drop(retained);
-    assert_eq!(drops.each_ref().map(cell::Cell::get), [Some(1); 2]);
+    assert_eq!(room.each_ref().map(cell::Cell::get), [Some(1); 2]);
     assert_eq!(arena.available(), 2);
 }
 

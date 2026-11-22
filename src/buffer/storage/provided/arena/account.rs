@@ -2,10 +2,7 @@ use storage::provided;
 
 use crate::{
     buffer,
-    buffer::{
-        storage,
-        storage::{provided::arena, regions},
-    },
+    buffer::{storage, storage::provided::arena},
     mem::{raw, rc},
 };
 
@@ -35,10 +32,6 @@ unsafe impl<'d> buffer::raw::Retain for Account<'d> {
             registration: self.registration.try_clone()?,
         })
     }
-}
-
-impl regions::End for Option<Account<'_>> {
-    const EMPTY: Option<Self> = Some(None);
 }
 
 const _: () = assert!(size_of::<Account<'_>>() == size_of::<usize>());

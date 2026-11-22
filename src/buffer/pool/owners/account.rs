@@ -6,7 +6,7 @@ use crate::{
     buffer,
     buffer::{
         pool,
-        pool::owners::{Free, Key},
+        pool::owners::{Free, Key, key},
         resident::{self, staging},
         storage::regions,
     },
@@ -27,14 +27,10 @@ impl<'d> Accounts<'d> {
         >,
     ) -> Result<bool, resident::AllocError> {
         let ((span, head), capacity, input) = reserve.into_parts();
-        let entry = span.entry();
-        let core = entry.core();
+        let core = span.slots;
         let header = core.header();
         let previous = header.capacity();
-        if capacity <= previous
-            || header.slots() != 1
-            || !header.is_detached()
-            || !entry.is_unique()
+        if capacity <= previous || header.slots() != 1 || !header.is_detached() || !span.is_unique()
         {
             return Ok(false);
         }
@@ -86,7 +82,7 @@ impl<'d> Accounts<'d> {
         // transfers the exact domain charge into its resident account table.
         let base = unsafe { super::Base::from_raw(base.as_raw().cast()) };
         // SAFETY: this resident shape reserves exactly these slots, initially unassociated.
-        unsafe { super::Slot::initialize(base, slots, cell::Cell::new(Key::<true>::encode(None))) };
+        unsafe { super::Slot::initialize(base, slots, cell::Cell::new(key::END)) };
         // SAFETY: the accounted Block reserves its Accounts table immediately
         // after exactly `slots` Slot cells.
         let table = unsafe { base.accounts(slots) };
@@ -101,15 +97,15 @@ impl<'d> Accounts<'d> {
         // SAFETY: the admitted layout reserves exactly `limit` trailing cells.
         let entries = unsafe { Self::cells(table.as_ptr()) }.cast_mut();
         for index in 0..limit {
-            let next = if index + 1 == limit {
-                None
-            } else {
-                // SAFETY: index + 1 remains within this exact Account array.
-                Some(unsafe { Key::<true>::new(index + 1) })
-            };
             // SAFETY: every index is inside that Account array and is written
             // exactly once before the pool is published.
-            unsafe { entries.add(index as usize).write(Account::new(base, next)) };
+            unsafe {
+                entries.add(index as usize).write(Account {
+                    prefix: regions::Prefix::empty(key::link(index + 1, limit)),
+                    core: base,
+                    resident: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
+                })
+            };
         }
         base
     }
@@ -131,14 +127,9 @@ impl<'d> Accounts<'d> {
         unsafe { table.add(1).cast::<Account<'d>>() }
     }
 
-    unsafe fn entry<'a>(
-        owner: super::Entry<'a, super::Resident<'d>>,
-        key: Key<true>,
-    ) -> &'a Account<'d> {
-        let table = Self::ptr(owner.core());
-        // SAFETY: the typed key originates from this exact initialized table,
-        // and the original entry borrow retains the allocation for 'a.
-        unsafe { &*Self::cells(table.as_ptr()).add(key.get() as usize) }
+    unsafe fn entry(&self, key: Key<true>) -> &Account<'d> {
+        // SAFETY: the key belongs to this table, whose borrow retains its cells.
+        unsafe { &*Self::cells(self).add(key.get() as usize) }
     }
 }
 
@@ -162,14 +153,6 @@ pub(in crate::buffer) struct Account<'d> {
 }
 
 impl<'d> Account<'d> {
-    const fn new(core: super::Base<super::Resident<'d>>, next: Option<Key<true>>) -> Self {
-        Self {
-            prefix: regions::Prefix::empty(Key::<true>::encode(next)),
-            core,
-            resident: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
-        }
-    }
-
     fn core(&self) -> super::Ptr<super::Resident<'d>, super::Any> {
         // SAFETY: Account cells are reachable only after their Block completed
         // every metadata write and published the resident pool. Slot rooting
@@ -184,13 +167,14 @@ impl<'d> Account<'d> {
     ) -> Result<Option<Registered<'d>>, resident::AllocError> {
         use crate::mem::raw::Edge;
 
-        let entry = span.entry();
-        let slot = entry.slot();
+        let slot = span.slots.slot(span.key);
+        // SAFETY: the borrowed live span retains this exact initialized accounting table.
+        let table = unsafe { Accounts::ptr(span.slots).as_ref() };
         let link = &slot.link;
         // SAFETY: the live slot's association is empty or its exact active account key.
-        if let Some(key) = unsafe { Key::<true>::decode(link.get()) } {
+        if let Some(key) = unsafe { Key::decode(link.get()) } {
             // SAFETY: this association was published after its account activated.
-            let account = unsafe { Accounts::entry(entry, key) };
+            let account = unsafe { table.entry(key) };
             // SAFETY: the linked account retains its initialized resident charge.
             let charge = unsafe { (*account.resident.get()).assume_init_ref() };
             if !ptr::eq(budget.core(), charge.budget().core()) {
@@ -206,23 +190,20 @@ impl<'d> Account<'d> {
                 Registered::from_raw(ptr::NonNull::from(account))
             }));
         }
-        // SAFETY: the live resident entry retains its initialized accounting table.
-        let table = unsafe { Accounts::ptr(entry.core()).as_ref() };
         let Some(key) = table.free.head() else {
             return Ok(None);
         };
         // SAFETY: this key comes from the free list of the entry's exact table.
-        let account = unsafe { Accounts::entry(entry, key) };
-        let resident = entry.capacity().get() as usize;
+        let account = unsafe { table.entry(key) };
+        let resident = span.capacity().get() as usize;
         if admission.check(*budget, resident).is_break() {
             return Ok(None);
         }
         let charge = budget
             .try_charge(resident)
             .map_err(resident::AllocError::Budget)?;
-        let pointer = ptr::NonNull::from(account);
-        // SAFETY: the admitted vacant account still holds its exact free-list successor.
-        unsafe { table.free.pop(account.prefix.word()) };
+        // SAFETY: admission succeeded and this account is still the exclusive vacant head.
+        unsafe { span.key.occupy(&table.free, &account.prefix) };
         // SAFETY: this unpublished account exclusively owns its uninitialized charge cell.
         unsafe { *account.resident.get() = mem::MaybeUninit::new(charge) };
         // SAFETY: the live Span and absent link prove one slot edge. Transfer it
@@ -231,12 +212,11 @@ impl<'d> Account<'d> {
         unsafe {
             slot.retire();
             slot.start_pair();
-            account.prefix.write(entry.key.get());
             account.prefix.activate();
         }
         // SAFETY: activation created the first external account edge.
-        let owner = unsafe { Registered::from_raw(pointer) };
-        link.set(Key::encode(Some(key)));
+        let owner = unsafe { Registered::from_raw(ptr::NonNull::from(account)) };
+        link.set(key.get());
         Ok(Some(owner))
     }
 
@@ -273,17 +253,10 @@ unsafe impl crate::mem::raw::Target for Account<'_> {
             // SAFETY: activation initialized the resident domain and terminal
             // ownership consumes it once before publishing this vacant account.
             unsafe { (*account.resident.get()).assume_init_drop() };
-            // SAFETY: this terminal Account is the exact link published in `slot`.
-            unsafe { core.ptr(slot).as_ref() }
-                .link
-                .set(Key::<true>::encode(None));
+            core.slot(slot).link.set(key::END);
             // SAFETY: terminal ownership writes this account's vacant successor
             // before the common head publishes its exact key.
-            unsafe {
-                table
-                    .free
-                    .push(key, |next| account.prefix.write(Key::encode(next)))
-            };
+            unsafe { key.recycle(&table.free, &account.prefix) };
             (core, slot)
         };
         // SAFETY: all allocation borrows ended; transfer the slot edge retained at activation.

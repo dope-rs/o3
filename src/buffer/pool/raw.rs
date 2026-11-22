@@ -17,7 +17,7 @@ pub(in crate::buffer::pool) unsafe fn into_shared<K: crate::buffer::raw::Backing
         return storage::Shared::empty(None);
     }
     // SAFETY: the consumed span retains this exact nonempty in-bounds range.
-    let data = unsafe { span.entry().data().add(start) };
+    let data = unsafe { span.data().add(start) };
     // SAFETY: pool allocation data is non-null.
     let data = unsafe { ptr::NonNull::new_unchecked(data) };
     let edge = Some(span.into_edge());

@@ -6,7 +6,7 @@ pub use crate::buffer::storage::regions::retained::Retained;
 pub use charge::Charge;
 pub use error::Error;
 
-use crate::buffer::{self, resident, segments, storage};
+use crate::buffer::{self, resident, storage};
 
 mod charge;
 mod error;
@@ -130,13 +130,13 @@ impl<C: buffer::raw::Segment> Retention<C> {
         let Some(source) = buffer::raw::Slices::try_new([bytes]).transpose() else {
             return Ok(C::EMPTY);
         };
-        Ok(C::try_copy(source, &self.authority)?.into_inner())
+        Ok(C::try_copy(source, &self.authority)?.into_storage())
     }
 
     pub(in crate::buffer) fn try_item(
         &self,
         source: buffer::raw::Slices<'_, 1>,
-    ) -> Result<segments::Item<C>, CopyError> {
+    ) -> Result<storage::NonEmpty<C>, CopyError> {
         C::try_copy(Ok(source), &self.authority)
     }
 }

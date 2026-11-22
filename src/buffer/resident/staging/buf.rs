@@ -12,7 +12,6 @@ use crate::{
         resident,
         resident::staging::{Backing, Plan, Pool, reserve},
         storage,
-        storage::regions,
         write::{self, consume, consume::Consume},
     },
     mem::rc,
@@ -412,7 +411,7 @@ impl<'d> Buf<'d> {
                 let Some(owner) = owners::Account::try_bind(cursor, budget, admission)? else {
                     return finish(None, plan, budget);
                 };
-                resident::State::Accounted(owner)
+                resident::Kind::Accounted(owner)
             }
             State::Live(Backing::Local(state)) => {
                 if admission
@@ -425,25 +424,12 @@ impl<'d> Buf<'d> {
                     .buf
                     .try_retain()
                     .map_err(resident::AllocError::Retain)?;
-                resident::State::Resident(owner)
+                resident::Kind::Resident(owner)
             }
         };
-        finish(
-            Some(
-                resident::Shared {
-                    // SAFETY: the selected backing retains this exact initialized view.
-                    region: unsafe {
-                        regions::Shared::from_extent(
-                            owner,
-                            regions::Extent::from_bytes(plan.as_slice()),
-                        )
-                    },
-                }
-                .into(),
-            ),
-            plan,
-            budget,
-        )
+        // SAFETY: the admitted owner retains this exact initialized selection.
+        let region = unsafe { resident::Shared::assume(plan.as_slice(), resident::State(owner)) };
+        finish(Some(region.into()), plan, budget)
     }
 }
 

@@ -59,7 +59,7 @@ impl storage::Shared {
 impl<'d> resident::Shared<'d> {
     #[doc(hidden)]
     pub fn backing(&self) -> Option<View<'_, 'd>> {
-        self.region.owner().root()?.view(self.as_slice())
+        self.owner().root()?.view(self.as_slice())
     }
 }
 

@@ -8,15 +8,22 @@ use crate::{
 
 /// Provenance of one immutable extent; constructors remain inside buffer.
 #[derive(Debug)]
+#[repr(transparent)]
+pub struct State<'d>(pub(in crate::buffer) Kind<'d>);
+
+#[derive(Debug)]
 #[repr(usize)]
-pub(in crate::buffer) enum State<'d> {
+pub(in crate::buffer) enum Kind<'d> {
     Slice,
     Owned(regions::Tag),
     Static,
     Resident(crate::buffer::raw::Rc<resident::Budget<'d>>),
     Accounted(owners::Registered<'d>),
     Provided(provided::Account<'d>),
-    Pool(owners::Owner<owners::Charged<'d>, buffer::pool::Owned>),
+}
+
+impl regions::Empty for State<'_> {
+    const EMPTY: Self = Self(Kind::Slice);
 }
 
 impl buffer::Residency for State<'_> {
@@ -30,15 +37,14 @@ impl buffer::Residency for State<'_> {
 unsafe impl buffer::raw::Retain for State<'_> {
     #[inline]
     fn try_retain(&self) -> Result<Self, rc::Error> {
-        Ok(match self {
-            Self::Slice => Self::Slice,
-            Self::Owned(owner) => Self::Owned(owner.try_retain()?),
-            Self::Static => Self::Static,
-            Self::Resident(owner) => Self::Resident(owner.try_retain()?),
-            Self::Accounted(owner) => Self::Accounted(owner.try_retain()?),
-            Self::Provided(owner) => Self::Provided(owner.try_retain()?),
-            Self::Pool(owner) => Self::Pool(owner.try_retain()?),
-        })
+        Ok(Self(match &self.0 {
+            Kind::Slice => Kind::Slice,
+            Kind::Owned(owner) => Kind::Owned(owner.try_retain()?),
+            Kind::Static => Kind::Static,
+            Kind::Resident(owner) => Kind::Resident(owner.try_retain()?),
+            Kind::Accounted(owner) => Kind::Accounted(owner.try_retain()?),
+            Kind::Provided(owner) => Kind::Provided(owner.try_retain()?),
+        }))
     }
 }
 
@@ -47,13 +53,12 @@ impl<'d> State<'d> {
     pub(in crate::buffer) fn root(&self) -> Option<backing::Root<'_, 'd>> {
         use backing::Root;
 
-        Some(match self {
-            Self::Slice | Self::Static => return None,
-            Self::Owned(owner) => owner.root(),
-            Self::Resident(owner) => Root::Resident(owner.get()),
-            Self::Accounted(owner) => Root::Accounted(owner.get()),
-            Self::Provided(owner) => Root::Provided(owner.capacity()),
-            Self::Pool(owner) => owner.root(),
+        Some(match &self.0 {
+            Kind::Slice | Kind::Static => return None,
+            Kind::Owned(owner) => owner.root(),
+            Kind::Resident(owner) => Root::Resident(owner.get()),
+            Kind::Accounted(owner) => Root::Accounted(owner.get()),
+            Kind::Provided(owner) => Root::Provided(owner.capacity()),
         })
     }
 }

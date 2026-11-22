@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker::PhantomData, num::NonZero};
+use std::{cell::Cell, marker::PhantomData, num::NonZero, rc::Weak};
 
 use o3::depot::{
     self,
@@ -9,6 +9,22 @@ use o3::depot::{
 };
 
 pub enum Tag {}
+
+pub struct RoomAtDrop<'a>(
+    pub Weak<depot::raw::Arena<Self>>,
+    pub &'a Cell<Option<usize>>,
+);
+
+impl Drop for RoomAtDrop<'_> {
+    fn drop(&mut self) {
+        let room = self
+            .0
+            .upgrade()
+            .expect("arena outlives the observed node")
+            .available();
+        assert_eq!(self.1.replace(Some(room)), None);
+    }
+}
 
 pub struct Node<T> {
     pub key: u64,

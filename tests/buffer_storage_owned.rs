@@ -267,6 +267,30 @@ fn empty_owners_skip_alloc() {
 }
 
 #[test]
+fn native_owned_output_publishes_only_completed_bytes() {
+    use o3::buffer::raw::Target as Output;
+
+    Capacity(8)
+        .try_scope(|budget| {
+            let mut owned = storage::Owned::try_allocate(&budget, 8).expect("native storage");
+            // SAFETY: native writes initialize exactly this suffix before completion.
+            unsafe {
+                Output::spare(&mut owned)[0].write(b'a');
+                owned.complete(1);
+                owned.complete(0);
+                Output::spare(&mut owned)[0].write(b'b');
+                owned.complete(1);
+            }
+            assert_eq!(owned.as_slice(), b"ab");
+            Output::truncate(&mut owned, 1);
+            assert_eq!(Output::capacity(&owned), 8);
+            assert_eq!(owned.freeze().as_slice(), b"a");
+            assert_eq!(budget.resident(), 0);
+        })
+        .expect("domain");
+}
+
+#[test]
 fn freezes_in_place() {
     Capacity(8)
         .try_scope(|budget| {

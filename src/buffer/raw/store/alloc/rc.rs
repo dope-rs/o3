@@ -1,4 +1,4 @@
-use std::{mem, num, ops, ptr};
+use std::{num, ptr};
 
 use crate::{
     buffer,
@@ -7,9 +7,6 @@ use crate::{
 };
 
 pub(in crate::buffer) type Rc<P = ()> = crate::mem::raw::Owner<crate::buffer::raw::Header<P>>;
-
-#[repr(transparent)]
-pub(in crate::buffer) struct Unique<'a, P: crate::buffer::raw::Policy = ()>(&'a mut Rc<P>);
 
 impl<P: crate::buffer::raw::Policy> Rc<P> {
     pub(in crate::buffer) fn capacity(&self) -> num::NonZero<u32> {
@@ -28,6 +25,16 @@ impl<P: crate::buffer::raw::Policy> Rc<P> {
         use crate::mem::raw::Edge as _;
 
         self.get().prefix.is_unique()
+    }
+
+    pub(in crate::buffer) fn unique(&mut self) -> Option<&mut super::Heap<P>> {
+        if !self.is_unique() {
+            return None;
+        }
+        // SAFETY: both transparent owners store the same NonNull<Header<P>>.
+        // The sole counted edge is a valid Heap. The exclusive loan keeps the
+        // edge inaccessible and every Heap replacement leaves one live edge.
+        Some(unsafe { &mut *ptr::from_mut(self).cast::<super::Heap<P>>() })
     }
 }
 
@@ -63,63 +70,6 @@ impl Rc<resident::Budget<'_>> {
     }
 }
 
-impl<'a, P: crate::buffer::raw::Policy> Unique<'a, P> {
-    pub(in crate::buffer) fn policy(&self) -> &P {
-        &self.0.get().policy
-    }
-
-    pub(in crate::buffer) fn data(&self) -> *const u8 {
-        self.0.data()
-    }
-
-    /// Resizes this unique owner using the admitted target and exact delta debit.
-    pub(in crate::buffer) fn try_resize(
-        &mut self,
-        target: num::NonZero<u32>,
-        debit: crate::buffer::raw::Debit<P>,
-    ) -> Result<(), crate::alloc::Exhausted> {
-        let pointer = self.0.as_ptr();
-        // SAFETY: Unique retains the sole edge and the caller admitted this
-        // target with its exact policy delta. Failure preserves the old owner.
-        let pointer = unsafe { crate::buffer::raw::Header::try_resize(pointer, target, debit)? };
-        // SAFETY: successful resize transferred the sole edge. Replace its stale
-        // representation without dropping it or accessing its former address.
-        unsafe {
-            ptr::write(self.0, Rc::from_raw(pointer));
-        }
-        Ok(())
-    }
-
-    /// Copies the admitted range and tail, then publishes their fresh allocation.
-    pub(in crate::buffer) fn replace<I: crate::buffer::raw::SliceExt>(
-        self,
-        pointer: ptr::NonNull<crate::buffer::raw::Header<P>>,
-        target: num::NonZero<u32>,
-        debit: crate::buffer::raw::Debit<P>,
-        range: ops::Range<u32>,
-        tail: I,
-    ) {
-        use crate::buffer::raw::SliceExt as _;
-
-        let len = (range.end - range.start) as usize;
-        let dst = crate::buffer::raw::Header::data(pointer);
-        // SAFETY: Unique keeps the exact source alive and distinct from the
-        // fresh allocation. The window admits the live suffix and the appended source.
-        unsafe {
-            let source = buffer::raw::range(self.data(), range.start as usize, len);
-            (source, tail).copy_to(dst.as_ptr());
-        }
-        let current = self.0.capacity();
-        // SAFETY: the growth debit carries the source policy's exact seed. The
-        // fresh header is initialized once before the old region is freed.
-        unsafe {
-            crate::buffer::raw::Header::write(pointer, target, debit);
-            let old = mem::replace(self.0, crate::buffer::raw::Rc::from_raw(pointer)).into_raw();
-            crate::buffer::raw::Header::free(old, current);
-        }
-    }
-}
-
 // SAFETY: retaining Rc preserves its allocation and the policy's owner lifetime.
 unsafe impl<P: crate::buffer::raw::Policy> buffer::raw::Retain for Rc<P> {
     fn try_retain(&self) -> Result<Self, rc::Error> {
@@ -129,18 +79,6 @@ unsafe impl<P: crate::buffer::raw::Policy> buffer::raw::Retain for Rc<P> {
 
 const _: () = assert!(size_of::<Rc<()>>() == size_of::<ptr::NonNull<()>>());
 const _: () = assert!(size_of::<Option<Rc<()>>>() == size_of::<ptr::NonNull<()>>());
-const _: () = assert!(size_of::<Unique<'static, ()>>() == size_of::<ptr::NonNull<()>>());
-
-impl<P: crate::buffer::raw::Policy> Rc<P> {
-    /// Selects the exact access this allocation currently admits.
-    pub(in crate::buffer) fn access(&mut self) -> Option<Unique<'_, P>> {
-        if self.is_unique() {
-            Some(Unique(self))
-        } else {
-            None
-        }
-    }
-}
 
 impl<P: buffer::raw::Policy> Rc<P> {
     /// Transfers this edge into an initialized allocation range.

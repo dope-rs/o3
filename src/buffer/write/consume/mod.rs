@@ -17,8 +17,7 @@ impl Consume for &mut [u8] {
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), Error> {
-        crate::buffer::raw::Selection::try_new(self, amount)
-            .map(crate::buffer::raw::Selection::consume)
+        crate::buffer::bytes::scope::Range::try_consume(self, amount)
     }
 
     fn consume_max(&mut self, max: usize) -> usize {

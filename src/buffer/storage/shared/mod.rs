@@ -32,15 +32,6 @@ impl<O> Shared<O> {
         // SAFETY: the caller proves that owner retains this initialized slice.
         unsafe { Self::from_extent(owner, regions::Extent::from_bytes(bytes)) }
     }
-
-    pub fn try_split<const N: usize>(mut self) -> Result<([u8; N], Self), consume::Error>
-    where
-        O: regions::End,
-    {
-        let (head, prefix) = buffer::raw::Selection::try_read(&mut self)?;
-        prefix.consume();
-        Ok((head, self))
-    }
 }
 
 impl<O: buffer::raw::Retain> buffer::View<'_, Shared<O>> {
@@ -77,7 +68,7 @@ impl<O: regions::End> consume::Consume for Shared<O> {
         self.len()
     }
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::raw::Selection::try_new(self, amount).map(buffer::raw::Selection::consume)
+        bytes::scope::Range::try_consume(self, amount)
     }
     fn consume_max(&mut self, max: usize) -> usize {
         buffer::raw::Store::advance_max(self, max)
@@ -89,9 +80,13 @@ impl<O: buffer::Residency> buffer::Residency for Shared<O> {
     }
 }
 
-impl<O> Shared<Option<O>> {
+impl<O: regions::Empty> Shared<O> {
     pub const fn new() -> Self {
-        Self::empty(None)
+        Self::empty(O::EMPTY)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
     }
 }
 
@@ -105,11 +100,8 @@ impl Shared {
     pub fn try_copy(bytes: &[u8]) -> Result<Self, storage::AllocError> {
         storage::Exact::try_copy(bytes).map(storage::Exact::into_shared)
     }
-    pub fn clear(&mut self) {
-        *self = Self::new();
-    }
 }
-impl Default for Shared {
+impl<O: regions::Empty> Default for Shared<O> {
     fn default() -> Self {
         Self::new()
     }

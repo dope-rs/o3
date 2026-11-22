@@ -1,4 +1,26 @@
-use crate::depot::queue::links;
+use std::cell::Cell;
+
+use crate::{buffer::storage::regions, depot::queue::links};
+
+pub(super) const END: u32 = links::Index::encode(None);
+
+pub(super) const fn link(index: u32, limit: u32) -> u32 {
+    if index == limit { END } else { index }
+}
+
+#[repr(transparent)]
+pub(super) struct Free<const ACCOUNT: bool = false>(Cell<u32>);
+
+impl<const ACCOUNT: bool> Free<ACCOUNT> {
+    pub(super) const fn new(limit: u32) -> Self {
+        Self(Cell::new(link(0, limit)))
+    }
+
+    pub(super) fn head(&self) -> Option<Key<ACCOUNT>> {
+        // SAFETY: only this list's initialized or recycled entries reach its head.
+        unsafe { Key::decode(self.0.get()) }
+    }
+}
 
 /// One index from an exact slot list, or its distinct accounting table.
 #[repr(transparent)]
@@ -28,17 +50,30 @@ impl<const ACCOUNT: bool> Key<ACCOUNT> {
         }
     }
 
-    pub(super) const fn encode(key: Option<Self>) -> u32 {
-        links::Index::encode(match key {
-            // SAFETY: each key originates from its exact initialized array,
-            // whose admitted length excludes the sentinel index.
-            Some(key) => Some(unsafe { links::Index::new_raw(key.0) }),
-            None => None,
-        })
+    /// # Safety
+    /// The caller owns this retired entry in the head's exact table.
+    pub(super) unsafe fn recycle(self, head: &Free<ACCOUNT>, prefix: &regions::Prefix) {
+        unsafe { prefix.write(head.0.get()) };
+        head.0.set(self.0);
+    }
+}
+
+impl Key {
+    /// # Safety
+    /// The prefix belongs to the exclusively claimed head; its live word will name this slot.
+    pub(super) unsafe fn occupy<const ACCOUNT: bool>(
+        self,
+        head: &Free<ACCOUNT>,
+        prefix: &regions::Prefix,
+    ) {
+        head.0.set(prefix.word());
+        unsafe { prefix.write(self.0) };
     }
 }
 
 const _: () = {
     assert!(size_of::<Key>() == size_of::<u32>());
     assert!(size_of::<Key<true>>() == size_of::<u32>());
+    assert!(size_of::<Free>() == size_of::<u32>());
+    assert!(size_of::<Free<true>>() == size_of::<u32>());
 };

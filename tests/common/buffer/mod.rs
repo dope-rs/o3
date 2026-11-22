@@ -115,45 +115,33 @@ pub enum Error {
     Allocation(storage::AllocError),
     Empty(storage::Shared),
     References(rc::Error),
-    Insert(mem::Rejected<segments::Item<storage::Shared>, segments::Error>),
+    Insert(mem::Rejected<storage::NonEmpty<storage::Shared>, segments::Error>),
     Shape(segments::Shape<storage::Shared>),
 }
 
-pub fn try_item(bytes: &[u8]) -> Result<segments::Item<storage::Shared>, Error> {
+pub fn try_item(bytes: &[u8]) -> Result<storage::NonEmpty<storage::Shared>, Error> {
     let owner = storage::Shared::try_copy(bytes).map_err(Error::Allocation)?;
-    match segments::Item::new(owner) {
-        ops::ControlFlow::Continue(item) => Ok(item),
-        ops::ControlFlow::Break(owner) => Err(Error::Empty(owner)),
-    }
+    storage::NonEmpty::try_new(owner).map_err(|empty| Error::Empty(empty.into_parts().0))
 }
 
 pub struct ThreeBytes(pub [u8; 3]);
 
-impl buffer::raw::Total for ThreeBytes {
-    fn count(&self) -> segments::Count {
-        segments::Count::new(3)
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn resident(&self) -> usize {
-        self.0.len()
-    }
-}
-
 // SAFETY: each of the three inputs allocates one exact one-byte owner or fails.
 unsafe impl buffer::raw::Sequence<storage::Shared> for ThreeBytes {
-    type Item = Result<segments::Item<storage::Shared>, Error>;
-    type Error = o3::alloc::Error;
+    type Error = Error;
 
-    fn owners(self) -> (impl Iterator<Item = Self::Item>, impl buffer::raw::Total) {
-        (self.0.into_iter().map(|byte| try_item(&[byte])), self)
+    fn totals(&self) -> &segments::Totals {
+        &const {
+            segments::Totals {
+                count: std::num::NonZero::new(3).unwrap(),
+                len: 3,
+                resident: 3,
+            }
+        }
     }
 
-    fn reject(self, error: o3::alloc::Error) -> Self::Error {
-        error
+    fn owners(&self) -> impl Iterator<Item = Result<storage::NonEmpty<storage::Shared>, Error>> {
+        self.0.into_iter().map(|byte| try_item(&[byte]))
     }
 }
 
@@ -173,7 +161,7 @@ pub fn try_many(
 pub fn try_fill<'a>(
     chain: &mut segments::Chain<resident::Shared<'a>>,
     values: &[&'a [u8]],
-) -> Result<(), mem::Rejected<segments::Item<resident::Shared<'a>>, segments::Error>> {
+) -> Result<(), mem::Rejected<storage::NonEmpty<resident::Shared<'a>>, segments::Error>> {
     for value in values {
         chain.try_push(resident::Shared::from(*value))?;
     }

@@ -10,7 +10,6 @@ pub use reserved::Reserved;
 pub use slice::{Slice, Split, Stage};
 pub use staged::Staged;
 use staged::publish_suffix;
-pub(in crate::buffer) use staged::staging::Staging;
 
 use crate::{
     alloc,
@@ -41,6 +40,31 @@ pub trait Init: Sink {
         &mut self,
         source: &I,
     ) -> Result<(), Self::Error>;
+}
+
+pub(in crate::buffer) fn try_append<L: buffer::raw::Length, const N: usize>(
+    (len, out): (&mut L, &mut [mem::MaybeUninit<u8>]),
+    slices: [&[u8]; N],
+) -> Result<(), consume::Error> {
+    use buffer::raw::SliceExt as _;
+
+    let added = consume::Error::checked_end(0, out.len(), &slices)?;
+    // SAFETY: every fragment fits this exclusive suffix before the first copy.
+    unsafe { slices.copy_to(out.as_mut_ptr().cast()) };
+    *len = L::from_usize(len.into_usize() + added);
+    Ok(())
+}
+
+fn try_initialize<L: buffer::raw::Length, I: buffer::raw::Initializer + ?Sized>(
+    (len, out): (&mut L, &mut [mem::MaybeUninit<u8>]),
+    source: &I,
+) -> Result<(), consume::Error> {
+    let added = source.len();
+    consume::Error::check(added, out.len())?;
+    // SAFETY: the exclusive suffix admits the initializer's exact stable length.
+    unsafe { source.initialize(out.as_mut_ptr()) };
+    *len = L::from_usize(len.into_usize() + added);
+    Ok(())
 }
 
 /// Copies exactly `source` into an empty owner, returning that owner on either outcome.
@@ -293,16 +317,21 @@ impl<'a> Spare<'a> {
 
     /// Appends the largest source prefix that fits and returns its length.
     pub fn write(&mut self, src: &[u8]) -> usize {
-        let (append, _) = Staging::prefix(self, src);
-        let copied = append.len();
-        append.copy();
-        copied
+        src.len() - self.write_prefix(src).len()
+    }
+
+    fn write_prefix<'s>(&mut self, src: &'s [u8]) -> &'s [u8] {
+        let (len, out) = buffer::raw::Exclusive::spare_parts(self);
+        let copied = out.len().min(src.len());
+        let (prefix, tail) = src.split_at(copied);
+        out[..copied].write_copy_of_slice(prefix);
+        *len += copied as u32;
+        tail
     }
 
     /// Publishes the largest fitting prefix and leaves the original source's tail.
     pub fn drain(mut self, source: &mut &[u8]) {
-        let (append, tail) = Staging::prefix(&mut self, source);
-        append.copy();
+        let tail = self.write_prefix(source);
         self.commit();
         *source = tail;
     }
@@ -324,7 +353,7 @@ impl write::Sink for Spare<'_> {
     type Error = consume::Error;
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        Staging::try_new(self, slices).map(Staging::copy)
+        try_append(buffer::raw::Exclusive::spare_parts(self), slices)
     }
 }
 

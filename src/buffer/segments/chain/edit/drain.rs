@@ -76,7 +76,7 @@ impl<T: buffer::raw::Segment> Drain<'_, segments::Chain<T>> {
                     let (desc, owner) = multi.front();
                     if let Some(tail) = Tail::positive(owner, amount) {
                         tail.commit();
-                        desc.len -= amount.get();
+                        desc.totals.len -= amount.get();
                         return;
                     }
                     let owner = multi.take_front().0;

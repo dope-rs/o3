@@ -29,11 +29,15 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
     {
         // SAFETY: the admitted source retains this lane's unused slot entitlement.
         let (lane, item) = unsafe { source.into_parts() };
-        let claim =
-            unsafe { slots::Vacant::insert_one(slots::Borrow::<_, TRACK>(lane.store), item) };
-        // SAFETY: the claim belongs to this retained lane's exact store.
-        unsafe { lane.slot.queue.append(claim) };
-        &mut lane.slot.state
+        unsafe { lane.insert_at::<false>(item) }
+    }
+
+    /// # Safety
+    /// This exact lane owns an available slot under its TRACK policy.
+    pub(super) unsafe fn insert_at<const FRONT: bool>(self, value: T) -> &'a mut S {
+        let owner = unsafe { self.slot.queue.bind::<_, TRACK>(self.store) };
+        unsafe { slots::Vacant::insert_one(owner, value) }.publish::<FRONT>();
+        &mut self.slot.state
     }
 
     pub const fn count(&self) -> capacity::Count {
@@ -62,7 +66,7 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
     }
 
     pub fn front_entry(self) -> Option<Front<'a, T, S, TRACK>> {
-        let index = self.slot.queue.front_index()?;
+        let index = self.slot.queue.links.head()?;
         Some(Front::new(self, index))
     }
 
@@ -97,10 +101,11 @@ impl<'a, T, S> Lane<'a, T, S> {
     }
 
     pub fn push_back(&mut self, value: T) -> Result<(), T> {
-        let Some(vacant) = self.vacant() else {
+        if self.store.available() == 0 {
             return Err(value);
-        };
-        vacant.append(value);
+        }
+        // SAFETY: the tracked store has room and no caller runs before insertion.
+        unsafe { self.borrow_mut().insert_at::<false>(value) };
         Ok(())
     }
 
@@ -109,11 +114,9 @@ impl<'a, T, S> Lane<'a, T, S> {
     where
         I: crate::depot::raw::Start<T, Item = T, Context = ()>,
     {
-        let (input, ()) = slots::Input::try_new(self.store, source)?.start();
-        Ok(input.run(|claim, value| {
-            // SAFETY: this claim comes from the reservation on the lane's own store.
-            unsafe { self.slot.queue.append(claim.insert(value)) };
-        }))
+        let input = slots::Input::try_new(self.store, source)?;
+        // SAFETY: the lane and the admitted nodes belong to its original store.
+        Ok(unsafe { input.append(&mut self.slot.queue) })
     }
 }
 

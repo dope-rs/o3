@@ -27,9 +27,7 @@ impl<'a, L: crate::buffer::raw::Length> Append<'a, L> {
 
     /// Publishes the complete reserved region and consumes its exclusive borrow.
     pub fn commit(self) {
-        // SAFETY: admission bounds this reserved suffix by the original Bytes
-        // capacity, whose construction proves that capacity fits L.
-        *self.len = unsafe { L::add(*self.len, self.output.len()) };
+        *self.len = L::from_usize(self.len.into_usize() + self.output.len());
     }
 }
 

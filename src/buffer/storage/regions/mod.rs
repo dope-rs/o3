@@ -3,7 +3,7 @@ use std::{num::NonZero, ops, ptr};
 pub(in crate::buffer) use prefix::Prefix;
 pub(in crate::buffer) use tag::Header;
 pub use tag::Tag;
-pub(in crate::buffer) use value::{Complete, Init};
+pub(in crate::buffer) use value::{Complete, Empty, Init};
 
 use crate::{
     buffer,
@@ -59,7 +59,7 @@ pub(in crate::buffer) mod retained {
             let bytes = Extent::from_bytes(value.as_slice());
             let owner = match value.allocation {
                 Some(heap) => Owner::Unique(heap),
-                None => Owner::Shared(resident::State::Slice),
+                None => Owner::Shared(resident::State(resident::Kind::Slice)),
             };
             Self { bytes, owner }
         }
@@ -67,7 +67,7 @@ pub(in crate::buffer) mod retained {
 
     impl<'d> From<resident::Shared<'d>> for Retained<'d> {
         fn from(value: resident::Shared<'d>) -> Self {
-            let Shared { owner, bytes } = value.region;
+            let Shared { owner, bytes } = value;
             Self {
                 bytes,
                 owner: Owner::Shared(owner),
@@ -84,12 +84,12 @@ pub(in crate::buffer) mod retained {
         pub fn into_shared(self) -> resident::Shared<'d> {
             let Self { bytes, owner } = self;
             let owner = match owner {
-                Owner::Unique(heap) => resident::State::Resident(heap.into_shared()),
+                Owner::Unique(heap) => {
+                    resident::State(resident::Kind::Resident(heap.into_shared()))
+                }
                 Owner::Shared(owner) => owner,
             };
-            resident::Shared {
-                region: Shared { owner, bytes },
-            }
+            Shared { owner, bytes }
         }
     }
 
@@ -126,6 +126,14 @@ pub struct Shared<O = Option<regions::Tag>> {
 /// Completes consumption according to the actual backing's empty-owner policy.
 pub trait End: Sized {
     const EMPTY: Option<Self>;
+}
+
+impl<O> Empty for Option<O> {
+    const EMPTY: Self = None;
+}
+
+impl<O: Empty> End for O {
+    const EMPTY: Option<Self> = Some(O::EMPTY);
 }
 
 impl regions::Extent {
@@ -286,10 +294,8 @@ where
 impl<'a: 'd, 'd> From<&'a [u8]> for resident::Shared<'d> {
     fn from(bytes: &'a [u8]) -> Self {
         Self {
-            region: regions::Shared {
-                owner: resident::State::Slice,
-                bytes: regions::Extent::from_bytes(bytes),
-            },
+            owner: resident::State(resident::Kind::Slice),
+            bytes: regions::Extent::from_bytes(bytes),
         }
     }
 }
@@ -298,12 +304,12 @@ impl<'d> From<regions::Shared<Option<regions::Tag>>> for resident::Shared<'d> {
     #[inline]
     fn from(region: regions::Shared<Option<regions::Tag>>) -> Self {
         Self {
-            region: regions::Shared {
-                owner: region
+            owner: resident::State(
+                region
                     .owner
-                    .map_or(resident::State::Static, resident::State::Owned),
-                bytes: region.bytes,
-            },
+                    .map_or(resident::Kind::Static, resident::Kind::Owned),
+            ),
+            bytes: region.bytes,
         }
     }
 }
@@ -313,10 +319,8 @@ impl<'d> From<regions::Shared<crate::buffer::raw::Rc<resident::Budget<'d>>>>
 {
     fn from(region: regions::Shared<crate::buffer::raw::Rc<resident::Budget<'d>>>) -> Self {
         Self {
-            region: regions::Shared {
-                owner: resident::State::Resident(region.owner),
-                bytes: region.bytes,
-            },
+            owner: resident::State(resident::Kind::Resident(region.owner)),
+            bytes: region.bytes,
         }
     }
 }
@@ -336,54 +340,42 @@ where
 impl<'d> From<regions::Shared<Option<provided::Account<'d>>>> for resident::Shared<'d> {
     fn from(region: regions::Shared<Option<provided::Account<'d>>>) -> Self {
         Self {
-            region: regions::Shared {
-                owner: match region.owner {
-                    Some(owner) => resident::State::Provided(owner),
-                    None => resident::State::Slice,
-                },
-                bytes: region.bytes,
-            },
+            owner: resident::State(
+                region
+                    .owner
+                    .map_or(resident::Kind::Slice, resident::Kind::Provided),
+            ),
+            bytes: region.bytes,
         }
     }
 }
 
-impl<'d> From<regions::Shared<owners::Edge<owners::Charged<'d>>>> for resident::Shared<'d> {
-    #[inline]
-    fn from(region: regions::Shared<owners::Edge<owners::Charged<'d>>>) -> Self {
-        match region.owner {
-            Some(owner) => Self {
-                region: regions::Shared {
-                    owner: resident::State::Pool(owner),
-                    bytes: region.bytes,
-                },
-            },
-            None => Self::new(),
-        }
-    }
-}
-
-impl<'d> regions::Shared<resident::State<'d>> {
-    pub(in crate::buffer) fn try_own(
-        mut self,
-    ) -> Result<regions::Shared<Option<regions::Tag>>, Self> {
-        if let resident::State::Resident(owner) = self.owner {
-            self.owner = match owner.try_own() {
-                Ok(owner) => resident::State::Owned(regions::Tag::allocation(owner)),
-                Err(owner) => resident::State::Resident(owner),
+impl<'d> resident::Shared<'d> {
+    /// Transfers independent backing or a uniquely owned resident allocation.
+    /// Resident transfers refund their domain charge without changing the range.
+    /// A backing that cannot become independent is returned unchanged.
+    pub fn try_owned(mut self) -> Result<regions::Shared<Option<regions::Tag>>, Self> {
+        if let resident::Kind::Resident(owner) = self.owner.0 {
+            self.owner.0 = match owner.try_own() {
+                Ok(owner) => resident::Kind::Owned(regions::Tag::allocation(owner)),
+                Err(owner) => resident::Kind::Resident(owner),
             };
         }
         self.try_detach()
     }
 
-    pub(in crate::buffer) fn try_detach(
-        self,
-    ) -> Result<regions::Shared<Option<regions::Tag>>, Self> {
+    pub fn try_detach(self) -> Result<regions::Shared<Option<regions::Tag>>, Self> {
         let Self { owner, bytes } = self;
-        let owner = match owner {
-            resident::State::Owned(owner) => Some(owner),
-            resident::State::Static => None,
-            resident::State::Slice if bytes.len() == 0 => None,
-            owner => return Err(Self { owner, bytes }),
+        let owner = match owner.0 {
+            resident::Kind::Owned(owner) => Some(owner),
+            resident::Kind::Static => None,
+            resident::Kind::Slice if bytes.len() == 0 => None,
+            kind => {
+                return Err(Self {
+                    owner: resident::State(kind),
+                    bytes,
+                });
+            }
         };
         Ok(regions::Shared { owner, bytes })
     }

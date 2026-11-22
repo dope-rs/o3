@@ -286,7 +286,7 @@ fn keeps_empty_contracts() {
     for mut source in [
         resident::Shared::new(),
         resident::Shared::from(b"".as_slice()),
-        resident::Shared::from(storage::Shared::default()),
+        resident::Shared::from(<storage::Shared>::default()),
     ] {
         let error = source.try_consume(1).expect_err("empty source");
         assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));

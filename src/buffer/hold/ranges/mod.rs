@@ -1,5 +1,3 @@
-use std::num::NonZero;
-
 pub use error::Error;
 pub use iter::Iter;
 
@@ -117,97 +115,20 @@ impl<'source, 'ranges, S: buffer::raw::Source + ?Sized, N: buffer::raw::Length>
 impl<N: buffer::raw::Length> Set<'_, '_, storage::Shared, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<segments::Shape<resident::Shared<'d>>, retain::Error> {
-        let source = buffer::View::new(self.source);
-        // SAFETY: the full view preserves this Set's origin, ranges and exact sum.
-        unsafe { Set::from_parts(&source, self.ranges, self.len) }.try_retain()
+        // SAFETY: this Set admitted the ranges against the owner's full visible extent.
+        unsafe { retain::collect(self.source, self.source.as_slice(), self.ranges, self.len) }
     }
 }
 
 impl<N: buffer::raw::Length> Set<'_, '_, buffer::View<'_, storage::Shared>, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<segments::Shape<resident::Shared<'d>>, retain::Error> {
-        if !self.count().is_many() {
-            return self
-                .iter()
-                .next()
-                .map_or(Ok(segments::Shape::Empty), |view| {
-                    share((0, view)).map(segments::Shape::One)
-                });
-        }
-        let actual = self.ranges.len();
-        let added = crate::buffer::Residency::resident(self.source.source);
-        let Some(resident) = actual.checked_mul(added) else {
-            // SAFETY: multiplication by zero cannot overflow.
-            let added = unsafe { NonZero::new_unchecked(added) };
-            let index = usize::MAX / added;
-            return Err(retain::Error::Resident {
-                index: index as u32,
-                current: index * added.get(),
-                added: added.get(),
-            });
-        };
-        let source = Retain {
-            source: self,
-            resident,
-        };
-        segments::Exact::try_new(&source)?
-            .try_collect()
-            .map(segments::Shape::Many)
-    }
-}
-
-#[inline]
-fn share<'d>(
-    (index, view): (usize, buffer::View<'_, buffer::View<'_, storage::Shared>>),
-) -> Result<segments::Item<resident::Shared<'d>>, retain::Error> {
-    let view = buffer::View {
-        source: view.source.source,
-        bytes: view.bytes,
-    };
-    // SAFETY: callers select validated, nonempty views from the same Set.
-    unsafe { segments::Item::assume(view) }
-        .try_retain()
-        .map(segments::Item::from)
-        .map_err(|error| retain::Error::Retain { index, error })
-}
-
-struct Retain<'a, 'b, 'c, 'd, N = u32> {
-    source: &'a Set<'b, 'c, buffer::View<'d, storage::Shared>, N>,
-    resident: usize,
-}
-
-// SAFETY: this private input is constructed only for at least two validated
-// nonempty ranges; its borrow preserves their checked totals through collection.
-unsafe impl<'d, N: buffer::raw::Length> buffer::raw::Sequence<resident::Shared<'d>>
-    for &Retain<'_, '_, '_, '_, N>
-{
-    type Item = Result<segments::Item<resident::Shared<'d>>, retain::Error>;
-    type Error = retain::Error;
-    fn owners(self) -> (impl Iterator<Item = Self::Item>, impl buffer::raw::Total) {
-        (self.source.iter().enumerate().map(share), self)
-    }
-
-    fn reject(self, error: crate::alloc::Error) -> Self::Error {
-        retain::Error::Metadata(error)
-    }
-}
-
-impl<N: buffer::raw::Length> buffer::raw::Total for &Retain<'_, '_, '_, '_, N> {
-    fn count(&self) -> segments::Count {
-        self.source.count()
-    }
-
-    fn len(&self) -> usize {
-        self.source.len
-    }
-
-    fn resident(&self) -> usize {
-        self.resident
+        // SAFETY: the Set's offsets start at this view, which borrows exactly this owner.
+        unsafe { retain::collect(self.source.source, self.source.bytes, self.ranges, self.len) }
     }
 }
 
 const _: () = {
     assert!(size_of::<Set<'static, 'static, [u8]>>() == 5 * size_of::<usize>());
     assert!(size_of::<Set<'static, 'static, storage::Shared>>() == 4 * size_of::<usize>());
-    assert!(size_of::<Retain<'static, 'static, 'static, 'static>>() == 2 * size_of::<usize>());
 };

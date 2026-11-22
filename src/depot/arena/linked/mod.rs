@@ -70,16 +70,10 @@ pub trait Source<T>: Sealed<T> {
     fn store(&self) -> &slots::Store<T>;
 }
 
-impl<T, S: Source<T>> Source<T> for &S {
-    const TRACK: bool = S::TRACK;
-
-    fn store(&self) -> &slots::Store<T> {
-        S::store(self)
-    }
-}
-
 pub(in crate::depot) use sealed::Sealed;
-mod sealed;
+mod sealed {
+    pub trait Sealed<T> {}
+}
 
 /// Admits one traversal's peak slot claims and returns unused credits on completion.
 pub trait Batch<'a, T: 'a, Tag: 'a>: depot::raw::LinkedBatch<'a, T, Tag> {

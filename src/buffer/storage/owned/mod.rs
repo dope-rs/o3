@@ -7,7 +7,7 @@ use storage::alloc;
 use crate::buffer::{
     bytes::bounded,
     resident, storage,
-    write::{SpareExt as _, Staging, consume, spans},
+    write::{self, SpareExt as _, consume, spans},
 };
 
 pub(super) mod exact;
@@ -74,7 +74,7 @@ impl Owned {
 
 impl<P: crate::buffer::raw::Policy> Owned<P> {
     pub fn try_extend(&mut self, src: &[u8]) -> Result<(), consume::Error> {
-        Staging::try_new(self, [src]).map(Staging::copy)
+        write::try_append(buffer::raw::Exclusive::spare_parts(self), [src])
     }
 }
 

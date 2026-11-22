@@ -2,7 +2,11 @@ use std::{ptr, slice};
 
 use crate::{
     alloc,
-    depot::{arena::linked::slots, capacity, queue::links},
+    depot::{
+        arena::linked::{fifo, slots},
+        capacity,
+        queue::links,
+    },
 };
 
 /// Owns the linked-slot region and every initialized lane in its allocation.
@@ -34,7 +38,7 @@ impl<T, S, C: crate::depot::raw::Count> QueueBlock<T, S, C> {
                     .tail()
                     .add(index.get())
                     .write(crate::depot::raw::QueueSlot {
-                        queue: slots::State::new(),
+                        queue: fifo::Fifo::new(),
                         state,
                     })
             };

@@ -60,7 +60,7 @@ where
     where
         I: crate::buffer::raw::SliceExt,
     {
-        let target = self.target.entry().data();
+        let target = self.target.data();
         let start = self.target.len();
         // SAFETY: admission retains every measured source and its disjoint exclusive suffix.
         unsafe { self.input.input().copy_to(target.add(start)) };

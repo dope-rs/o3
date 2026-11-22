@@ -39,7 +39,7 @@ fn insert_amortizes_growth() {
     for front in [false, true] {
         let items: [_; 32] =
             array::from_fn(|index| try_item(&[index as u8]).expect("nonempty owner"));
-        let pointers: [_; 32] = array::from_fn(|index| items[index].as_slice().as_ptr());
+        let pointers: [_; 32] = array::from_fn(|index| items[index].as_ptr());
         let mut items = items.into_iter();
         let first = items.next().expect("first owner");
         let second = items.next().expect("second owner");
@@ -338,7 +338,7 @@ fn releases_front_slot() {
         segments::Nonempty::Many(_) => None,
     }
     .expect("the last owner must leave the descriptor inline");
-    assert_eq!(owner.as_slice(), b"third");
+    assert_eq!(owner.as_ref(), b"third");
     assert_eq!(pool.available().segments, 3);
     assert_eq!(pool.available().chains, 1);
 }

@@ -4,7 +4,7 @@ use std::{cell, mem};
 
 use crate::depot::{
     self,
-    arena::linked::{self, fifo, fifo::ends, slots},
+    arena::linked::{fifo, fifo::ends, slots},
     raw::EndsPop,
 };
 
@@ -289,15 +289,6 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
         Self(State { head, tail })
     }
 
-    pub(crate) unsafe fn append_store<T>(
-        &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
-    ) {
-        unsafe { store.set_next(index, slots::Index::NONE) };
-        unsafe { self.append_end(store, index) };
-    }
-
     /// # Safety
     /// This sole detached live slot belongs to the store and has no successor.
     pub(crate) unsafe fn append_end<T>(
@@ -319,54 +310,35 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
         store: &slots::Store<T>,
         index: slots::Index<Tag>,
     ) {
-        unsafe {
-            State::push_front(cell::Cell::from_mut(&mut self.0), index, |previous| {
-                let next = previous.unwrap_or(slots::Index::NONE);
-                store.set_next(index, next);
-            });
+        if self.0.head == slots::Index::NONE {
+            self.0.tail = index;
         }
+        // SAFETY: the outer tail now belongs to the resulting partition even for an empty input.
+        unsafe { self.link_front(store, index) };
     }
 
     /// # Safety
-    /// Both partitions belong to `store` and are disjoint. `source` is nonempty.
+    /// The detached singleton belongs to the same store and the tail already names the resulting tail.
+    pub(crate) unsafe fn link_front<T>(
+        &mut self,
+        store: &slots::Store<T>,
+        index: slots::Index<Tag>,
+    ) {
+        unsafe { store.set_next(index, self.0.head) };
+        self.0.head = index;
+    }
+
+    /// # Safety
+    /// Both partitions are nonempty, disjoint, and belong to `store`.
     pub(crate) unsafe fn append_chain<T>(&mut self, store: &slots::Store<T>, source: Self) {
-        if self.0.tail == slots::Index::NONE {
-            self.0.head = source.0.head;
-        } else {
-            unsafe { store.set_next(self.0.tail, source.0.head) };
-        }
+        unsafe { store.set_next(self.0.tail, source.0.head) };
         self.0.tail = source.0.tail;
     }
 
-    pub(crate) unsafe fn detach_store<T>(
-        &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
-    ) -> slots::Index<Tag> {
+    /// # Safety
+    /// The index is the unchanged front of this partition in its exact store.
+    pub(crate) unsafe fn unlink<T>(&mut self, store: &slots::Store<T>, index: slots::Index<Tag>) {
         unsafe { self.advance(store.next(index)) };
-        index
-    }
-
-    /// # Safety
-    /// `index` is this partition's front in the owner's exact store and accounting domain.
-    pub(crate) unsafe fn detach<T, H: linked::Source<T>>(
-        &mut self,
-        owner: H,
-        index: slots::Index<Tag>,
-    ) -> slots::Live<T, H, Tag> {
-        let index = unsafe { self.detach_store(owner.store(), index) };
-        unsafe { slots::Live::detached(owner, index) }
-    }
-
-    /// # Safety
-    /// `index` is this partition's front in `store` with its original TRACK policy.
-    pub(crate) unsafe fn pop<T, const TRACK: bool>(
-        &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
-    ) -> T {
-        let index = unsafe { self.detach_store(store, index) };
-        unsafe { store.take::<_, TRACK>(index) }
     }
 
     /// # Safety
