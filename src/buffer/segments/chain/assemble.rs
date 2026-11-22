@@ -3,15 +3,17 @@ use crate::{
     buffer::{
         segments,
         segments::{Exact, Many, assembly, chain::edit, handles},
+        storage::NonEmpty,
     },
+    depot::arena::linked::fifo::ends,
 };
 
 impl<T: buffer::raw::Segment> Many<T> {
     #[inline(always)]
     pub(in crate::buffer::segments::chain) fn try_insert<const FRONT: bool>(
         self,
-        item: segments::Item<T>,
-    ) -> Result<Self, crate::mem::Rejected<(Self, segments::Item<T>), assembly::Error>> {
+        item: NonEmpty<T>,
+    ) -> Result<Self, crate::mem::Rejected<(Self, NonEmpty<T>), assembly::Error>> {
         let mut chain = self;
         let (current, growth) = 'full: {
             let multi = chain.edit();
@@ -20,29 +22,46 @@ impl<T: buffer::raw::Segment> Many<T> {
             let desc = unsafe {
                 &mut *handles::descriptors(&multi.sequence.handle).value_ptr(multi.index)
             };
-            let current = segments::Count::new(desc.count.get());
-            let resident = desc.resident_bytes;
-            let growth = match edit::Growth::try_new(current, desc.len, resident, &item) {
-                Ok(growth) => growth,
-                Err(error) => {
-                    return Err(crate::mem::Rejected::new(
-                        (chain, item),
-                        assembly::Error::Total(error),
-                    ));
-                }
-            };
+            let totals = &desc.totals;
+            let current = segments::Count::new(totals.count.get());
+            let growth =
+                match segments::Totals::try_new(current, totals.len, totals.resident, &item) {
+                    Ok(growth) => growth,
+                    Err(error) => {
+                        return Err(crate::mem::Rejected::new(
+                            (chain, item),
+                            assembly::Error::Total(error),
+                        ));
+                    }
+                };
             let Some(node) = nodes.vacant() else {
                 break 'full (current, growth);
             };
             // SAFETY: this unchanged descriptor and fresh claim belong to the same
             // store partition, and growth checked this exact insertion before claiming.
-            unsafe { growth.insert::<FRONT, _>(desc, node.insert(item)) };
+            let index = unsafe { node.insert(item).into_index() };
+            if FRONT {
+                unsafe { desc.links.link_front(nodes, index) };
+            } else {
+                let tail = unsafe { ends::Exclusive::from_ends(index, index) };
+                unsafe { desc.links.append_chain(nodes, tail) };
+            }
+            desc.totals = growth;
             return Ok(chain);
         };
-        if FRONT {
-            Ok(Exact::try_reserve((item, chain, growth), current)?.collect())
-        } else {
-            Ok(Exact::try_reserve((chain, item, growth), current)?.collect())
+        match Exact::try_reserve(current, growth) {
+            // SAFETY: growth admitted this exact unchanged chain and item in either order.
+            Ok(exact) => Ok(unsafe {
+                if FRONT {
+                    exact.join(item, chain)
+                } else {
+                    exact.join(chain, item)
+                }
+            }),
+            Err(error) => Err(crate::mem::Rejected::new(
+                (chain, item),
+                edit::Cause::ONE_NODE.allocation(error),
+            )),
         }
     }
 }

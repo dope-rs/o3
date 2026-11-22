@@ -33,15 +33,17 @@ impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
     }
 
     pub fn front(self) -> Option<&'a T> {
-        unsafe { self.slot.queue.front(self.store) }
+        let index = self.slot.queue.links.head()?;
+        Some(unsafe { self.store.value(index) })
     }
 
     pub fn back(self) -> Option<&'a T> {
-        unsafe { self.slot.queue.back(self.store) }
+        let back = self.slot.queue.back()?;
+        Some(unsafe { self.store.value(back.into_index()) })
     }
 
     pub fn iter(self) -> linked::Iter<'a, T> {
-        unsafe { self.slot.queue.iter(self.store) }
+        unsafe { linked::Iter::new(self.store, self.slot.queue.links.head_raw()) }
     }
 
     pub const fn state(self) -> &'a S {

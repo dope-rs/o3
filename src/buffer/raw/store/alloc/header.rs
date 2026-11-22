@@ -41,42 +41,21 @@ impl<P: crate::buffer::raw::Policy> Header<P> {
     }
 
     /// # Safety
-    /// The fresh region fits this header and capacity. Transfer either its full
-    /// debit or an existing unique owner's credit plus this exact same-policy delta.
-    pub(super) unsafe fn write(
-        pointer: ptr::NonNull<Self>,
-        capacity: num::NonZero<u32>,
-        debit: crate::buffer::raw::Debit<P>,
-    ) {
-        let policy = debit.commit();
-        // SAFETY: the caller transfers the complete charge and fresh region;
-        // initialization is infallible and precedes owner publication.
-        unsafe {
-            pointer.write(Self {
-                prefix: regions::Prefix::one(capacity),
-                policy,
-            });
-        }
-    }
-
-    /// # Safety
-    /// Exclusively own this header; the debit retains its exact policy and
-    /// covers the target capacity's positive growth delta.
-    pub(super) unsafe fn try_resize(
-        pointer: ptr::NonNull<Self>,
+    /// Transfer the full debit, or transfer a sole owner's existing credit
+    /// with its exact same-policy delta and free its old region on success.
+    pub(super) unsafe fn try_new(
         capacity: num::NonZero<u32>,
         debit: crate::buffer::raw::Debit<P>,
     ) -> Result<ptr::NonNull<Self>, alloc::Exhausted> {
-        // SAFETY: the caller retains this exact initialized header exclusively.
-        let old = Self::layout(unsafe { pointer.as_ref() }.capacity());
-        let new = Self::layout(capacity);
-        // SAFETY: both nonzero layouts preserve alignment; failure leaves the
-        // original owner live and drops only the uncommitted growth debit.
-        let mut pointer = unsafe { alloc::raw::resize(old, pointer.cast(), new)? }.cast::<Self>();
-        // SAFETY: realloc preserves the unique count and policy. Only capacity
-        // changes, and the exact delta commits without failure before publication.
-        unsafe { pointer.as_mut().set_capacity(capacity) };
-        debit.commit();
+        // SAFETY: this layout includes an aligned header and the nonzero byte tail.
+        let pointer = unsafe { alloc::raw::try_new::<Self>(Self::layout(capacity), false)? };
+        // SAFETY: this fresh region receives its initialized header before publication.
+        unsafe {
+            pointer.write(Self {
+                prefix: regions::Prefix::one(capacity),
+                policy: debit.commit(),
+            });
+        }
         Ok(pointer)
     }
 

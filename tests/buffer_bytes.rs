@@ -28,7 +28,7 @@ fn retains_copy_charge() {
             assert_eq!(count.get(), 4);
             {
                 let charge = budget.try_charge(1).expect("one byte charge");
-                let result = resident::Shared::try_copy(&source, &budget);
+                let result = budget.try_copy(&source);
                 assert!(matches!(result,
                     Err(copy::Error::Budget(error))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(3), 3)
@@ -36,8 +36,7 @@ fn retains_copy_charge() {
                 assert_eq!(charge.capacity(), 1);
             }
             let (mut selected, pointer) = {
-                let (copied, activity) =
-                    Tracker::counts(|| resident::Shared::try_copy(&source, &budget));
+                let (copied, activity) = Tracker::counts(|| budget.try_copy(&source));
                 let copied = copied.expect("four byte budget");
                 assert_eq!(activity, [1, 0]);
                 assert_eq!(copied.as_slice(), b"body");
@@ -68,9 +67,7 @@ fn retains_copy_charge() {
 fn copy_failure() {
     let observed = Capacity(4)
         .try_bytes(*b"body", |source, budget| {
-            let result = Tracker::fail_after(0, || {
-                hint::black_box(resident::Shared::try_copy(&source, &budget))
-            });
+            let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
             assert!(matches!(
                 result,
                 Err(copy::Error::Allocation(alloc::Exhausted))
@@ -78,7 +75,8 @@ fn copy_failure() {
             assert_eq!(budget.resident(), 0);
             assert_eq!(source.as_ref(), b"body");
             {
-                let copied = resident::Shared::try_copy(&source, &budget)
+                let copied = budget
+                    .try_copy(&source)
                     .expect("retry uses restored credit");
                 assert_eq!(copied.as_slice(), b"body");
                 assert_eq!(budget.resident(), 4);
@@ -93,8 +91,7 @@ fn copy_failure() {
 fn empty_copy() {
     let observed = Capacity(0)
         .try_bytes(*b"", |source, budget| {
-            let (copied, activity) =
-                Tracker::measure(|| resident::Shared::try_copy(&source, &budget));
+            let (copied, activity) = Tracker::measure(|| budget.try_copy(&source));
             let copied = copied.expect("empty copy needs no credit");
             assert!(copied.is_empty());
             assert_eq!(activity, [0; 4]);

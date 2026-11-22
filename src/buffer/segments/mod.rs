@@ -10,7 +10,7 @@ pub use chain::{
     edit::drain::Drain,
     front::Front,
     many::{Many, flatten::Flatten},
-    single::Single,
+    pooled::{Members, Pooled},
     view::{cursor::Cursor, iter::Iter},
 };
 use handles::Key;
@@ -19,8 +19,6 @@ pub use handles::{
     header::Header,
     pool::{Pool, exact::Exact},
 };
-pub use item::Item;
-pub(in crate::buffer) use item::seal::Seal;
 pub use shape::{Shape, nonempty::Nonempty, owners::Owners};
 
 use crate::{buffer::write::consume, depot::capacity, mem::rc};
@@ -70,6 +68,15 @@ pub struct Plan {
     pub chains: usize,
 }
 
+/// Cardinality, visible bytes and resident bytes of a nonempty segment sequence.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Totals {
+    pub count: NonZero<u32>,
+    pub len: usize,
+    pub resident: usize,
+}
+
 const _: () = {
     assert!(mem::size_of::<Error>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Plan>() == 2 * mem::size_of::<usize>());
@@ -77,7 +84,6 @@ const _: () = {
 
 mod chain;
 mod handles;
-mod item;
 
 /// Exact segment cardinality in the metadata index domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

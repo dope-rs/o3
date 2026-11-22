@@ -11,7 +11,7 @@ use crate::{
     buffer::{
         pool::{self, owners, state},
         resident, segments,
-        storage::provided,
+        storage::{self, provided},
     },
     mem::rc,
 };
@@ -22,6 +22,7 @@ pub use slices::Slices;
 mod store;
 pub use store::Store;
 mod segment;
+pub(in crate::buffer) use segment::Seal;
 pub use segment::Segment;
 mod scatter;
 pub use scatter::Scatter;
@@ -90,31 +91,14 @@ unsafe impl<T> Convert<T> for T {
     }
 }
 
-/// Storage retaining one exact nonempty physical owner.
-pub trait Unary<T> {
-    fn item(&self) -> &segments::Item<T>;
-}
-
 /// # Safety
-/// Source and returned totals remain equal and unchanged through exhaustion: exact nonoverflowing owner count, visible byte sum and resident charge sum.
-/// The count is at least two. Success yields exactly that many nonempty owners, never more on failure; preserve backing and borrows.
-/// The returned iterator and totals remain valid when either is dropped first.
-pub unsafe trait Sequence<T: buffer::raw::Segment>: Sized + Total {
-    type Item;
+/// While borrowed, the source retains its exact, nonoverflowing owner count,
+/// visible length and resident charge. Success yields all its nonempty owners
+/// in order, at least two. Failure yields at most that count. Preserve backing and borrows.
+pub unsafe trait Sequence<T: buffer::raw::Segment>: Sized {
     type Error;
-    fn owners(self) -> (impl Iterator<Item = Self::Item>, impl Total);
-
-    fn reject(self, error: crate::alloc::Error) -> Self::Error;
-}
-
-pub trait Total {
-    fn count(&self) -> segments::Count;
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn len(&self) -> usize;
-    fn resident(&self) -> usize;
+    fn totals(&self) -> &segments::Totals;
+    fn owners(&self) -> impl Iterator<Item = Result<storage::NonEmpty<T>, Self::Error>>;
 }
 
 /// Immutable scattered bytes with an exact length and borrowed cursor.
@@ -339,11 +323,9 @@ mod length;
 pub use length::Length;
 mod limit;
 pub use limit::Limit;
-mod consumed;
-pub use consumed::Consumed;
-pub(in crate::buffer) use consumed::Selection;
-mod slice;
-pub use slice::Slice;
+mod selection;
+pub(in crate::buffer) use selection::Selection;
+pub use selection::{Consumed, Slice};
 
 /// One proven non-empty span borrowed from its source.
 #[repr(transparent)]

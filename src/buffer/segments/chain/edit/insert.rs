@@ -1,107 +1,50 @@
-use std::num::NonZero;
-
 use crate::{
     buffer,
     buffer::{
         segments,
         segments::{
-            Chain, Front, Handle, Key,
-            chain::edit::{Cause, Growth},
-            handles,
-            handles::{Descriptor, Occupied},
+            Chain, Front, Handle, Totals,
+            chain::edit::{Cause, Promotion},
+            handles::{self, Occupied},
         },
+        storage::NonEmpty,
     },
-    depot::{
-        arena::linked::{fifo::ends, slots},
-        capacity,
-    },
+    depot::{arena::linked::fifo::ends, capacity},
 };
 
 impl<T: buffer::raw::Segment, H: Handle<T>> Chain<T, H> {
     pub fn try_insert(
         &mut self,
-        item: segments::Item<T>,
-    ) -> Result<Front<'_, T, H>, crate::mem::Rejected<segments::Item<T>, segments::Error>> {
+        item: NonEmpty<T>,
+    ) -> Result<Front<'_, T, H>, crate::mem::Rejected<NonEmpty<T>, segments::Error>> {
         let error = 'rejected: {
-            let (count, len, resident) = self.totals();
-            let growth = match Growth::try_new(count, len, resident, &item) {
+            let prior = self.key.state();
+            // SAFETY: this exclusive chain retains the partition selected by its key.
+            let (count, len, resident) = unsafe { self.totals_at(prior.as_ref()) };
+            let growth = match Totals::try_new(count, len, resident, &item) {
                 Ok(growth) => growth,
                 Err(error) => break 'rejected error.into(),
             };
-            {
-                let nodes = handles::nodes(&self.handle);
-                let Some(node) = nodes.vacant() else {
-                    break 'rejected Cause::ONE_NODE.into_error();
+            let Some(node) = handles::nodes(&self.handle).vacant() else {
+                break 'rejected Cause::ONE_NODE.into_error();
+            };
+            let promotion = if matches!(prior, Some(Occupied::Single(_))) {
+                let Some(desc) = handles::descriptors(&self.handle).vacant() else {
+                    break 'rejected segments::Error::ChainCapacity(capacity::Shortage::ONE);
                 };
-                match self.key.state() {
-                    None => {
-                        let claim = node.insert(item);
-                        self.key = Key::single(claim.index());
-                        // SAFETY: the key above attaches this exact claim slot as the
-                        // sequence's sole node before publication.
-                        unsafe { claim.publish() };
-                    }
-                    Some(Occupied::Single(previous)) => {
-                        let Some(desc) = handles::descriptors(&self.handle).vacant() else {
-                            break 'rejected segments::Error::ChainCapacity(
-                                capacity::Shortage::ONE,
-                            );
-                        };
-                        let mut links = ends::Exclusive::empty();
-                        let mut live = node.insert(item);
-                        // SAFETY: `previous` is the sequence's live single node, `live` is
-                        // its sole detached successor, and both belong to the same store.
-                        unsafe { links.append_end(live.owner_mut(), previous) };
-                        // SAFETY: `links` now holds that live node set and `live` is the
-                        // sole fresh claim from the same store, with no successor.
-                        unsafe { live.append(&mut links) };
-                        let desc = desc.insert(Descriptor {
-                            links,
-                            count: NonZero::<u32>::MIN.saturating_add(1),
-                            len: growth.len,
-                            resident_bytes: growth.resident,
-                        });
-                        self.key = Key::multi(desc.index());
-                        // SAFETY: the key above names this descriptor, which now owns the
-                        // complete live node set, count, and checked accounting.
-                        unsafe { desc.publish() };
-                    }
-                    Some(Occupied::Multi(index)) => {
-                        // SAFETY: the multi key names this live descriptor in the exact
-                        // store borrowed exclusively through this chain.
-                        let desc =
-                            unsafe { &mut *handles::descriptors(&self.handle).value_ptr(index) };
-                        // SAFETY: the multi key owns this descriptor's live end-set and
-                        // the fresh claim belongs to its exact store, with no successor.
-                        unsafe { growth.insert::<false, _>(desc, node.insert(item)) };
-                    }
-                }
+                Some(Promotion::Vacant(desc))
+            } else {
+                None
+            };
+            // SAFETY: the new singleton and any descriptor claim belong to this unchanged target.
+            unsafe {
+                let index = node.insert(item).into_index();
+                let moved = ends::Exclusive::from_ends(index, index);
+                self.key
+                    .append(&self.handle, prior, promotion, moved, growth);
             }
             return Ok(Front { sequence: self });
         };
         Err(crate::mem::Rejected::new(item, error))
-    }
-}
-
-impl Growth {
-    /// # Safety
-    /// `desc` owns the exact live partition in the fresh claim's store, and the
-    /// claim has no successor. This growth admits that partition plus the claim.
-    pub(in crate::buffer::segments::chain) unsafe fn insert<
-        const FRONT: bool,
-        T: buffer::raw::Segment,
-    >(
-        self,
-        desc: &mut Descriptor,
-        claim: slots::Live<segments::Item<T>, &slots::Store<segments::Item<T>>>,
-    ) {
-        if FRONT {
-            unsafe { claim.prepend(&mut desc.links) };
-        } else {
-            unsafe { claim.append(&mut desc.links) };
-        }
-        desc.count = self.count;
-        desc.len = self.len;
-        desc.resident_bytes = self.resident;
     }
 }

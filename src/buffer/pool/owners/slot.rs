@@ -1,4 +1,4 @@
-use std::{marker, mem, num, ptr};
+use std::{mem, ptr};
 
 use crate::{
     buffer::{
@@ -25,8 +25,9 @@ unsafe impl<K: crate::buffer::raw::Backing> crate::mem::raw::Edge for Slot<K> {
 // SAFETY: each slot edge retains its exact published pool until terminal release.
 unsafe impl<K: crate::buffer::raw::Backing> crate::mem::raw::Target for Slot<K> {
     unsafe fn destroy(pointer: ptr::NonNull<Self>) {
-        // SAFETY: Last transfers this slot before its live key is replaced.
-        unsafe { Retired::<K, super::Any>::from_owner(pointer.cast()) }.finish();
+        // SAFETY: Last transfers this slot with its live key and pool still intact.
+        let (slots, key) = unsafe { super::Ptr::<K, super::Any>::from_owner(pointer.cast()) };
+        Retired { slots, key }.finish();
     }
 }
 
@@ -60,8 +61,7 @@ impl<K: crate::buffer::raw::Backing, S> pool::Span<K, pool::Owned, S> {
         // SAFETY: the caller owns this exact vacant head. Any resident association
         // is empty; only counted spans can issue an alias before publication.
         unsafe {
-            header.free.pop(slot.prefix.word());
-            slot.prefix.write(key.get());
+            key.occupy(&header.free, &slot.prefix);
             if K::COUNTED {
                 slot.activate();
             }
@@ -108,15 +108,23 @@ impl<K: crate::buffer::raw::Backing> Slot<K> {
 }
 
 impl<K: crate::buffer::raw::Backing, M, S> pool::Span<K, M, S> {
+    pub(in crate::buffer::pool) fn data(&self) -> *mut u8 {
+        let offset = self.slots.data_offset().get()
+            + self.key.get() as usize * self.capacity().get() as usize;
+        // SAFETY: this live span retains the allocation and its admitted slot range.
+        unsafe { self.slots.as_raw().as_ptr().cast::<u8>().add(offset) }
+    }
+
     pub(in crate::buffer) fn into_edge(self) -> super::Owner<K, M> {
         use crate::mem::raw::Edge;
 
         let this = mem::ManuallyDrop::new(self);
+        let slot = this.slots.ptr(this.key);
         if !K::COUNTED {
             // SAFETY: consuming this unique span publishes its first counted edge.
-            unsafe { this.entry().slot().activate() };
+            unsafe { slot.as_ref().activate() };
         }
-        super::Owner::new(this.entry().owner())
+        super::Owner::new(slot.cast())
     }
 }
 
@@ -126,86 +134,24 @@ impl<K: crate::buffer::raw::Backing, S> Retired<K, S> {
             let header = self.slots.header();
             let slot = self.slots.slot(self.key);
             // SAFETY: Retired owns this exact detached slot until publication.
-            unsafe {
-                header
-                    .free
-                    .push(self.key, |next| slot.prefix.write(Key::encode(next)))
-            };
+            unsafe { self.key.recycle(&header.free, &slot.prefix) };
             header.available.set(header.available.get() + 1);
         }
         super::Header::retire(self.slots);
     }
 }
 
-impl<K: crate::buffer::raw::Backing> Retired<K, super::Any> {
-    /// # Safety
-    /// The caller must transfer the terminal edge for this exact slot owner.
-    pub(super) unsafe fn from_owner(owner: ptr::NonNull<()>) -> Self {
-        // SAFETY: the terminal owner is an active Slot prefix from its live pool.
-        let (slots, key) = unsafe { super::Ptr::<K, super::Any>::from_owner(owner) };
-        Self { slots, key }
-    }
-}
-
-/// One ephemeral projection of an exact live pool slot.
-pub(in crate::buffer) struct Entry<'span, K: crate::buffer::raw::Backing, S = state::Uninit> {
-    slots: super::Ptr<K, S>,
-    pub(in crate::buffer::pool) key: Key,
-    live: marker::PhantomData<&'span ()>,
-}
-
-impl<'span, K: crate::buffer::raw::Backing, S> Entry<'span, K, S> {
-    pub(in crate::buffer::pool) const fn new<M>(span: &'span pool::Span<K, M, S>) -> Self {
-        Self {
-            slots: span.slots,
-            key: span.key,
-            live: marker::PhantomData,
-        }
-    }
-
-    pub(in crate::buffer::pool) fn capacity(self) -> num::NonZero<u32> {
-        self.slots.capacity()
-    }
-
-    pub(in crate::buffer) fn data(self) -> *mut u8 {
-        self.slots.data(self.key)
-    }
-
-    pub(in crate::buffer::pool) fn owner(self) -> ptr::NonNull<regions::Prefix> {
-        self.slots.owner(self.key)
-    }
-
-    pub(super) const fn core(self) -> super::Ptr<K, S> {
-        self.slots
-    }
-
-    pub(super) fn slot(self) -> &'span Slot<K> {
-        // SAFETY: Entry is constructed only from a live Span borrow; that span
-        // retains this exact slot and its pool for the complete `'span` domain.
-        unsafe { self.slots.ptr(self.key).as_ref() }
-    }
-}
-
-impl<K: crate::buffer::raw::Backing, S> Clone for Entry<'_, K, S> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K: crate::buffer::raw::Backing, S> Copy for Entry<'_, K, S> {}
-
-impl<S> Entry<'_, super::Resident<'_>, S> {
-    pub(in crate::buffer::pool) fn is_unique(self) -> bool {
+impl<M, S> pool::Span<super::Resident<'_>, M, S> {
+    pub(in crate::buffer::pool) fn is_unique(&self) -> bool {
         use crate::mem::raw::Edge;
 
-        self.slot().is_unique()
+        self.slots.slot(self.key).is_unique()
     }
 }
 
 const _: () = {
     assert!(size_of::<Slot>() == 8);
     assert!(size_of::<Slot<super::Resident<'static>>>() == 16);
-    assert!(size_of::<Slot<super::Charged<'static>>>() == 8);
     assert!(align_of::<Slot>() == 8);
     assert!(size_of::<Seed<super::Plain, state::Uninit>>() == size_of::<usize>());
     assert!(size_of::<Retired<super::Plain, state::Uninit>>() == 2 * size_of::<usize>());
@@ -219,17 +165,12 @@ impl<K: crate::buffer::raw::Backing> Slot<K> {
         // the Header cell owned by this unpublished allocation base.
         let base = unsafe { base.slots().as_ptr() };
         for index in 0..slots {
-            let next = if index + 1 == slots {
-                None
-            } else {
-                // SAFETY: index + 1 remains within this exact Slot array.
-                Some(unsafe { Key::new(index + 1) })
-            };
+            let next = super::key::link(index + 1, slots);
             // SAFETY: every index is in the allocated Slot array and is
             // initialized exactly once before the pool is published.
             unsafe {
                 base.add(index as usize).write(Self {
-                    prefix: regions::Prefix::empty(Key::<false>::encode(next)),
+                    prefix: regions::Prefix::empty(next),
                     link: link.clone(),
                 });
             }

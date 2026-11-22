@@ -4,8 +4,6 @@ use write::{Reserved, consume};
 
 use crate::buffer::{self, write};
 
-pub(in crate::buffer::write) mod staging;
-
 /// # Safety
 /// Exclusively retain `len` initialized bytes beyond the unchanged vector length, within capacity.
 pub(in crate::buffer::write) unsafe fn publish_suffix(out: &mut Vec<u8>, len: usize) -> &mut [u8] {
@@ -73,15 +71,16 @@ impl<L: buffer::raw::Length> write::Sink for Staged<'_, L> {
     type Error = consume::Error;
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        use buffer::raw::SliceExt as _;
-
-        let added = consume::Error::checked_end(0, self.capacity() - self.len(), &slices)?;
-        let start = self.out.len() + self.len();
-        // SAFETY: admission retains every source and room for its disjoint suffix.
-        unsafe { slices.copy_to(self.out.as_mut_ptr().add(start)) };
-        // SAFETY: every admitted byte is initialized within this stage's L capacity.
-        self.len = unsafe { self.len.add(added) };
-        Ok(())
+        let used = self.len();
+        let start = self.out.len() + used;
+        // SAFETY: the reservation retains exactly this suffix beyond the staged prefix.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.out.as_mut_ptr().add(start).cast(),
+                self.capacity() - used,
+            )
+        };
+        write::try_append((&mut self.len, out), slices)
     }
 }
 

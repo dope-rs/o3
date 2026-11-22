@@ -1,13 +1,13 @@
 pub(in crate::depot) use block::QueueBlock;
 
-use crate::depot::arena::linked::slots;
+use crate::depot::arena::linked::fifo;
 
 mod block;
 
 use crate::depot::queue::{indexed::shared, pool};
 
 pub(in crate::depot) struct QueueSlot<S> {
-    pub(in crate::depot) queue: slots::State,
+    pub(in crate::depot) queue: fifo::Fifo,
     pub(in crate::depot) state: S,
 }
 

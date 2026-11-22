@@ -149,13 +149,6 @@ pub unsafe trait Start<T>: Input<T> {
     );
 }
 
-/// An input whose start can reject additional resource admission.
-/// # Safety
-/// Success preserves the input proof; rejection leaves the reserved slots unused.
-pub unsafe trait TryStart<T>: Input<T> {
-    fn try_start(self) -> Started<Self, T, impl Exact<Item = Self::Item, Output = Self::Output>>;
-}
-
 /// Native positions in the fixed domain `0..N`.
 /// # Safety
 /// Values must identify positions below `N` bijectively; reconstruction is inverse.
@@ -423,9 +416,6 @@ mod entry;
 mod links;
 pub use entry::Entry;
 pub use links::Links;
-
-/// Start admission returns the unchanged input context or its exact rejection.
-type Started<S, T, I> = Result<(I, <S as Input<T>>::Context), <S as Input<T>>::Error>;
 
 /// Consumes a retained interior proof that already excludes live borrows.
 ///

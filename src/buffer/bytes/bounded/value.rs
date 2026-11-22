@@ -145,7 +145,7 @@ impl<T: buffer::raw::Store + buffer::raw::Source> consume::Consume for Value<T> 
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::raw::Selection::try_new(&mut self.0, amount).map(buffer::raw::Selection::consume)
+        buffer::bytes::scope::Range::try_consume(&mut self.0, amount)
     }
 
     fn consume_max(&mut self, max: usize) -> usize {

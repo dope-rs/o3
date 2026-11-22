@@ -9,21 +9,32 @@ use common::{alloc::system::Tracker, buffer::scatter::Source};
 use o3::buffer::{
     pool,
     storage::{self, Owned},
-    write::{self, Init as _, Sink as _, SpareExt as _, consume, edit},
+    write::{self, Init as _, Sink as _, SpareExt as _, edit},
 };
 
 #[test]
-fn keeps_bounded_group() {
-    let mut owner = (Owned::try_with(7)).expect("the seven-byte staged owner must allocate");
-    let mut writer = owner.spare();
-    write::Sink::write_slice(&mut writer, b"ab")
-        .as_ref()
-        .expect("required fixture outcome");
-    let mut bounded = writer.bounded();
-    append(&mut bounded);
+fn commits_bounded_edit() {
+    let mut lease = pool::Span::try_new(7).expect("seven-byte lease");
+    let mut spare = lease.spare();
+    assert_eq!(spare.write(b"ab"), 2);
+    assert_eq!(spare.as_mut_slice(), b"ab");
+    spare.commit();
+
+    let mut edit = lease.try_prefix::<2>(0).expect("initialized prefix");
+    *edit.prefix() = *b"AB";
+    edit.write_byte(b'c').expect("first byte");
+    let mut bounded = edit.bounded();
+    let error = bounded
+        .write_slices([b"de", b"fgh"])
+        .expect_err("second fragment exceeds remaining space");
+    let (required, room) = error.into_parts();
+    assert_eq!((required.get(), room), (3, 2));
+    bounded
+        .write_slices([b"de", b"", b"fg"])
+        .expect("exact fit");
     bounded.commit();
-    writer.commit();
-    assert_eq!(owner.as_slice(), b"abcdefg");
+    edit.commit();
+    assert_eq!(lease.as_slice(), b"ABcdefg");
 }
 
 #[test]
@@ -82,31 +93,6 @@ fn keeps_prefixed_edit() {
 }
 
 #[test]
-fn keeps_spare_group() {
-    let mut owner = (Owned::try_with(7)).expect("the seven-byte staged owner must allocate");
-    let mut writer = owner.spare();
-    assert_eq!(writer.write(b"ab"), 2);
-    append(&mut writer);
-    assert_eq!(writer.as_mut_slice(), b"abcdefg");
-    writer.commit();
-    assert_eq!(owner.as_slice(), b"abcdefg");
-}
-
-#[test]
-fn keeps_edit_group() {
-    let mut lease = (pool::Span::try_new(7)).expect("the seven-byte edit fixture must allocate");
-    lease
-        .try_append(b"ab")
-        .expect("required fixture outcome")
-        .commit();
-    let mut edit = (lease.try_prefix::<2>(0)).expect("the initialized prefix must be editable");
-    edit.prefix().copy_from_slice(b"AB");
-    append(&mut edit);
-    edit.commit();
-    assert_eq!(lease.as_slice(), b"ABcdefg");
-}
-
-#[test]
 fn rollback_keeps_frames() {
     let mut bytes = Vec::with_capacity(64);
     bytes.extend_from_slice(b"header");
@@ -147,26 +133,6 @@ fn rejects_vector_growth() {
     assert!(append.is_empty());
     assert_eq!(bytes, b"header");
     assert_eq!(bytes.as_ptr(), pointer);
-}
-
-fn append(out: &mut impl write::Sink<Error = consume::Error>) {
-    out.write_slice(b"c")
-        .as_ref()
-        .expect("required fixture outcome");
-    out.write_slices([])
-        .as_ref()
-        .expect("required fixture outcome");
-    let cause = out
-        .write_slices([b"de".as_slice(), b"fgh".as_slice()])
-        .expect_err("the second slice must exceed the reserved span");
-    let (required, room) = cause.into_parts();
-    assert_eq!((required.get(), room), (3, 2));
-    out.write_byte(b'd')
-        .as_ref()
-        .expect("required fixture outcome");
-    out.write_slices([b"ef".as_slice(), b"g".as_slice()])
-        .as_ref()
-        .expect("required fixture outcome");
 }
 
 #[test]

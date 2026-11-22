@@ -3,15 +3,15 @@ use std::num::NonZero;
 use crate::{
     buffer,
     buffer::{
-        segments,
-        segments::{Chain, Handle, chain::view, handles, scatter},
+        segments::{Chain, Handle, handles, scatter},
+        storage::NonEmpty,
     },
     depot::arena::{linked, linked::slots},
 };
 
 /// Exact byte traversal borrowing one immutable retained chain.
 pub struct Cursor<'a, T> {
-    nodes: linked::Iter<'a, segments::Item<T>>,
+    nodes: linked::Iter<'a, NonEmpty<T>>,
     current: &'a [u8],
     remaining: usize,
 }
@@ -27,12 +27,10 @@ impl<'a, T: buffer::raw::Segment> Cursor<'a, T> {
     ) -> Self {
         let nodes = handles::nodes(&source.handle);
         // SAFETY: offset < source.len() proves this unchanged owner is nonempty.
-        let (head, len) = match unsafe { source.occupied() } {
-            view::Occupied::Single(index, item) => (index, item.len().get()),
-            view::Occupied::Multi(desc) => (desc.links.head_raw(), desc.len),
-        };
+        let state = unsafe { source.occupied() };
+        let len = state.len();
         if position.index == slots::Index::NONE || offset < position.start {
-            position.index = head;
+            position.index = state.head();
             position.start = 0;
         }
         loop {
@@ -55,12 +53,10 @@ impl<'a, T: buffer::raw::Segment> Cursor<'a, T> {
     }
 
     pub(in crate::buffer::segments) fn new<H: Handle<T>>(source: &'a Chain<T, H>) -> Self {
-        let sequence = source;
-        let nodes = handles::nodes(&sequence.handle);
-        let (head, len) = match sequence.state() {
-            view::State::Empty => (slots::Index::NONE, 0),
-            view::State::Single(index, item) => (index, item.len().get()),
-            view::State::Multi(desc) => (desc.links.head_raw(), desc.len),
+        let nodes = handles::nodes(&source.handle);
+        let (head, len) = match source.state() {
+            Some(state) => (state.head(), state.len()),
+            None => (slots::Index::NONE, 0),
         };
         Self {
             // SAFETY: this sequence borrow retains the exact immutable live chain.

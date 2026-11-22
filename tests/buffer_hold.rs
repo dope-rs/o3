@@ -237,9 +237,9 @@ fn reports_overflow() {
 fn projects_retained() {
     let owned = try_item(b"owned").expect("the retained chain fixture must allocate");
     let resident = owned.resident();
-    let retained = segments::Item::from(owned.try_clone().expect("retained alias"));
-    let borrowed = segments::Item::from(b"borrowed");
-    let owned = segments::Item::from(owned);
+    let retained = storage::NonEmpty::from(owned.try_clone().expect("retained alias"));
+    let borrowed = storage::NonEmpty::from(b"borrowed");
+    let owned = storage::NonEmpty::from(owned);
     let chain = (segments::Many::try_from((owned, borrowed))).expect("segment transition accepted");
     let chain = segments::Many::try_from((chain, retained)).expect("retained owner appended");
 

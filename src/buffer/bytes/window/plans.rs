@@ -8,6 +8,28 @@ use crate::{
     mem::credit,
 };
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Growth<const MAX: usize> {
+    capacity: window::Capacity<MAX>,
+    amount: num::NonZero<u32>,
+}
+
+impl<const MAX: usize> Growth<MAX> {
+    fn new(current: window::Capacity<MAX>, target: window::Capacity<MAX>) -> Option<Self> {
+        let amount = num::NonZero::new(target.get().saturating_sub(current.get()))?;
+        Some(Self {
+            capacity: target,
+            amount,
+        })
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Growth<1>>() == size_of::<u64>());
+    assert!(size_of::<Option<Growth<1>>>() == size_of::<Growth<1>>());
+};
+
 impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> window::State<P, MAX_CAPACITY> {
     fn append_end(&self, added: usize) -> Option<u32> {
         if added <= (self.cap.get() - self.head) as usize {
@@ -31,7 +53,7 @@ impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> window::State<P, MAX_CAP
         required: window::Capacity<MAX_CAPACITY>,
         ideal: window::Capacity<MAX_CAPACITY>,
     ) -> Result<(), alloc::Error<P::Failure>> {
-        let Some(growth) = window::Growth::new(self.cap, required) else {
+        let Some(growth) = Growth::new(self.cap, required) else {
             if !self.buf.is_unique() {
                 return self.fresh(tail, self.cap, required, src, required.get());
             }
@@ -46,71 +68,48 @@ impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> window::State<P, MAX_CAP
             *tail = 0;
             return Ok(());
         };
-        let ideal = window::Growth::new(self.cap, ideal).unwrap_or(growth);
+        let ideal = Growth::new(self.cap, ideal).unwrap_or(growth);
         self.try_grow(tail, ideal, growth, required.get(), src)
     }
 
     fn try_grow<I: buffer::raw::SliceExt>(
         &mut self,
         tail: &mut u32,
-        ideal: window::Growth<MAX_CAPACITY>,
-        required: window::Growth<MAX_CAPACITY>,
+        ideal: Growth<MAX_CAPACITY>,
+        required: Growth<MAX_CAPACITY>,
         end: u32,
         src: I,
     ) -> Result<(), alloc::Error<P::Failure>> {
-        let Self { buf, cap, head } = self;
-        match buf.access() {
-            Some(mut source) => {
-                let mut growth = if ideal.amount().get() as usize <= source.policy().available() {
-                    ideal
-                } else {
-                    required
-                };
-                let start = *tail;
-                let range = start..*head;
-                let growth = loop {
-                    let target = growth.capacity().nonzero();
-                    let error = {
-                        let debit =
-                            crate::buffer::raw::Debit::try_new(*source.policy(), growth.amount())
-                                .map_err(alloc::Error::Budget)?;
-                        if start == 0 {
-                            match source.try_resize(target, debit) {
-                                Ok(()) => {
-                                    // SAFETY: resizing preserves the initialized prefix and
-                                    // the admitted target has room for this disjoint source.
-                                    unsafe {
-                                        src.copy_to(
-                                            source.data().cast_mut().add(range.end as usize),
-                                        );
-                                    }
-                                    break growth;
-                                }
-                                Err(error) => error,
-                            }
-                        } else {
-                            let plan = crate::buffer::raw::Header::<P>::layout(target);
-                            // SAFETY: this admitted header includes a nonzero target capacity.
-                            match unsafe { crate::alloc::raw::try_new(plan, false) } {
-                                Ok(pointer) => {
-                                    source.replace(pointer, target, debit, range, src);
-                                    break growth;
-                                }
-                                Err(error) => error,
-                            }
-                        }
-                    };
-                    if growth.capacity() == required.capacity() {
-                        return Err(alloc::Error::Allocation(error));
-                    }
-                    growth = required;
-                };
-                *cap = growth.capacity();
-                *head = end;
-                *tail = 0;
-                Ok(())
+        let Some(heap) = self.buf.unique() else {
+            return self.fresh(tail, ideal.capacity, required.capacity, src, end);
+        };
+        let mut growth = if ideal.amount.get() as usize <= heap.seed().available() {
+            ideal
+        } else {
+            required
+        };
+        loop {
+            // SAFETY: both growth choices carry the exact delta for this exclusive
+            // allocation and admit the initialized suffix followed by src.
+            match unsafe {
+                heap.try_grow(
+                    growth.capacity.nonzero(),
+                    growth.amount,
+                    *tail..self.head,
+                    &src,
+                )
+            } {
+                Ok(()) => {
+                    self.cap = growth.capacity;
+                    self.head = end;
+                    *tail = 0;
+                    return Ok(());
+                }
+                Err(alloc::Error::Allocation(_)) if growth.capacity != required.capacity => {
+                    growth = required
+                }
+                Err(error) => return Err(error),
             }
-            None => self.fresh(tail, ideal.capacity(), required.capacity(), src, end),
         }
     }
 
@@ -211,7 +210,7 @@ impl<'d> window::State<resident::Budget<'d>, { u32::MAX as usize }> {
         reserve: staging::Reserve<(&mut Self, &mut u32), ()>,
     ) -> Result<(), alloc::Error<credit::Error>> {
         let ((state, tail), target, ()) = reserve.into_parts();
-        let growth = window::Growth {
+        let growth = Growth {
             capacity: target.into(),
             // SAFETY: the sealed reserve retains strict growth for this unchanged state.
             amount: unsafe { crate::mem::raw::Counter::nonzero(target.get() - state.cap.get()) },

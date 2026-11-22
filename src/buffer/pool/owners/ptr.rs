@@ -1,8 +1,8 @@
-use std::{marker, mem, num, ptr};
+use std::{marker, num, ptr};
 
 use crate::{
     alloc,
-    buffer::{pool, pool::state, resident, storage::regions},
+    buffer::{pool, pool::state, resident},
 };
 
 /// Physical layout of an accounted block before its resident domain is bound.
@@ -65,17 +65,10 @@ impl<'d> Base<super::Resident<'d>> {
     }
 }
 
-impl<'d> Base<super::Charged<'d>> {
-    unsafe fn budget(self, slots: u32) -> ptr::NonNull<resident::Budget<'d>> {
-        // SAFETY: the charged shape places its aligned budget after these slots.
-        unsafe { self.slots().add(slots as usize).cast() }
-    }
-}
-
 impl<K, S: state::State> Block<K, S> {
     #[inline(always)]
     pub(super) fn allocate(shape: super::Shape<K>) -> Result<Self, alloc::Exhausted> {
-        let (_, layout) = shape.allocation();
+        let layout = shape.allocation();
         // SAFETY: Shape proves a valid nonzero allocation including its Header.
         let block = unsafe { alloc::raw::try_new(layout, S::ZEROED) }?;
         // SAFETY: this exact shape supplies both allocation and initialization geometry.
@@ -156,28 +149,6 @@ impl<S: state::State> Block<Accounted, S> {
     }
 }
 
-impl<'d> Block<super::Charged<'d>, state::Uninit> {
-    pub(in crate::buffer::pool) fn try_charged(
-        public: pool::Layout,
-        budget: resident::Budget<'d>,
-    ) -> Result<Ptr<super::Charged<'d>>, resident::AllocError> {
-        let shape = super::Shape::<super::Charged<'d>>::try_new(public)
-            .map_err(resident::AllocError::Layout)?;
-        let charge = budget
-            .try_charge(public.bytes())
-            .map_err(resident::AllocError::Budget)?;
-        let block = Self::allocate(shape).map_err(resident::AllocError::Exhausted)?;
-        // SAFETY: this unpublished shape reserves exactly these unassociated slots.
-        unsafe { super::Slot::initialize(block.base, public.slots(), ()) };
-        let charge = mem::ManuallyDrop::new(charge);
-        // SAFETY: transfer the exact shape's debit before publishing any owner.
-        unsafe {
-            block.base.budget(public.slots()).write(charge.budget());
-            Ok(block.base.publish())
-        }
-    }
-}
-
 #[repr(transparent)]
 #[derive(Debug)]
 pub struct Ptr<K, S = state::Uninit> {
@@ -204,23 +175,6 @@ impl<K, S> Ptr<K, S> {
         Ptr {
             raw: self.raw,
             kind: marker::PhantomData,
-        }
-    }
-}
-
-impl<'d, S> Ptr<super::Charged<'d>, S> {
-    pub(in crate::buffer) unsafe fn destroy(self) {
-        let (bytes, layout) = self.header().allocation();
-        // SAFETY: the terminal edge retains this initialized charged block.
-        let budget = unsafe {
-            Base::from_raw(self.raw)
-                .budget(self.header().slots())
-                .read()
-        };
-        // SAFETY: immutable geometry retains this root's exact debit; no owner remains.
-        unsafe {
-            budget.release(bytes);
-            alloc::raw::dealloc(layout, self.raw);
         }
     }
 }
@@ -264,7 +218,7 @@ pub(super) type Binding<K> = (super::Ptr<K, super::Any>, super::Key);
 
 impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
     pub(in crate::buffer) unsafe fn deallocate(self) {
-        let (_, layout) = super::Shape::from_ptr(self).allocation();
+        let layout = super::Shape::from_ptr(self).allocation();
         // SAFETY: terminal ownership retains this allocation's admitted geometry
         // through the exact matching foreign allocator boundary.
         unsafe { alloc::raw::dealloc(layout, self.raw) };
@@ -289,21 +243,6 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
             Some(slots) => pool::Layout::offset(slots),
             None => self.header().data_offset(),
         }
-    }
-
-    pub(super) fn data(self, key: super::Key) -> *mut u8 {
-        // SAFETY: Backing preserves the admitted geometry and Key retains this
-        // pool-bound slot range, whether its dimensions are static or stored.
-        unsafe {
-            self.as_raw()
-                .as_ptr()
-                .cast::<u8>()
-                .add(self.data_offset().get() + key.get() as usize * self.capacity().get() as usize)
-        }
-    }
-
-    pub(super) fn owner(self, key: super::Key) -> ptr::NonNull<regions::Prefix> {
-        self.ptr(key).cast()
     }
 
     pub(super) fn ptr(self, key: super::Key) -> ptr::NonNull<super::Slot<K>> {

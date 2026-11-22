@@ -1,16 +1,19 @@
 use std::iter;
 
-use crate::{buffer::segments, depot::arena::linked};
+use crate::{
+    buffer::{segments, storage::NonEmpty},
+    depot::arena::linked,
+};
 
 /// Immutable traversal over the concrete retained owners in one chain.
 pub struct Iter<'a, T> {
-    cursor: linked::Iter<'a, segments::Item<T>>,
+    cursor: linked::Iter<'a, NonEmpty<T>>,
     remaining: segments::Count,
 }
 
 impl<'a, T> Iter<'a, T> {
     pub(in crate::buffer::segments::chain) fn new(
-        cursor: linked::Iter<'a, segments::Item<T>>,
+        cursor: linked::Iter<'a, NonEmpty<T>>,
         left: segments::Count,
     ) -> Self {
         Self {
@@ -21,7 +24,7 @@ impl<'a, T> Iter<'a, T> {
 }
 
 impl<'a, T: 'a> Iter<'a, T> {
-    pub(in crate::buffer::segments) fn next_item(&mut self) -> Option<&'a segments::Item<T>> {
+    pub(in crate::buffer::segments) fn next_item(&mut self) -> Option<&'a NonEmpty<T>> {
         let left = self.remaining.into_raw();
         if left == 0 {
             return None;
@@ -36,7 +39,7 @@ impl<'a, T: 'a> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_item().map(AsRef::as_ref)
+        self.next_item().map(NonEmpty::get_ref)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

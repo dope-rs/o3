@@ -5,6 +5,7 @@ use crate::{
     buffer::{
         segments,
         segments::{Handle, handles::Descriptor},
+        storage::NonEmpty,
     },
     depot::arena::linked::slots,
     mem,
@@ -14,7 +15,7 @@ use crate::{
 pub struct Header<T> {
     pub(super) allocation: Layout,
     pub(super) refs: mem::raw::Count,
-    pub(super) nodes: slots::Store<segments::Item<T>>,
+    pub(super) nodes: slots::Store<NonEmpty<T>>,
     pub(super) descriptors: slots::Store<Descriptor>,
 }
 

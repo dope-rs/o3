@@ -12,15 +12,11 @@ impl<K: crate::buffer::raw::Backing, M, S> Span<K, M, S> {
         self.len as usize
     }
     pub fn capacity(&self) -> num::NonZero<u32> {
-        self.entry().capacity()
+        self.slots.capacity()
     }
 
     pub fn as_slice(&self) -> &[u8] {
         buffer::raw::Prefix::as_slice(self)
-    }
-
-    pub(in crate::buffer) const fn entry(&self) -> owners::Entry<'_, K, S> {
-        owners::Entry::new(self)
     }
 }
 
@@ -58,7 +54,7 @@ impl<K: crate::buffer::raw::Backing, M, S> Span<K, M, S> {
 // shared access cannot change the prefix, including for frozen leases.
 unsafe impl<K: crate::buffer::raw::Backing, M, S> buffer::raw::Prefix for Span<K, M, S> {
     fn prefix(&self) -> (*mut mem::MaybeUninit<u8>, u32) {
-        let pointer = self.entry().data().cast();
+        let pointer = self.data().cast();
         (pointer, self.len)
     }
 }
@@ -71,25 +67,7 @@ where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
     fn as_mut_ptr(&mut self) -> *mut mem::MaybeUninit<u8> {
-        self.entry().data().cast()
-    }
-
-    fn len_mut(&mut self) -> &mut u32 {
-        &mut self.len
-    }
-
-    fn capacity(&self) -> u32 {
-        self.capacity().get()
-    }
-}
-
-// SAFETY: charged slots issue no accounts; freezing consumes the only writable
-// lease. Its inline length is disjoint from the retained fixed-capacity slot.
-unsafe impl<S: state::State> buffer::raw::Exclusive
-    for Span<owners::Charged<'_>, crate::buffer::pool::Owned, S>
-{
-    fn as_mut_ptr(&mut self) -> *mut mem::MaybeUninit<u8> {
-        self.entry().data().cast()
+        self.data().cast()
     }
 
     fn len_mut(&mut self) -> &mut u32 {

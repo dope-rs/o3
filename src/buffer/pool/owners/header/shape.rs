@@ -58,30 +58,6 @@ impl Shape<owners::Accounted> {
     }
 }
 
-impl Shape<owners::Charged<'_>> {
-    pub(in crate::buffer::pool::owners) fn try_new(
-        public: pool::Layout,
-    ) -> Result<Self, pool::LayoutError> {
-        let slots = public.slots();
-        let offset = pool::Layout::offset(slots).get() as u128
-            + size_of::<crate::buffer::resident::Budget<'_>>() as u128;
-        if offset + public.bytes() as u128 > alloc::raw::Layout::<owners::Header>::MAX {
-            return Err(pool::LayoutError::AccountedData {
-                slots,
-                capacity: public.capacity().get(),
-                tally: 0,
-            });
-        }
-        Ok(Self {
-            slots,
-            capacity: public.capacity(),
-            // SAFETY: the admitted extent includes its nonempty aligned header.
-            data_offset: unsafe { num::NonZero::new_unchecked(offset as usize) },
-            kind: marker::PhantomData,
-        })
-    }
-}
-
 impl<K: crate::buffer::raw::Backing> Shape<K> {
     #[inline]
     pub(in crate::buffer::pool::owners) fn from_ptr<S>(core: owners::Ptr<K, S>) -> Self {
@@ -96,15 +72,12 @@ impl<K: crate::buffer::raw::Backing> Shape<K> {
 
 impl<K> Shape<K> {
     #[inline]
-    pub(in crate::buffer::pool::owners) const fn allocation(&self) -> (usize, Layout) {
+    pub(in crate::buffer::pool::owners) const fn allocation(&self) -> Layout {
         let bytes = self.slots as usize * self.capacity.get() as usize;
         let align = num::NonZero::<usize>::MIN.saturating_add(align_of::<owners::Header>() - 1);
         // SAFETY: the closed constructors admit the complete slot product,
         // metadata extent and padded Header alignment together.
-        let layout = unsafe {
-            alloc::raw::Layout::<u8>::at(self.data_offset.get(), bytes, align).pad_to_align()
-        };
-        (bytes, layout)
+        unsafe { alloc::raw::Layout::<u8>::at(self.data_offset.get(), bytes, align).pad_to_align() }
     }
 
     pub(in crate::buffer::pool::owners) const fn slots(&self) -> u32 {

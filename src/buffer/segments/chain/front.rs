@@ -1,7 +1,8 @@
+use crate::buffer::storage::NonEmpty;
 use crate::{
     buffer,
     buffer::segments::{
-        self, Chain, Handle, Header, Pool,
+        Chain, Handle, Header, Pool,
         chain::{edit, view},
         handles,
     },
@@ -22,7 +23,7 @@ impl<'a, T: buffer::raw::Segment, H: Handle<T>> Front<'a, T, H> {
                 unsafe { handles::nodes(&self.sequence.handle).value(desc.links.head_raw()) }
             }
         }
-        .as_ref()
+        .get_ref()
     }
 
     pub(in crate::buffer::segments::chain) fn position(&self) -> handles::Occupied {
@@ -31,12 +32,12 @@ impl<'a, T: buffer::raw::Segment, H: Handle<T>> Front<'a, T, H> {
     }
 
     pub fn pop(self) -> T {
-        self.take().into_inner()
+        self.take().into_storage()
     }
 
     /// Removes and returns the admitted nonempty front owner.
     #[inline(always)]
-    pub fn take(self) -> segments::Item<T> {
+    pub fn take(self) -> NonEmpty<T> {
         match self.position() {
             handles::Occupied::Single(index) => edit::Single {
                 sequence: self.sequence,

@@ -3,7 +3,7 @@ use std::{mem, num::NonZero, ops};
 use crate::{
     buffer,
     buffer::{
-        hold, is_within, segments,
+        Residency as _, hold, is_within, segments,
         segments::{assembly::total, queue},
         storage,
     },
@@ -129,7 +129,7 @@ impl<'a, T> Slice<'a, T> {
         &self,
         first: u32,
         logical: u32,
-    ) -> impl Iterator<Item = segments::Item<buffer::View<'a, T>>> + '_
+    ) -> impl Iterator<Item = storage::NonEmpty<buffer::View<'a, T>>> + '_
     where
         T: buffer::raw::Segment,
     {
@@ -150,7 +150,7 @@ impl<'a, T> Slice<'a, T> {
                 let start = (self.start as usize).saturating_sub(*logical);
                 let end = self.end as usize - *logical;
                 *logical += owner.len().get();
-                Some(segments::Item::clamp(owner.as_ref(), start, end))
+                Some(storage::NonEmpty::clamp(owner.get_ref(), start, end))
             })
             .flatten()
     }
@@ -174,8 +174,8 @@ struct Views<'plan, 'source, T: buffer::raw::Segment, I> {
 }
 
 // SAFETY: projection preserves one output or failure for each unchanged source owner.
-unsafe impl<T: buffer::raw::Segment> depot::raw::Input<segments::Item<T>> for &Projected<'_, T> {
-    type Item = Result<segments::Item<T>, queue::RetainError>;
+unsafe impl<T: buffer::raw::Segment> depot::raw::Input<storage::NonEmpty<T>> for &Projected<'_, T> {
+    type Item = Result<storage::NonEmpty<T>, queue::RetainError>;
     type Error = queue::RetainError;
     type Context = ();
     type Output = (usize, usize);
@@ -190,7 +190,7 @@ unsafe impl<T: buffer::raw::Segment> depot::raw::Input<segments::Item<T>> for &P
 }
 
 // SAFETY: this traversal retains the exact source, copy authority, and measured count.
-unsafe impl<T: buffer::raw::Segment> depot::raw::Start<segments::Item<T>> for &Projected<'_, T> {
+unsafe impl<T: buffer::raw::Segment> depot::raw::Start<storage::NonEmpty<T>> for &Projected<'_, T> {
     /// Zero starts at owner zero; a positive origin retains the measured
     /// suffix's first owner through count and the unchanged queue borrow.
     fn start(
@@ -219,13 +219,13 @@ unsafe impl<T: buffer::raw::Segment> depot::raw::Start<segments::Item<T>> for &P
 impl<'source, T: buffer::raw::Segment, I> Views<'_, 'source, T, I> {
     fn project(
         &mut self,
-        view: segments::Item<buffer::View<'source, T>>,
-    ) -> Result<segments::Item<T>, queue::RetainError> {
+        view: storage::NonEmpty<buffer::View<'source, T>>,
+    ) -> Result<storage::NonEmpty<T>, queue::RetainError> {
         let logical = view.len();
         let owner = if self
             .plan
             .policy
-            .allows_share(logical, || view.source.resident())
+            .allows_share(logical, || view.get_ref().source.resident())
         {
             view.try_retain().map_err(segments::Error::Retain)?
         } else {
@@ -234,7 +234,7 @@ impl<'source, T: buffer::raw::Segment, I> Views<'_, 'source, T, I> {
             let source = unsafe {
                 buffer::raw::Slices::new(
                     NonZero::new_unchecked(logical.get() as u32),
-                    [view.as_slice()],
+                    [view.get_ref().as_slice()],
                 )
             };
             self.plan
@@ -250,9 +250,9 @@ impl<'source, T: buffer::raw::Segment, I> Views<'_, 'source, T, I> {
 
 impl<'source, T: buffer::raw::Segment, I> Iterator for Views<'_, 'source, T, I>
 where
-    I: Iterator<Item = segments::Item<buffer::View<'source, T>>>,
+    I: Iterator<Item = storage::NonEmpty<buffer::View<'source, T>>>,
 {
-    type Item = Result<segments::Item<T>, queue::RetainError>;
+    type Item = Result<storage::NonEmpty<T>, queue::RetainError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let view = self.inner.next()?;
@@ -265,7 +265,7 @@ where
 // iterator. Every emitted item, including an error, consumes one reservation.
 unsafe impl<'source, T: buffer::raw::Segment, I> depot::raw::Exact for Views<'_, 'source, T, I>
 where
-    I: Iterator<Item = segments::Item<buffer::View<'source, T>>>,
+    I: Iterator<Item = storage::NonEmpty<buffer::View<'source, T>>>,
 {
     type Output = (usize, usize);
 

@@ -119,10 +119,6 @@ const _: () = {
     assert!(size_of::<Option<Tag>>() == size_of::<usize>());
 };
 
-impl regions::End for Option<regions::Tag> {
-    const EMPTY: Option<Self> = Some(None);
-}
-
 impl buffer::Residency for Option<regions::Tag> {
     #[inline]
     fn resident(&self) -> usize {

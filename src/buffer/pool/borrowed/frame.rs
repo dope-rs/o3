@@ -23,13 +23,13 @@ impl<'pool> Frame<'pool> {
     pub fn prefix_mut(&mut self) -> &mut [u8] {
         let len = (self.payload.start - self.start) as usize;
         // SAFETY: construction proves this prefix inside the exclusive initialized slot.
-        unsafe { raw::range_mut(self.payload.span.entry().data(), self.start as usize, len) }
+        unsafe { raw::range_mut(self.payload.span.data(), self.start as usize, len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.len();
         // SAFETY: construction retains both frame bounds with the exact exclusive slot.
-        unsafe { raw::range_mut(self.payload.span.entry().data(), self.start as usize, len) }
+        unsafe { raw::range_mut(self.payload.span.data(), self.start as usize, len) }
     }
 
     pub fn payload_end(&self) -> usize {

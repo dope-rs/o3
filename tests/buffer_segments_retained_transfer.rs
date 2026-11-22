@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{array, num::NonZero};
+use std::{array, num::NonZero, ptr};
 
 use common::{
     alloc::system::Tracker,
@@ -155,9 +155,9 @@ fn insertion_returns_item() {
         .try_insert(try_item(b"first").expect("nonempty fixture owner"))
         .as_ref()
         .expect("metadata admits the retained item");
-    let second = try_item(b"second").expect("nonempty fixture owner");
-    let pointer = second.as_ref().as_slice().as_ptr();
-    let (result, activity) = Tracker::measure(|| chain.try_push(second.into_inner()));
+    let second = storage::Shared::try_copy(b"second").expect("fixture owner");
+    let pointer = second.as_ptr();
+    let (result, activity) = Tracker::measure(|| chain.try_push(second));
     assert_eq!(activity, [0; 4]);
 
     let error = result.expect_err("descriptor rejection");
@@ -169,7 +169,7 @@ fn insertion_returns_item() {
                 available: 0,
             })
     );
-    assert_eq!(second.as_ref().as_slice().as_ptr(), pointer);
+    assert_eq!(second.as_ptr(), pointer);
     assert_eq!(chain.contiguous(), Some(b"first".as_slice()));
     assert!(chain.count() == segments::Count::ONE);
     assert_eq!(pool.available().segments, 1);
@@ -355,94 +355,63 @@ fn join_returns_owners() {
 }
 
 #[test]
-fn discard_preserves_node() {
-    let pool = segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 1,
-    })
-    .expect("metadata pool");
-    {
-        let source = try_many(&pool).expect("two-owner fixture");
-        let pointer = source
-            .as_chain()
-            .segments()
-            .nth(1)
-            .expect("last owner")
-            .as_slice()
-            .as_ptr();
-        let logical = source.front().len();
-        let resident = buffer::Residency::resident(source.front());
-        let ((rest, charge), activity) = Tracker::counts(|| source.discard());
-        assert_eq!(activity, [0, 1]);
-        assert_eq!(charge.logical_bytes, logical);
-        assert_eq!(charge.resident_bytes, resident);
-        assert_eq!(charge.owners, 1);
-        let last = match rest {
-            segments::Nonempty::One(last) => Some(last),
-            segments::Nonempty::Many(_) => None,
-        }
-        .expect("one retained pooled owner");
-        assert_eq!(last.as_ref().as_slice(), b"second");
-        assert_eq!(last.as_ref().as_slice().as_ptr(), pointer);
-        assert_eq!(pool.available().segments, 1);
-        assert_eq!(pool.available().chains, 1);
-    }
-    assert_eq!(pool.available().segments, 2);
-    assert_eq!(pool.available().chains, 1);
-}
+fn discard_preserves_pooled_nodes_and_charges() {
+    use buffer::{Residency, hold::Charge};
 
-#[test]
-fn discard_preserves_many() {
-    let pool = segments::Pool::try_new(segments::Plan {
-        segments: 3,
-        chains: 1,
-    })
-    .expect("metadata pool");
-    {
+    for discard_middle in [false, true] {
+        let pool = segments::Pool::try_new(segments::Plan {
+            segments: 3,
+            chains: 1,
+        })
+        .expect("metadata pool");
+        let first = storage::Shared::try_copy(b"first").expect("first owner");
+        let last = storage::Shared::try_copy(b"last").expect("last owner");
+        let first_resident = first.resident();
+        let expected = Charge::from_owner(last.len(), last.resident());
+        let payload = last.as_slice().as_ptr();
         let mut chain = pool.try_chain().expect("metadata edge");
-        for bytes in [b"first".as_slice(), b"second", b"third"] {
-            chain
-                .try_insert(try_item(bytes).expect("nonempty fixture owner"))
-                .as_ref()
-                .expect("metadata admits the retained item");
+        for owner in [
+            resident::Shared::from(first),
+            resident::Shared::from(b"middle".as_slice()),
+            resident::Shared::from(last),
+        ] {
+            assert!(chain.try_push(owner).is_ok());
         }
-        let source = match chain.into_shape() {
-            segments::Shape::Many(source) => Some(source),
-            _ => None,
+        let segments::Shape::Many(source) = chain.into_shape() else {
+            panic!("three owners")
+        };
+        let last_slot = ptr::from_ref(source.as_chain().segments().last().expect("last node"));
+        let mut source = segments::Pooled::from(source);
+        assert!(source.discard_before(4).is_none());
+        let ((len, resident), activity) =
+            Tracker::counts(|| source.discard_before(6).expect("covered first owner"));
+        assert_eq!((len.get(), resident, activity), (5, first_resident, [0, 1]));
+        let segments::Members::Many(pair) = source.members() else {
+            panic!("two owners")
+        };
+        assert_eq!(pair.len().get(), b"middlelast".len());
+        assert_eq!(pair.as_chain().count(), segments::Count::TWO);
+        assert_eq!(pair.front().as_slice(), b"middle");
+        assert_eq!(Charge::from(pair.as_chain()), expected);
+        let available = pool.available();
+        assert_eq!((available.segments, available.chains), (1, 0));
+
+        if discard_middle {
+            let ((len, resident), activity) =
+                Tracker::counts(|| source.discard_before(6).expect("covered borrowed owner"));
+            assert_eq!((len.get(), resident, activity), (6, 0, [0, 0]));
+            let segments::Members::One(last) = source.members() else {
+                panic!("one owner")
+            };
+            assert_eq!(ptr::from_ref(last.get_ref()), last_slot);
+            assert_eq!(last.as_ptr(), payload);
+            let available = pool.available();
+            assert_eq!((available.segments, available.chains), (2, 1));
+            assert!(source.discard_before(usize::MAX).is_none());
         }
-        .expect("three owners");
-        let logical = source.front().len();
-        let resident = buffer::Residency::resident(source.front());
-        let ((rest, charge), activity) = Tracker::counts(|| source.discard());
-        assert_eq!(activity, [0, 1]);
-        assert_eq!(charge.logical_bytes, logical);
-        assert_eq!(charge.resident_bytes, resident);
-        assert_eq!(charge.owners, 1);
-        let rest = match rest {
-            segments::Nonempty::Many(rest) => Some(rest),
-            segments::Nonempty::One(_) => None,
-        }
-        .expect("two retained owners");
-        assert_eq!(rest.len().get(), b"secondthird".len());
-        assert_eq!(
-            buffer::Residency::resident(rest.as_chain()),
-            rest.as_chain()
-                .segments()
-                .map(buffer::Residency::resident)
-                .sum::<usize>()
-        );
-        assert!(rest.as_chain().count() == segments::Count::TWO);
-        assert!(
-            rest.as_chain()
-                .segments()
-                .map(|owner| owner.as_slice())
-                .eq([b"second".as_slice(), b"third",])
-        );
-        assert_eq!(pool.available().segments, 1);
-        assert_eq!(pool.available().chains, 0);
+        assert_eq!(Tracker::counts(|| Charge::from(source)), (expected, [0, 1]));
+        assert!(pool.is_idle());
     }
-    assert_eq!(pool.available().segments, 3);
-    assert_eq!(pool.available().chains, 1);
 }
 
 #[test]
@@ -536,7 +505,7 @@ fn preserves_partial_front() {
 fn preserves_remainder() {
     let data = *b"head";
     for limit in [0, 2, data.len(), usize::MAX] {
-        let chunk = segments::Nonempty::One(segments::Item::from(&data));
+        let chunk = segments::Nonempty::One(storage::NonEmpty::from(&data));
         let (result, activity) = Tracker::measure(|| chunk.try_pop(limit));
         let (head, rest) = result
             .map_err(|(error, _)| error)
@@ -554,7 +523,7 @@ fn preserves_remainder() {
             let segments::Shape::One(rest) = rest else {
                 panic!("single suffix");
             };
-            assert_eq!(rest.as_ref().as_slice().as_ptr(), data[split..].as_ptr());
+            assert_eq!(rest.as_ptr(), data[split..].as_ptr());
         }
     }
 }

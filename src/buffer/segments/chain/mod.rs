@@ -1,5 +1,5 @@
 pub(in crate::buffer::segments) mod sequence;
-use std::{marker, mem, num, ops};
+use std::{marker, mem, num};
 
 use many::Many;
 use segments::{Front, Handle, Pool, handles::Occupied};
@@ -9,7 +9,7 @@ use crate::{
     buffer,
     buffer::{
         segments,
-        segments::{Key, handles},
+        segments::Key,
         storage,
         storage::regions,
         write::{self, consume, consume::Consume},
@@ -18,7 +18,7 @@ use crate::{
 
 pub(in crate::buffer::segments) mod front;
 pub(in crate::buffer::segments) mod many;
-pub(in crate::buffer::segments) mod single;
+pub(in crate::buffer::segments) mod pooled;
 
 impl<T: buffer::raw::Segment> Chain<T> {
     pub fn try_flatten(&self) -> Result<storage::Shared, storage::AllocError> {
@@ -38,18 +38,6 @@ impl<T: buffer::raw::Segment> Chain<T> {
 }
 
 impl<T: buffer::raw::Segment> Chain<T> {
-    /// Moves every incoming owner into this pool, preserving the source on rejection.
-    pub fn try_extend(
-        &mut self,
-        mut source: Many<T>,
-    ) -> Result<(), crate::mem::Rejected<Many<T>, segments::Error>> {
-        let error = match edit::Relation::new((self, &mut source.0)).try_commit() {
-            Ok(()) => return Ok(()),
-            Err(error) => error.into_error(),
-        };
-        Err(crate::mem::Rejected::new(source, error))
-    }
-
     pub fn into_shape(mut self) -> segments::Shape<T> {
         let index = match self.key.state() {
             None => return segments::Shape::Empty,
@@ -57,19 +45,11 @@ impl<T: buffer::raw::Segment> Chain<T> {
             // SAFETY: this decoded multi key owns its exact initialized descriptor.
             Some(Occupied::Multi(_)) => return segments::Shape::Many(unsafe { Many::new(self) }),
         };
-        self.key = Key::EMPTY;
-        let nodes = handles::nodes(&self.handle);
-        let owner = unsafe { nodes.detached(index) }.take().0;
-        segments::Shape::One(owner)
-    }
-
-    /// Joins two chains from this exact pool without touching payload owners.
-    pub fn try_append(&mut self, other: &mut Self) -> Result<(), segments::Error> {
-        let relation = edit::Relation::new((self, other));
-        if let edit::Relation::Other(_) = &relation {
-            return Err(segments::Error::DifferentPool);
-        }
-        relation.try_commit().map_err(|error| error.into_error())
+        let single = edit::Single {
+            sequence: &mut self,
+            index,
+        };
+        segments::Shape::One(single.take())
     }
 }
 
@@ -124,7 +104,7 @@ const _: () = {
 
 impl<T: buffer::raw::Segment, H: segments::Handle<T>> Chain<T, H> {
     pub fn pop_segment(&mut self) -> Option<T> {
-        self.pop_item().map(segments::Item::into_inner)
+        self.pop_item().map(storage::NonEmpty::into_storage)
     }
 }
 
@@ -164,15 +144,15 @@ impl<T: buffer::raw::Segment, H: Handle<T>> Chain<T, H> {
     pub fn try_push(
         &mut self,
         value: T,
-    ) -> Result<Option<T>, crate::mem::Rejected<segments::Item<T>, segments::Error>> {
-        let item = match segments::Item::new(value) {
-            ops::ControlFlow::Continue(item) => item,
-            ops::ControlFlow::Break(value) => return Ok(Some(value)),
+    ) -> Result<Option<T>, crate::mem::Rejected<storage::NonEmpty<T>, segments::Error>> {
+        let item = match storage::NonEmpty::try_new(value) {
+            Ok(item) => item,
+            Err(empty) => return Ok(Some(empty.into_parts().0)),
         };
         self.try_insert(item).map(|_| None)
     }
 
-    pub(in crate::buffer::segments) fn pop_item(&mut self) -> Option<segments::Item<T>> {
+    pub(in crate::buffer::segments) fn pop_item(&mut self) -> Option<storage::NonEmpty<T>> {
         self.front_entry().map(Front::take)
     }
 }
@@ -189,7 +169,7 @@ impl<T: buffer::raw::Segment, H: segments::Handle<T>> Chain<T, H> {
         let mut pointer = unsafe { target.pointer.as_ptr().add(target.len()).cast::<u8>() };
         let key = mem::replace(&mut self.key, Key::EMPTY);
         Self::release(&self.handle, &key, |owner| {
-            let bytes = owner.as_ref().as_ref();
+            let bytes = owner.as_ref();
             // SAFETY: this live owner retains the next disjoint source until its
             // admitted bytes are copied; remaining owners retain their own ranges.
             unsafe {

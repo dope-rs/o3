@@ -51,7 +51,7 @@ impl<'a, T, Tag> Cursor<'a, T, Tag> {
     /// Publishes the initialized detached claim into its proved original node set.
     pub fn insert(proof: Member<'_, 'a, Self, T, Tag>) {
         let (cursor, claim) = proof.into_inner();
-        let inserted = claim.index();
+        let inserted = unsafe { claim.into_index() };
         unsafe { cursor.store.set_next(inserted, cursor.current) };
         if cursor.previous.get().is_none() {
             cursor.state.head = inserted;
@@ -59,7 +59,6 @@ impl<'a, T, Tag> Cursor<'a, T, Tag> {
             unsafe { cursor.store.set_next(cursor.previous, inserted) };
         }
         cursor.previous = inserted;
-        unsafe { claim.publish() };
     }
 }
 
