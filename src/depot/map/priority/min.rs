@@ -100,7 +100,7 @@ where
         key: K,
     ) -> Result<priority::Entry<'a, K, P, V>, crate::mem::Rejected<K, errors::Full>> {
         let hash = self.hasher.hash(&key);
-        match map::raw::Probe::new(&mut self.core, hash, |pair| pair.key.eq(&key)).entry() {
+        match map::raw::entry(&mut self.core, hash, |pair| pair.key.eq(&key)) {
             map::Entry::Occupied(raw) => Ok(priority::Entry::Occupied(raw)),
             map::Entry::Vacant(Some(entry)) => {
                 Ok(priority::Entry::Vacant(priority::Vacant { entry, key }))
@@ -112,11 +112,11 @@ where
     /// Returns an occupied entry when the key is present.
     pub fn occupied<'a>(&'a mut self, key: &K) -> Option<priority::Occupied<'a, K, P, V>> {
         let hash = self.hasher.hash(key);
-        map::raw::Probe::find(&mut self.core, hash, |pair| pair.key.eq(key))
+        map::raw::find(&mut self.core, hash, |pair| pair.key.eq(key))
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
-        map::raw::Probe::find(&self.core, self.hasher.hash(key), |pair| pair.key.eq(key))
+        map::raw::find(&self.core, self.hasher.hash(key), |pair| pair.key.eq(key))
     }
 
     pub fn contains_key(&self, key: &K) -> bool {

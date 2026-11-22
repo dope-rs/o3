@@ -5,6 +5,17 @@ use cycle::Policy;
 pub(in crate::depot::arena::slab) use free::Free;
 pub(in crate::depot) use occupied::Occupied;
 pub use pending::Pending;
+pub(super) type Issued<
+    'a,
+    T,
+    const MAX: u32 = { u32::MAX },
+    M = Exclusive<false>,
+    const N: usize = 1,
+    P = (),
+    S = storage::Heap,
+> = crate::mem::Lease<Pending<'a, T, MAX, M, N, P, S>, crate::mem::lease::Open>;
+pub(super) type Installed<'a, T, const MAX: u32, M, const N: usize> =
+    crate::mem::Lease<Busy<'a, T, MAX, M, N>, crate::mem::lease::Open>;
 
 use crate::{
     alloc,

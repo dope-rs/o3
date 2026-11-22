@@ -7,7 +7,11 @@ use crate::{
         self,
         queue::{
             links,
-            resident::{self, Bounds, Capacity, Draining, Error, Extent, Target, raw::Entry},
+            resident::{
+                self, Bounds, Capacity, Draining, Error, Extent, GrantIndex,
+                handoff::Cancel,
+                raw::{Entry, Node, View},
+            },
             round,
         },
     },
@@ -15,9 +19,9 @@ use crate::{
 
 /// One resident entry keyed by its exact index and current lane.
 #[derive(Clone, Copy)]
-pub struct Key {
+pub(super) struct Key {
     index: links::Index,
-    lane: Position,
+    pub(super) lane: Position,
 }
 
 /// One lane admitted by its owner's immutable extent.
@@ -56,32 +60,20 @@ impl<T> Clone for Lane<'_, T> {
 
 impl<T> Copy for Lane<'_, T> {}
 
-/// Marker for lanes whose residents leave through `pop` or `take`.
-pub enum Plain {}
-
-/// Marker for lanes whose residents may park awaiting an explicit claim.
-pub enum Parking {}
+type Storage<T, L> = alloc::raw::Block<Capacity<T, L>, (), (), Node<T>>;
 
 /// Stable resident values partitioned among runtime FIFO lanes and an active ring.
-pub struct Lanes<T, M, L = num::NonZero<usize>> {
-    storage: alloc::raw::Block<Capacity<T, L>, (), (), resident::raw::Node<T>>,
-    thread: marker::PhantomData<(ThreadBound, M)>,
+pub struct Lanes<W, G, P, L = num::NonZero<usize>> {
+    storage: Storage<Entry<W, G>, L>,
+    thread: marker::PhantomData<(ThreadBound, P)>,
     round: links::Cycle,
     free: links::Free,
-    pub(super) draining: Draining,
+    draining: Draining,
 }
 
-/// Exact outcome of removing one resident from a parking lane.
-pub(super) enum Removal<'a, T> {
-    Linked,
-    Parked(&'a T),
-    Empty,
-}
-
-impl<T, M, L> Lanes<T, M, L> {
+impl<W, G, P, L> Lanes<W, G, P, L> {
     pub fn try_new(capacity: usize, lanes: L) -> Result<Self, Error>
     where
-        T: Default,
         L: Extent,
     {
         let extent = Capacity::new(capacity, lanes)?;
@@ -96,9 +88,9 @@ impl<T, M, L> Lanes<T, M, L> {
                 } else {
                     u32::MAX
                 };
-                resident::raw::Node::vacant(T::default(), index as u32, next)
+                Node::vacant(Entry::default(), index as u32, next)
             },
-            |index| resident::raw::Node::vacant(links::Chain::new(), index as u32, u32::MAX),
+            |index| Node::vacant(links::Chain::new(), index as u32, u32::MAX),
         )
         .map_err(Error::Exhausted)?;
         Ok(Self {
@@ -126,65 +118,30 @@ impl<T, M, L> Lanes<T, M, L> {
         Ok(Position(unsafe { links::Index::new_usize(index) }))
     }
 
-    fn insert(&self, lane: Position) -> Option<(Key, &T)> {
-        let entries = self.storage.as_ref();
-        // SAFETY: `self.free` and `entries` share this one `Capacity` extent, and
-        // every hooked key was acquired from that same slice, so the vacant chain
-        // stays acyclic inside it.
-        let view = unsafe { resident::raw::View::acquire(&self.free, entries) }?;
-        // SAFETY: acquisition retains this detached hook and the admitted lane
-        // belongs to this exact owner's reciprocal active ring.
-        round::Join::insert(unsafe {
-            depot::raw::Proof::new((self.join(lane, entries), *view.key()))
-        });
-        Some((
-            Key {
-                index: *view.key(),
-                lane,
-            },
-            view.into_ref(),
-        ))
-    }
-
-    fn relink_back(&self, key: &mut Key, lane: Position, linked: bool) {
-        let entries = self.storage.as_ref();
-        let target = self.join(lane, entries);
-        if linked {
-            if key.lane == lane {
-                return;
-            }
-            // SAFETY: this key retains its exact current lane membership.
-            let vacant = round::Join::remove(unsafe {
-                depot::raw::Proof::new((self.join(key.lane, entries), key.index))
-            });
-            // SAFETY: removal transfers the same hook into its admitted destination.
-            round::Join::push(unsafe { depot::raw::Proof::new((target, vacant)) });
-        } else {
-            // SAFETY: the retained key is detached in this exact owner's store.
-            round::Join::insert(unsafe { depot::raw::Proof::new((target, key.index)) });
-        }
-        key.lane = lane;
-    }
-
-    pub(super) fn pop(&self, lane: Position) -> Option<resident::raw::View<'_, T>> {
+    pub(super) fn pop<const PARK: bool>(&self, lane: Position) -> Option<&Entry<W, G>> {
         let entries = self.storage.as_ref();
         // SAFETY: the admitted lane retains its reciprocal FIFO and exact active ring.
         let vacant = round::Join::pop(unsafe { depot::raw::Proof::new(self.join(lane, entries)) })?;
-        let view = Self::view(entries, vacant.index());
-        vacant.idle();
-        Some(view)
+        let entry = Self::view(entries, vacant.index()).into_ref();
+        if PARK {
+            vacant.park();
+        } else {
+            vacant.idle();
+        }
+        Some(entry)
     }
 
-    pub(super) fn take<const ROTATE: bool>(&self) -> Option<&T> {
-        let entries = self.storage.as_ref();
+    pub(super) fn take<const ROTATE: bool>(&self) -> Option<W> {
         let lane = Position(self.round.first()?);
+        let entries = self.storage.as_ref();
         // SAFETY: this exact active front proves a reciprocal nonempty lane.
         let vacant = round::Join::active::<ROTATE>(unsafe {
             depot::raw::Proof::new(self.join(lane, entries))
         });
-        let view = Self::view(entries, vacant.index());
+        let entry = Self::view(entries, vacant.index());
         vacant.idle();
-        Some(view.into_ref())
+        // SAFETY: removing the front transfers its initialized wake exactly once.
+        Some(unsafe { entry.take() })
     }
 
     pub fn has_waiters(&self) -> bool {
@@ -202,17 +159,17 @@ impl<T, M, L> Lanes<T, M, L> {
     pub(super) fn is_empty(&self, lane: Position) -> bool {
         let lanes = self.storage.tail();
         // SAFETY: the admitted lane belongs to this owner's immutable lane extent.
-        unsafe { resident::raw::View::new(lanes, lane.index()) }.is_empty()
+        unsafe { View::new(lanes, lane.index()) }.is_empty()
     }
 
     fn join<'a>(
         &'a self,
-        lane: Position,
-        entries: &'a [resident::raw::Node<T>],
-    ) -> round::Join<'a, [resident::raw::Node<T>], [resident::raw::Node<links::Chain>]> {
+        position: Position,
+        entries: &'a [Node<Entry<W, G>>],
+    ) -> round::NodeJoin<'a, Entry<W, G>> {
         let lanes = self.storage.tail();
-        // SAFETY: each private Position was admitted by this owner's immutable extent.
-        let lane = unsafe { resident::raw::View::new(lanes, lane.index()) };
+        // SAFETY: this private position was admitted by this owner's immutable extent.
+        let lane = unsafe { View::new(lanes, position.index()) };
         round::Join {
             hooks: entries,
             lanes,
@@ -222,149 +179,141 @@ impl<T, M, L> Lanes<T, M, L> {
         }
     }
 
-    fn view(entries: &[resident::raw::Node<T>], index: links::Index) -> resident::raw::View<'_, T> {
+    fn view(entries: &[Node<Entry<W, G>>], index: links::Index) -> View<'_, Entry<W, G>> {
         // SAFETY: callers retain a key or hook admitted by this exact owned store.
-        unsafe { resident::raw::View::new(entries, index) }
+        unsafe { View::new(entries, index) }
+    }
+
+    /// Takes the next value in drain order and ends draining at quiescence.
+    #[must_use = "a drained item remains caller-owned"]
+    pub fn drain_next(&self) -> Option<W> {
+        self.draining.drain(|| self.take::<false>())
     }
 }
 
-impl<T, M, const N: usize> Lanes<T, M, resident::Fixed<N>> {
+impl<W, G, P, const N: usize> Lanes<W, G, P, resident::Fixed<N>> {
     pub fn lane<const I: usize>(&self) -> Lane<'_, Self> {
         self.at(Position::new::<N, I>())
     }
 }
 
-impl<W, G, M, L> Lanes<Entry<W, G>, M, L> {
-    /// Takes the next value in drain order and ends draining at quiescence.
-    #[must_use = "a drained item remains caller-owned"]
-    pub fn drain_next(&self) -> Option<W> {
-        self.draining.drain(|| {
-            let entry = self.take::<false>()?;
-            // SAFETY: take removed one initialized wake value from the ring.
-            Some(unsafe { entry.take() })
-        })
-    }
-}
-
-impl<'a, W, G, M, L> Lane<'a, Lanes<Entry<W, G>, M, L>> {
-    pub fn try_keep<P>(
+impl<'a, W, G, P: GrantIndex, L> Lane<'a, Lanes<W, G, P, L>> {
+    pub fn try_keep(
         self,
-        slot: &mut resident::Lease<'a, Lanes<Entry<W, G>, M, L>>,
+        slot: &mut resident::Lease<'a, W, G, P, L>,
         value: W,
     ) -> Result<(), resident::Reject<P>>
     where
         W: Copy,
-        Lanes<Entry<W, G>, M, L>: Target<Parked = P>,
     {
         let index = self.position.index().get();
         if self.owner.is_draining() {
             return Err(resident::Reject::Draining { index });
         }
-        let entry = match slot.active() {
+        let view = match slot.active.as_mut() {
             Some((active, key)) => {
-                let view = Lanes::<_, M, L>::view(active.storage.as_ref(), key.index);
-                let linked = is_linked(view);
-                if !linked
-                    && let Some(index) =
-                        <Lanes<Entry<W, G>, M, L> as Target>::detached_grant(view, index)
-                {
+                let same_owner = ptr::eq(*active, self.owner);
+                let entries = active.storage.as_ref();
+                let view = Lanes::<_, _, P, L>::view(entries, key.index);
+                let linked = same_owner && key.index.is_linked(view.hook());
+                if !linked && let Some(index) = view.grant_index(index) {
                     return Err(resident::Reject::GrantPending { index });
                 }
-                if !ptr::eq(active, self.owner) {
+                if !same_owner {
                     return Err(resident::Reject::Active { index });
                 }
-                active.relink_back(key, self.position, linked);
-                &**view.into_ref()
+                let previous = linked.then_some(key.lane);
+                if previous != Some(self.position) {
+                    self.push(entries, view, previous);
+                    key.lane = self.position;
+                }
+                view
             }
             None => {
-                let Some((key, entry)) = self.owner.insert(self.position) else {
-                    return Err(resident::Reject::Full { index });
-                };
-                slot.set(self.owner, key);
-                entry
+                let entries = self.owner.storage.as_ref();
+                // SAFETY: the free list and nodes share this owner's immutable extent.
+                let view = unsafe { View::acquire(&self.owner.free, entries) }
+                    .ok_or(resident::Reject::Full { index })?;
+                self.push(entries, view, None);
+                slot.active = Some((
+                    self.owner,
+                    Key {
+                        index: *view.key(),
+                        lane: self.position,
+                    },
+                ));
+                view
             }
         };
-        entry.initialize(value);
+        view.initialize(value);
         Ok(())
+    }
+
+    fn push(
+        self,
+        entries: &[Node<Entry<W, G>>],
+        view: View<'_, Entry<W, G>>,
+        previous: Option<Position>,
+    ) {
+        let target = self.owner.join(self.position, entries);
+        let vacant = match previous {
+            // SAFETY: the lease retained this resident's exact lane membership.
+            Some(lane) => round::Join::remove(unsafe {
+                depot::raw::Proof::new((self.owner.join(lane, entries), *view.key()))
+            }),
+            // SAFETY: a new or rearmed lease owns its detached hook outside every list.
+            None => unsafe { view.detached() },
+        };
+        // SAFETY: both the detached hook and destination belong to this lease's owner.
+        round::Join::push(unsafe { depot::raw::Proof::new((target, vacant)) });
     }
 
     #[must_use = "a taken item remains caller-owned"]
     pub fn take_one(self) -> Option<W> {
-        let entry = self.owner.pop(self.position)?;
-        // SAFETY: pop detached one initialized wake value; its registration retains the slot.
+        let entry = self.owner.pop::<false>(self.position)?;
+        // SAFETY: pop detached one initialized wake; its registration retains the slot.
         Some(unsafe { entry.take() })
     }
 }
 
-impl<T, L> Lanes<T, Parking, L> {
-    pub(super) fn park(&self, lane: Position) -> Option<&T> {
-        let entries = self.storage.as_ref();
-        // SAFETY: the admitted lane retains its reciprocal FIFO and exact active ring.
-        let vacant = round::Join::pop(unsafe { depot::raw::Proof::new(self.join(lane, entries)) })?;
-        let view = Self::view(entries, vacant.index());
-        vacant.park();
-        Some(view.into_ref())
-    }
-
-    pub(super) fn claim(&self, key: Key) -> Option<&T> {
+impl<W, G, L> Lanes<W, G, usize, L> {
+    pub(super) fn claim(&self, key: Key) -> Option<&Entry<W, G>> {
         let view = Self::view(self.storage.as_ref(), key.index);
         let vacant = view.unpark()?;
         self.free.recycle(vacant);
-        Some(&**view.into_ref())
-    }
-
-    pub(super) fn remove(&self, key: Key) -> Removal<'_, T> {
-        let entries = self.storage.as_ref();
-        let view = Self::view(entries, key.index);
-        if is_linked(view) {
-            // SAFETY: this key retains its exact current lane membership.
-            let vacant = round::Join::remove(unsafe {
-                depot::raw::Proof::new((self.join(key.lane, entries), key.index))
-            });
-            self.free.recycle(vacant);
-            Removal::Linked
-        } else if let Some(vacant) = view.unpark() {
-            self.free.recycle(vacant);
-            Removal::Parked(&**view.into_ref())
-        } else {
-            // SAFETY: this key is neither linked nor parked, so its hook is
-            // detached from every list of this owner and returns to `self.free`,
-            // which owns this exact slice.
-            unsafe { depot::raw::Hooks::recycle(entries, &self.free, *view.key()) };
-            Removal::Empty
-        }
+        Some(view.into_ref())
     }
 }
 
-impl<T, L> Lanes<T, Plain, L> {
-    pub(super) fn remove(&self, key: Key) -> Option<Position> {
+impl<W, G, P: GrantIndex, L> Lanes<W, G, P, L> {
+    pub(super) fn remove(&self, key: Key) -> Cancel<&Entry<W, G>> {
         let entries = self.storage.as_ref();
         let view = Self::view(entries, key.index);
-        if is_linked(view) {
-            // SAFETY: this key retains its exact current lane membership.
+        let (vacant, result) = if key.index.is_linked(view.hook()) {
+            // SAFETY: the lease retains this exact resident's current lane membership.
             let vacant = round::Join::remove(unsafe {
                 depot::raw::Proof::new((self.join(key.lane, entries), key.index))
             });
-            self.free.recycle(vacant);
-            None
+            (vacant, Cancel::Wake)
         } else {
-            // SAFETY: this key is not linked, so its hook is detached from every
-            // list of this owner and returns to `self.free`, which owns this exact
-            // slice.
-            unsafe { depot::raw::Hooks::recycle(entries, &self.free, *view.key()) };
-            Some(key.lane)
-        }
+            let result = if view.grant_index::<P>(key.lane.index().get()).is_some() {
+                Cancel::Grant(&**view.into_ref())
+            } else {
+                Cancel::Empty
+            };
+            // SAFETY: the unlinked lease owns this hook outside the FIFO and free list.
+            (unsafe { view.detached() }, result)
+        };
+        self.free.recycle(vacant);
+        result
     }
-}
-
-fn is_linked<T>(view: resident::raw::View<'_, T>) -> bool {
-    view.key().is_linked(view.hook())
 }
 
 const _: () = {
+    assert!(mem::size_of::<Storage<(), num::NonZero<usize>>>() == 24);
+    assert!(mem::size_of::<resident::fifo::Fifo<()>>() == 5 * mem::size_of::<usize>());
     assert!(
-        mem::size_of::<alloc::raw::Block<Capacity<()>, (), (), resident::raw::Node<()>>>() == 24
+        mem::size_of::<Option<resident::fifo::Fifo<()>>>()
+            == mem::size_of::<resident::fifo::Fifo<()>>()
     );
-    assert!(mem::size_of::<Lanes<(), Plain>>() == 5 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<Lanes<(), Plain>>>() == mem::size_of::<Lanes<(), Plain>>());
 };

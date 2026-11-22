@@ -12,6 +12,9 @@ pub mod phase;
 pub mod set;
 pub use join::Join;
 
+pub(super) type NodeJoin<'a, T> =
+    Join<'a, [crate::depot::raw::Node<T>], [crate::depot::raw::Node<links::Chain>]>;
+
 /// The first admission failed against this allocation's exact domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bounds {

@@ -13,45 +13,63 @@ use o3::depot::{
     arena::slab::{
         self,
         external::{self, errors, shared},
-        key, lookup,
+        key::{self, Observation},
+        lookup,
     },
     capacity,
 };
 
 #[test]
 fn rejects_observed_state() {
-    let result = slab::Store::<u32, (), 2>::try_new(capacity::Count::new(1));
-    let mut table = result.expect("required fixture outcome");
-    let first = key::Handle::from_parts(key::Parts::new(0, key::Generation::MIN));
-    assert!(
-        matches!(table.try_get(first), Err(key::Error::Free { key, actual }) if key == first && actual == first.generation()),
-        "uninitialized slot must report its exact free generation"
-    );
-    let outside = key::Handle::from_parts(key::Parts::new(7, key::Generation::MIN));
-    assert!(
-        matches!(table.try_get(outside), Err(key::Error::Index { key, capacity }) if key == outside && capacity == capacity::Count::new(1)),
-        "lookup must preserve the rejected key and capacity"
-    );
-    let inserted = table.insert(11);
-    assert!((inserted) == (Ok(first)));
-    assert_eq!(table.remove(first), Some(11));
-    let inserted = table.insert(13);
-    let second = inserted.expect("required fixture outcome");
-    assert!(matches!(table.try_get(second), Ok(&13)));
-    assert!(
-        matches!(table.try_get(first), Err(key::Error::Generation { key, actual }) if key == first && actual == second.generation()),
-        "stale identity must preserve both generations"
-    );
-    {
-        let selected = table.try_entry(second);
-        let mut selected = selected.expect("required fixture outcome");
-        *selected.get_mut() += 4;
-        assert_eq!(selected.get(), &17);
-        assert_eq!(selected.remove(), 17);
+    let capacity = capacity::Count::new(1);
+    let mut table = slab::Store::<u32, (), 2>::try_new(capacity).expect("one slot");
+    let actual = key::Generation::MIN;
+    let first = key::Handle::from_parts(key::Parts::new(0, actual));
+    let free = table.try_get(first).expect_err("free slot");
+    assert_eq!(free.into_parts(), (first, Observation::Free { actual }));
+    for index in [1, u32::MAX] {
+        let outside = key::Handle::from_parts(key::Parts::new(index, actual));
+        let error = table.try_get(outside).expect_err("outside slab");
+        assert_eq!(
+            error.into_parts(),
+            (outside, Observation::Index { capacity })
+        );
     }
-    assert!(
-        matches!(table.try_get(second), Err(key::Error::Retired { key, actual, retired: () }) if key == second && actual == second.generation()),
-        "exhausted generation must report retirement"
+
+    assert_eq!(table.insert(11), Ok(first));
+    assert_eq!(table.remove(first), Some(11));
+    let second = table.insert(13).expect("recycled slot");
+    let actual = second.generation();
+    let stale = table.try_get(first).expect_err("superseded key");
+    assert_eq!(
+        stale.into_parts(),
+        (first, Observation::Generation { actual })
+    );
+    assert!(matches!(table.try_get(second), Ok(&13)));
+    let mut selected = table.try_entry(second).expect("current identity");
+    *selected.get_mut() += 4;
+    assert_eq!(selected.get(), &17);
+    assert_eq!(selected.remove(), 17);
+
+    let retired = table.try_get(second).expect_err("retired slot");
+    let (index, epoch, seen) = retired.observation();
+    assert_eq!((index, epoch), (second.index(), actual.nonzero()));
+    assert_eq!(
+        seen,
+        Observation::Retired {
+            actual,
+            retired: &()
+        }
+    );
+    assert_eq!(
+        retired.into_parts(),
+        (
+            second,
+            Observation::Retired {
+                actual,
+                retired: ()
+            }
+        )
     );
 }
 
@@ -87,9 +105,13 @@ fn retains_free_links() {
             let selected = vacant.stage(index as u32).commit();
             keys[index] = selected.key();
         }
+        let seen = Observation::Generation {
+            actual: keys[index].generation(),
+        };
         assert!(
-            matches!(table.try_entry(old), Err(key::Error::Generation { key, actual }) if key == old && actual == keys[index].generation()),
-            "reused slot must reject its previous generation"
+            table
+                .try_entry(old)
+                .is_err_and(|error| error.into_parts() == (old, seen))
         );
     }
     for (index, key) in keys.into_iter().enumerate() {
@@ -109,27 +131,24 @@ fn splits_disjoint_slots() {
     let mut table =
         (slab::Store::<u32>::try_new(capacity::Count::new(3))).expect("three-slot backing");
     let first = (table.insert(11)).expect("occupied predecessor");
-    for index in [1, 2, 3] {
+    let actual = first.generation();
+    for (index, expected) in [
+        (1, Observation::Reserved { actual }),
+        (2, Observation::Free { actual }),
+        (
+            3,
+            Observation::Index {
+                capacity: capacity::Count::new(3),
+            },
+        ),
+    ] {
         let vacant = (table.try_vacant()).expect("reservation returned after every rejection");
-        let attempt = key::Handle::from_parts(key::Parts::new(index, key::Generation::MIN));
-        {
-            let result = vacant.try_split(attempt);
-            assert!(
-                matches!(
-                    result,
-                    Err(key::Error::Reserved { key, actual })
-                        if index == 1 && key == attempt && actual == attempt.generation()
-                ) || matches!(
-                    result,
-                    Err(key::Error::Free { key, actual })
-                        if index == 2 && key == attempt && actual == attempt.generation()
-                ) || matches!(
-                    result,
-                    Err(key::Error::Index { key, capacity })
-                        if index == 3 && key == attempt && capacity == capacity::Count::new(3)
-                )
-            );
-        }
+        let attempt = key::Handle::from_parts(key::Parts::new(index, actual));
+        assert!(
+            vacant
+                .try_split(attempt)
+                .is_err_and(|error| error.into_parts() == (attempt, expected))
+        );
         assert!((table.len()) == (capacity::Count::new(1)));
     }
     let ((), counts) = Tracker::measure(|| {
@@ -160,16 +179,22 @@ fn rejects_stale_split() {
     assert_eq!(table.remove(first), Some(11));
     let last = (table.insert(13)).expect("last generation");
     let vacant = (table.try_vacant()).expect("other physical slot");
+    let actual = last.generation();
     assert!(
-        matches!(vacant.try_split(first), Err(key::Error::Generation { key, actual })
-        if key == first && actual == last.generation())
+        vacant
+            .try_split(first)
+            .is_err_and(|error| error.into_parts() == (first, Observation::Generation { actual }))
     );
     assert_eq!(table.remove(last), Some(13));
     let vacant = (table.try_vacant()).expect("rejected split returned the reservation");
-    assert!(
-        matches!(vacant.try_split(last), Err(key::Error::Retired { key, actual, retired: () })
-        if key == last && actual == last.generation())
-    );
+    assert!(vacant.try_split(last).is_err_and(|error| error.into_parts()
+        == (
+            last,
+            Observation::Retired {
+                actual,
+                retired: ()
+            }
+        )));
     table.insert(17).as_ref().expect("required fixture outcome");
 }
 

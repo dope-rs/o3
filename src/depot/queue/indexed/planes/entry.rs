@@ -81,23 +81,16 @@ impl<'storage, T, const PLANES: usize, const PLANE: usize>
         let hooks = Hooks::<T, PLANES, PLANE>(&self.set.entries);
         let queue = &self.set.queues[PLANE];
         // SAFETY: Front owns the exact set and plane throughout both mutations.
-        let vacant = crate::depot::raw::Removal::commit(unsafe {
-            crate::depot::raw::Pop::at(queue, &hooks, self.index)
-        });
-
-        crate::depot::raw::Insert::commit(unsafe {
-            crate::depot::raw::Insert::<u32>::from_vacant(queue, &hooks, vacant)
-        });
+        unsafe { queue.rotate_front(&hooks, self.index) };
     }
 
     /// Detaches this exact front while retaining exclusive payload access.
     pub fn pop(self) -> Entry<'storage, T, PLANES> {
         let hooks = Hooks::<T, PLANES, PLANE>(&self.set.entries);
         // SAFETY: this phase retains the exact front and its original plane.
-        crate::depot::raw::Removal::commit(unsafe {
-            crate::depot::raw::Pop::at(&self.set.queues[PLANE], &hooks, self.index)
-        })
-        .idle();
+        unsafe { self.set.queues[PLANE].pop(&hooks, self.index) }
+            .0
+            .idle();
         self.into_phase()
     }
 }

@@ -4,8 +4,8 @@
 use std::{cell, marker, mem, num};
 
 pub use lanes::Lane;
-use lanes::{Key, Lanes, Parking, Plain, Position, Removal};
-use lease::{Lease, Target};
+use lanes::{Key, Lanes, Position};
+use lease::{GrantIndex, Lease};
 
 use crate::{
     alloc,

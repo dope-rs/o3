@@ -133,7 +133,7 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
     }
 
     pub fn find(&self, id: Id) -> Option<(Key<MAX>, &T)> {
-        let map::raw::State::Occupied(bucket) = self.scan(id) else {
+        let Some(map::Entry::Occupied(bucket)) = self.scan(id) else {
             return None;
         };
         // SAFETY: the retained occupied bucket names a live record in this owner.
@@ -153,7 +153,7 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
         id: Id,
     ) -> map::Entry<Occupied<'_, T, H, MAX>, Option<Vacant<'_, T, H, MAX>>> {
         match self.scan(id) {
-            map::raw::State::Occupied(bucket) => {
+            Some(map::Entry::Occupied(bucket)) => {
                 let index = unsafe { self.index(&bucket) };
                 map::Entry::Occupied(Occupied {
                     table: self,
@@ -161,14 +161,14 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
                     index,
                 })
             }
-            map::raw::State::Vacant(bucket) if self.available != 0 => {
+            Some(map::Entry::Vacant(bucket)) if self.available != 0 => {
                 map::Entry::Vacant(Some(Vacant {
                     table: self,
                     bucket,
                     id,
                 }))
             }
-            map::raw::State::Vacant(_) | map::raw::State::Full => map::Entry::Vacant(None),
+            Some(map::Entry::Vacant(_)) | None => map::Entry::Vacant(None),
         }
     }
 
@@ -196,7 +196,7 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
         record.matches(key).then_some(record)
     }
 
-    fn scan(&self, id: Id) -> map::raw::State {
+    fn scan(&self, id: Id) -> Option<map::raw::Bucket> {
         match map::raw::scan::<_, Infallible, true>(self, self.hash.hash(&id), |bucket| {
             let index = unsafe { self.index(&bucket) };
             Ok(unsafe { self.at(index) }.id == id.get())

@@ -28,7 +28,7 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
         let (lane, vacant) = source.into_inner();
         let activate = lane.entries.is_empty();
         // SAFETY: the source retains this exact vacant hook and reciprocal destination.
-        unsafe { vacant.push(lane.entries, lane.hooks) };
+        unsafe { lane.entries.push(lane.hooks, vacant) };
         if activate {
             // SAFETY: the empty lane was absent from its active ring.
             unsafe { lane.active.push(lane.lanes, lane.index) };
@@ -90,9 +90,7 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
         self,
         index: links::Index,
     ) -> links::Detached<'a> {
-        let change = unsafe { depot::raw::Pop::at(self.entries, self.hooks, index) };
-        let last = change.is_last();
-        let vacant = depot::raw::Removal::commit(change);
+        let (vacant, last) = unsafe { self.entries.pop(self.hooks, index) };
         if last {
             if ACTIVE {
                 unsafe { self.active.pop_front(self.lanes, self.index) };

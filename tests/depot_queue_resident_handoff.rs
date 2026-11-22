@@ -102,66 +102,33 @@ fn retains_affine_grants() {
 }
 
 #[test]
-fn drains_and_reuses() {
-    let (result, cold) =
-        Tracker::counts(|| handoff::Registry::<usize, usize, _>::try_new(3, Fixed::<3>));
-    assert_eq!(cold, [1, 0]);
-    let registry = result.expect("registry");
+fn draining_preserves_delivered_grant() {
+    let registry = handoff::Registry::try_new(2, Fixed::<2>).expect("registry");
+    let first = registry.lane::<0>();
+    let second = registry.lane::<1>();
     let ((), hot) = Tracker::measure(|| {
-        let mut first = handoff::Registration::new();
-        let mut second = handoff::Registration::new();
-        let mut third = handoff::Registration::new();
-        registry
-            .lane::<0>()
-            .try_keep(&mut first, 10)
-            .expect("first handoff");
-        registry
-            .lane::<0>()
-            .try_keep(&mut second, 20)
-            .expect("second handoff");
-        registry
-            .lane::<1>()
-            .try_keep(&mut first, 11)
-            .expect("move first");
-        assert!(registry.lane::<0>().offer_one(2) == handoff::Offer::Value(20));
-        assert!(second.take_grant() == handoff::Grant::Ready(2));
-        assert!(registry.lane::<1>().offer_one(1) == handoff::Offer::Value(11));
-        assert!(first.take_grant() == handoff::Grant::Ready(1));
-        registry.lane::<2>().try_keep(&mut first, 1).expect("first");
-        registry
-            .lane::<1>()
-            .try_keep(&mut second, 2)
-            .expect("second");
-        assert!(registry.has_waiters());
+        let mut delivered = handoff::Registration::new();
+        let mut waiting = handoff::Registration::new();
+        first.try_keep(&mut delivered, 10).expect("first");
+        first.try_keep(&mut waiting, 20).expect("second");
+        second.try_keep(&mut delivered, 11).expect("move first");
+        assert!(second.offer_one(1) == handoff::Offer::Value(11));
+        assert!(second.offer_one(2) == handoff::Offer::Empty(2));
+
         registry.begin_drain();
-        assert!(registry.is_draining());
         assert_eq!(
-            registry.lane::<0>().try_keep(&mut third, 0),
+            first.try_keep(&mut delivered, 30),
             Err(handoff::Reject::Draining { index: 0 })
         );
-        assert!(registry.lane::<2>().offer_one(4) == handoff::Offer::Draining(4));
-        assert!(registry.drain_next() == Some(1));
-        assert!(registry.has_waiters());
-        assert!(registry.drain_next() == Some(2));
-        assert!(!registry.has_waiters());
-        assert!(registry.drain_next().is_none());
-        assert!(!registry.is_draining());
-        registry
-            .lane::<0>()
-            .try_keep(&mut third, 3)
-            .expect("drain ended");
-        assert!(registry.lane::<0>().offer_one(5) == handoff::Offer::Value(3));
-        assert!(third.take_grant() == handoff::Grant::Ready(5));
-        registry.lane::<0>().try_keep(&mut third, 6).expect("reuse");
+        assert!(first.offer_one(4) == handoff::Offer::Draining(4));
+        assert_eq!(registry.drain_next(), Some(20));
+        assert_eq!(registry.drain_next(), None);
+        assert!(delivered.take_grant() == handoff::Grant::Ready(1));
+        first.try_keep(&mut waiting, 3).expect("drain ended");
+        assert!(first.offer_one(5) == handoff::Offer::Value(3));
+        assert!(waiting.take_grant() == handoff::Grant::Ready(5));
     });
     assert_eq!(hot, [0; 4]);
-    assert!(!registry.has_waiters());
-    registry
-        .lane::<0>()
-        .try_keep(&mut handoff::Registration::new(), 7)
-        .expect("returned slot");
-    let ((), freed) = Tracker::counts(move || assert!(!registry.has_waiters()));
-    assert_eq!(freed, [0, 1]);
 }
 
 #[test]

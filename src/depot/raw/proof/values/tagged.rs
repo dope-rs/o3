@@ -21,10 +21,9 @@ unsafe impl<S: crate::depot::raw::TagStore> crate::depot::raw::TagEntry
 }
 
 // SAFETY: a keyed lane is created only from its exact admitted node and unique owner.
-unsafe impl<S: crate::depot::raw::TagStore, const INITIALIZED: bool> crate::depot::raw::TagEntry
-    for tagged::Endpoint<&mut S, links::Index, INITIALIZED>
+unsafe impl<S: crate::depot::raw::TagStore> crate::depot::raw::TagEntry
+    for tagged::Endpoint<&mut S, links::Index>
 {
-    const INITIALIZED: bool = INITIALIZED;
     type Store = S;
     fn store(&self) -> &Self::Store {
         self.as_ref()
@@ -38,8 +37,8 @@ unsafe impl<S: crate::depot::raw::TagStore, const INITIALIZED: bool> crate::depo
 }
 
 // SAFETY: the endpoint and node retain the same original unique owner.
-unsafe impl<S: crate::depot::raw::TagStore, const INITIALIZED: bool> crate::depot::raw::TagTarget
-    for tagged::Endpoint<&mut S, links::Index, INITIALIZED>
+unsafe impl<S: crate::depot::raw::TagStore> crate::depot::raw::TagTarget
+    for tagged::Endpoint<&mut S, links::Index>
 {
     fn lane(&self) -> tagged::Endpoint<&Self::Store> {
         self.parts().0
@@ -47,10 +46,9 @@ unsafe impl<S: crate::depot::raw::TagStore, const INITIALIZED: bool> crate::depo
 }
 
 // SAFETY: the exclusive storage loan retains the validated node and excludes all competing mutation.
-unsafe impl<T, const N: usize, const L: usize, C: crate::depot::raw::Count, const INITIALIZED: bool>
-    crate::depot::raw::TagEntry for lanes::Position<'_, T, N, L, C, INITIALIZED>
+unsafe impl<T, const N: usize, const L: usize, C: crate::depot::raw::Count>
+    crate::depot::raw::TagEntry for lanes::Position<'_, T, N, L, C>
 {
-    const INITIALIZED: bool = INITIALIZED;
     type Store = lanes::Fifo<T, N, C>;
     fn store(&self) -> &Self::Store {
         self.store
@@ -64,8 +62,8 @@ unsafe impl<T, const N: usize, const L: usize, C: crate::depot::raw::Count, cons
 }
 
 // SAFETY: the constant lane is projected from the entry's same N-head owner.
-unsafe impl<T, const N: usize, const L: usize, C: crate::depot::raw::Count, const INITIALIZED: bool>
-    crate::depot::raw::TagTarget for lanes::Position<'_, T, N, L, C, INITIALIZED>
+unsafe impl<T, const N: usize, const L: usize, C: crate::depot::raw::Count>
+    crate::depot::raw::TagTarget for lanes::Position<'_, T, N, L, C>
 {
     fn lane(&self) -> tagged::Endpoint<&Self::Store> {
         tagged::Endpoint::constant::<L>(self.store)

@@ -53,7 +53,7 @@ impl<T, Tag, P> Store<T, Tag, P> {
         hash: u64,
         eq: impl Fn(&T) -> bool,
     ) -> Option<key::Handle<runtime::Domain<Tag>>> {
-        map::raw::Probe::find(&self.core, hash, eq)
+        map::raw::find(&self.core, hash, eq)
     }
 }
 
@@ -71,7 +71,7 @@ impl<T, Tag> Map<T, Tag> {
         hash: u64,
         eq: impl Fn(&T) -> Result<bool, E>,
     ) -> Result<Option<key::Handle<runtime::Domain<Tag>>>, E> {
-        map::raw::Probe::try_find(&self.core, hash, eq)
+        map::raw::try_find(&self.core, hash, eq)
     }
 
     pub fn try_entry<E>(
@@ -79,12 +79,10 @@ impl<T, Tag> Map<T, Tag> {
         hash: u64,
         eq: impl Fn(&T) -> Result<bool, E>,
     ) -> Entry<'_, T, Tag, E> {
-        Ok(
-            match map::raw::Probe::try_new(&mut self.core, hash, eq)?.entry() {
-                map::Entry::Occupied(entry) => map::Entry::Occupied(entry.with_phase()),
-                map::Entry::Vacant(entry) => map::Entry::Vacant(entry),
-            },
-        )
+        Ok(match map::raw::try_entry(&mut self.core, hash, eq)? {
+            map::Entry::Occupied(entry) => map::Entry::Occupied(entry.with_phase()),
+            map::Entry::Vacant(entry) => map::Entry::Vacant(entry),
+        })
     }
 
     pub fn try_create(
@@ -104,7 +102,7 @@ impl<T, Tag> Map<T, Tag> {
         make: impl FnOnce(links::Index) -> T,
     ) -> Result<entry::Live<'_, T, Tag, entry::Occupied>, errors::Create<Tag>> {
         let capacity = self.capacity();
-        match map::raw::Probe::new(&mut self.core, hash, eq).entry() {
+        match map::raw::entry(&mut self.core, hash, eq) {
             map::Entry::Occupied(entry) => Err(errors::Create::Occupied { key: entry.key() }),
             map::Entry::Vacant(None) => Err(errors::Create::Full { capacity }),
             map::Entry::Vacant(Some(entry)) => {

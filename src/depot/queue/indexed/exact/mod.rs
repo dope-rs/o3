@@ -30,10 +30,10 @@ impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
             |context, _| {
                 // SAFETY: admission retains every unvisited head; each earlier loan
                 // can mutate only its own popped slot.
-                let source = unsafe { crate::depot::raw::Proof::new(&self.store) };
-                let (entry, value) = fifo::Store::front_from(source).take();
+                let index = unsafe { self.store.chain::<0>().front_key() };
+                let value = unsafe { self.store.at(index.get()).take_head::<0>(index) };
                 // SAFETY: this physical identity belongs to the retained compact domain.
-                let index = unsafe { I::from_raw(entry.index().raw()) };
+                let index = unsafe { I::from_raw(index.raw()) };
                 visit(context, exact::Entry { owner: self, index }, value)
             },
         )))
@@ -48,13 +48,12 @@ impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
     }
 
     pub fn front(&self) -> Option<T> {
-        self.store.front_entry().map(|occupied| *occupied.get())
+        self.store.front::<0>()
     }
 
     /// Removes the head while retaining its original physical-slot admission.
     pub fn pop(&mut self) -> Option<(Live<&mut Self, I, ()>, T)> {
-        let (entry, value) = self.store.front_entry()?.take();
-        let index = entry.index();
+        let (index, value) = self.pop_head()?;
         // SAFETY: the retained owner still contains the exact initialized physical node.
         Some((
             unsafe { crate::depot::raw::Proof::new((self, I::from_raw(index.raw()))) },
@@ -82,27 +81,44 @@ impl<'a, T: Copy + Eq, I: crate::depot::raw::Compact> Entry<'a, T, I> {
     }
 
     pub fn schedule(&mut self, value: T) {
-        self.slot().replace::<true>(value);
+        self.replace::<true>(value);
     }
 
-    fn slot(&mut self) -> fifo::NodeEntry<'_, T> {
-        let store = &self.owner.store;
+    fn position(&self) -> links::Index {
         // SAFETY: admission retained this exact owner and represented identity.
-        let index = unsafe { links::Index::new_usize(self.index.into_raw() as usize) };
-        unsafe { store.at(index) }
+        unsafe { links::Index::new_raw(self.index.into_raw()) }
+    }
+
+    fn replace<const KEEP_EQUAL: bool>(&mut self, value: T) {
+        let index = self.position();
+        let entry = unsafe { self.owner.store.at(index.get()) };
+        if entry.linked::<0>(index) {
+            // SAFETY: the exclusive loan preserves the occupied slot across Eq.
+            if KEEP_EQUAL && unsafe { (*entry.value::<0>()).assume_init_read() } == value {
+                return;
+            }
+            unsafe { entry.write_back::<0, true>(index, value) };
+        } else {
+            unsafe { entry.write_back::<0, false>(index, value) };
+        }
     }
 
     pub fn unlink(&mut self, expected: T) {
-        self.slot().unlink(expected);
+        let index = self.position();
+        let entry = unsafe { self.owner.store.at(index.get()) };
+        if entry.linked::<0>(index)
+            && unsafe { (*entry.value::<0>()).assume_init_read() } == expected
+        {
+            // SAFETY: the exclusive loan prevents a replacement between Eq and removal.
+            unsafe { entry.unlink::<0>(index) };
+        }
     }
 
     /// Places this admitted node at the back, including an already queued value.
     pub fn requeue(&mut self, value: T) {
-        self.slot().replace::<false>(value);
+        self.replace::<false>(value);
     }
 }
-
-// SAFETY: the incoming Live owns the admitted physical node and exclusive FIFO borrow.
 
 const _: () = {
     assert!(mem::size_of::<Entry<'static, u64>>() == 2 * mem::size_of::<usize>());

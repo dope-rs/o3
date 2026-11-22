@@ -1,9 +1,9 @@
-use std::{marker, pin};
+use std::pin;
 
 use cycle::Policy;
 
 use crate::depot::arena::slab::{
-    entries,
+    entries, entry,
     key::{self, cycle},
     storage,
 };
@@ -12,7 +12,7 @@ use crate::depot::arena::slab::{
 ///
 /// The pinned owner forwards its own lifetime and tag; the free list and the
 /// generation check stay in o3 so both storage policies share them.
-pub struct Anchor<
+pub type Anchor<
     'a,
     T,
     Tag = (),
@@ -20,14 +20,12 @@ pub struct Anchor<
     const RECYCLE: bool = false,
     const PARTITIONS: usize = 1,
     S = storage::Heap,
-> where
-    cycle::Mode<RECYCLE>: Policy,
-    S: storage::Storage,
-{
-    pub(in crate::depot::arena::slab) entry:
-        entries::Pending<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, (), S>,
-    pub(in crate::depot::arena::slab) tag: marker::PhantomData<fn() -> Tag>,
-}
+> = entry::Slot<
+    entries::Pending<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, (), S>,
+    Tag,
+    true,
+    entry::Pinned,
+>;
 
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, S>
     Anchor<'a, T, Tag, MAX, RECYCLE, PARTITIONS, S>

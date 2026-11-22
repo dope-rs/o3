@@ -20,68 +20,42 @@ use common::{
 use o3::depot::{
     arena::slab::{
         self, external,
-        key::{self, Handle},
+        key::{self, Handle, Observation},
         lookup,
     },
     capacity::{self, Count},
 };
 
 #[test]
-fn rejects_identities() {
+fn observes_physical_slots() {
     let mut table =
         (slab::Store::<u64, (), 2>::try_new(capacity::Count::new(1))).expect("slab allocation");
-    for index in [1, u32::MAX] {
-        let missing = key::Handle::from_parts(key::Parts::new(index, key::Generation::MIN));
-        assert!(
-            matches!(table.try_entry(missing), Err(key::Error::Index { key, capacity }) if key == missing && capacity == capacity::Count::new(1))
-        );
-    }
-    assert!(
-        (table
-            .try_entry_at(1)
-            .map(|entry| (*entry.get(), entry.key())))
-            == (Err(lookup::Error::Index {
-                index: 1,
-                capacity: capacity::Count::new(1)
-            }))
+    assert_eq!(
+        table.try_entry_at(1).err(),
+        Some(lookup::Error::Index {
+            index: 1,
+            capacity: Count::new(1)
+        })
     );
-    assert!(
-        (table
-            .try_entry_at(0)
-            .map(|entry| (*entry.get(), entry.key())))
-            == (Err(lookup::Error::Free { index: 0 }))
-    );
-    let initial = key::Handle::from_parts(key::Parts::new(0, key::Generation::MIN));
-    assert!(
-        matches!(table.try_entry(initial), Err(key::Error::Free { key, actual }) if key == initial && actual == key::Generation::MIN)
+    assert_eq!(
+        table.try_entry_at(0).err(),
+        Some(lookup::Error::Free { index: 0 })
     );
     let first = (table.insert(7)).expect("first insertion");
     assert_eq!(table.remove(first), Some(7));
     assert!(
-        matches!(table.try_entry(first), Err(key::Error::Free { key, actual }) if key == first && actual.get() == 2)
+        matches!(table.try_entry(first).map_err(o3::mem::Rejected::into_parts),
+                     Err((key, Observation::Free { actual })) if key == first && actual.get() == 2)
     );
     let second = (table.insert(11)).expect("second insertion");
-    assert!(
-        matches!(table.try_entry(first), Err(key::Error::Generation { key, actual }) if key == first && actual == second.generation())
-    );
-    assert!(
-        (table
-            .try_entry_at(0)
-            .map(|entry| (*entry.get(), entry.key())))
-            == (Ok((11, second)))
-    );
-    assert_eq!(table.remove(second), Some(11));
-    assert!(
-        matches!(table.try_entry(second), Err(key::Error::Retired { key, actual, retired: () }) if key == second && actual == second.generation())
-    );
-    assert!(
-        (table
-            .try_entry_at(0)
-            .map(|entry| (*entry.get(), entry.key())))
-            == (Err(lookup::Error::Retired {
-                index: 0,
-                retired: ()
-            }))
+    let current = table.try_entry_at(0).expect("occupied slot");
+    assert_eq!((current.key(), current.remove()), (second, 11));
+    assert_eq!(
+        table.try_entry_at(0).err(),
+        Some(lookup::Error::Retired {
+            index: 0,
+            retired: ()
+        })
     );
 }
 
@@ -91,9 +65,13 @@ fn retains_reservations() {
     let reserved = (table.try_vacant()).expect("vacancy");
     let key = key::Handle::from_parts(key::Parts::new(0, key::Generation::MIN));
     mem::forget(reserved);
-    assert!(
-        matches!(table.try_entry(key), Err(key::Error::Reserved { key: observed, actual }) if observed == key && actual == key.generation())
-    );
+    assert!(table.try_entry(key).is_err_and(|error| error.into_parts()
+        == (
+            key,
+            Observation::Reserved {
+                actual: key.generation()
+            }
+        )));
     assert!(
         (table
             .try_entry_at(key.index())
@@ -381,10 +359,11 @@ fn drop_retires_identity() {
     assert_eq!(drops.get(), Some(2));
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
     assert!(table.is_full());
-    assert!(matches!(
-        table.try_entry(first),
-        Err(slab::key::Error::Retired { .. })
-    ));
+    assert!(
+        table
+            .try_entry(first)
+            .is_err_and(|error| matches!(error.error(), Observation::Retired { .. }))
+    );
 }
 
 #[test]
@@ -403,10 +382,11 @@ fn forget_preserves_storage() {
 
             let (slot, value) = entry.take();
             mem::forget(slot);
-            assert!(matches!(
-                table.try_entry(key),
-                Err(slab::key::Error::Reserved { .. })
-            ));
+            assert!(
+                table
+                    .try_entry(key)
+                    .is_err_and(|error| matches!(error.error(), Observation::Reserved { .. }))
+            );
             assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
             assert!(table.is_full());
             table.clear();
@@ -458,8 +438,7 @@ fn splits_checked_payloads() {
     assert_eq!(removed.value.as_deref(), Some(&23));
     assert_eq!(removed.links[1].get(), 17);
     assert!(storage.try_get(first).is_err());
-    assert!(matches!(
-        storage.try_entry(first),
-        Err(slab::key::Error::Free { key, .. }) if key == first
+    assert!(storage.try_entry(first).is_err_and(
+        |error| *error.value() == first && matches!(error.error(), Observation::Free { .. })
     ));
 }

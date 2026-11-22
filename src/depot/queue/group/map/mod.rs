@@ -112,19 +112,9 @@ impl<const LANES: usize> Tree<LANES> {
     }
 
     pub(in crate::depot::queue::group) fn find(&self, key: u64) -> Option<&Entry<LANES>> {
-        let mut link = self.root()?;
-        loop {
-            match link {
-                Link::Owner(owner) => {
-                    let entry: &Entry<LANES> = owner.bind(&self.map).into();
-                    return (entry.key == key).then_some(entry);
-                }
-                Link::Branch(branch) => {
-                    let branch: &Branch = branch.bind(&self.branches).into();
-                    link = branch.child(key);
-                }
-            }
-        }
+        let (owner, _) = self.root()?.leaf(&self.branches, key);
+        let entry = self.get(owner);
+        (entry.key == key).then_some(entry)
     }
 
     pub(in crate::depot::queue::group) fn select(
@@ -132,29 +122,23 @@ impl<const LANES: usize> Tree<LANES> {
         key: u64,
         lane: Index<LANES>,
     ) -> Option<(Node<Tag>, Option<Place>)> {
-        let (owner, phase) = match self.root()? {
-            Link::Owner(owner) => (owner, None),
-            Link::Branch(branch) => {
-                let (owner, branch) = path::select(&self.branches, branch, key);
-                (owner, Some(branch))
-            }
-        };
+        let (owner, place) = self.root()?.leaf(&self.branches, key);
         let entry = self.get(owner);
         if entry.key != key || lane.get(&entry.heads).is_none() {
             return None;
         }
-        Some((Node::new(owner.index()), phase))
+        Some((Node::new(owner.index()), place))
     }
 
     pub(in crate::depot::queue::group) fn get(&self, owner: &Node<Tag>) -> &Entry<LANES> {
-        owner.bind(&self.map).into()
+        owner.bind(&self.map)
     }
 
     pub(in crate::depot::queue::group) fn get_mut(
         &mut self,
         owner: &Node<Tag>,
     ) -> &mut Entry<LANES> {
-        owner.bind(&mut self.map).into().into_mut()
+        owner.bind(&mut self.map).into_mut()
     }
 
     pub(in crate::depot::queue::group) fn intern(
@@ -196,31 +180,15 @@ impl<const LANES: usize> Tree<LANES> {
     }
 
     pub(super) fn remove(&mut self, change: Change, key: u64) {
-        if let Some(place) = change.branch {
-            // SAFETY: the consumed change retains its distinct initialized branch and parent;
-            // later insertions are removed first, before this exact exclusive tree is reclaimed.
-            let branch: slab::Cursor<'_, Branch, BranchTag, { u32::MAX }, capacity::Count<LANES>> =
-                unsafe { crate::depot::raw::Proof::new((&mut self.branches, place)) }.into();
+        if let Some((index, parent)) = change.branch {
+            let branch = Node::<BranchTag>::new(index).bind(&mut self.branches);
+            let (removed, spare) = branch.detach().into_spare();
             // SAFETY: a retained branch keeps this tree's root initialized until unlink completes.
             let root = unsafe { self.root.assume_init_mut() };
-            branch.remove(|parent, removed| {
-                let sibling = removed.sibling(key);
-                match parent {
-                    Some(parent) => *parent.child_mut(key) = sibling,
-                    None => *root = sibling,
-                }
-            });
+            *root.edge(spare.core, parent, key) = removed.sibling(key);
+            spare.cancel();
         }
-        // SAFETY: the consumed change owns this exact live owner, now unlinked from its branch.
-        let owner: slab::Slot<
-            '_,
-            Entry<LANES>,
-            Tag,
-            { u32::MAX },
-            links::Hook,
-            0,
-            capacity::Count<LANES>,
-        > = unsafe { crate::depot::raw::Proof::new((&mut self.map, change.owner)) }.into();
+        let owner = Node::<Tag>::new(change.owner).bind(&mut self.map);
         owner.detach().discard();
     }
 }
@@ -245,37 +213,33 @@ impl<'a, const LANES: usize> Root<'a, LANES> {
         let root = unsafe { root.assume_init_mut() };
         let capacity = map.capacity();
         let mut indices = [mem::MaybeUninit::uninit(); u64::BITS as usize];
-        let (owner, length) = match root {
-            Link::Owner(owner) => (owner.bind(&mut *map).into(), None),
+        let (existing, length) = match &*root {
+            Link::Owner(owner) => (owner, None),
             Link::Branch(branch) => {
-                let mut current = branch.bind(&*branches).key().0;
-                indices[0].write(current);
+                let mut current = branch;
+                indices[0].write(current.index());
                 let mut len = NonZero::<usize>::MIN;
                 let owner = loop {
-                    // SAFETY: every stored identity was bound in this unchanged source.
-                    let branch: &Branch =
-                        unsafe { crate::depot::raw::Proof::new((&*branches, current)) }.into();
-                    let branch = match branch.child(key) {
-                        Link::Owner(owner) => break owner.bind(&mut *map).into(),
+                    let branch: &Branch = current.bind(&*branches);
+                    current = match branch.child(key) {
+                        Link::Owner(owner) => break owner,
                         Link::Branch(branch) => branch,
                     };
-                    current = branch.bind(&*branches).key().0;
                     // SAFETY: decreasing one-bit masks bound the prefix to 64 entries,
                     // and its incremented length remains nonzero.
                     unsafe {
-                        indices.get_unchecked_mut(len.get()).write(current);
+                        indices.get_unchecked_mut(len.get()).write(current.index());
                         len = NonZero::new_unchecked(len.get() + 1);
                     }
                 };
                 (owner, Some(len))
             }
         };
-        let Some(mask) = mask::Mask::between(key, owner.as_ref().key) else {
-            return Ok(Node::inserted(owner.key()));
+        let entry: &Entry<LANES> = existing.bind(&*map);
+        let Some(mask) = mask::Mask::between(key, entry.key) else {
+            return Ok(Node::new(existing.index()));
         };
-        let owner = owner
-            .into_owner()
-            .0
+        let owner = map
             .vacant()
             .ok_or(Error::Owners(capacity))?
             .insert(Entry::new(key));
@@ -303,18 +267,15 @@ impl<'a, const LANES: usize> Root<'a, LANES> {
             return Err(Error::Branches(capacity));
         };
         let handle = owner.key();
-        // SAFETY: the retained decreasing-mask path proves a live parent distinct from this vacancy.
-        let mut branch = unsafe { slab::Cursor::new(vacant, parent) };
-        let added = Node::inserted(branch.key());
+        let added = Node::inserted(vacant.handle());
         let value = Branch::insert(
-            branch.parent_mut(),
-            root,
+            root.edge(vacant.core, parent, key),
             mask,
             added,
             Node::inserted(handle),
             key,
         );
-        let branch = branch.into_inner().insert(value);
+        let branch = vacant.insert(value);
         *change = Some(Change {
             owner: owner.index,
             branch: Some((branch.index, parent)),
@@ -390,10 +351,7 @@ impl<const LANES: usize> Tree<LANES> {
     fn last(&mut self, owner: &Node<Tag>) {
         let key = self.get(owner).key;
         // SAFETY: the retained owner keeps this tree's root initialized.
-        let branch = match unsafe { self.root.assume_init_ref() } {
-            Link::Owner(_) => None,
-            Link::Branch(branch) => Some(path::select(&self.branches, branch, key).1),
-        };
+        let (_, branch) = unsafe { self.root.assume_init_ref() }.leaf(&self.branches, key);
         self.remove(
             Change {
                 owner: owner.index(),

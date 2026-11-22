@@ -149,7 +149,7 @@ fn reuse_preserves_membership() {
         assert_eq!(retained.key(), key);
         drop(retained);
         assert!(
-            matches!(owner.try_entry(old), Err(key::Stale::Generation { key: rejected, actual })
+            matches!(owner.try_entry(old), Err((rejected, key::Observation::Generation { actual }))
             if rejected == old && actual == key.as_inner().generation())
         );
         let head = owner.turn().expect("replacement stays scheduled");
@@ -160,7 +160,7 @@ fn reuse_preserves_membership() {
             Err(slab::Vacancy::IdentityExhausted)
         ));
         assert!(
-            matches!(owner.try_entry(key), Err(key::Stale::Retired { key: rejected, actual })
+            matches!(owner.try_entry(key), Err((rejected, key::Observation::Retired { actual, retired: () }))
             if rejected == key && actual == key.as_inner().generation())
         );
         assert_eq!((old_drops.get(), new_drops.get()), (Some(1), Some(1)));

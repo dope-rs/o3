@@ -51,6 +51,18 @@ impl<'a, T> View<'a, T> {
         self.item
     }
 
+    pub(super) fn grant_index<P: super::GrantIndex>(self, lane: usize) -> Option<P> {
+        let index = P::from_lane(lane)?;
+        // A lease is outside the free list. Only a parked grant points forward to itself.
+        (self.item.hook().next.get() == self.key.raw()).then_some(index)
+    }
+
+    /// # Safety
+    /// This view owns its exact detached hook outside every list.
+    pub(super) unsafe fn detached(self) -> links::Detached<'a> {
+        unsafe { links::Detached::new(self.item.hook(), self.key) }
+    }
+
     pub fn unpark(self) -> Option<links::Detached<'a>> {
         self.item.hook().try_unpark(self.key)
     }

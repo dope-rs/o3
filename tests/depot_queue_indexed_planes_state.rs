@@ -176,18 +176,15 @@ fn entry_transitions() {
 #[test]
 fn rotate_front() {
     let seed = try_sequence(1).expect("factor");
-    let result = planes::Set::<usize, 3>::try_seed(4, seed);
-    let mut planes = result.expect("required fixture outcome");
+    let mut planes = planes::Set::<usize, 3>::try_seed(4, seed).expect("four slots");
     for index in [1, 3, 2] {
-        let entry = planes.entry(index);
-        let mut entry = entry.expect("assertion failed: entry.is_some()");
+        let mut entry = planes.entry(index).expect("seeded slot");
         entry.plane::<0>().link_back();
         entry.plane::<1>().link_back();
     }
     let ((), alloc) = Tracker::measure(|| {
         for expected in [1, 3, 2, 1] {
-            let front = planes.front_entry::<0>();
-            let mut front = front.expect("assertion failed: front.is_some()");
+            let mut front = planes.front_entry::<0>().expect("rotating front");
             assert_eq!(front.index(), expected);
             *front += 10;
             front.move_to_back();
@@ -195,19 +192,20 @@ fn rotate_front() {
             assert_eq!(planes.len_in::<1>(), 3);
             assert_eq!(planes.len_in::<2>(), 0);
         }
-        for expected in [3, 2] {
-            let front = planes.front_entry::<0>();
-            let front = front.expect("assertion failed: front.is_some()");
-            assert_eq!(front.pop().index(), expected);
+        for (removed, remaining) in [(3, 2), (1, 1)] {
+            assert_eq!(
+                planes.front_entry::<0>().expect("front").pop().index(),
+                removed
+            );
+            planes
+                .front_entry::<0>()
+                .expect("remaining front")
+                .move_to_back();
+            assert_eq!(planes.len_in::<0>(), remaining);
         }
-        let front = planes.front_entry::<0>();
-        let front = front.expect("assertion failed: front.is_some()");
-        front.move_to_back();
-        assert_eq!(planes.len_in::<0>(), 1);
-        assert_eq!(planes.iter::<0>().next(), Some((1, &21)));
+        assert_eq!(planes.iter::<0>().next(), Some((2, &12)));
         for expected in [1, 3, 2] {
-            let front = planes.front_entry::<1>();
-            let front = front.expect("assertion failed: front.is_some()");
+            let front = planes.front_entry::<1>().expect("independent front");
             assert_eq!(front.pop().index(), expected);
         }
     });
