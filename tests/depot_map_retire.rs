@@ -4,16 +4,16 @@ use std::{cell::Cell, num::NonZero};
 
 use common::{Counted, Owner, alloc::system::Tracker};
 
-use o3::depot::map::{Plan, flat::Table};
+use o3::depot::{capacity, map::flat::Table};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn retires_collision_once() {
-    let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
-    let mut table = Table::try_new(Plan::fixed::<2>()).expect("table");
-    for (value, drops) in drops.iter().enumerate() {
+    let drops = [const { Cell::new(Some(0)) }; 3];
+    let mut table = Table::try_new(capacity::Limit::<2>::fixed::<2>()).expect("table");
+    for (value, drops) in drops.iter().take(2).enumerate() {
         assert!(
             table
                 .try_insert(
@@ -27,13 +27,23 @@ fn retires_collision_once() {
                 .is_ok()
         );
     }
-    table.retire(7, |value| value.value == 0);
-    assert_eq!(drops.each_ref().map(Cell::get), [Some(1), Some(0)]);
-    assert_eq!(table.len(), 1);
+    let full = table.entry(9, |_| false).err().expect("full table");
+    full.minimum::<usize>().replace(
+        9,
+        Owner {
+            drops: Counted(&drops[2]),
+            value: 2,
+        },
+    );
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(1), Some(0), Some(0)]);
+    assert_eq!(table.len(), 2);
     assert!(table.get(7, |value| value.value == 0).is_none());
+    assert_eq!(table.get(9, |_| true).map(|owner| owner.value), Some(2));
+    table.retire(9, |_| true);
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(1), Some(0), Some(1)]);
     drop(table.remove(7, |value| value.value == 1).expect("survivor"));
     drop(table);
-    assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 3]);
 }
 
 #[test]

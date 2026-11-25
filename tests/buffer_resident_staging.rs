@@ -563,7 +563,18 @@ fn grows_shifted_local() {
             assert_eq!((allocations, resizes), ([1, 1], 0));
             assert_eq!((buf.resident(), budget.resident()), (8, 9));
             assert_eq!(buf.as_slice(), b"bcdefghi");
+            let retained = Input::new(&buf, &budget)
+                .try_plan(1..4)
+                .expect("staged range")
+                .bind(hold::Policy::share())
+                .try_retain_with(budget.resident())
+                .expect("local account")
+                .expect("already charged");
+            assert_eq!(retained.as_slice().as_ptr(), buf.as_slice()[1..].as_ptr());
             drop(buf);
+            assert_eq!(retained.as_slice(), b"cde");
+            assert_eq!(budget.resident(), 8);
+            drop(retained);
             assert_eq!(budget.resident(), 0);
         })
         .expect("resident domain");

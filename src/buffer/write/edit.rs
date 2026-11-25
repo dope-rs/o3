@@ -55,6 +55,10 @@ impl<'a, const N: usize> Edit<'a, N> {
         self.prefix
     }
 
+    pub fn parts(&mut self) -> (&mut [u8; N], write::Spare<'_>) {
+        (&mut *self.prefix, write::SpareExt::spare(&mut self.spare))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

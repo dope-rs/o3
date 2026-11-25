@@ -154,6 +154,10 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
         self.len() == capacity::Count::EMPTY
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.inner.core.iter_mut().map(|stamp| &mut stamp.value)
+    }
+
     pub fn get(&'a self, key: Key<G, Tag>) -> Option<&'a T> {
         let stamp = self.inner.value_at(key.index())?;
         (stamp.generation == key.generation()).then_some(&stamp.value)
@@ -250,6 +254,11 @@ impl<T, G: Generation, Tag, M: entries::Mode, const N: usize, P>
 impl<'a, T, G: Generation, Tag, const PARTITIONS: usize, P>
     OccupiedSlot<'a, T, G, Tag, PARTITIONS, P>
 {
+    /// Whether every slot contains an initialized value.
+    pub fn is_full(&self) -> bool {
+        self.entry.core.len() == self.entry.core.slots.count()
+    }
+
     pub fn get(&self) -> &T {
         &self.entry.value().value
     }
@@ -260,21 +269,6 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize, P>
 
     pub fn remove(self) -> T {
         self.entry.remove().value
-    }
-
-    /// Retires the value or restores its exact physical and logical identity.
-    pub fn try_remove<R, E>(
-        self,
-        take: impl FnOnce(T) -> Result<R, (T, E)>,
-    ) -> Result<R, (Self, E)> {
-        let (vacant, stamp) = self.entry.withdraw();
-        match take(stamp.value) {
-            Ok(result) => Ok(result),
-            Err((value, error)) => {
-                let entry = vacant.into_parts().0.install(Stamped { value, ..stamp });
-                Err((Self::from_parts(entry, Logical), error))
-            }
-        }
     }
 
     pub fn project<Q>(
@@ -340,11 +334,14 @@ pub use slab::entry::Slot as Vacant;
 type Live<'a, T, G, Tag, C, P, const N: usize> =
     crate::depot::raw::Live<(&'a mut Exclusive<T, G, Tag, N>, C), links::Index, P>;
 type Busy<'a, T, G, M, const N: usize, P = ()> = entries::Busy<'a, Stamped<T, G>, 1, M, N, P>;
-type Pending<'a, T, G, const N: usize> =
-    entries::Pending<'a, Stamped<T, G>, 1, entries::Exclusive<true>, N>;
+type Pending<'a, T, G, const N: usize, P = ()> =
+    entries::Pending<'a, Stamped<T, G>, 1, entries::Exclusive<true>, N, P>;
 pub type OccupiedSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
     Slot<Busy<'a, T, G, entries::Exclusive<true>, N, P>, Tag, true, Logical>;
 pub type VacantSlot<'a, T, G, Tag = (), const N: usize = 1> =
     Vacant<Pending<'a, T, G, N>, Tag, true, G>;
 pub type StagedSlot<'a, T, G, Tag = (), const N: usize = 1> =
     Staged<crate::mem::Lease<Busy<'a, T, G, entries::Exclusive<true>, N>, lease::Open>, Tag, true>;
+
+pub type WithdrawnSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
+    crate::mem::Lease<Staged<Pending<'a, T, G, N, P>, Tag>, lease::Open>;

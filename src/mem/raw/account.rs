@@ -1,9 +1,6 @@
 use std::{cell, num};
 
-use crate::{
-    base::marker::ThreadBound,
-    mem::{credit, quota::Take},
-};
+use crate::{base::marker::ThreadBound, mem::credit};
 
 /// Internal scalar account. `HELD` retains usage instead of available credit.
 /// Public owners retain every return authority.
@@ -57,12 +54,10 @@ impl<const HELD: bool> Account<HELD> {
 }
 
 impl Account {
-    pub(crate) fn reserve(&self, amount: usize) -> Take {
-        let Some(left) = self.value.get().checked_sub(amount) else {
-            return Take::Exhausted;
-        };
+    pub(crate) fn reserve(&self, amount: usize) -> Option<()> {
+        let left = self.value.get().checked_sub(amount)?;
         self.value.set(left);
-        Take::Taken
+        Some(())
     }
 
     pub(crate) fn reserve_up(&self, limit: usize) -> usize {

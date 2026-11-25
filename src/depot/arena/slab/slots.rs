@@ -9,9 +9,9 @@ use crate::depot::{
         lookup,
         storage::Plane as _,
     },
-    capacity,
     capacity::Physical,
     index::Initialized,
+    queue::links,
 };
 
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
@@ -19,6 +19,34 @@ impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
 where
     cycle::Mode<RECYCLE>: Policy,
 {
+    pub fn value_ptr<P>(
+        live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>,
+    ) -> *mut T {
+        let (store, index) = live.into_inner();
+        unsafe {
+            store
+                .core
+                .slots
+                .as_ref()
+                .get_unchecked(index.get())
+                .value_ptr()
+        }
+    }
+
+    pub fn discard<P>(
+        live: crate::depot::raw::Proof<(&Self, links::Index), crate::depot::index::Unborrowed<P>>,
+    ) {
+        let (store, index) = live.into_inner();
+        let live = unsafe {
+            crate::depot::raw::Proof::<_, Initialized<P>>::new(((&store.core, ()), index))
+        };
+        let (slot, ()): (
+            entries::Busy<'_, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P>,
+            (),
+        ) = live.into();
+        slot.discard();
+    }
+
     /// Recovers the exact current generation-bearing key for one occupied
     /// direct-address slot.
     pub fn key_at(&'a self, index: usize) -> Option<key::Handle<Tag, MAX>> {
@@ -112,13 +140,12 @@ where
 }
 
 impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
-    pub(in crate::depot) fn contains<'h>(proof: PhysicalSlot<'a, 'h, T, Tag, MAX>) -> bool {
+    pub(in crate::depot) fn contains(proof: PhysicalSlot<'a, T, Tag, MAX>) -> bool {
         let (source, key) = proof.into_inner();
         let slots = source.core.slots.as_ref();
         // SAFETY: the retained bound selects this eager owner's initialized extent.
-        let slot = unsafe { slots.get_unchecked(key.as_inner().index() as usize) };
-        slot.state.get() == slab::State::Occupied
-            && slot.generation.get() == key.as_inner().generation()
+        let slot = unsafe { slots.get_unchecked(key.index() as usize) };
+        slot.state.get() == slab::State::Occupied && slot.generation.get() == key.generation()
     }
 }
 
@@ -183,13 +210,8 @@ type Occupied<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS:
         entries::Exclusive<RECYCLE>,
     >;
 
-type PhysicalSlot<'a, 'h, T, Tag, const MAX: u32> = crate::depot::raw::Proof<
-    (
-        &'a slab::Store<T, Tag, MAX>,
-        capacity::Key<'h, key::Handle<Tag, MAX>>,
-    ),
-    Physical,
->;
+type PhysicalSlot<'a, T, Tag, const MAX: u32> =
+    crate::depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>;
 
 type Borrowed<'a, T, Tag, const MAX: u32, const RECYCLE: bool> = lookup::Result<
     slab::Borrowed<entries::Busy<'a, T, MAX, entries::Interior<RECYCLE>>, Tag>,

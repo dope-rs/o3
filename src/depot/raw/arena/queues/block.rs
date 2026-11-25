@@ -79,6 +79,6 @@ impl<T, S, C: crate::depot::raw::Count> Drop for QueueBlock<T, S, C> {
         // SAFETY: the immutable count reconstructs the allocation's original tail.
         let bundle =
             unsafe { bundle.tail::<crate::depot::raw::QueueSlot<S>>(self.lanes.count().get()) };
-        unsafe { bundle.deallocate(self.store.pointer()) };
+        unsafe { bundle.deallocate(self.store.pointer().cast()) };
     }
 }

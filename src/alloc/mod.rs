@@ -20,12 +20,10 @@ pub struct Exhausted;
 pub struct Overflow;
 
 /// Reserves one insertion before constructing its value.
-pub fn try_vacant<T>(values: &mut Vec<T>) -> Result<impl FnOnce(T) + '_, Error> {
-    use raw::VecExt as _;
-
+pub fn try_vacant<T>(values: &mut Vec<T>) -> Result<raw::Vacant<'_, T>, Error> {
     VecExt::try_reserve(values, 1)?;
     // SAFETY: successful reservation admits the exact retained next slot.
-    Ok(unsafe { values.vacancy() })
+    Ok(unsafe { raw::Vacant::new(values) })
 }
 
 /// Fallible allocation for one boxed value.

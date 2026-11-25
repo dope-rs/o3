@@ -29,9 +29,7 @@ impl<K: crate::buffer::raw::Backing, M, S> Drop for Span<K, M, S> {
 
 impl<K: crate::buffer::raw::Backing, M, S: state::State> Span<K, M, S> {
     pub fn truncate(&mut self, len: usize) {
-        if len < self.len() {
-            self.len = len as u32;
-        }
+        buffer::raw::truncate(&mut self.len, len);
     }
 }
 

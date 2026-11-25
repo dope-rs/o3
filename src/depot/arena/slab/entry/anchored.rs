@@ -38,6 +38,12 @@ where
         unsafe { pin::Pin::new_unchecked(self.entry.value_mut()) }
     }
 
+    /// # Safety
+    /// The value's destruction is complete and no value borrow remains.
+    pub unsafe fn discard_uninit(self) {
+        self.entry.detach().reject();
+    }
+
     /// Projects the value for the remainder of the owner's pinned loan.
     pub fn into_value(self) -> pin::Pin<&'a mut T> {
         // SAFETY: the occupied slot keeps this value at its storage address.

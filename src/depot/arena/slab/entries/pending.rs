@@ -5,7 +5,9 @@ use cycle::Policy;
 use crate::{
     depot::{
         arena::slab::{
-            self, entries, external,
+            self, entries,
+            entry::Slot,
+            external,
             key::{self, cycle},
             storage::{self, Plane},
         },
@@ -246,8 +248,8 @@ where
 
 const _: () = {
     type Slot = slab::Withdrawn<entries::Issued<'static, u64>>;
-    assert!(size_of::<Slot>() == 2 * size_of::<usize>());
-    assert!(size_of::<Option<Slot>>() == size_of::<Slot>());
+    let _: [(); 2 * size_of::<usize>()] = [(); size_of::<Slot>()];
+    let _: [(); size_of::<Slot>()] = [(); size_of::<Option<Slot>>()];
 };
 
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, const ROOT: bool>
@@ -258,16 +260,6 @@ where
     /// Returns the reserved physical index without issuing an identity.
     pub fn index(&self) -> links::Index {
         self.entry.index()
-    }
-
-    pub fn insert_with(
-        self,
-        build: impl FnOnce(key::Handle<Tag, MAX>) -> T,
-    ) -> key::Handle<Tag, MAX> {
-        let key = key::Handle::new(self.entry.index().raw(), self.entry.generation());
-        let value = build(key);
-        self.commit(value);
-        key
     }
 
     pub fn stage_with(
@@ -316,3 +308,64 @@ type Replaced<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS:
     ),
     key::Error<Tag, MAX, convert::Infallible, <cycle::Mode<RECYCLE> as Policy>::Retired>,
 >;
+
+impl<'a, T, G: external::Generation, Tag, const N: usize, P>
+    external::OccupiedSlot<'a, T, G, Tag, N, P>
+{
+    pub fn retire(self) -> external::WithdrawnSlot<'a, T, G, Tag, N, P> {
+        let pending = self.entry.detach();
+        pending.slot.state.set(slab::State::Reserved);
+        Lease::open(Slot::from_parts(pending, external::Logical), ())
+    }
+}
+
+impl<'a, T, G: external::Generation, Tag, const N: usize, P> crate::mem::Return
+    for external::Staged<
+        Pending<'a, external::Stamped<T, G>, 1, entries::Exclusive<true>, N, P>,
+        Tag,
+    >
+{
+    type Item = ();
+
+    fn return_item(self, (): ()) {
+        // SAFETY: this detached reservation owns its initialized stamped payload.
+        unsafe { self.entry.slot.drop_value() };
+        self.entry.reject();
+    }
+}
+
+impl<'a, T, G: external::Generation, Tag, const N: usize, P>
+    external::WithdrawnSlot<'a, T, G, Tag, N, P>
+{
+    pub fn get_mut(&mut self) -> &mut T {
+        let slot = self.parts_mut().0.entry.slot;
+        // SAFETY: this lease uniquely owns its initialized stamped payload.
+        // The owner loan prevents disarming or recycling while T is borrowed.
+        unsafe { &mut (*slot.value_ptr()).value }
+    }
+
+    pub fn into_uninit(
+        self,
+    ) -> external::Staged<
+        entries::Issued<'a, external::Stamped<T, G>, 1, entries::Exclusive<true>, N, P>,
+        Tag,
+    > {
+        let (slot, ()) = self.into_parts();
+        Slot::from_parts(slot.entry.issue(), external::Logical)
+    }
+}
+
+impl<'a, T, G: external::Generation, Tag, const N: usize, P>
+    external::Staged<
+        entries::Issued<'a, external::Stamped<T, G>, 1, entries::Exclusive<true>, N, P>,
+        Tag,
+    >
+{
+    pub fn get_mut(&mut self) -> &mut mem::MaybeUninit<T> {
+        let slot = self.entry.sink().slot;
+        // SAFETY: the exact inactive payload remains exclusive through this owner loan.
+        unsafe {
+            &mut *std::ptr::addr_of_mut!((*slot.value_ptr()).value).cast::<mem::MaybeUninit<T>>()
+        }
+    }
+}

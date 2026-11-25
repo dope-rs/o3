@@ -109,14 +109,14 @@ impl<'a, T, S> Lane<'a, T, S> {
         Ok(())
     }
 
-    /// Admits one complete input, then inserts its exact owners without capacity rechecks.
-    pub fn try_extend<I>(&mut self, source: I) -> Result<I::Output, I::Error>
-    where
-        I: crate::depot::raw::Start<T, Item = T, Context = ()>,
-    {
-        let input = slots::Input::try_new(self.store, source)?;
-        // SAFETY: the lane and the admitted nodes belong to its original store.
-        Ok(unsafe { input.append(&mut self.slot.queue) })
+    /// Reserves a complete node count in this exact lane until append or cancellation.
+    pub fn try_reserve(
+        self,
+        count: capacity::Count,
+    ) -> Result<slots::Reserve<T, slots::Bound<'a, T>>, capacity::Shortage> {
+        // SAFETY: this lane owns its tracked queue in the exact store.
+        let owner = unsafe { self.slot.queue.bind(self.store) };
+        slots::Reserve::try_new(owner, count)
     }
 }
 

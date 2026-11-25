@@ -1,3 +1,5 @@
+use std::pin::Pin;
+
 use crate::depot::arena::slab::{self, Vacancy, external};
 
 /// Owns a physical reservation while retaining the unspent external identity.
@@ -24,18 +26,26 @@ impl<'a, B, G: external::Generation> Reservation<'a, B, G> {
             generation: epoch,
         })
     }
-
-    pub(super) fn issue(self) -> (B, G) {
-        *self.state = self.generation.next();
-        (self.inner, self.generation)
-    }
 }
 
 impl<'a, T, G: external::Generation, Tag, const PARTITIONS: usize>
     Grant<'a, T, G, Tag, PARTITIONS>
 {
     pub fn reserve(self) -> external::VacantSlot<'a, T, G, Tag, PARTITIONS> {
-        let (inner, generation) = self.issue();
-        inner.with_state(generation)
+        *self.state = self.generation.next();
+        self.inner.with_state(self.generation)
+    }
+}
+
+impl<'a, T, G: external::Generation, Tag> external::Anchor<'a, T, G, Tag> {
+    pub fn index(&self) -> u32 {
+        self.inner.index()
+    }
+
+    pub fn occupy(self, value: T) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
+        let generation = self.generation;
+        let (key, value) = self.inner.occupy(external::Stamped { generation, value });
+        *self.state = generation.next();
+        (external::Key::new(key.index(), generation), value.pinned())
     }
 }

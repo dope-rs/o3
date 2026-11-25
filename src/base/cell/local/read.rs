@@ -10,4 +10,9 @@ impl<'borrow, B: Brand> Read<'borrow, B> {
     pub fn new(region: &'borrow region::Token<B>) -> Self {
         Self { region }
     }
+
+    /// Transfers the original shared token loan.
+    pub fn into_inner(self) -> &'borrow region::Token<B> {
+        self.region
+    }
 }

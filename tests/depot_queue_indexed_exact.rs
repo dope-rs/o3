@@ -1,7 +1,5 @@
 pub mod common;
 
-use std::ops::ControlFlow;
-
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
@@ -58,53 +56,32 @@ fn sweeps_original_heads() {
             .expect("admission")
             .schedule(raw as u32);
     }
-    let failed = queue.try_sweep(
-        2,
-        |_| Err::<(), _>(9),
-        |(), _, _| ControlFlow::<()>::Break(()),
-    );
-    assert_eq!(failed, Err(9));
+    {
+        let pass = queue.sweep(2);
+        assert_eq!(pass.len(), 2);
+    }
     assert_eq!(queue.len(), 3);
-    let walked = queue
-        .try_sweep(
-            2,
-            |count| {
-                assert_eq!(count.get(), 2);
-                Ok::<_, ()>(0)
-            },
-            |step, mut entry, value| {
-                assert_eq!((entry.index().raw(), value), (step, step));
-                if step == 0 {
-                    entry.requeue(10);
-                }
-                ControlFlow::<(), _>::Continue(step + 1)
-            },
-        )
-        .expect("admitted pass");
-    assert_eq!(walked, Some(ControlFlow::Continue(2)));
-    let walked = queue
-        .try_sweep(
-            usize::MAX,
-            |count| {
-                assert_eq!(count.get(), 2);
-                Ok::<_, ()>(())
-            },
-            |(), mut entry, value| {
-                assert_eq!((entry.index().raw(), value), (2, 2));
-                entry.requeue(22);
-                ControlFlow::Break(())
-            },
-        )
-        .expect("partial pass");
-    assert_eq!(walked, Some(ControlFlow::Break(())));
+    {
+        let mut pass = queue.sweep(2);
+        for step in 0..2 {
+            let (mut entry, value) = pass.next().expect("initial cardinality");
+            assert_eq!((entry.index().raw(), value), (step, step));
+            if step == 0 {
+                entry.requeue(10);
+            }
+        }
+        assert!(pass.next().is_none());
+    }
+    {
+        let mut pass = queue.sweep(usize::MAX);
+        assert_eq!(pass.len(), 2);
+        let (mut entry, value) = pass.next().expect("partial pass");
+        assert_eq!((entry.index().raw(), value), (2, 2));
+        entry.requeue(22);
+    }
     assert_eq!(queue.pop_front(), Some(10));
     assert_eq!(queue.pop_front(), Some(22));
-    let empty = queue.try_sweep(
-        1,
-        |_| Err::<(), ()>(()),
-        |(), _, _| ControlFlow::<()>::Break(()),
-    );
-    assert_eq!(empty, Ok(None));
+    assert!(queue.sweep(1).next().is_none());
 }
 
 #[test]

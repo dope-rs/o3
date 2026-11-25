@@ -32,10 +32,17 @@ impl<
 > Vacant<'a, T, Tag, MAX, H, N, C, phase::Vacant>
 {
     fn write(self, value: T) -> Vacant<'a, T, Tag, MAX, H, N, C, phase::Metadata> {
-        let mut entry = self.into_phase(phase::Metadata);
+        // SAFETY: the exact vacant slot is initialized before the consuming transition.
         unsafe {
-            entry.value().write(mem::MaybeUninit::new(value));
+            self.value().write(mem::MaybeUninit::new(value));
+            self.assume_init()
         }
+    }
+
+    /// # Safety
+    /// This exact reserved payload has been initialized once.
+    unsafe fn assume_init(self) -> Vacant<'a, T, Tag, MAX, H, N, C, phase::Metadata> {
+        let mut entry = self.into_phase(phase::Metadata);
         entry.state_mut().len += 1;
         entry
     }
@@ -47,6 +54,14 @@ impl<
 impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
     Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Vacant>
 {
+    /// Issues this generation while retaining its cancellation duty in the same slot.
+    pub fn key(
+        self,
+    ) -> (slab::Handle<Tag, MAX>, Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Issued>) {
+        let key = self.handle();
+        (key, self.into_phase(phase::Issued))
+    }
+
     pub fn fill(self, value: T) {
         self.write(value).link_back();
     }
@@ -77,6 +92,14 @@ impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
     }
 }
 
+impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
+    Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Issued>
+{
+    pub fn insert(self, value: T) -> Slot<'a, T, Tag, MAX, links::Hook, 0, C> {
+        self.into_phase(phase::Vacant).insert(value)
+    }
+}
+
 impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count>
     Vacant<'_, T, Tag, MAX, links::Hook, 0, C, phase::Metadata>
 {
@@ -100,9 +123,19 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         value: T,
         lane: Index<N>,
     ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C> {
-        let entry = self.write(value);
+        self.write(value).publish::<FRONT>(lane)
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
+    Vacant<'a, T, Tag, MAX, tagged::Hook, N, C, phase::Metadata>
+{
+    fn publish<const FRONT: bool>(
+        self,
+        lane: Index<N>,
+    ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C> {
         // SAFETY: the initialized reservation retains its exact detached slot.
-        unsafe { tagged::Vacant::new(entry) }
+        unsafe { tagged::Vacant::new(self) }
             .push_at::<FRONT, N>(lane)
             .into_inner()
             .into_phase(phase::Occupied)
@@ -116,6 +149,16 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         let lane = self.phase.0;
         self.into_phase(phase::Vacant).publish::<false>(value, lane)
     }
+    /// # Safety
+    /// This exact selected payload has been initialized once.
+    pub(in crate::depot) unsafe fn assume_init(
+        self,
+    ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C> {
+        let lane = self.phase.0;
+        // SAFETY: the target retains the same initialized, unpublished reservation.
+        unsafe { self.into_phase(phase::Vacant).assume_init() }.publish::<false>(lane)
+    }
+
     pub fn append(
         self,
         previous: slab::Handle<Tag, MAX>,

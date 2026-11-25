@@ -6,6 +6,7 @@ use crate::{
 mod simd;
 mod store;
 pub(super) use store::Store;
+pub use store::Iter;
 
 /// # Safety
 /// Layout and initialized storage, including mirrored controls, must stay stable.

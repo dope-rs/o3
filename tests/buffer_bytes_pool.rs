@@ -45,12 +45,8 @@ fn promotes_scoped_pool() {
 fn normalizes_frozen_range() {
     let created = pool::Pool::try_new(1, 16);
     let pool = created.expect("frozen-range pool must be constructible");
-    let mut lease = pool.acquire().expect("pool slot");
-    lease
-        .try_append(b"abcdef")
-        .expect("required fixture outcome")
-        .commit();
-    let frozen = lease.freeze().into_shared();
+    let copied = pool.try_copy(b"abcdef").expect("bytes fit");
+    let frozen = copied.expect("pool slot").into_shared();
     {
         let peer = frozen.try_clone().expect("asserted retained edge");
         let source = frozen.as_ref()[1..5].as_ptr();
@@ -72,12 +68,8 @@ fn normalizes_frozen_range() {
 fn shares_frozen_domain() {
     let created = pool::Pool::try_new(1, 16);
     let pool = created.expect("frozen-domain pool must be constructible");
-    let mut lease = pool.acquire().expect("pool slot");
-    lease
-        .try_append(b"abcdef")
-        .expect("required fixture outcome")
-        .commit();
-    let first = lease.freeze().into_shared();
+    let copied = pool.try_copy(b"abcdef").expect("bytes fit");
+    let first = copied.expect("pool slot").into_shared();
     let second = first.try_clone().expect("asserted retained edge");
     let source = first.as_ref().as_ptr();
 

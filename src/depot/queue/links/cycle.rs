@@ -17,10 +17,6 @@ impl Cycle {
         Self(cell::Cell::new(links::Index::END))
     }
 
-    pub fn front(&self) -> Option<usize> {
-        self.first().map(links::Index::get)
-    }
-
     pub fn first(&self) -> Option<links::Index> {
         links::Index::decode(self.0.get())
     }

@@ -1,4 +1,7 @@
-use crate::depot::map::{self, flat::Table};
+use crate::depot::{
+    map::{self, flat::Table},
+    raw::Count,
+};
 
 /// The retained table and admission context own one unused logical entry.
 /// Its nonempty directory has spare capacity through the consuming query.
@@ -13,7 +16,7 @@ pub struct Member;
 
 impl crate::depot::raw::Sealed for Member {}
 
-unsafe impl<V> map::raw::Mutation for &mut Table<V> {
+unsafe impl<V, C: Count> map::raw::Mutation for &mut Table<V, C> {
     unsafe fn table_mut(&mut self) -> &mut map::raw::Table<V> {
         &mut self.table
     }

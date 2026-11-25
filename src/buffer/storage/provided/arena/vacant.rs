@@ -1,4 +1,4 @@
-use std::{cell, marker, mem};
+use std::{cell, mem, ptr};
 
 use arena::Slot;
 use provided::view;
@@ -6,19 +6,27 @@ use provided::view;
 use crate::{
     buffer,
     buffer::storage::{provided, provided::arena},
-    mem::lease,
 };
 
 pub struct Vacant<'d, T, L = cell::Cell<u32>, C: Copy = ()> {
-    pub(super) node: crate::mem::Lease<arena::Empty<'d>, lease::Open>,
-    pub(super) domain: marker::PhantomData<&'d Slot<'d, T, L>>,
+    pub(super) slot: &'d Slot<'d, T, L>,
     pub(super) context: C,
 }
 
+impl<T, L, C: Copy> Drop for Vacant<'_, T, L, C> {
+    fn drop(&mut self) {
+        self.slot.entry.domain.push_free(arena::Empty {
+            entry: ptr::NonNull::from(self.slot).cast(),
+        });
+    }
+}
+
 impl<'d, T, L, C: Copy> Vacant<'d, T, L, C> {
-    fn entry(&self) -> &'d Slot<'d, T, L> {
-        // SAFETY: domain extraction retains the exact slot allocation for 'd.
-        unsafe { &*self.node.sink().entry.cast::<Slot<'d, T, L>>().as_ptr() }
+    fn ready(self) -> arena::Ready<'d> {
+        let slot = mem::ManuallyDrop::new(self).slot;
+        arena::Ready {
+            entry: ptr::NonNull::from(slot).cast(),
+        }
     }
 
     fn insert_admitted<'id>(
@@ -26,11 +34,9 @@ impl<'d, T, L, C: Copy> Vacant<'d, T, L, C> {
         item: T,
         project: impl FnOnce(&'d mut T) -> buffer::raw::Projection<'d, 'id>,
     ) -> provided::Unique<'d> {
-        let slot = self.entry();
-        let (node, ()) = self.node.into_parts();
         // SAFETY: the detached vacancy exclusively owns this final item address for 'd.
-        let item = unsafe { (*slot.item.get()).write(item) };
-        arena::Ready { entry: node.entry }.publish(project(item))
+        let item = unsafe { (*self.slot.item.get()).write(item) };
+        self.ready().publish(project(item))
     }
 }
 
@@ -41,7 +47,7 @@ impl<'d, T> Vacant<'d, T> {
         resident: u32,
         project: impl for<'a> FnOnce(&'a mut T) -> &'a mut [u8],
     ) -> Result<provided::Unique<'d>, crate::mem::Rejected<T, view::LengthError>> {
-        let slot = self.entry();
+        let slot = self.slot;
         // SAFETY: this vacancy exclusively owns the detached slot throughout projection.
         let item = unsafe { (*slot.item.get()).write(item) };
         buffer::raw::Limit::scope(resident, |limit| {
@@ -55,8 +61,7 @@ impl<'d, T> Vacant<'d, T> {
                 }
             };
             slot.set_resident(resident);
-            let (node, ()) = self.node.into_parts();
-            Ok(arena::Ready { entry: node.entry }.publish(view))
+            Ok(self.ready().publish(view))
         })
     }
 
@@ -73,7 +78,7 @@ impl<'d, T> Vacant<'d, T> {
             ));
         }
         let (item, project) = item.into_item();
-        self.entry().set_resident(resident);
+        self.slot.set_resident(resident);
         Ok(buffer::raw::Limit::scope(resident, |limit| {
             // SAFETY: Input preserves the checked extent through conversion and projection.
             self.insert_admitted(item, |item| unsafe { limit.project(project(item)) })
@@ -93,7 +98,7 @@ impl<'d, T, C> Vacant<'d, T, (), &'d C> {
         C: buffer::raw::Fixed<T>,
     {
         // SAFETY: the fixed arena initialized every slot with its admitted resident ceiling.
-        let resident = unsafe { *self.entry().entry.capacity() as u32 };
+        let resident = unsafe { *self.slot.entry.capacity() as u32 };
         let context = self.context;
         buffer::raw::Limit::scope(resident, |limit| {
             // SAFETY: the native admission and this vacancy retain the same context and layout.

@@ -1,10 +1,8 @@
-use std::{marker, num::NonZero};
-
 use crate::{buffer, buffer::storage, mem::rc};
 /// A strict prefix bound retaining its exclusive owner until consumption.
-pub(in crate::buffer) struct Tail<'a, T, N = usize> {
+pub(in crate::buffer) struct Tail<'a, T> {
     source: &'a mut T,
-    amount: N,
+    amount: usize,
 }
 
 impl<'a, T: buffer::raw::Segment> Tail<'a, T> {
@@ -21,25 +19,10 @@ impl<'a, T: buffer::raw::Segment> Tail<'a, T> {
         self.commit();
         Ok(prefix)
     }
-}
 
-impl<'a, T: buffer::raw::Segment> Tail<'a, T, NonZero<usize>> {
-    pub(in crate::buffer) fn positive(
-        source: &'a mut storage::NonEmpty<T>,
-        amount: NonZero<usize>,
-    ) -> Option<Self> {
-        let tail = source.tail(amount.get())?;
-        Some(Self {
-            source: tail.source,
-            amount,
-        })
-    }
-}
-
-impl<T: buffer::raw::Segment, N: marker::Copy + Into<usize>> Tail<'_, T, N> {
     pub(in crate::buffer) fn view(&self) -> buffer::View<'_, T> {
         // SAFETY: admission retains this exact owner and its strict prefix bound.
-        let bytes = unsafe { self.source.as_ref().get_unchecked(..self.amount.into()) };
+        let bytes = unsafe { self.source.as_ref().get_unchecked(..self.amount) };
         buffer::View {
             source: self.source,
             bytes,
@@ -47,15 +30,14 @@ impl<T: buffer::raw::Segment, N: marker::Copy + Into<usize>> Tail<'_, T, N> {
     }
 
     pub(in crate::buffer) fn commit(self) {
-        let amount = self.amount;
         // SAFETY: this strict prefix retains the original exclusive owner loan.
         let extent = unsafe { self.source.extent() };
         // SAFETY: admission leaves a nonempty suffix in this same backing.
-        *extent = unsafe { extent.restrict(amount.into()..extent.len()) };
+        *extent = unsafe { extent.restrict(self.amount..extent.len()) };
     }
 }
 
-impl<T, N> AsRef<T> for Tail<'_, T, N> {
+impl<T> AsRef<T> for Tail<'_, T> {
     fn as_ref(&self) -> &T {
         self.source
     }
@@ -64,9 +46,4 @@ impl<T, N> AsRef<T> for Tail<'_, T, N> {
 const _: () = {
     assert!(size_of::<Tail<'static, storage::Shared>>() == 2 * size_of::<usize>());
     assert!(size_of::<Option<Tail<'static, storage::Shared>>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Tail<'static, storage::Shared, NonZero<usize>>>() == 2 * size_of::<usize>());
-    assert!(
-        size_of::<Option<Tail<'static, storage::Shared, NonZero<usize>>>>()
-            == 2 * size_of::<usize>()
-    );
 };

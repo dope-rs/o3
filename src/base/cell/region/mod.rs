@@ -1,10 +1,8 @@
 use std::{marker, pin};
 
-pub use value::Value;
+pub use crate::base::cell::values::Value;
 
 use crate::base::cell::{Sealed, region, values};
-
-mod value;
 
 /// One generative state identity, invariant and unforgeable.
 ///
@@ -63,4 +61,10 @@ impl Token<Identity<'_>> {
 const _: () = {
     assert!(size_of::<Identity<'static>>() == 0);
     assert!(size_of::<Identity<'static, 1>>() == 0);
+    assert!(size_of::<Token<Identity<'static>>>() == 0);
+    assert!(size_of::<Value<Identity<'static>, u64>>() == size_of::<u64>());
+    assert!(align_of::<Value<Identity<'static>, u64>>() == align_of::<u64>());
+    assert!(size_of::<(Token<Identity<'static>>, Token<Identity<'static, 1>>)>() == 0);
+    assert!(size_of::<Value<Identity<'static, 1>, u64>>() == size_of::<u64>());
+    assert!(align_of::<Value<Identity<'static, 1>, u64>>() == align_of::<u64>());
 };

@@ -19,21 +19,34 @@ impl<'a, K: crate::depot::raw::Key, V, P> Vacant<'a, K, V, P> {
         self.table
     }
 
-    pub fn insert(self, value: V) -> direct::Occupied<'a, K, V> {
-        // SAFETY: this affine vacancy owns an uninitialized slot, so overwriting
-        // its vacant record cannot discard a live value or run drop glue.
+    pub fn as_mut_ptr(&mut self) -> ptr::NonNull<V> {
+        // SAFETY: this exact vacancy retains its admitted allocation and index.
         unsafe {
-            ptr::write(
-                self.table.block.get_unchecked_mut(self.key.index()),
-                direct::raw::Entry::new(self.key, value),
-            );
+            let entry = self.table.block.as_mut_ptr().add(self.key.index());
+            ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*entry).value).cast())
         }
-        let len = self.table.len() + 1;
-        *self.table.block.state_mut() = capacity::Count::new(len as u32);
+    }
+
+    /// # Safety
+    /// This vacancy's exact value is initialized and has no other owner or loan.
+    pub unsafe fn assume_init(self) -> direct::Occupied<'a, K, V> {
+        // SAFETY: only the occupied key and length publish the initialized value.
+        unsafe {
+            let entry = self.table.block.as_mut_ptr().add(self.key.index());
+            ptr::addr_of_mut!((*entry).key).write(self.key.into_raw());
+        }
+        let len = self.table.block.state_mut();
+        *len = capacity::Count::new((len.get() + 1) as u32);
         direct::Occupied {
             table: self.table,
             key: self.key,
             plane: marker::PhantomData,
         }
+    }
+
+    pub fn insert(mut self, value: V) -> direct::Occupied<'a, K, V> {
+        // SAFETY: the vacancy owns this exact uninitialized destination.
+        unsafe { self.as_mut_ptr().as_ptr().write(value) };
+        unsafe { self.assume_init() }
     }
 }

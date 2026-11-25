@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::mem;
+use std::{cell::Cell, mem, ptr};
 
 use common::{
     alloc::system::Tracker,
@@ -118,6 +118,14 @@ fn retries_range_retention() {
             let plan = (ranges::Set::<_, u16>::try_new(&view, spans, expected.len()))
                 .expect("complete source ranges");
             if spans.len() > 1 {
+                // SAFETY: Shared is repr(C) with Option<Tag> first. Count is transparent over
+                // Cell<u32>. This test alone owns the page and models other live edges.
+                let count = unsafe {
+                    let tag = &*ptr::from_ref(&source).cast::<Option<storage::regions::Tag>>();
+                    let refs = o3::mem::raw::Edge::count(tag.as_ref().expect("owned page"));
+                    &*ptr::from_ref(refs).cast::<Cell<u32>>()
+                };
+                let original = count.replace(u32::MAX - 1);
                 let (failed, hot) =
                     Tracker::measure(|| Tracker::fail_after(0, || plan.try_retain()));
                 assert!(matches!(
@@ -125,6 +133,14 @@ fn retries_range_retention() {
                     Err(ranges::retain::Error::Metadata(o3::alloc::Error::Exhausted))
                 ));
                 assert_eq!(hot, [0; 4]);
+                assert!(matches!(
+                    plan.try_retain(),
+                    Err(ranges::retain::Error::Retain {
+                        index: 1,
+                        error: o3::mem::rc::Error::Exhausted,
+                    })
+                ));
+                assert_eq!(count.replace(original), u32::MAX - 1);
             }
 
             let (result, hot) = Tracker::measure(|| plan.try_retain());

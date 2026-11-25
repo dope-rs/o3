@@ -108,7 +108,7 @@ fn storage_retains_value() {
         .take();
     let slot = vacant.insert(value);
     assert_eq!(drops.get(), Some(1));
-    slot.clear();
+    std::hint::black_box(slot).clear();
     assert_eq!(*storage.metadata(), 7);
     assert!(storage.get().is_none());
     assert_eq!(drops.get(), Some(2));

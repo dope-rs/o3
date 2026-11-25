@@ -58,7 +58,7 @@ impl<'d> State<'d> {
             Kind::Owned(owner) => owner.root(),
             Kind::Resident(owner) => Root::Resident(owner.get()),
             Kind::Accounted(owner) => Root::Accounted(owner.get()),
-            Kind::Provided(owner) => Root::Provided(owner.capacity()),
+            Kind::Provided(owner) => Root::Provided(owner.charge().0),
         })
     }
 }

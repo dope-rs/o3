@@ -104,7 +104,8 @@ fn drains_and_reuses() {
     let queue = fifo::Fifo::try_new(3, NonZero::<usize>::MIN.saturating_add(1)).expect("lanes");
     let ((), hot) = Tracker::measure(|| {
         let lane0 = queue.first();
-        let lane1 = queue.try_lane(1).expect("second lane");
+        // SAFETY: this exact queue was created with two immutable lanes.
+        let lane1 = fifo::Fifo::<_>::lane(unsafe { o3::depot::raw::Proof::new((&queue, 1)) });
         let mut first = fifo::Registration::new();
         let mut second = fifo::Registration::new();
         let mut third = fifo::Registration::new();

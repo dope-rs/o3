@@ -26,10 +26,9 @@ use o3::{
 #[test]
 fn transfers_frozen() {
     let pool = (pool::Pool::try_new(1, 32)).expect("the head pool must allocate");
-    let mut lease = (pool.acquire()).expect("the unused pool must provide its owner");
-    let append = (lease.try_append(b"abcdefgh")).expect("the head must fit its owner");
-    append.commit();
-    scope::Owner::with(lease.freeze(), |owner| {
+    let copied = pool.try_copy(b"abcdefgh").expect("head fits");
+    scope::Owner::with((), |identity| {
+        let owner = identity.bind(copied.expect("pool slot"));
         let selected = &owner.as_ref()[2..5];
         let pointer = selected.as_ptr();
         let range =
@@ -48,10 +47,8 @@ fn transfers_frozen() {
 #[test]
 fn releases_empty_selection() {
     let pool = (pool::Pool::try_new(1, 32)).expect("the head pool must allocate");
-    let mut lease = (pool.acquire()).expect("the unused pool must provide its owner");
-    let append = (lease.try_append(b"abcdefgh")).expect("the head must fit its owner");
-    append.commit();
-    scope::Owner::with(lease.freeze(), |owner| {
+    let copied = pool.try_copy(b"abcdefgh").expect("head fits");
+    scope::Owner::with(copied.expect("pool slot"), |owner| {
         let range = (owner.view().select(&owner.as_ref()[2..2]))
             .expect("an empty head subslice must belong to the head");
         let (body, allocs) = Tracker::count(|| owner.into_shared().project(range));

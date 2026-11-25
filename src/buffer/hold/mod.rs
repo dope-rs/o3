@@ -24,20 +24,6 @@ pub enum Choice {
     Share,
 }
 
-impl Choice {
-    pub(in crate::buffer::hold) fn try_retain<'a, 'd, R: raw::Retain<'d> + 'a>(
-        self,
-        plan: &R::View<'a>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<Retained<'d>, Error> {
-        match self {
-            Self::Empty => Ok(resident::Shared::new().into()),
-            Self::Copy => R::try_copy(plan, budget).map(Retained::from),
-            Self::Share => R::try_retain(plan, budget),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     min: usize,

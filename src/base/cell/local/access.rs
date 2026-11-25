@@ -24,8 +24,8 @@ impl<'borrow, B: Brand> Access<'borrow, B> {
         Read::new(self.region)
     }
 
-    /// Runs one region operation without allowing its token borrow to escape.
-    pub fn with_region<R>(self, f: impl for<'a> FnOnce(&'a mut region::Token<B>) -> R) -> R {
-        f(self.region)
+    /// Transfers the original exclusive token loan.
+    pub fn into_inner(self) -> &'borrow mut region::Token<B> {
+        self.region
     }
 }

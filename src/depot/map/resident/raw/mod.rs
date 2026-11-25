@@ -1,7 +1,7 @@
 pub(super) use record::Record;
 
 use crate::{
-    alloc::raw::VecExt as _,
+    alloc::raw::Vacant,
     depot::{
         map::{self, resident},
         queue::links,
@@ -34,7 +34,7 @@ pub(super) unsafe fn insert<T, H, const MAX: u32>(
             // initialized prefix is shorter than the original allocation.
             let index = unsafe { links::Index::new_usize(next) };
             // SAFETY: the same retained credit admits this exact vector's next slot.
-            (unsafe { table.records.vacancy() })(Record::new(id, value));
+            (unsafe { Vacant::new(&mut table.records) }).insert(Record::new(id, value));
             index
         }
     };

@@ -1,4 +1,4 @@
-use std::{convert, num};
+use std::num;
 
 use crate::{
     depot,
@@ -14,8 +14,7 @@ pub trait Insert: Sized {
 impl<Q: compact::raw::Insert> Insert for Q {
     type Output = <Q as compact::raw::Insert>::Output;
     fn insert(self) -> Self::Output {
-        // SAFETY: Insert retains a nonempty directory and its admitted spare slot.
-        unsafe { compact::raw::Store::with(self, |store| store.insert()) }
+        compact::raw::Store::new(self).insert()
     }
 }
 
@@ -172,8 +171,7 @@ pub struct Found<Q: compact::raw::Read> {
 
 impl<Q: compact::raw::Member> Found<Q> {
     pub fn new(owner: Q) -> Self {
-        // SAFETY: Member retains a live record in this nonempty directory.
-        unsafe { compact::raw::Store::with(owner, |store| store.locate()) }
+        compact::raw::Store::new(owner).locate()
     }
 }
 
@@ -213,22 +211,18 @@ pub trait Access: compact::raw::Query {
         Self: compact::raw::Remove,
         Self::Item: Eq,
     {
-        compact::raw::Store::with_layout(self, |store| store.find(hash, key), |_| None)
+        compact::raw::Store::new(self).find(hash, key)
     }
 
-    fn scan(self, hash: u64, visit: impl FnMut(Self::Item)) -> Self {
-        compact::raw::Store::with_layout(self, |store| store.scan(hash, visit), convert::identity)
+    fn scan(self, hash: u64) -> compact::raw::Iter<Self> {
+        compact::raw::Iter::new(self, hash)
     }
 
     fn entry(self, hash: u64, key: &Self::Item) -> compact::Entry<Self>
     where
         Self::Item: Eq,
     {
-        compact::raw::Store::with_layout(
-            self,
-            |store| store.entry(hash, key),
-            compact::Entry::Vacant,
-        )
+        compact::raw::Iter::new(self, hash).entry(key)
     }
 }
 

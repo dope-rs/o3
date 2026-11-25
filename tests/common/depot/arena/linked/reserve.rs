@@ -70,7 +70,7 @@ unsafe impl<'a, T: 'a, const N: usize> depot::raw::LinkedBatch<'a, T, ()> for Sc
         (self, error)
     }
 
-    fn run(self, reserve: &mut slots::Reserve<'a, T, ()>) -> Self::Output {
+    fn run(self, reserve: &mut slots::Reserve<T, &'a slots::Store<T>>) -> Self::Output {
         for (index, step) in self.steps.into_iter().enumerate() {
             match step {
                 Operation::Push(value) => unsafe {

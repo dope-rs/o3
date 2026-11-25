@@ -1,27 +1,31 @@
 use std::{marker, mem};
 
-use crate::{alloc, base::marker::ThreadBound, depot::map};
+use crate::{
+    alloc,
+    base::marker::ThreadBound,
+    depot::{map, raw::Count},
+};
 
 pub mod errors;
 
-pub type Entry<'a, V> =
-    map::Entry<map::Found<&'a mut Table<V>>, map::Vacancy<&'a mut Table<V>, u64>>;
+pub type Entry<'a, V, C = map::Plan> =
+    map::Entry<map::Found<&'a mut Table<V, C>>, map::Vacancy<&'a mut Table<V, C>, u64>>;
 
-pub struct Table<V> {
+pub struct Table<V, C: Count = map::Plan> {
     pub(in crate::depot::map::flat) table: map::raw::Table<V>,
     pub(in crate::depot::map::flat) len: u32,
-    pub(in crate::depot::map::flat) shape: map::raw::Shape<V>,
+    pub(in crate::depot::map::flat) capacity: C,
     thread: marker::PhantomData<ThreadBound>,
 }
 
-impl<V> Table<V> {
+impl<V, C: Count> Table<V, C> {
     /// Consumes one retained logical admission without comparing existing values.
     /// The original context is returned after its capacity has been used.
-    pub fn insert<C>(
-        source: crate::depot::raw::Proof<(&mut Self, C), raw::Available>,
+    pub fn insert<D>(
+        source: crate::depot::raw::Proof<(&mut Self, D), raw::Available>,
         hash: u64,
         value: V,
-    ) -> (&mut V, C) {
+    ) -> (&mut V, D) {
         let (table, context) = source.into_inner();
         // SAFETY: the consumed admission retains logical and directory capacity.
         let bucket = unsafe { table.table.vacant(hash) };
@@ -33,11 +37,11 @@ impl<V> Table<V> {
         (entry.insert(value), context)
     }
 
-    pub fn admit<C>(
-        source: crate::depot::raw::Proof<(&mut Self, C), raw::Available>,
+    pub fn admit<D>(
+        source: crate::depot::raw::Proof<(&mut Self, D), raw::Available>,
         hash: u64,
         matches: impl Fn(&V) -> bool,
-    ) -> (Entry<'_, V>, C) {
+    ) -> (Entry<'_, V, C>, D) {
         let (table, context) = source.into_inner();
         // SAFETY: the consumed admission retains logical and directory capacity.
         let entry = match unsafe { map::raw::spare(table, hash, matches) } {
@@ -47,9 +51,9 @@ impl<V> Table<V> {
         (entry, context)
     }
 
-    pub fn member<C, F: Fn(&V) -> bool>(
-        source: crate::depot::raw::Proof<(&mut Self, C, u64, F), raw::Member>,
-    ) -> (map::Found<&mut Self>, C) {
+    pub fn member<D, F: Fn(&V) -> bool>(
+        source: crate::depot::raw::Proof<(&mut Self, D, u64, F), raw::Member>,
+    ) -> (map::Found<&mut Self>, D) {
         let (table, context, hash, matches) = source.into_inner();
         // SAFETY: the same consumed proof binds this directory, hash, matcher and live context.
         let bucket = unsafe {
@@ -66,14 +70,16 @@ impl<V> Table<V> {
         )
     }
 
-    pub fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
-        let layout = map::raw::Layout::try_plan(plan)?;
-        let shape = layout.shape();
+    pub fn try_new(capacity: C) -> Result<Self, alloc::Error> {
+        const { assert!(C::MAX as usize <= map::Plan::MAX.get()) };
+        let layout = map::raw::Layout::try_plan(map::Plan {
+            capacity: capacity.count(),
+        })?;
         let table = map::raw::Table::try_new(layout)?;
         Ok(Self {
             table,
             len: 0,
-            shape,
+            capacity,
             thread: marker::PhantomData,
         })
     }
@@ -86,7 +92,24 @@ impl<V> Table<V> {
         Some(self.occupied(hash, matches)?.into_mut())
     }
 
-    pub fn entry(&mut self, hash: u64, matches: impl Fn(&V) -> bool) -> Option<Entry<'_, V>> {
+    pub fn entry(
+        &mut self,
+        hash: u64,
+        matches: impl Fn(&V) -> bool,
+    ) -> Result<Entry<'_, V, C>, map::Vacancy<&mut Self>> {
+        const { assert!(C::MIN != 0) };
+        // SAFETY: C retains nonzero capacity; the directory always retains a physical vacancy.
+        match unsafe { map::raw::spare(self, hash, matches) } {
+            Err(occupied) => Ok(Entry::Occupied(occupied)),
+            Ok(vacant) => map::Vacancy::new(vacant.with_phase(()), hash).map(Entry::Vacant),
+        }
+    }
+
+    pub fn try_entry(
+        &mut self,
+        hash: u64,
+        matches: impl Fn(&V) -> bool,
+    ) -> Option<Entry<'_, V, C>> {
         match map::raw::entry(self, hash, matches) {
             map::Entry::Occupied(occupied) => Some(Entry::Occupied(occupied)),
             map::Entry::Vacant(vacant) => vacant.map(Entry::Vacant),
@@ -97,7 +120,7 @@ impl<V> Table<V> {
         &mut self,
         hash: u64,
         matches: impl Fn(&V) -> bool,
-    ) -> Option<map::Found<&mut Table<V>>> {
+    ) -> Option<map::Found<&mut Table<V, C>>> {
         map::raw::find(self, hash, matches)
     }
 
@@ -139,6 +162,12 @@ impl<V> Table<V> {
         self.table.values()
     }
 
+    fn remove_at(&mut self, bucket: map::raw::Occupied) -> V {
+        self.len -= 1;
+        // SAFETY: both callers consume this exact occupied bucket and exclusive owner.
+        unsafe { map::raw::Hole::remove(self, bucket) }
+    }
+
     pub fn clear(&mut self) {
         if self.is_empty() {
             return;
@@ -149,8 +178,9 @@ impl<V> Table<V> {
 }
 
 // SAFETY: logical capacity is at most half the nonempty directory's bucket count.
-unsafe impl<'a, V> map::raw::Query for &'a Table<V> {
+unsafe impl<'a, V, C: Count> map::raw::Query for &'a Table<V, C> {
     const SPARE: bool = true;
+    const NONEMPTY: bool = C::MIN != 0;
 
     type Payload = V;
     type Value = V;
@@ -171,12 +201,13 @@ unsafe impl<'a, V> map::raw::Query for &'a Table<V> {
 }
 
 // SAFETY: vacancy admission bounds live payloads by the same logical capacity.
-unsafe impl<'a, V> map::raw::Query for &'a mut Table<V> {
+unsafe impl<'a, V, C: Count> map::raw::Query for &'a mut Table<V, C> {
     const SPARE: bool = true;
+    const NONEMPTY: bool = C::MIN != 0;
 
     type Payload = V;
     type Value = V;
-    type Occupied = map::Found<&'a mut Table<V>>;
+    type Occupied = map::Found<&'a mut Table<V, C>>;
 
     fn table(&self) -> &map::raw::Table<V> {
         &self.table
@@ -191,17 +222,22 @@ unsafe impl<'a, V> map::raw::Query for &'a mut Table<V> {
     }
 }
 
-unsafe impl<'a, V> map::raw::Insertion for &'a mut Table<V> {
-    type Vacant = map::Vacancy<&'a mut Table<V>, u64>;
+unsafe impl<'a, V, C: Count> map::raw::Insertion for &'a mut Table<V, C> {
+    type Vacant = map::Vacancy<&'a mut Table<V, C>, u64>;
 
     fn vacant(entry: map::Vacancy<Self>, hash: u64) -> Option<Self::Vacant> {
-        Self::Vacant::new(entry, hash)
+        Self::Vacant::new(entry, hash).ok()
     }
 }
 
-impl<V> Drop for Table<V> {
+impl<V, C: Count> Drop for Table<V, C> {
     fn drop(&mut self) {
-        let layout = self.shape.layout();
+        // SAFETY: construction admitted this exact immutable count and payload recipe.
+        let layout = unsafe {
+            map::raw::Layout::<V>::restore(map::Plan {
+                capacity: self.capacity.count(),
+            })
+        };
         let pointer = self.table.base();
         if mem::needs_drop::<V>() {
             self.clear();
@@ -218,7 +254,15 @@ const _: () = {
     assert!(mem::size_of::<map::Vacancy<&mut Table<u64>, u64>>() == 3 * mem::size_of::<usize>());
 };
 
-impl<'a, V> map::Found<&'a mut Table<V>> {
+impl<'a, V, C: Count> map::Found<&'a mut Table<V, C>> {
+    pub fn replace(self, hash: u64, value: V) -> &'a mut V {
+        let (map, bucket) = self.into_parts();
+        drop(map.remove_at(bucket));
+        // SAFETY: removal leaves one spare logical entry in this same exclusive table.
+        let source = unsafe { crate::depot::raw::Proof::new((map, ())) };
+        Table::insert(source, hash, value).0
+    }
+
     pub fn into_mut(self) -> &'a mut V {
         let (map, bucket) = self.into_parts();
         // SAFETY: the consumed capability retains this initialized payload's original exclusive loan.
@@ -226,7 +270,7 @@ impl<'a, V> map::Found<&'a mut Table<V>> {
     }
 }
 
-impl<V> map::Found<&mut Table<V>> {
+impl<V, C: Count> map::Found<&mut Table<V, C>> {
     pub fn get(&self) -> &V {
         self.read().payload()
     }
@@ -237,9 +281,7 @@ impl<V> map::Found<&mut Table<V>> {
 
     pub fn remove(self) -> V {
         let (map, bucket) = self.into_parts();
-        map.len -= 1;
-        // SAFETY: the consumed entry retains this exact occupied bucket and exclusive owner.
-        unsafe { map::raw::Hole::remove(map, bucket) }
+        map.remove_at(bucket)
     }
 
     pub fn discard(self) {
@@ -247,16 +289,16 @@ impl<V> map::Found<&mut Table<V>> {
     }
 }
 
-impl<'a, V> map::Vacancy<&'a mut Table<V>, u64> {
+impl<'a, V, C: Count> map::Vacancy<&'a mut Table<V, C>, u64> {
     pub(in crate::depot::map::flat) fn new(
-        entry: map::Vacancy<&'a mut Table<V>>,
+        entry: map::Vacancy<&'a mut Table<V, C>>,
         hash: u64,
-    ) -> Option<Self> {
+    ) -> Result<Self, map::Vacancy<&'a mut Table<V, C>>> {
         let map = entry.source();
-        if map.len as usize >= map.shape.capacity().get() {
-            return None;
+        if map.len as usize >= map.capacity.count().get() {
+            return Err(entry);
         }
-        Some(entry.with_phase(hash))
+        Ok(entry.with_phase(hash))
     }
 
     pub fn insert(self, value: V) -> &'a mut V {
@@ -265,6 +307,19 @@ impl<'a, V> map::Vacancy<&'a mut Table<V>, u64> {
         let value = unsafe { map.table.insert(bucket, hash, value) };
         map.len += 1;
         value
+    }
+}
+
+impl<'a, V, C: Count> map::Vacancy<&'a mut Table<V, C>> {
+    pub fn minimum<K: Ord + ?Sized>(self) -> map::Found<&'a mut Table<V, C>>
+    where
+        V: std::borrow::Borrow<K>,
+    {
+        let (owner, _, ()) = self.into_parts();
+        // SAFETY: this full-phase capability retains a nonempty directory and
+        // len == capacity > 0 under the same exclusive table loan.
+        let bucket = unsafe { owner.table.minimum::<K>() };
+        map::Found { owner, bucket }
     }
 }
 

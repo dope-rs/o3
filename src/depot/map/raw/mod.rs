@@ -159,6 +159,21 @@ impl<P> Layout<P> {
         })
     }
 
+    /// # Safety
+    /// This exact plan and payload recipe previously passed layout admission.
+    pub(in crate::depot::map) unsafe fn restore(plan: map::Plan) -> Self {
+        let buckets = plan.buckets();
+        let bundle = unsafe { alloc::raw::Recipe::build(Self::recipe(buckets)) };
+        Self {
+            bundle,
+            buckets,
+            shape: Shape {
+                plan,
+                value: marker::PhantomData,
+            },
+        }
+    }
+
     fn recipe(buckets: usize) -> impl alloc::raw::Recipe<Fields = Fields<P>> {
         use alloc::raw::Recipe as _;
 
@@ -174,14 +189,8 @@ impl<P> Shape<P> {
     }
 
     pub fn layout(self) -> Layout<P> {
-        let buckets = self.plan.buckets();
         // SAFETY: this value-bound shape was admitted with the same recipe.
-        let bundle = unsafe { alloc::raw::Recipe::build(Layout::<P>::recipe(buckets)) };
-        Layout {
-            bundle,
-            buckets,
-            shape: self,
-        }
+        unsafe { Layout::restore(self.plan) }
     }
 }
 
@@ -207,10 +216,11 @@ impl<P> alloc::raw::Recipe for Layout<P> {
 
 /// # Safety
 /// The owner loan retains the same directory and occupied payloads. Projection must preserve their exact owner, bucket, and initialized lifetime.
-/// If `SPARE` is true, every nonempty directory must retain a vacant bucket throughout the query.
+/// If `SPARE` is true, every nonempty directory retains a vacancy; if `NONEMPTY` is true, its bucket count is nonzero throughout the query.
 pub unsafe trait Query: Sized {
     /// Carries the owner's nonempty-directory vacancy guarantee into probing.
     const SPARE: bool = false;
+    const NONEMPTY: bool = false;
 
     type Payload;
     type Value;
@@ -342,6 +352,31 @@ impl<P> Table<P> {
     pub unsafe fn payload(&self, bucket: &map::raw::Occupied) -> &P {
         let index = bucket.index();
         unsafe { (&*self.payloads.as_ptr().add(index)).assume_init_ref() }
+    }
+
+    /// # Safety
+    /// The unchanged directory retains at least one initialized payload.
+    pub(in crate::depot::map) unsafe fn minimum<K: Ord + ?Sized>(&self) -> Occupied
+    where
+        P: std::borrow::Borrow<K>,
+    {
+        let mut index = 0;
+        // SAFETY: an occupied bucket exists before the retained directory ends.
+        while !unsafe { self.is_occupied(index) } {
+            index += 1;
+        }
+        let mut selected = unsafe { Occupied::new(index) };
+        for index in index + 1..self.buckets {
+            if unsafe { self.is_occupied(index) } {
+                let candidate = unsafe { Occupied::new(index) };
+                let value = <P as std::borrow::Borrow<K>>::borrow(unsafe { self.payload(&candidate) });
+                let minimum = <P as std::borrow::Borrow<K>>::borrow(unsafe { self.payload(&selected) });
+                if value < minimum {
+                    selected = candidate;
+                }
+            }
+        }
+        selected
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &P> {

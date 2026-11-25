@@ -191,6 +191,17 @@ impl<W, G, P, L> Lanes<W, G, P, L> {
     }
 }
 
+impl<W> resident::fifo::Fifo<W> {
+    /// Borrows a lane in this exact owner's immutable lane extent.
+    pub fn lane<'a>(
+        source: depot::raw::Proof<(&'a Self, usize), depot::capacity::Physical>,
+    ) -> Lane<'a, Self> {
+        let (fifo, index) = source.into_inner();
+        // SAFETY: the physical lane proof retains this owner's admitted u32 extent.
+        fifo.at(Position(unsafe { links::Index::new_usize(index) }))
+    }
+}
+
 impl<W, G, P, const N: usize> Lanes<W, G, P, resident::Fixed<N>> {
     pub fn lane<const I: usize>(&self) -> Lane<'_, Self> {
         self.at(Position::new::<N, I>())

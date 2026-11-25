@@ -81,7 +81,7 @@ impl<'storage, T, const PLANES: usize, const PLANE: usize>
         let hooks = Hooks::<T, PLANES, PLANE>(&self.set.entries);
         let queue = &self.set.queues[PLANE];
         // SAFETY: Front owns the exact set and plane throughout both mutations.
-        unsafe { queue.rotate_front(&hooks, self.index) };
+        unsafe { queue.rotate(&hooks, self.index, true) };
     }
 
     /// Detaches this exact front while retaining exclusive payload access.

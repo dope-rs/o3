@@ -109,33 +109,29 @@ fn keeps_prefix_failure() {
 
 #[test]
 fn flattens_with_budget() {
-    let source = segments::Many::try_from((
-        try_item(b"abc").expect("first owner"),
-        try_item(b"def").expect("second owner"),
-    ))
-    .expect("source metadata");
-    let pointer = source.front().as_slice().as_ptr();
-    let rejected = Tracker::fail_after(0, || segments::Flatten::try_new(source))
+    let mut source = segments::Shape::One(try_item(b"abc").expect("first owner"));
+    source
+        .try_append(segments::Shape::One(
+            try_item(b"def").expect("second owner"),
+        ))
+        .expect("source metadata");
+    let mut copy = segments::Flatten::new(source);
+    let error = Tracker::fail_after(0, || copy.try_step(NonZero::<usize>::MIN))
         .err()
         .expect("output allocation rejected");
-    assert_eq!(
-        rejected.error(),
-        &storage::AllocError::Exhausted(o3::alloc::Exhausted)
-    );
-    let (source, _) = rejected.into_parts();
-    assert_eq!(source.front().as_slice().as_ptr(), pointer);
-
-    let (copy, allocs) = Tracker::count(|| segments::Flatten::try_new(source));
+    assert_eq!(error, storage::AllocError::Exhausted(o3::alloc::Exhausted));
+    let (first, allocs) = Tracker::count(|| copy.try_step(NonZero::<usize>::MIN));
     assert_eq!(allocs, 1);
-    let mut copy = copy.expect("output allocation");
+    assert!(matches!(first, Ok(std::ops::ControlFlow::Continue(()))));
     let (output, allocs) = Tracker::count(|| {
-        for budget in [1, 3, 1] {
-            copy = copy
-                .step(NonZero::new(budget).expect("positive budget"))
-                .continue_value()
-                .expect("copy budget exhausted");
+        for budget in [3, 1] {
+            assert!(matches!(
+                copy.try_step(NonZero::new(budget).expect("positive budget")),
+                Ok(std::ops::ControlFlow::Continue(()))
+            ));
         }
-        copy.step(NonZero::new(2).expect("positive budget"))
+        copy.try_step(NonZero::new(2).expect("positive budget"))
+            .expect("already reserved output")
             .break_value()
             .expect("complete output")
     });
@@ -317,40 +313,6 @@ fn extension_reuses_nodes() {
             }
             assert_eq!(returned.count(), segments::Count::new(3));
         }
-    }
-}
-
-#[test]
-fn join_returns_owners() {
-    let first = segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 1,
-    })
-    .expect("left pool allocation");
-    let second = segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 1,
-    })
-    .expect("right pool allocation");
-    let left = try_many(&first).expect("two-owner fixture");
-    let right = try_many(&second).expect("two-owner fixture");
-    let pointers = [
-        left.front().as_slice().as_ptr(),
-        right.front().as_slice().as_ptr(),
-    ];
-    let (result, activity) =
-        Tracker::measure(|| Tracker::fail_after(0, || segments::Many::try_from((left, right))));
-    assert_eq!(activity, [0; 4]);
-
-    let error = result.expect_err("exact metadata rejection");
-    let ((left, right), error) = error.into_parts();
-    assert!(
-        matches!(error, segments::assembly::Error::Nodes { shortage, .. }
-        if shortage.requested.get() == 2 && shortage.available == 0)
-    );
-    for (source, pointer) in [left, right].iter().zip(pointers) {
-        assert!(source.as_chain().count() == segments::Count::TWO);
-        assert_eq!(source.front().as_slice().as_ptr(), pointer);
     }
 }
 

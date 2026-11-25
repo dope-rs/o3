@@ -54,7 +54,9 @@ where
         unsafe { &mut *self.slot.value_ptr() }
     }
 
-    fn detach(self) -> entries::Pending<'a, T, MAX, M, PARTITIONS, P, S> {
+    pub(in crate::depot::arena::slab) fn detach(
+        self,
+    ) -> entries::Pending<'a, T, MAX, M, PARTITIONS, P, S> {
         let busy = mem::ManuallyDrop::new(self);
         let pos = busy.slot.position.get();
         // SAFETY: Busy retains an initialized member of this exact dense prefix.

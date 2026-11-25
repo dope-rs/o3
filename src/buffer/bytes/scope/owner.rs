@@ -16,6 +16,15 @@ pub struct Owner<'id, S> {
     pub(in crate::buffer::bytes::scope) brand: marker::PhantomData<*mut &'id ()>,
 }
 
+impl<'id> Owner<'id, ()> {
+    pub fn bind<S>(self, storage: S) -> Owner<'id, S> {
+        Owner {
+            storage,
+            brand: self.brand,
+        }
+    }
+}
+
 impl<'id, S: buffer::raw::Source> Owner<'id, S> {
     pub fn view(&self) -> scope::View<'_, 'id> {
         scope::View {

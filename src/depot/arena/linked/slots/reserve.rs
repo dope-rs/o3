@@ -7,33 +7,35 @@ use crate::depot::{
 };
 
 /// Capacity retained by one input traversal, including its recycled slots.
-pub struct Reserve<'a, T, Tag> {
-    pub(super) store: &'a slots::Store<T>,
+pub struct Reserve<T, H: linked::Source<T>, Tag = ()> {
+    pub(super) owner: H,
     pub(super) remaining: u32,
-    domain: marker::PhantomData<fn(Tag) -> Tag>,
+    domain: marker::PhantomData<fn(T, Tag) -> (T, Tag)>,
 }
 
-impl<'a, T, Tag> Reserve<'a, T, Tag> {
+impl<T, H: linked::Source<T>, Tag> Reserve<T, H, Tag> {
     pub(crate) fn try_new(
-        store: &'a slots::Store<T>,
+        owner: H,
         count: capacity::Count,
     ) -> Result<Self, capacity::Shortage> {
-        store.check(count)?;
+        owner.store().check(count)?;
         // SAFETY: this store just admitted the complete count.
-        Ok(unsafe { Self::new(store, count) })
+        Ok(unsafe { Self::new(owner, count) })
     }
 
     /// # Safety
     /// This exact store currently has at least `count` available slots.
-    pub(crate) unsafe fn new(store: &'a slots::Store<T>, count: capacity::Count) -> Self {
-        store.debit(count);
+    pub(crate) unsafe fn new(owner: H, count: capacity::Count) -> Self {
+        owner.store().debit(count);
         Self {
-            store,
+            owner,
             remaining: count.raw(),
             domain: marker::PhantomData,
         }
     }
+}
 
+impl<'a, T, Tag> Reserve<T, &'a slots::Store<T>, Tag> {
     /// Consumes one proved outstanding reservation without repeating admission.
     pub fn claim(
         proof: depot::raw::Proof<&mut Self, linked::Available>,
@@ -41,7 +43,7 @@ impl<'a, T, Tag> Reserve<'a, T, Tag> {
     ) -> slots::Live<T, &'a slots::Store<T>, Tag> {
         let reserve = proof.into_inner();
         reserve.remaining = reserve.remaining.wrapping_sub(1);
-        unsafe { slots::Live::claim(reserve.store, value) }
+        unsafe { slots::Live::claim(reserve.owner, value) }
     }
 
     /// Returns this exact store's vacant slot to the traversal's reserved capacity.
@@ -55,13 +57,27 @@ impl<'a, T, Tag> Reserve<'a, T, Tag> {
     }
 }
 
-impl<T, Tag> Drop for Reserve<'_, T, Tag> {
-    fn drop(&mut self) {
-        self.store.refund(self.remaining);
+impl<T, Tag> Reserve<T, slots::Bound<'_, T, Tag>, Tag> {
+    /// # Safety
+    /// The source yields exactly this reservation's complete admitted item count.
+    pub unsafe fn append(self, source: impl IntoIterator<Item = T>) {
+        let mut reserve = mem::ManuallyDrop::new(self);
+        let owner = &mut reserve.owner;
+        for value in source {
+            // SAFETY: each exact item consumes one debit in this bound queue's store.
+            unsafe { slots::Live::claim(owner.store, value).append_to(owner.state) };
+        }
     }
 }
 
-const _: () = assert!(mem::size_of::<Reserve<'static, u64, ()>>() == 2 * mem::size_of::<usize>());
+impl<T, H: linked::Source<T>, Tag> Drop for Reserve<T, H, Tag> {
+    fn drop(&mut self) {
+        self.owner.store().refund(self.remaining);
+    }
+}
+
+const _: () =
+    assert!(mem::size_of::<Reserve<u64, &'static slots::Store<u64>>>() == 2 * mem::size_of::<usize>());
 
 type Vacancy<'s, 'a, S, T, Tag> =
     depot::raw::Proof<(&'s mut S, slots::Vacant<T, &'a slots::Store<T>, Tag>), linked::Same>;

@@ -17,4 +17,8 @@ pub enum Cause<W: crate::mem::raw::Word, const N: usize = 1> {
     },
 }
 
-const _: () = assert!(mem::size_of::<Cause<usize, 3>>() == 4 * mem::size_of::<usize>());
+impl<W: crate::mem::raw::Word, const N: usize> From<Cause<W, N>> for () {
+    fn from(_: Cause<W, N>) {}
+}
+
+const _: [(); mem::size_of::<Cause<usize, 3>>()] = [(); 4 * mem::size_of::<usize>()];

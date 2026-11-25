@@ -78,8 +78,8 @@ impl<T, H: linked::Source<T>, Tag> Vacant<T, H, Tag> {
     /// # Safety
     /// One already debited reservation is consumed from this exact store.
     pub(in crate::depot::arena::linked) unsafe fn claim(owner: H) -> Self {
-        let (index, _) = unsafe { owner.store().claim::<false>() };
-        unsafe { Self::detached(owner, slots::Index::new(index)) }
+        let (index, _) = unsafe { owner.store().claim(None) };
+        unsafe { Self::detached(owner, index) }
     }
 
     /// # Safety
@@ -102,9 +102,9 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
     /// # Safety
     /// The exact store has one debited slot ready for immediate initialization.
     pub(super) unsafe fn claim(owner: H, value: T) -> Self {
-        let (index, node) = unsafe { owner.store().claim::<true>() };
-        unsafe { node.value.get().cast::<T>().write(value) };
-        unsafe { Self::detached(owner, slots::Index::new(index)) }
+        let (index, slot) = unsafe { owner.store().claim(Some(slots::Index::NONE)) };
+        unsafe { (*slot).write(value) };
+        unsafe { Self::detached(owner, index) }
     }
 
     pub fn get(&self) -> &T {
@@ -119,6 +119,14 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
         (value, unsafe { Vacant::detached(owner, index) })
     }
 
+    pub fn append_ends(
+        proof: depot::raw::Proof<(Self, &mut ends::Exclusive<slots::Index<Tag>>), fifo::Append>,
+    ) {
+        let (node, ends) = proof.into_inner();
+        let (owner, index) = unsafe { node.into_raw_parts() };
+        unsafe { ends.append_end(owner.store(), index) };
+    }
+
     /// # Safety
     /// The queue belongs to this exact store and the claim has no successor.
     pub(in crate::depot) unsafe fn append_to(self, queue: &mut fifo::Fifo<Tag>) {
@@ -127,18 +135,18 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
     }
 }
 
+impl<T, Tag, const TRACK: bool> Live<T, slots::Borrow<'_, T, TRACK>, Tag> {
+    pub fn into_inner(self) -> T {
+        let (slots::Borrow(store), index) = unsafe { self.into_raw_parts() };
+        unsafe { store.take::<_, TRACK>(index) }
+    }
+}
+
 impl<T, Tag> Live<T, &slots::Store<T>, Tag> {
     /// # Safety
     /// Transfer this initialized slot into a topology retaining the original store.
     pub(crate) unsafe fn into_index(self) -> slots::Index<Tag> {
         unsafe { self.into_raw_parts() }.1
-    }
-
-    /// # Safety
-    /// The links are a live partition in this claim's exact store; the claim has no successor.
-    pub(crate) unsafe fn append(self, links: &mut ends::Exclusive<slots::Index<Tag>>) {
-        let (store, index) = unsafe { self.into_raw_parts() };
-        unsafe { links.append_end(store, index) };
     }
 
     /// Publishes the initialized claim into the FIFO proved to retain its exact store.

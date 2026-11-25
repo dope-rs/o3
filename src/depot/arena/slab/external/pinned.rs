@@ -54,18 +54,6 @@ impl<T, G: external::Generation, Tag> Pinned<T, G, Tag> {
     }
 }
 
-impl<'a, T, G: external::Generation, Tag> Anchor<'a, T, G, Tag> {
-    pub fn index(&self) -> u32 {
-        self.inner.index()
-    }
-
-    pub fn occupy(self, value: T) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
-        let (inner, generation) = self.issue();
-        let (key, value) = inner.occupy(external::Stamped { generation, value });
-        (external::Key::new(key.index(), generation), value.pinned())
-    }
-}
-
 impl<'a, T, G: external::Generation, Tag> Anchored<'a, T, G, Tag> {
     pub fn value(&mut self) -> Pin<&mut T> {
         self.0.value().pinned()

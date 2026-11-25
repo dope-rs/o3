@@ -184,6 +184,23 @@ fn keeps_foreign_charge() {
                     let owner = result.0.expect("first budget must admit its owner");
                     assert_eq!(owner.as_slice(), &[7]);
                     assert!(matches!(result.1, Err(account::Cause::Foreign)));
+                    for (budget, limit, accepted) in [
+                        (&first, 1, true),
+                        (&first, 0, false),
+                        (&second, 0, false),
+                        (&second, 1, true),
+                    ] {
+                        let alias = scope::Input::new(&owner, budget)
+                            .defer_all()
+                            .bind(hold::Policy::share())
+                            .try_retain_with(limit)
+                            .expect("existing edge");
+                        assert_eq!(
+                            alias.as_ref().map(|view| view.as_slice().as_ptr()),
+                            accepted.then_some(owner.as_slice().as_ptr())
+                        );
+                        assert_eq!((first.resident(), second.resident()), (1, 0));
+                    }
                     let input = scope::Input::new(&source, &second);
                     let bound = input.defer_all().bind(hold::Policy::share());
                     {

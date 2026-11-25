@@ -11,6 +11,10 @@ pub struct Slot<'a, T: Copy, const G: usize, const N: usize = 0>(
 );
 
 impl<'a, T: Copy, const G: usize, const N: usize> Slot<'a, T, G, N> {
+    pub fn index(&self) -> crate::depot::queue::links::Index {
+        self.0.index
+    }
+
     pub fn get(&self) -> Option<T> {
         self.0.get().get()
     }

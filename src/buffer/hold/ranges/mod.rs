@@ -116,7 +116,15 @@ impl<N: buffer::raw::Length> Set<'_, '_, storage::Shared, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<segments::Shape<resident::Shared<'d>>, retain::Error> {
         // SAFETY: this Set admitted the ranges against the owner's full visible extent.
-        unsafe { retain::collect(self.source, self.source.as_slice(), self.ranges, self.len) }
+        unsafe {
+            retain::collect(
+                self.source,
+                self.source.as_slice(),
+                self.ranges,
+                self.count(),
+                self.len,
+            )
+        }
     }
 }
 
@@ -124,7 +132,15 @@ impl<N: buffer::raw::Length> Set<'_, '_, buffer::View<'_, storage::Shared>, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<segments::Shape<resident::Shared<'d>>, retain::Error> {
         // SAFETY: the Set's offsets start at this view, which borrows exactly this owner.
-        unsafe { retain::collect(self.source.source, self.source.bytes, self.ranges, self.len) }
+        unsafe {
+            retain::collect(
+                self.source.source,
+                self.source.bytes,
+                self.ranges,
+                self.count(),
+                self.len,
+            )
+        }
     }
 }
 

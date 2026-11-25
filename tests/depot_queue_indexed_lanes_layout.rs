@@ -221,12 +221,16 @@ fn removes_before_drop() {
     let second = Id::try_new(1, 1).expect("identity components fit");
     let lane = Index::at::<0>();
     for (key, value) in [(first, 7), (second, 11)] {
-        let vacant = (table.vacant(key)).expect("distinct keys must be vacant");
-        vacant.insert(Box::new(value)).move_to_back(lane);
+        let mut vacant = (table.vacant(key)).expect("distinct keys must be vacant");
+        unsafe { vacant.as_mut_ptr().as_ptr().write(Box::new(value)) };
+        unsafe { vacant.assume_init() }.move_to_back(lane);
     }
     let front = (table.front(lane)).expect("first value must be linked");
+    let address = std::ptr::from_ref(front.get());
     let ((), counts) = Tracker::measure(|| {
-        assert_eq!(*front.remove(), 7);
+        let value = front.into_owner();
+        assert!(std::ptr::eq(&*value, address));
+        assert_eq!(**value, 7);
     });
     assert_eq!(counts, [0, 0, 1, mem::size_of::<u64>()]);
     assert!(table.front(lane).map(|front| front.key()) == Some(second));

@@ -206,8 +206,9 @@ fn searches_wrapped_groups() {
                     .insert();
             }
             let expected: Vec<_> = (first..48).map(|offset| capacity - 1 - offset).collect();
-            let mut visited = Vec::new();
-            let owner = Read(&store).scan(query, |value| visited.push(value));
+            let mut scan = Read(&store).scan(query);
+            let visited: Vec<_> = scan.by_ref().collect();
+            let owner = scan.into_owner();
             assert!(ptr::eq(owner.0, &store));
             assert_eq!(visited, expected);
             assert_eq!(

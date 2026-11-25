@@ -24,12 +24,31 @@ mod resident;
 mod rows;
 mod shape;
 
-pub trait VecExt<T> {
+/// One admitted insertion held by the original vector's exclusive loan.
+pub struct Vacant<'a, T>(&'a mut Vec<T>, ThreadBound);
+
+impl<'a, T> Vacant<'a, T> {
     /// Retains one previously admitted insertion.
     /// # Safety
     /// This vector's length is strictly below its capacity.
-    unsafe fn vacancy(&mut self) -> impl FnOnce(T) + '_;
+    pub unsafe fn new(values: &'a mut Vec<T>) -> Self {
+        Self(values, ThreadBound::NEW)
+    }
 
+    pub fn insert(self, value: T) {
+        let Self(values, _bound) = self;
+        let len = values.len();
+        // SAFETY: admission proved len + 1 fits both usize and this
+        // vector's capacity. The retained exclusive loan preserves its
+        // allocation and length, including aligned zero-sized storage.
+        unsafe {
+            values.as_mut_ptr().add(len).write(value);
+            values.set_len(len + 1);
+        }
+    }
+}
+
+pub trait VecExt<T> {
     /// Removes one retained resident and returns the tail moved into its place.
     /// # Safety
     /// `index` is below this exclusively borrowed vector's current length.
@@ -37,22 +56,6 @@ pub trait VecExt<T> {
 }
 
 impl<T> VecExt<T> for Vec<T> {
-    unsafe fn vacancy(&mut self) -> impl FnOnce(T) + '_ {
-        let bound = ThreadBound::NEW;
-        move |value| {
-            let _bound = bound;
-            let values = self;
-            let len = values.len();
-            // SAFETY: admission proved len + 1 fits both usize and this
-            // vector's capacity. The captured exclusive loan preserves its
-            // allocation and length, including aligned zero-sized storage.
-            unsafe {
-                values.as_mut_ptr().add(len).write(value);
-                values.set_len(len + 1);
-            }
-        }
-    }
-
     unsafe fn swap_remove(&mut self, index: usize) -> (T, Option<&T>) {
         let last = self.len() - 1;
         let pointer = self.as_mut_ptr();
@@ -163,37 +166,30 @@ unsafe impl TailIndex for u32 {
     }
 }
 
+/// Writes each value to its final position before requesting the next item.
+/// On the first error, drops the initialized prefix in order before releasing the source.
+///
 /// # Safety
-/// The retained source yields at most this allocation's extent and exactly it on natural completion.
-/// Its count, order, ownership and item borrows stay valid through callbacks and cleanup.
-pub unsafe fn try_map<T, E: Extent, S, I: Iterator, F>(
+/// Every polled prefix contains at most the block's extent of successful values.
+/// If the source ends without an error, that count must equal the extent.
+pub unsafe fn try_fill<T, E: Extent, S, F>(
     mut block: array::Block<mem::MaybeUninit<T>, E, S>,
-    source: I,
-    mut make: impl for<'slot> FnMut(array::Slot<'slot, T>, I::Item) -> Result<array::Written<'slot>, F>,
+    source: impl Iterator<Item = Result<T, F>>,
 ) -> Result<array::Block<T, E, S>, F> {
-    let pointer = ptr::NonNull::from(&mut *block).cast::<T>();
+    let pointer = block.as_mut_ptr().cast::<T>();
     let mut filled = 0;
     for item in source {
-        // SAFETY: the retained exact source supplies one item for each admitted
-        // slot, in order; this slot is still unpublished and uninitialized.
-        let place = unsafe { pointer.add(filled) };
-        // The HRTB requires this invariant slot's private completion;
-        // neither earlier nor nested calls can supply it.
-        if let Err(error) = make(
-            array::Slot {
-                pointer: place,
-                filled: &mut filled,
-                value: marker::PhantomData,
-            },
-            item,
-        ) {
-            // SAFETY: this prefix includes every committed value, including the
-            // current one when the callback failed after insertion. The block still
-            // owns the backing as MaybeUninit<T> and releases it after make.
-            unsafe {
-                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(pointer.as_ptr(), filled));
+        match item {
+            Ok(value) => {
+                // SAFETY: this success admits one more element in the exact allocation.
+                unsafe { pointer.add(filled).write(value) };
+                filled += 1;
             }
-            return Err(error);
+            Err(error) => {
+                // SAFETY: only the first `filled` elements have been initialized.
+                unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(pointer, filled)) };
+                return Err(error);
+            }
         }
     }
     // SAFETY: terminal iteration completed exactly the retained extent.

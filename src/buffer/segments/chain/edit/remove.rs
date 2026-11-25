@@ -3,27 +3,19 @@ use std::num::NonZero;
 use crate::{
     buffer,
     buffer::{
-        segments::{Chain, Handle, Key, Nonempty, Plural, Shape, handles},
+        segments::{
+            Chain, Handle, Key, Nonempty, Plural, Shape, chain::sequence::OwnerSlot, handles,
+        },
         storage::NonEmpty,
     },
-    depot::arena::linked::slots,
+    depot::arena::linked::{fifo::ends, slots},
     mem::rc,
 };
-
-pub(in crate::buffer::segments) enum Remaining {
-    Single,
-    Multi,
-}
 
 pub(in crate::buffer::segments) struct Multi<'a, T, H: Handle<T>> {
     pub(in crate::buffer::segments) sequence: &'a mut Chain<T, H>,
     pub(in crate::buffer::segments) index: slots::Index,
 }
-
-type Removed<'a, T> = (
-    slots::Live<NonEmpty<T>, &'a slots::Store<NonEmpty<T>>>,
-    Remaining,
-);
 
 impl<'a, T: buffer::raw::Segment, H: Handle<T>> Multi<'a, T, H> {
     pub(in crate::buffer::segments) fn front(
@@ -41,15 +33,6 @@ impl<'a, T: buffer::raw::Segment, H: Handle<T>> Multi<'a, T, H> {
         }
     }
 
-    #[inline(always)]
-    pub(in crate::buffer::segments) fn take_front(mut self) -> (NonEmpty<T>, Remaining) {
-        let (_, item) = self.front();
-        let len = item.len().get();
-        let resident = buffer::Residency::resident(item);
-        let (owner, rest) = self.remove(len, resident);
-        (owner.take().0, rest)
-    }
-
     pub(in crate::buffer::segments::chain) fn discard_before(
         mut self,
         covered: usize,
@@ -59,32 +42,60 @@ impl<'a, T: buffer::raw::Segment, H: Handle<T>> Multi<'a, T, H> {
         if covered < len.get() {
             return None;
         }
-        let resident = buffer::Residency::resident(item);
-        drop(self.remove(len.get(), resident));
-        Some((len, resident))
+        let charge = (len, buffer::Residency::resident(item));
+        drop(self.remove::<false>(Some(charge)));
+        Some(charge)
+    }
+
+    /// An owned remainder takes its last item inline. A borrowed chain keeps that slot.
+    #[inline(always)]
+    pub(in crate::buffer::segments::chain) fn unlink<const INLINE_LAST: bool>(
+        self,
+    ) -> (OwnerSlot<'a, T>, Option<NonEmpty<T>>) {
+        self.remove::<INLINE_LAST>(None)
     }
 
     #[inline(always)]
-    fn remove(self, len: usize, resident: usize) -> Removed<'a, T> {
+    fn remove<const INLINE_LAST: bool>(
+        self,
+        measured: Option<(NonZero<usize>, usize)>,
+    ) -> (OwnerSlot<'a, T>, Option<NonEmpty<T>>) {
         let nodes = handles::nodes(&self.sequence.handle);
         let descs = handles::descriptors(&self.sequence.handle);
         // SAFETY: this head exclusively borrows the sequence owning this descriptor.
         let desc = unsafe { &mut *descs.value_ptr(self.index) };
         let head = desc.links.head_raw();
-        unsafe { desc.links.unlink(nodes, head) };
-        let owner = unsafe { nodes.detached(head) };
         let count = Plural(desc.totals.count);
         let rest = if count.raw() == 2 {
-            let entry = unsafe { descs.detached(self.index) };
-            self.sequence.key = Key::single(entry.get().links.head_raw());
-            Remaining::Single
+            let last = desc.links.tail_raw();
+            self.sequence.key = if INLINE_LAST {
+                Key::EMPTY
+            } else {
+                Key::single(last)
+            };
+            drop(unsafe { descs.detached(self.index) });
+            if INLINE_LAST {
+                Some(unsafe { nodes.take::<_, true>(last) })
+            } else {
+                None
+            }
         } else {
+            // SAFETY: dropping the head leaves at least two original nodes and the same tail.
+            let (len, resident) = match measured {
+                Some(charge) => charge,
+                None => {
+                    let item = unsafe { nodes.value(head) };
+                    (item.len(), buffer::Residency::resident(item))
+                }
+            };
+            desc.links =
+                unsafe { ends::Exclusive::from_ends(nodes.next(head), desc.links.tail_raw()) };
             desc.totals.count = count.tail();
-            desc.totals.len -= len;
+            desc.totals.len -= len.get();
             desc.totals.resident -= resident;
-            Remaining::Multi
+            None
         };
-        (owner, rest)
+        (unsafe { nodes.detached(head) }, rest)
     }
 }
 

@@ -83,7 +83,7 @@ impl<Tag> Fifo<Tag> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Fifo>() == 3 * mem::size_of::<u32>());
+const _: [(); mem::size_of::<Fifo>()] = [(); 3 * mem::size_of::<u32>()];
 
 /// One observed live FIFO tail in a linked-node domain.
 #[must_use]
@@ -98,7 +98,7 @@ impl<Tag> Back<Tag> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Back<()>>() == mem::size_of::<u32>());
+const _: [(); mem::size_of::<Back<()>>()] = [(); mem::size_of::<u32>()];
 
 /// The retained front is current, or the retained FIFO may be empty.
 /// The callback detaches that exact stable front, returns its exact stored successor,
@@ -107,20 +107,20 @@ const _: () = assert!(mem::size_of::<Back<()>>() == mem::size_of::<u32>());
 pub enum Detach {}
 
 /// The retained index is a valid detached slot disjoint from the stable destination chain.
-/// The callback stores the exact former front as its successor before publication,
-/// without reentry or invalidating either the slot or destination endpoints.
+/// Its successor already equals the supplied exact previous head, which remains unchanged.
+/// Neither the slot nor the destination is reentered before endpoint publication.
 #[derive(Debug)]
 pub enum Prepend {}
 
 /// The retained index is a valid detached tail slot disjoint from the stable destination chain.
-/// The callback links the exact former tail to it before endpoint publication,
-/// without reentry or invalidating either the slot or destination endpoints.
+/// Its successor is absent. Link the exact prior tail before publishing endpoints;
+/// supplied prior-tail facts remain unchanged without reentry or invalidation.
 #[derive(Debug)]
 pub enum Append {}
 
-/// Both retained chains are stable, valid, disjoint partitions in one exact slot store.
-/// The callback links the destination's exact former tail to the source's exact front,
-/// without reentry or invalidating either chain before their endpoints are published.
+/// Both retained chains are stable disjoint partitions in one exact store; the source is nonempty.
+/// The supplied previous tail is unchanged and, when present, already links to the source head.
+/// Neither chain is reentered or invalidated before endpoint publication.
 #[derive(Debug)]
 pub enum Join {}
 

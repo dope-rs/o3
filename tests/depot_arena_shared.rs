@@ -100,18 +100,20 @@ fn recovers_unique_owner() {
     let lease = vacancy.reserve().commit(String::from("old"));
     let ptr = &*lease as *const String;
     let second = lease.try_clone().expect("the second lease must fit");
-    let lease = lease
-        .try_unique()
-        .err()
-        .expect("an aliased shared lease must remain shared");
-    assert!(lease.is_same(&second));
-    assert_eq!(lease.as_str(), "old");
-    drop(second);
+    let raw = lease.into_raw();
+    // SAFETY: raw retains this initialized value in the same live pool.
+    let value = unsafe { o3::depot::arena::pool::Shared::value_ptr(raw) };
+    assert_eq!(value.as_ptr().cast_const(), ptr);
+    assert!(pool.vacancy().is_none());
+    // SAFETY: this exact unreleased edge and its original pool remain live.
+    let lease = unsafe { o3::depot::arena::pool::Shared::from_raw(raw) };
+    assert!(lease.into_unique().is_none());
+    assert_eq!(second.as_str(), "old");
     assert!(pool.vacancy().is_none());
 
-    let mut unique = lease
-        .try_unique()
-        .expect("a sole shared lease must become unique");
+    let mut unique = second
+        .into_unique()
+        .expect("the last shared edge must become unique");
     unique.clear();
     unique.push_str("new");
     assert_eq!(ptr, &*unique as *const String);
@@ -148,16 +150,12 @@ fn publishes_pair() {
         let (first, second) = unique.freeze_pair();
         assert!(first.is_same(&second));
         assert!(store.vacancy().is_none());
-        let result = first.try_unique();
-        assert!(result.is_err(), "two published owners cannot be unique");
-        match result {
-            Err(error) => error,
-            Ok(_) => return,
-        }
+        assert!(first.into_unique().is_none());
+        second
     };
     assert_eq!(drops.get(), Some(0));
-    match first.try_unique() {
-        Ok(unique) => {
+    match first.into_unique() {
+        Some(unique) => {
             {
                 let pair = unique.freeze_pair();
                 {
@@ -169,7 +167,7 @@ fn publishes_pair() {
             assert_eq!(drops.get(), Some(1));
             assert!(store.vacancy().is_some());
         }
-        outcome => assert!(outcome.is_ok(), "remaining shared edge must be unique"),
+        outcome => assert!(outcome.is_some(), "remaining shared edge must be unique"),
     }
 }
 

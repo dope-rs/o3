@@ -26,14 +26,8 @@ impl<H, T, N: alloc::raw::TailExtent> Uninit<H, T, N> {
     where
         T: Copy,
     {
-        self.repeat_with(header, || value)
-    }
-
-    pub fn repeat_with(self, header: H, mut init: impl FnMut() -> T) -> tail::Block<H, T, N> {
         let mut block = self.init(header);
-        block
-            .as_mut_slice()
-            .fill_with(|| mem::MaybeUninit::new(init()));
+        block.as_mut_slice().fill(mem::MaybeUninit::new(value));
         // SAFETY: every tail slot now contains one initialized element.
         unsafe { block.assume_init() }
     }

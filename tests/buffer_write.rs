@@ -43,8 +43,10 @@ fn nests_prefix_edits() {
     let mut outer = edit::Edit::try_new(owner.spare(), b"??").expect("outer prefix");
     {
         let mut inner = edit::Edit::try_new(outer.spare(), b"??").expect("inner prefix");
-        inner.write_slice(b"tail").expect("nested body");
-        *inner.prefix() = *b"IN";
+        let (prefix, mut suffix) = inner.parts();
+        suffix.write_slice(b"tail").expect("nested body");
+        suffix.commit();
+        *prefix = *b"IN";
         inner.commit();
     }
     *outer.prefix() = *b"OU";

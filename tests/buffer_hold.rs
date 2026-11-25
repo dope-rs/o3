@@ -140,43 +140,6 @@ fn consume_own_prefix() {
 }
 
 #[test]
-fn commit_or_cancel_pooled() {
-    use buffer::{Cursor as _, bytes, pool, write::consume::Consume as _};
-
-    let pool = (pool::Pool::try_new(1, 16)).expect("pooled source allocation");
-    let mut writer = (pool.view()).expect("one free pooled slot");
-    {
-        let mut spare = writer.spare();
-        assert_eq!(spare.write(b"abcdef"), 6);
-        spare.commit();
-    }
-    let mut source = writer.freeze();
-    let ((), activity) = Tracker::activity(|| {
-        for commit in [false, true] {
-            let mut cursor = bytes::Cursor::new(&mut source);
-            scope::Input::consume(&mut cursor, |input| {
-                let (prefix, end) = (input
-                    .try_prefix::<6>(0, NonZero::<usize>::MIN.saturating_add(1)))
-                .expect("the first two bytes fit");
-                assert_eq!(prefix.as_slice(), b"ab");
-                (Some(end), ())
-            });
-            let plan = cursor.try_get(0..4).expect("the remaining four bytes fit");
-            assert_eq!(plan.as_slice(), b"cdef");
-            if commit {
-                assert_eq!(cursor.commit(), 2);
-            }
-        }
-        assert_eq!(source.as_slice(), b"cdef");
-        let mut cursor = bytes::Cursor::new(&mut source);
-        cursor.consume_max(usize::MAX);
-        assert_eq!(cursor.commit(), 4);
-    });
-    assert!(activity == Activity::default());
-    assert!(pool.view().is_some());
-}
-
-#[test]
 fn consume_keeps_source() {
     use buffer::write::consume::Consume as _;
 
@@ -240,10 +203,27 @@ fn projects_retained() {
     let retained = storage::NonEmpty::from(owned.try_clone().expect("retained alias"));
     let borrowed = storage::NonEmpty::from(b"borrowed");
     let owned = storage::NonEmpty::from(owned);
-    let chain = (segments::Many::try_from((owned, borrowed))).expect("segment transition accepted");
-    let chain = segments::Many::try_from((chain, retained)).expect("retained owner appended");
-
-    assert!(Charge::from(chain.as_chain()) == Charge::from_commit(10, resident * 2, 2));
+    let mut chain = segments::Shape::One(owned);
+    chain
+        .try_append(segments::Shape::One(borrowed))
+        .expect("segment transition accepted");
+    chain
+        .try_append(segments::Shape::One(retained))
+        .expect("retained owner appended");
+    assert_eq!(
+        Charge::from(&chain),
+        Charge::from_commit(10, resident * 2, 2)
+    );
+    for (bytes, remaining) in [
+        (b"owned".as_slice(), Charge::from_commit(5, resident, 1)),
+        (b"borrowed".as_slice(), Charge::from_commit(5, resident, 1)),
+        (b"owned".as_slice(), Charge::default()),
+    ] {
+        let owner = chain.pop_front().expect("retained owner");
+        assert_eq!(owner.as_ref(), bytes);
+        assert_eq!(Charge::from(&chain), remaining);
+    }
+    assert!(chain.pop_front().is_none());
 }
 
 #[test]

@@ -253,7 +253,9 @@ fn vacancy_keeps_owner() {
         let ((), activity) = Tracker::measure(|| {
             assert!(alloc::try_vacant(&mut values).is_ok());
             assert_eq!(values.len(), 1);
-            alloc::try_vacant(&mut values).expect("existing slot")(common::Counted(&drops));
+            alloc::try_vacant(&mut values)
+                .expect("existing slot")
+                .insert(common::Counted(&drops));
         });
         assert_eq!(activity, [0; 4]);
         assert_eq!(values.as_ptr(), pointer);
@@ -282,7 +284,7 @@ fn vacancy_keeps_failures() {
         let failed: Result<(), alloc::Error> = Tracker::fail_after(1, || {
             let vacant = alloc::try_vacant(&mut values)?;
             let value = BoxExt::try_new(2)?;
-            vacant(Owner {
+            vacant.insert(Owner {
                 drops: &drops,
                 value,
             });
@@ -301,7 +303,9 @@ fn vacancy_keeps_failures() {
 fn vacancy_zero_sized() {
     let mut values = vec![(); usize::MAX - 1];
     let (error, activity) = Tracker::measure(|| {
-        alloc::try_vacant(&mut values).expect("last zero-sized slot")(());
+        alloc::try_vacant(&mut values)
+            .expect("last zero-sized slot")
+            .insert(());
         alloc::try_vacant(&mut values).err()
     });
     assert_eq!(values.len(), usize::MAX);

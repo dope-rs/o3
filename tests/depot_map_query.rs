@@ -49,7 +49,7 @@ fn empty_admission() {
     table.clear();
     let compared = Cell::new(false);
     assert!(table.get(1, |_| compared.replace(true)).is_none());
-    assert!(table.entry(1, |_| compared.replace(true)).is_none());
+    assert!(table.try_entry(1, |_| compared.replace(true)).is_none());
     assert!(!compared.get());
 
     let plan = priority::Plan::<u64, u64, u64>::new(0).expect("empty priority plan");

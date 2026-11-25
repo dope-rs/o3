@@ -263,6 +263,28 @@ fn lent_slices_keep_parent_progress() {
 }
 
 #[test]
+fn repeats_initialized_tail() {
+    let mut bytes = [b'?'; 10];
+    let mut writer = Slice::new(&mut bytes);
+    writer.write_slice(b"xab").expect("prefix");
+    for (width, len, required, available) in [(4, 0, 4, 3), (2, usize::MAX, usize::MAX, 7)] {
+        let error = writer
+            .try_repeat(NonZero::new(width).expect("width"), len)
+            .expect_err("rejected")
+            .into_parts();
+        assert_eq!((error.0.get(), error.1), (required, available));
+    }
+    assert_eq!(writer.reborrow().into_mut(), b"xab");
+    let (width, len) = std::hint::black_box((NonZero::new(2).expect("width"), 4));
+    writer
+        .reborrow()
+        .try_repeat(width, len)
+        .expect("repeat");
+    assert_eq!(writer.into_mut(), b"xababab");
+    assert_eq!(&bytes[7..], b"???");
+}
+
+#[test]
 fn split_requires_complete_head() {
     let mut bytes = [MaybeUninit::uninit(); 10];
     let mut parent = Slice::uninit(&mut bytes);
