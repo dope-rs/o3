@@ -51,7 +51,7 @@ impl<T> Fifo<T> {
 
     #[must_use]
     pub fn get(&self, range: ops::Range<usize>) -> Option<queue::Slice<'_, T>> {
-        queue::Slice::new(self, range)
+        queue::Slice::all(self).get(range)
     }
 
     /// Borrows the largest prefix within `max` from this unchanged queue.

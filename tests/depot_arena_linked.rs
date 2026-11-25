@@ -66,15 +66,10 @@ fn keeps_affine_chains() {
     }
     assert_eq!(first.head(), Some(1));
 
+    let previous = queue.back();
+    assert_eq!(previous, None);
     unsafe {
-        ends::Cell::append(depot::raw::Proof::new((
-            &queue,
-            &mut first,
-            |tail, head| {
-                assert_eq!(tail, None);
-                assert_eq!(head, 1);
-            },
-        )));
+        ends::Cell::append(depot::raw::Proof::new((&queue, &mut first, previous)));
     }
     assert!(first.is_empty());
     // SAFETY: append emptied first; slot 4 is detached in these same links.
@@ -85,13 +80,13 @@ fn keeps_affine_chains() {
     }
 
     unsafe {
-        ends::Cell::push_front(depot::raw::Proof::new((&queue, 0, |head| {
-            links[0].set(head.unwrap_or(NONE))
-        })));
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, 3, |tail| {
-            links[3].set(NONE);
-            links[tail.expect("existing queue tail") as usize].set(3);
-        })));
+        let head = queue.head();
+        links[0].set(head.unwrap_or(NONE));
+        ends::Cell::push_front(depot::raw::Proof::new((&queue, 0, head)));
+        let tail = queue.back();
+        links[3].set(NONE);
+        links[tail.expect("existing queue tail") as usize].set(3);
+        ends::Cell::push_back(depot::raw::Proof::new((&queue, 3, tail)));
     }
 
     let mut actual = Vec::new();
@@ -122,9 +117,9 @@ fn matches_fifo_churn() {
             0 if !free.is_empty() => {
                 let index = (free.pop()).expect("nonempty free set");
                 unsafe {
-                    ends::Cell::push_front(depot::raw::Proof::new((&queue, index, |head| {
-                        links[index as usize].set(head.unwrap_or(NONE))
-                    })));
+                    let head = queue.head();
+                    links[index as usize].set(head.unwrap_or(NONE));
+                    ends::Cell::push_front(depot::raw::Proof::new((&queue, index, head)));
                 }
                 model.push_front(index);
             }
@@ -137,16 +132,13 @@ fn matches_fifo_churn() {
                     unsafe { Slots(&links).push_back(&mut chain, index) };
                     model.push_back(index);
                 }
+                let head = chain.head().expect("nonempty source");
+                let previous = queue.back();
+                if let Some(tail) = previous {
+                    links[tail as usize].set(head);
+                }
                 unsafe {
-                    ends::Cell::append(depot::raw::Proof::new((
-                        &queue,
-                        &mut chain,
-                        |tail, head| {
-                            if let Some(tail) = tail {
-                                links[tail as usize].set(head);
-                            }
-                        },
-                    )));
+                    ends::Cell::append(depot::raw::Proof::new((&queue, &mut chain, previous)));
                 }
             }
             3 => {
@@ -184,18 +176,14 @@ fn matches_fifo_churn() {
 fn retains_appended_front() {
     let links = [Cell::new(NONE), Cell::new(NONE)];
     let queue = ends::Cell::empty();
-    unsafe {
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, 0, |tail| {
-            assert_eq!(tail, None)
-        })))
-    };
+    let tail = queue.back();
+    assert_eq!(tail, None);
+    unsafe { ends::Cell::push_back(depot::raw::Proof::new((&queue, 0, tail))) };
     let first = (queue.front()).expect("retained source");
-    unsafe {
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, 1, |tail| {
-            assert_eq!(tail, Some(0));
-            links[0].set(1);
-        })));
-    }
+    let tail = queue.back();
+    assert_eq!(tail, Some(0));
+    links[0].set(1);
+    unsafe { ends::Cell::push_back(depot::raw::Proof::new((&queue, 1, tail))) };
     let (first, next) = unsafe {
         ends::Front::advance(depot::raw::Proof::new((first, (), |index, ()| {
             (links[index as usize].replace(NONE), index)
@@ -219,17 +207,15 @@ fn reads_pending_ends() {
     let queue = ends::Cell::empty();
     for index in 0..2 {
         let previous = queue.head();
+        let tail = queue.back();
+        assert_eq!(queue.head(), previous);
+        assert_eq!(queue.is_empty(), previous.is_none());
+        if let Some(tail) = tail {
+            links[tail as usize].set(index);
+        }
         // SAFETY: each detached index is linked to this exact chain; observations
         // read the retained endpoints without changing or invalidating them.
-        ends::Cell::push_back(unsafe {
-            depot::raw::Proof::new((&queue, index, |tail: Option<u32>| {
-                assert_eq!(queue.head(), previous);
-                assert_eq!(queue.is_empty(), previous.is_none());
-                if let Some(tail) = tail {
-                    links[tail as usize].set(index);
-                }
-            }))
-        });
+        ends::Cell::push_back(unsafe { depot::raw::Proof::new((&queue, index, tail)) });
         assert_eq!(queue.head(), Some(0));
     }
     for index in 0..2 {
@@ -264,15 +250,15 @@ fn keeps_branded_layout() {
     let six = Slot::try_new(6).expect("sixth branded slot");
 
     unsafe {
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, one, |tail| {
-            assert!((tail).is_none());
-            links[one.get() as usize].set(Slot::NONE);
-        })));
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, six, |tail| {
-            assert!((tail) == (Some(one)));
-            links[six.get() as usize].set(Slot::NONE);
-            links[one.get() as usize].set(six);
-        })));
+        let tail = queue.back();
+        assert!((tail).is_none());
+        links[one.get() as usize].set(Slot::NONE);
+        ends::Cell::push_back(depot::raw::Proof::new((&queue, one, tail)));
+        let tail = queue.back();
+        assert!((tail) == (Some(one)));
+        links[six.get() as usize].set(Slot::NONE);
+        links[one.get() as usize].set(six);
+        ends::Cell::push_back(depot::raw::Proof::new((&queue, six, tail)));
     }
 
     assert!((queue.head()) == (Some(one)));

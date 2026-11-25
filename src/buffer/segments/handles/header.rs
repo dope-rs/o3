@@ -32,7 +32,10 @@ unsafe impl<T> mem::raw::Target for Header<T> {
         // SAFETY: the terminal edge excludes every chain and borrowed header.
         unsafe {
             let header = pointer.as_mut();
-            header.nodes.drop_values();
+            // All node claims in this header are tracked, including unpublished prefixes.
+            if header.nodes.available() != header.nodes.capacity().len() {
+                header.nodes.drop_values();
+            }
             header.descriptors.drop_values();
             let layout = header.allocation;
             alloc::raw::LayoutExt::deallocate(layout, pointer);

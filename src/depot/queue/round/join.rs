@@ -26,10 +26,8 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
 
     pub fn push(source: depot::raw::Proof<(Self, links::Detached<'a>), phase::Vacant>) {
         let (lane, vacant) = source.into_inner();
-        let activate = lane.entries.is_empty();
         // SAFETY: the source retains this exact vacant hook and reciprocal destination.
-        unsafe { lane.entries.push(lane.hooks, vacant) };
-        if activate {
+        if unsafe { lane.entries.push(lane.hooks, vacant) } {
             // SAFETY: the empty lane was absent from its active ring.
             unsafe { lane.active.push(lane.lanes, lane.index) };
         }

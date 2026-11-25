@@ -272,6 +272,33 @@ fn shared_physical_key() {
 }
 
 #[test]
+fn shared_forget() {
+    let forgotten = Cell::new(Some(0));
+    let drops = Cell::new(Some(0));
+    let slab = Storage::<_, Generation>::try_new(Count::new(2)).expect("two slots");
+    let first = slab
+        .vacancy()
+        .expect("first slot")
+        .insert(common::Counted(&forgotten));
+    slab.vacancy()
+        .expect("second slot")
+        .insert(common::Counted(&drops));
+    std::hint::black_box(slab.try_entry(first).expect("first identity")).forget();
+    let next = slab
+        .vacancy()
+        .expect("returned slot")
+        .insert(common::Counted(&drops));
+    assert_eq!(first.index(), next.index());
+    assert!(matches!(
+        slab.try_entry(first),
+        Err(Lookup::Generation { key, actual }) if key == first && actual == next.generation()
+    ));
+    drop(slab);
+    assert_eq!(forgotten.get(), Some(0));
+    assert_eq!(drops.get(), Some(2));
+}
+
+#[test]
 fn shared_transactions() {
     let slab = (Storage::<u32, Generation>::try_new(capacity::Count::new(1)))
         .expect("one shared slot must allocate");

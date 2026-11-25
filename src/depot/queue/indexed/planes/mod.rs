@@ -6,7 +6,7 @@ pub use entry::Entry;
 pub use error::Error;
 
 use crate::{
-    alloc::{self, BoxSliceExt as _, VecExt as _, raw::VecExt as _},
+    alloc::{self, BoxSliceExt as _, VecExt as _},
     base::marker::ThreadBound,
     depot::{
         capacity,
@@ -244,7 +244,7 @@ impl<T, const PLANES: usize> Core<T, PLANES> {
                 unsafe {
                     let compact = links::Index::new_usize(index);
                     let value = source(compact);
-                    self.entries.vacancy()(Node::new(compact, value));
+                    alloc::raw::Vacant::new(&mut self.entries).insert(Node::new(compact, value));
                 }
             }
         }

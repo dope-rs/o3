@@ -1,10 +1,14 @@
-use std::{mem, num::NonZero, ptr};
+use std::{num::NonZero, ptr};
 
 use crate::{
     buffer,
     buffer::{
-        hold, segments,
-        segments::{Chain, Many, chain::edit, handles},
+        hold,
+        segments::{
+            Chain, Many,
+            chain::{edit, sequence::Retiring},
+            handles,
+        },
         storage::NonEmpty,
     },
 };
@@ -54,23 +58,17 @@ impl<T: buffer::raw::Segment> Pooled<T> {
 impl<T: buffer::raw::Segment> From<Pooled<T>> for hold::Charge {
     fn from(source: Pooled<T>) -> Self {
         let mut chain = source.0;
-        let key = mem::replace(&mut chain.key, segments::Key::EMPTY);
-        // SAFETY: the detached key transfers this Pooled owner's entire nonempty sequence.
-        match unsafe { key.occupied() } {
-            handles::Occupied::Single(index) => {
-                // SAFETY: this key transfers its sole node to the local owner.
-                let owner = unsafe { handles::nodes(&chain.handle).detached(index) };
+        // SAFETY: Pooled transfers its unchanged nonempty key and all associated slots.
+        match unsafe { chain.detach(chain.key.occupied()) } {
+            Retiring::One(owner) => {
                 let item = owner.get();
                 Self::from_owner(item.len().get(), buffer::Residency::resident(item))
             }
-            handles::Occupied::Multi(index) => {
-                let mut charge = Self::default();
-                // SAFETY: this detached multi key transfers its full node partition.
-                charge.resident_bytes = unsafe {
-                    Chain::<T>::release_many(&chain.handle, index, |item| {
-                        charge.count_member(item.get_ref())
-                    })
-                };
+            Retiring::Many(nodes, descriptor) => {
+                let mut charge = Self::from_commit(0, descriptor.get().totals.resident, 0);
+                for owner in nodes {
+                    charge.count_member(owner.get().get_ref());
+                }
                 charge
             }
         }

@@ -119,12 +119,6 @@ impl Key {
     }
 
     /// # Safety
-    /// This key is in the single state.
-    pub(in crate::buffer::segments) const unsafe fn single_index(&self) -> slots::Index {
-        slots::Index::new((self.0 - 1) as u32)
-    }
-
-    /// # Safety
     /// This key is in the multi state.
     pub(in crate::buffer::segments) const unsafe fn multi_index(&self) -> slots::Index {
         slots::Index::new(((self.0 & !Self::MULTI) - 1) as u32)

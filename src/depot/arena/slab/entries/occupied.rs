@@ -9,7 +9,6 @@ use crate::depot::{
         lookup,
         storage::{self, Plane},
     },
-    capacity,
     capacity::Physical,
 };
 
@@ -134,17 +133,17 @@ where
 }
 
 impl<'a, T, const MAX: u32> Occupied<'a, T, MAX, entries::Exclusive<false>, 1> {
-    pub(in crate::depot) fn try_bound<'h, Tag>(
-        proof: PhysicalSlot<'a, 'h, T, Tag, MAX>,
-    ) -> Result<Self, key::Stale<'h, Tag, MAX>> {
+    pub(in crate::depot) fn try_bound<Tag>(
+        proof: PhysicalSlot<'a, T, Tag, MAX>,
+    ) -> Result<Self, key::Stale<Tag, MAX>> {
         let (core, key) = proof.into_inner();
         let slots = core.slots.as_ref();
         // SAFETY: the retained bound selects this eager owner's initialized extent.
-        let slot = unsafe { slots.get_unchecked(key.as_inner().index() as usize) };
+        let slot = unsafe { slots.get_unchecked(key.index() as usize) };
         let actual = slot.generation.get();
         slot.state
             .get()
-            .classify(actual, key.as_inner().generation())
+            .classify(actual, key.generation())
             .map_err(|seen| (key, seen))?;
         Ok(Self { core, slot })
     }
@@ -160,10 +159,10 @@ type Lookup<S, T, const MAX: u32, M> = Result<
     >,
 >;
 
-type PhysicalSlot<'a, 'h, T, Tag, const MAX: u32> = crate::depot::raw::Proof<
+type PhysicalSlot<'a, T, Tag, const MAX: u32> = crate::depot::raw::Proof<
     (
         &'a entries::Core<T, MAX, entries::Exclusive<false>, 1>,
-        capacity::Key<'h, key::Handle<Tag, MAX>>,
+        key::Handle<Tag, MAX>,
     ),
     Physical,
 >;

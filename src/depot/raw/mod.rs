@@ -23,12 +23,7 @@ use crate::depot::{
     arena::linked::{head, slots},
     capacity,
     index::{Initialized, Stored, bitmap, set},
-    queue::{
-        indexed::keyed,
-        links::Index,
-        pool::{Lane, fifo::Fifo},
-        ring, tagged,
-    },
+    queue::{indexed::keyed, links::Index, pool::Lane, ring, tagged},
 };
 mod proof;
 
@@ -371,7 +366,7 @@ pub unsafe trait LinkedBatch<'a, T: 'a, Tag: 'a>: Sized {
     fn nodes(&self) -> &'a Arena<T, Tag>;
     fn count(&self) -> capacity::Count;
     fn reject(self, error: capacity::Shortage) -> Self::Error;
-    fn run(self, reserve: &mut slots::Reserve<'a, T, Tag>) -> Self::Output;
+    fn run(self, reserve: &mut slots::Reserve<T, &'a slots::Store<T>, Tag>) -> Self::Output;
 }
 
 /// An owned insertion carrying its original lane and unary slot entitlement.
@@ -385,27 +380,7 @@ pub unsafe trait PoolInsert<'a, const TRACK: bool = true>: Sized {
     /// The returned lane and item must be consumed by the same insertion.
     unsafe fn into_parts(self) -> (Lane<'a, Self::Item, Self::State, TRACK>, Self::Item);
 }
-/// # Safety
-/// The credit reserves one unused slot in this exact FIFO's arena and remains
-/// paired with the returned entry until insertion or cancellation.
-pub unsafe trait Reserve<'fifo, 'pool: 'fifo, const TRACK: bool = true>: Sized {
-    type Item: 'pool;
-    type Credit;
-    type Reserved;
-
-    /// # Safety
-    /// Both returned owners must be consumed by this same reservation.
-    unsafe fn into_parts(self) -> (&'fifo mut Fifo<'pool, Self::Item, TRACK>, Self::Credit);
-
-    /// # Safety
-    /// Inputs come from this same reservation; retain them together through publication or cancellation.
-    /// The returned owner releases its vacant slot before returning unused credit on cancellation.
-    unsafe fn build(
-        slot: slots::Vacant<Self::Item, &'fifo mut Fifo<'pool, Self::Item, TRACK>>,
-        credit: Self::Credit,
-    ) -> Self::Reserved;
-}
-pub(crate) use arena::EndsPop;
+pub use arena::EndsPop;
 pub(in crate::depot) use arena::{
     IndexedBlock, IndexedHook, IndexedMeta, IndexedState, PoolMutable, PoolPolicy, QueueBlock,
     QueueSlot, SlabCapacity, SlabLinks, SlabSlot, StagedNode, StagedPhase, StagedState,

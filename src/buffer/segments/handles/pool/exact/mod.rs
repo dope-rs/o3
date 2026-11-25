@@ -53,18 +53,35 @@ impl<'a, T: buffer::raw::Segment> Exact<T, &'a Totals> {
         owners: &mut impl Iterator<Item = Result<storage::NonEmpty<T>, E>>,
     ) -> Result<segments::Many<T>, E> {
         let nodes = handles::nodes(&self.handle);
-        let mut links = ends::Exclusive::empty();
+        let output = nodes.pointer().as_ptr();
+        let mut written = 0;
+        let count = self.source.count.get();
         for value in owners {
-            let value = value?;
-            // SAFETY: each owner fits the private pool. On error the pool drops
-            // the initialized prefix before the caller's borrowed iterator.
-            unsafe { slots::Vacant::insert_one(nodes, value).append(&mut links) };
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    // SAFETY: teardown drops exactly the owners written so far, in input order.
+                    unsafe { nodes.publish_prefix::<false>(written) };
+                    return Err(error);
+                }
+            };
+            let next = written + 1;
+            let after = if next == count {
+                slots::Index::<()>::NONE.raw()
+            } else {
+                next
+            };
+            // SAFETY: each yielded owner has an admitted slot in this private pool.
+            unsafe { slots::Node::write(output.add(written as usize), value, after) };
+            written = next;
         }
-        Ok(unsafe { self.handle.finish(links, *self.source) })
+        // SAFETY: terminal success completes every owner described by the source.
+        let node = unsafe { self.handle.write_totals(*self.source) };
+        Ok(unsafe { self.handle.finish::<true>(written, node) })
     }
 }
 
-impl<T: buffer::raw::Segment> Exact<T, Totals> {
+impl<T: buffer::raw::Segment> Exact<T, ()> {
     #[inline(always)]
     pub(in crate::buffer::segments) fn try_reserve(
         current: segments::Count,
@@ -72,45 +89,61 @@ impl<T: buffer::raw::Segment> Exact<T, Totals> {
     ) -> Result<Self, crate::alloc::Error> {
         let required = segments::Count::new(growth.count.get());
         let handle = Pool::allocate(handles::Parts::try_reserve(current, required)?)?;
-        Ok(Self {
-            handle,
-            source: growth,
-        })
+        // SAFETY: only the totals field is initialized until both parts have moved.
+        unsafe { handle.write_totals(growth) };
+        Ok(Self { handle, source: () })
     }
 
     /// # Safety
-    /// These are the two unchanged parts admitted by this reservation's growth.
-    pub(in crate::buffer::segments) unsafe fn join(
+    /// This reservation admitted the unchanged parts in this order. A borrowed multi
+    /// edit is consumed and its owning Many must be replaced or retired.
+    #[inline(always)]
+    pub(in crate::buffer::segments) unsafe fn join<A: Part<T>, B: Part<T>>(
         self,
-        first: impl Part<T>,
-        second: impl Part<T>,
+        first: A,
+        second: B,
     ) -> segments::Many<T> {
         let nodes = handles::nodes(&self.handle);
         // SAFETY: both nonempty parts fit the private pool and own disjoint runs in input order.
         unsafe {
-            let mut links = first.move_to(nodes);
-            links.append_chain(nodes, second.move_to(nodes));
-            self.handle.finish(links, self.source)
+            let next = first.move_to::<false>(nodes, 0);
+            let written = second.move_to::<true>(nodes, next);
+            let node = handles::descriptors(&self.handle).pointer().as_ptr();
+            self.handle.finish::<false>(written, node)
         }
     }
 }
 
 impl<T: buffer::raw::Segment> Pool<T> {
     /// # Safety
-    /// This pool owns the complete partition described by the totals, at least two
-    /// nodes, and one vacant descriptor.
-    unsafe fn finish(
+    /// Slot zero is the private, uninitialized descriptor of this admitted build.
+    unsafe fn write_totals(&self, totals: Totals) -> *mut slots::Node<handles::Descriptor> {
+        let node = handles::descriptors(self).pointer().as_ptr();
+        let (desc, _) = unsafe { slots::Node::parts(node) };
+        unsafe { (&raw mut (*desc).totals).write(totals) };
+        node
+    }
+
+    /// # Safety
+    /// `node` is this pool's private descriptor zero with totals for these completed
+    /// nodes in order, at least two. FULL means every node slot was used.
+    unsafe fn finish<const FULL: bool>(
         self,
-        links: ends::Exclusive<slots::Index>,
-        totals: Totals,
+        written: u32,
+        node: *mut slots::Node<handles::Descriptor>,
     ) -> segments::Many<T> {
         let descs = handles::descriptors(&self);
-        // SAFETY: the pool owns one available descriptor for this completed sequence.
-        let claim =
-            unsafe { slots::Vacant::insert_one(descs, handles::Descriptor { links, totals }) };
-        let key = Key::multi(unsafe { claim.into_index() });
+        let first = slots::Index::new(0);
+        let last = slots::Index::new(written - 1);
+        unsafe {
+            let (desc, next) = slots::Node::parts(node);
+            (&raw mut (*desc).links).write(ends::Exclusive::from_ends(first, last));
+            next.write(slots::Index::<()>::NONE.raw());
+            descs.publish_prefix::<true>(1);
+            handles::nodes(&self).publish_prefix::<FULL>(written);
+        }
         let mut sequence = Chain::new(self);
-        sequence.key = key;
+        sequence.key = Key::multi(first);
         // SAFETY: the published descriptor owns the complete multi-node partition.
         unsafe { segments::Many::new(sequence) }
     }

@@ -1,6 +1,6 @@
 //! FIFO admission requiring one exact value per physical index.
 
-use std::{mem, num, ops::ControlFlow};
+use std::mem;
 
 pub use bounds::Bounds;
 
@@ -15,28 +15,9 @@ use crate::depot::{
 mod bounds;
 
 impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
-    /// Admits a bounded pass before acquiring its context; every visit retains its exact slot.
-    pub fn try_sweep<C, E, B>(
-        &mut self,
-        limit: usize,
-        acquire: impl FnOnce(num::NonZero<usize>) -> Result<C, E>,
-        mut visit: impl FnMut(C, exact::Entry<'_, T, I>, T) -> ControlFlow<B, C>,
-    ) -> Result<Option<ControlFlow<B, C>>, E> {
-        let Some(count) = num::NonZero::new(limit.min(self.len())) else {
-            return Ok(None);
-        };
-        Ok(Some((0..count.get()).try_fold(
-            acquire(count)?,
-            |context, _| {
-                // SAFETY: admission retains every unvisited head; each earlier loan
-                // can mutate only its own popped slot.
-                let index = unsafe { self.store.chain::<0>().front_key() };
-                let value = unsafe { self.store.at(index.get()).take_head::<0>(index) };
-                // SAFETY: this physical identity belongs to the retained compact domain.
-                let index = unsafe { I::from_raw(index.raw()) };
-                visit(context, exact::Entry { owner: self, index }, value)
-            },
-        )))
+    pub fn sweep(&mut self, limit: usize) -> crate::depot::queue::Sweep<'_, Self> {
+        let remaining = limit.min(self.len());
+        crate::depot::queue::Sweep { owner: self, remaining }
     }
 
     pub fn try_entry(&mut self, index: I) -> Result<exact::Entry<'_, T, I>, exact::Bounds<I>> {
@@ -59,6 +40,20 @@ impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
             unsafe { crate::depot::raw::Proof::new((self, I::from_raw(index.raw()))) },
             value,
         ))
+    }
+}
+
+impl<T: Copy + Eq, I: crate::depot::raw::Compact>
+    crate::depot::queue::Sweep<'_, fifo::List<T, I>>
+{
+    pub fn next(&mut self) -> Option<(exact::Entry<'_, T, I>, T)> {
+        let owner = self.take()?;
+        // Admission retains every unvisited head; each loan changes only its own popped slot.
+        let index = unsafe { owner.store.chain::<0>().front_key() };
+        let value = unsafe { owner.store.at(index.get()).take_head::<0>(index) };
+        // This physical identity belongs to the retained compact domain.
+        let index = unsafe { I::from_raw(index.raw()) };
+        Some((exact::Entry { owner, index }, value))
     }
 }
 
@@ -120,10 +115,8 @@ impl<'a, T: Copy + Eq, I: crate::depot::raw::Compact> Entry<'a, T, I> {
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Entry<'static, u64>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<Entry<'static, u64>>>() == 2 * mem::size_of::<usize>());
-};
+const _: [(); 2 * mem::size_of::<usize>()] = [(); mem::size_of::<Entry<'static, u64>>()];
+const _: [(); 2 * mem::size_of::<usize>()] = [(); mem::size_of::<Option<Entry<'static, u64>>>()];
 
 /// The source context and FIFO loan retain one admitted identity.
 type Admission<'a, T, I, C> = Live<(&'a mut fifo::List<T, I>, C), I>;

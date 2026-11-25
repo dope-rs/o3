@@ -1,4 +1,4 @@
-pub(crate) use pop::EndsPop;
+pub use pop::EndsPop;
 
 mod pop;
 

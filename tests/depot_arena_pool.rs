@@ -25,10 +25,18 @@ fn reuses_pinned_value() {
     }
     .expect("one pinned slot");
     {
-        let mut first = pool.take().expect("the slot is initially free");
+        let first = pool.take().expect("the slot is initially free");
         assert_eq!(ptr::from_ref(first.get().get_ref()), address);
         assert!(pool.take().is_none());
         assert_eq!(mem::size_of_val(&first.get().pin), 0);
+        let raw = first.into_raw();
+        let value = o3::depot::arena::pool::Entry::value_ptr(raw);
+        assert_eq!(value.as_ptr().cast_const(), address);
+        assert!(pool.take().is_none());
+        // SAFETY: value came from this exact still-reserved Entry.
+        let raw = unsafe { o3::depot::arena::pool::Entry::from_value_ptr(value) };
+        // SAFETY: this sole reservation and its original pool remain live.
+        let mut first = unsafe { o3::depot::arena::pool::Unique::from_raw(raw) };
         first.get_mut().value.set(7);
         assert_eq!(first.get().value.get(), 7);
     }

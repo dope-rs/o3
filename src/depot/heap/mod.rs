@@ -13,8 +13,8 @@ mod capacity;
 pub mod hole;
 pub mod indexed;
 pub mod keyed;
-mod owner;
 pub mod queue;
+mod owner;
 pub(in crate::depot) use capacity::Capacity;
 pub mod resident;
 

@@ -38,21 +38,19 @@ impl<'a, T: buffer::raw::Segment, H: Handle<T>> Front<'a, T, H> {
     /// Removes and returns the admitted nonempty front owner.
     #[inline(always)]
     pub fn take(self) -> NonEmpty<T> {
-        match self.position() {
-            handles::Occupied::Single(index) => edit::Single {
-                sequence: self.sequence,
-                index,
-            }
-            .take(),
+        let owner = match self.position() {
+            // SAFETY: the exclusive front retains the single key just decoded.
+            handles::Occupied::Single(index) => unsafe { self.sequence.unlink_one(index) },
             handles::Occupied::Multi(index) => {
                 edit::Multi {
                     sequence: self.sequence,
                     index,
                 }
-                .take_front()
+                .unlink::<false>()
                 .0
             }
-        }
+        };
+        owner.take().0
     }
 }
 

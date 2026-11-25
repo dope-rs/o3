@@ -15,11 +15,11 @@ fn borrows_branded_regions() {
         *bytes += *count;
         *count += *bytes;
         assert_eq!((*io.borrow(&buffer), *state.borrow(&counter)), (3, 5));
-        buffer.write(local::Access::new(&mut io), |value| *value += 2);
+        *local::Access::new(&mut io).into_inner().borrow_mut(&buffer) += 2;
         let mut access = local::Access::new(&mut state);
-        counter.write(access.reborrow(), |value| *value += 3);
-        assert_eq!(counter.read(access.read(), |value| *value), 8);
-        access.with_region(|token| *token.borrow_mut(&counter) += 1);
+        *access.reborrow().into_inner().borrow_mut(&counter) += 3;
+        assert_eq!(*access.read().into_inner().borrow(&counter), 8);
+        *access.into_inner().borrow_mut(&counter) += 1;
         assert_eq!(buffer.into_inner(), 5);
         assert_eq!(*counter.get_mut(), 9);
     });

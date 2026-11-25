@@ -29,6 +29,10 @@ impl<'a, K: crate::depot::raw::Key, V> Occupied<'a, K, V> {
 }
 
 impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
+    pub fn get_mut(&mut self) -> &mut V {
+        unsafe { self.slot_mut().value.assume_init_mut() }
+    }
+
     pub fn key(&self) -> K {
         self.key
     }
@@ -37,7 +41,7 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
         self.key.index()
     }
 
-    pub(in crate::depot) fn table(&self) -> &direct::Table<K, V> {
+    pub fn table(&self) -> &direct::Table<K, V> {
         self.table
     }
 
@@ -57,16 +61,24 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
         unsafe { self.slot().value.assume_init_ref() }
     }
 
-    pub(in crate::depot) fn get_mut(&mut self) -> &mut V {
-        unsafe { self.slot_mut().value.assume_init_mut() }
-    }
-
     pub fn into_mut(self) -> &'a mut V {
         unsafe { self.into_slot().value.assume_init_mut() }
     }
 
     pub fn remove(self) -> V {
         self.take().1
+    }
+
+    /// Disarms value destruction while retaining the exact vacant table loan.
+    pub fn into_uninit(self) -> direct::Vacant<'a, K, V, P> {
+        // SAFETY: this exact occupied key was admitted within its u32-sized table.
+        let index = unsafe { links::Index::new_usize(self.index()) };
+        unsafe { self.table.vacate(index) };
+        direct::Vacant {
+            table: self.table,
+            key: self.key,
+            plane: marker::PhantomData,
+        }
     }
 
     pub fn take(self) -> (direct::Vacant<'a, K, V, P>, V) {
@@ -81,7 +93,7 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
         self,
         index: links::Index,
     ) -> (direct::Vacant<'a, K, V, P>, V) {
-        let value = unsafe { self.table.vacate(index).assume_init_read() };
+        let value = unsafe { self.table.vacate(index).as_ptr().read() };
         (
             direct::Vacant {
                 table: self.table,
@@ -101,6 +113,6 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
     /// # Safety
     /// `index` is this occupied entry's previously resolved exact table position.
     pub(in crate::depot) unsafe fn discard_at(self, index: links::Index) {
-        unsafe { self.table.vacate(index).assume_init_drop() };
+        unsafe { self.table.vacate(index).as_ptr().drop_in_place() };
     }
 }

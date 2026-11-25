@@ -23,6 +23,12 @@ impl<'a, T: Copy, const G: usize, P, const N: usize> Snapshot<'a, T, G, P, N> {
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, round::Place, N> {
+    pub fn insert(
+        source: depot::raw::Proof<Self, depot::index::Initialized<super::Values<T, G, N>>>,
+    ) -> bool {
+        source.into_inner().0.set()
+    }
+
     pub fn slot(&self) -> Slot<'a, T, G, N> {
         Slot(self.0.slot())
     }

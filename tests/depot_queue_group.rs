@@ -1,13 +1,13 @@
 pub mod common;
 
 use core::iter;
-use std::{cell, mem};
+use std::mem;
 
 use common::alloc::system::Tracker;
 use o3::depot::{
     array::Index,
     capacity::Count,
-    queue::group::{self, Ledger, capacity, drain::Drain, vacant},
+    queue::group::{self, Ledger, capacity, drain::Drain},
 };
 
 #[global_allocator]
@@ -88,20 +88,13 @@ fn forgets_owner_vacancy() {
 fn publishes_empty_batch() {
     let capacity = capacity::Count::new(Count::new(0));
     let mut ledger = Ledger::<usize, 1>::try_new(capacity).expect("empty ledger");
-    let mut ready = false;
-    let mut converted = false;
-    let result = group::Batch::<_, 1, 0>::new(&mut ledger)
+    group::Batch::<_, 1, 0>::new(&mut ledger)
         .expect("empty batch")
-        .publish(
-            [],
-            (),
-            |()| ready = true,
-            |value| {
-                converted = true;
-                value
-            },
-        );
-    assert_eq!((result.is_ok(), ready, converted), (true, true, false));
+        .bind([])
+        .expect("empty owners")
+        .insert([]);
+    assert!(ledger.is_empty());
+    assert_eq!(ledger.available(), 0);
 }
 
 #[test]
@@ -112,25 +105,22 @@ fn publishes_linked_batch() {
         (ledger.push_back(Index::at::<0>(), 9, 1)).is_ok(),
         "required fixture outcome"
     );
-    let ready = cell::Cell::new(false);
     let ((), activity) = Tracker::measure(|| {
-        let slots = group::Batch::new(&mut ledger);
-        let slots = slots.expect("the prepared batch must be available");
-        let result = slots.publish(
-            [
-                vacant::Item::new(Index::at::<0>(), 9, 2),
-                vacant::Item::new(Index::at::<1>(), 2, 3),
-                vacant::Item::new(Index::at::<0>(), 9, 4),
-                vacant::Item::new(Index::at::<0>(), 3, 5),
-            ],
-            &ready,
-            |commit| commit.set(true),
-            |value| {
-                assert!(ready.get());
-                value
-            },
-        );
-        assert!(result.is_ok(), "required fixture outcome");
+        let mut slots = group::Batch::new(&mut ledger)
+            .expect("the prepared batch must be available")
+            .bind([
+                (Index::at::<0>(), 9),
+                (Index::at::<1>(), 2),
+                (Index::at::<0>(), 9),
+                (Index::at::<0>(), 3),
+            ])
+            .expect("the whole owner batch must bind");
+        for (index, value) in [2, 3, 4, 5].into_iter().enumerate() {
+            // SAFETY: this exact four-item array initializes the four admitted slots once.
+            unsafe { slots.value_ptr(index).as_ptr().write(value) };
+        }
+        // SAFETY: all four values are initialized and no value borrow escaped.
+        unsafe { slots.assume_init() };
     });
     assert_eq!(activity, [0; 4]);
     let mut owner = Vec::new();
@@ -156,16 +146,11 @@ fn rolls_back_batch() {
         mem::forget(drain);
     }
     assert!(ledger.push_back(lane, 3, Box::new(3)).is_ok());
-    let commit = String::from("retained commit");
-    let pointer = commit.as_ptr();
     let keys = [4, 4, 1 << 63, 5, 6];
-    let items = keys.map(|key| vacant::Item::new(lane, key, Box::new(key)));
-    let mut called = false;
     let result = group::Batch::new(&mut ledger)
         .expect("entry capacity")
-        .publish(items, commit, |_| called = true, |value| value);
-    assert!(!called);
-    let (error, (commit, items)) = result.expect_err("owner capacity");
+        .bind(keys.map(|key| (lane, key)));
+    let error = result.err().expect("owner capacity");
     assert_eq!(
         error,
         group::Error::Owners {
@@ -173,14 +158,6 @@ fn rolls_back_batch() {
             capacity,
             key: 6
         }
-    );
-    assert_eq!(commit.as_ptr(), pointer);
-    assert_eq!(
-        items.map(|item| {
-            let (lane, key, value) = item.into_parts();
-            (lane, key, *value)
-        }),
-        keys.map(|key| (lane, key, key)),
     );
     assert_eq!(ledger.available(), 5);
     assert_eq!(ledger.get(3, lane).map(|value| **value), Some(3));
@@ -302,8 +279,10 @@ fn cancels_prepared_owners() {
     let ((), usage) = Tracker::usage(|| {
         for key in [256, 64, 130, 129, 0, u64::MAX] {
             assert!(
-                group::Batch::<_, 1, 1>::new(&mut ledger)
-                    .and_then(|slot| slot.bind(Index::at::<0>(), key))
+                group::Batch::<_, 1, 3>::new(&mut ledger)
+                    .and_then(|slot| {
+                        slot.bind([key, key ^ (1 << 63), key].map(|key| (Index::at::<0>(), key)))
+                    })
                     .is_ok(),
                 "queue group must fit its declared capacity"
             );
@@ -320,7 +299,7 @@ fn cancels_prepared_owners() {
     assert!(ledger.is_empty());
     assert!(
         group::Batch::<_, 1, 1>::new(&mut ledger)
-            .and_then(|slot| slot.bind(Index::at::<0>(), 42))
+            .and_then(|slot| slot.bind([(Index::at::<0>(), 42)]))
             .is_ok(),
         "queue group must fit its declared capacity"
     );
@@ -428,7 +407,7 @@ fn cancels_owner_insertion() {
         let ((), counts) = Tracker::measure(|| {
             let vacant =
                 group::Batch::<_, 1, 1>::new(&mut ledger).expect("the third slot can be reserved");
-            let entry = vacant.bind(Index::at::<0>(), keys[2]);
+            let entry = vacant.bind([(Index::at::<0>(), keys[2])]);
             assert!(entry.is_ok());
         });
         assert_eq!(counts, [0; 4]);
@@ -448,7 +427,7 @@ fn cancels_owner_insertion() {
     let mut ledger = Ledger::<usize, 1>::try_new(capacity).expect("ledger allocation");
     assert!(
         group::Batch::<_, 1, 1>::new(&mut ledger)
-            .and_then(|slot| slot.bind(Index::at::<0>(), 7))
+            .and_then(|slot| slot.bind([(Index::at::<0>(), 7)]))
             .is_ok(),
         "queue group must fit its declared capacity"
     );

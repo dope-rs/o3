@@ -95,4 +95,16 @@ impl<T: buffer::raw::Segment> From<&segments::Chain<T>> for Charge {
     }
 }
 
+impl<T: buffer::raw::Segment> From<&segments::Shape<T>> for Charge {
+    fn from(shape: &segments::Shape<T>) -> Self {
+        match shape {
+            segments::Shape::Empty => Self::default(),
+            segments::Shape::One(owner) => {
+                Self::from_owner(owner.len().get(), buffer::Residency::resident(owner))
+            }
+            segments::Shape::Many(owners) => Self::from(owners.as_chain()),
+        }
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Charge>() == 3 * core::mem::size_of::<usize>());

@@ -1,5 +1,3 @@
-use std::mem;
-
 use crate::{
     buffer,
     buffer::{
@@ -14,51 +12,63 @@ use crate::{
     depot::arena::linked::{self, slots},
 };
 
+pub(super) type OwnerSlot<'a, T> = slots::Live<NonEmpty<T>, &'a slots::Store<NonEmpty<T>>>;
+
+pub(super) enum Retiring<'a, T> {
+    One(OwnerSlot<'a, T>),
+    Many(
+        slots::Drain<'a, NonEmpty<T>>,
+        slots::Live<handles::Descriptor, &'a slots::Store<handles::Descriptor>>,
+    ),
+}
+
+impl<T> Chain<T> {
+    /// # Safety
+    /// All nodes and the descriptor have already been transferred or reclaimed.
+    pub(super) unsafe fn release_empty(self) {
+        let empty = std::mem::ManuallyDrop::new(self);
+        // SAFETY: only the pool edge remains to release. The key and marker own no storage.
+        drop(unsafe { std::ptr::read(&empty.handle) });
+    }
+}
+
 impl<T, H: Handle<T>> Chain<T, H> {
-    pub fn clear(&mut self) {
-        let key = mem::replace(&mut self.key, Key::EMPTY);
-        Self::release(&self.handle, &key, |_| {});
+    /// # Safety
+    /// This chain exclusively owns the single node named by its decoded key.
+    pub(super) unsafe fn unlink_one(&mut self, index: slots::Index) -> OwnerSlot<'_, T> {
+        self.key = Key::EMPTY;
+        unsafe { handles::nodes(&self.handle).detached(index) }
     }
 
-    pub(in crate::buffer::segments::chain) fn release(
-        handle: &H,
-        key: &Key,
-        mut before: impl FnMut(&NonEmpty<T>),
-    ) {
-        let index = match key.state() {
-            None => return,
-            Some(Occupied::Single(index)) => {
-                // SAFETY: this detached key retains its exact initialized node.
-                let owner = unsafe { handles::nodes(handle).detached(index) };
-                before(owner.get());
-                return;
-            }
-            Some(Occupied::Multi(index)) => index,
-        };
-        // SAFETY: this detached multi key exclusively owns the selected descriptor.
-        unsafe { Self::release_many(handle, index, before) };
+    pub fn clear(&mut self) {
+        if let Some(key) = self.key.state() {
+            // SAFETY: this is the unchanged key of the exclusively borrowed chain.
+            drop(unsafe { self.detach(key) });
+        }
     }
 
     /// # Safety
-    /// This detached multi key exclusively owns the descriptor and its entire node partition.
-    pub(in crate::buffer::segments::chain) unsafe fn release_many(
-        handle: &H,
-        index: slots::Index,
-        before: impl FnMut(&NonEmpty<T>),
-    ) -> usize {
-        let descs = handles::descriptors(handle);
-        // SAFETY: the transferred key owns this exact descriptor.
-        let (desc, retired) = unsafe { descs.detached(index) }.take();
-        // SAFETY: the descriptor owns this exact tracked node-store partition.
-        unsafe { desc.links.clear(handles::nodes(handle), before) };
-        drop(retired);
-        desc.totals.resident
+    /// The decoded key belongs to this unchanged chain. Its nodes retire before its descriptor.
+    #[inline]
+    pub(super) unsafe fn detach(&mut self, key: Occupied) -> Retiring<'_, T> {
+        match key {
+            Occupied::Single(index) => Retiring::One(unsafe { self.unlink_one(index) }),
+            Occupied::Multi(index) => {
+                // SAFETY: the key transferred this descriptor and its complete partition.
+                self.key = Key::EMPTY;
+                let slot = unsafe { handles::descriptors(&self.handle).detached(index) };
+                let nodes = unsafe {
+                    slots::Drain::new(handles::nodes(&self.handle), slot.get().links.head_raw())
+                };
+                Retiring::Many(nodes, slot)
+            }
+        }
     }
 }
 
 impl<T, H: Handle<T>> Drop for Chain<T, H> {
     fn drop(&mut self) {
-        Self::release(&self.handle, &self.key, |_| {});
+        self.clear();
     }
 }
 

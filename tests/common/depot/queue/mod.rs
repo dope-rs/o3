@@ -1,9 +1,7 @@
-use std::{array, cell};
-
 use o3::{
     base::num::bounded,
     depot::{
-        self, capacity,
+        self,
         queue::{links, round::values},
     },
 };
@@ -27,70 +25,4 @@ pub fn try_sequence(factor: usize) -> Result<impl Fn(links::Index) -> usize, bou
         bounded::Usize::<{ usize::MAX / <links::Index as depot::raw::Word>::MAX.get() }>::ZERO
             .try_add(factor)?;
     Ok(move |index: links::Index| index.get() * factor.get())
-}
-
-#[derive(Debug)]
-pub struct Source<'a, T, const N: usize> {
-    pub items: [T; N],
-    started: &'a cell::Cell<Option<usize>>,
-}
-
-#[derive(Debug)]
-pub struct Error<'a, T, const N: usize> {
-    pub input: Source<'a, T, N>,
-    pub cause: capacity::Shortage,
-}
-
-pub struct Iter<T, const N: usize>(array::IntoIter<T, N>);
-
-impl<'a, T, const N: usize> Source<'a, T, N> {
-    pub fn try_new(
-        items: [T; N],
-        started: &'a cell::Cell<Option<usize>>,
-    ) -> Result<Self, capacity::Error> {
-        capacity::Count::try_from(N)?;
-        Ok(Self { items, started })
-    }
-}
-
-unsafe impl<'a, T, const N: usize> depot::raw::Input<T> for Source<'a, T, N> {
-    type Item = T;
-    type Context = ();
-    type Output = array::IntoIter<T, N>;
-    type Error = Error<'a, T, N>;
-
-    fn count(&self) -> capacity::Count {
-        capacity::Count::new(N as u32)
-    }
-
-    fn reject(self, cause: capacity::Shortage) -> Self::Error {
-        Error { input: self, cause }
-    }
-}
-
-unsafe impl<T, const N: usize> depot::raw::Start<T> for Source<'_, T, N> {
-    fn start(self) -> (impl depot::raw::Exact<Item = T, Output = Self::Output>, ()) {
-        crate::common::bump(self.started);
-        (Iter(self.items.into_iter()), ())
-    }
-}
-
-impl<T, const N: usize> Iterator for Iter<T, N> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
-    }
-}
-
-unsafe impl<T, const N: usize> depot::raw::Exact for Iter<T, N> {
-    type Output = array::IntoIter<T, N>;
-
-    fn remaining(&self) -> capacity::Count {
-        capacity::Count::new(self.0.len() as u32)
-    }
-
-    unsafe fn finish(self) -> Self::Output {
-        self.0
-    }
 }

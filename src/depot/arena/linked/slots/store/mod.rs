@@ -50,21 +50,16 @@ impl<T> Store<T> {
         self.capacity
     }
 
-    pub(crate) const fn pointer(&self) -> ptr::NonNull<u8> {
+    pub(crate) const fn pointer(&self) -> ptr::NonNull<Node<T>> {
         self.slots.cast()
     }
 
     /// # Safety
-    /// The initialized prefix has unused capacity below the reserved sentinel.
-    unsafe fn init<const LIVE: bool>(&self) -> (u32, &slots::Node<T>) {
-        let index = self.initialized.get();
-        let node = unsafe { self.slots.as_ptr().add(index as usize) };
-        let next = if LIVE { Self::END } else { index };
-        unsafe {
-            node.write(mem::MaybeUninit::new(slots::Node::vacant(next)));
-        }
-        self.initialized.set(index + 1);
-        (index, unsafe { (&*node).assume_init_ref() })
+    /// Only this live prefix was written in the new store. FULL proves it fills the capacity.
+    pub(crate) unsafe fn publish_prefix<const FULL: bool>(&self, count: u32) {
+        self.initialized.set(count);
+        self.available
+            .set(if FULL { 0 } else { self.capacity.get() - count });
     }
 
     /// # Safety
@@ -82,10 +77,7 @@ impl<T> Store<T> {
         self.available.set(self.available.get().wrapping_add(count));
     }
 
-    pub(in crate::depot::arena::linked) fn check(
-        &self,
-        count: capacity::Count,
-    ) -> Result<(), capacity::Shortage> {
+    pub(crate) fn check(&self, count: capacity::Count) -> Result<(), capacity::Shortage> {
         let room = self.available.get();
         if count.raw() > room {
             return Err(capacity::Shortage {
@@ -103,16 +95,31 @@ impl<T> Store<T> {
     }
 
     /// # Safety
-    /// One free slot is proved; LIVE requires immediate initialization before publication.
-    pub(super) unsafe fn claim<const LIVE: bool>(&self) -> (u32, &slots::Node<T>) {
-        let index = self.free.get();
-        if index == Self::END {
-            return unsafe { self.init::<LIVE>() };
-        }
-        let node = unsafe { self.slot(index) };
-        self.free
-            .set(node.next.replace(if LIVE { Self::END } else { index }));
-        (index, node)
+    /// One slot was debited. A supplied link names the final successor in this store
+    /// or its end. In that case initialize the returned slot immediately.
+    #[inline(always)]
+    pub(in crate::depot::arena::linked) unsafe fn claim<Tag>(
+        &self,
+        successor: Option<slots::Index<Tag>>,
+    ) -> (slots::Index<Tag>, *mut mem::MaybeUninit<T>) {
+        let successor = successor.map(slots::Index::raw);
+        let free = self.free.get();
+        let (index, node) = if free == Self::END {
+            let index = self.initialized.get();
+            let node = unsafe { self.slots.as_ptr().add(index as usize) };
+            unsafe {
+                node.write(mem::MaybeUninit::new(slots::Node::vacant(
+                    successor.unwrap_or(index),
+                )))
+            };
+            self.initialized.set(index + 1);
+            (index, unsafe { (&*node).assume_init_ref() })
+        } else {
+            let node = unsafe { self.slot(free) };
+            self.free.set(node.next.replace(successor.unwrap_or(free)));
+            (free, node)
+        };
+        (slots::Index::new(index), node.value.get())
     }
 
     pub(super) fn recycle(&self, index: u32, node: &slots::Node<T>, refund: bool) {
@@ -195,7 +202,7 @@ impl<T> Store<T> {
 
 impl<T> linked::Sealed<T> for &Store<T> {}
 
-impl<T, Tag> slots::Reserve<'_, T, Tag> {
+impl<T, Tag> slots::Reserve<T, &Store<T>, Tag> {
     /// # Safety
     /// `links` owns a complete nonempty chain of exactly the reserved length in
     /// a distinct source store. No other owner can access these nodes during the move.
@@ -204,39 +211,69 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
         source: &Store<T>,
         links: fifo::ends::Exclusive<slots::Index<Tag>>,
     ) -> fifo::ends::Exclusive<slots::Index<Tag>> {
-        // SAFETY: the entire input is transferred and the output ends at its last moved node.
+        let mut output = fifo::ends::Exclusive::empty();
+        // SAFETY: the entire input is transferred before the empty destination.
         unsafe {
-            self.move_through(
-                source,
-                links.head_raw(),
-                links.tail_raw(),
-                slots::Index::NONE,
-            )
-        }
+            self.move_through::<false>(source, links.head_raw(), links.tail_raw(), &mut output)
+        };
+        output
     }
 
     /// # Safety
     /// The caller owns the inclusive nonempty source run in a distinct store and retains
-    /// its suffix independently. The reservation covers exactly the run. A present
-    /// successor transfers one detached live singleton from the destination store.
-    pub(crate) unsafe fn move_through(
+    /// its suffix independently. The reservation covers exactly the run. The
+    /// following partition belongs to the destination and has a tail when NONEMPTY.
+    pub(crate) unsafe fn move_through<const NONEMPTY: bool>(
         self,
         source: &Store<T>,
         head: slots::Index<Tag>,
         stop: slots::Index<Tag>,
-        successor: slots::Index<Tag>,
-    ) -> fifo::ends::Exclusive<slots::Index<Tag>> {
+        following: &mut fifo::ends::Exclusive<slots::Index<Tag>>,
+    ) {
         let reserve = mem::ManuallyDrop::new(self);
-        let store = reserve.store;
-        let end = Store::<T>::END;
+        let store = reserve.owner;
+        let after = following.head_raw();
+        // SAFETY: the reservation covers the run and this is the store's current fresh frontier.
+        let (first, last) = unsafe {
+            store.move_run::<false, _>(
+                source,
+                (head, stop),
+                after.raw(),
+                reserve.remaining,
+                store.initialized.get(),
+            )
+        };
+        let tail = if !NONEMPTY && after == slots::Index::NONE {
+            last
+        } else {
+            following.tail_raw()
+        };
+        // SAFETY: these ends now cover the transferred run and its original suffix.
+        *following = unsafe { fifo::ends::Exclusive::from_ends(first, tail) };
+    }
+}
+
+impl<T> Store<T> {
+    /// # Safety
+    /// The distinct source owns this inclusive run of exactly `count` live slots. The target
+    /// has admitted the run and its successor. In a private build `fresh` is its next unwritten
+    /// slot and the caller publishes the prefix. Otherwise the reservation has debited the store.
+    #[inline]
+    pub(crate) unsafe fn move_run<const PRIVATE: bool, Tag>(
+        &self,
+        source: &Self,
+        (head, stop): (slots::Index<Tag>, slots::Index<Tag>),
+        after: u32,
+        count: u32,
+        fresh: u32,
+    ) -> (slots::Index<Tag>, slots::Index<Tag>) {
+        let end = Self::END;
         let input = source.slots.as_ptr().cast::<Node<T>>();
-        let output = store.slots.as_ptr().cast::<Node<T>>();
-        let mut free = store.free.get();
-        let fresh = store.initialized.get();
+        let output = self.slots.as_ptr().cast::<Node<T>>();
+        let mut free = if PRIVATE { end } else { self.free.get() };
         let first = if free == end { fresh } else { free };
         let head = head.raw();
         let stop = stop.raw();
-        let after = successor.raw();
         let mut read = head;
         let (last, tail) = 'moved: {
             if free != end {
@@ -250,13 +287,13 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
                         if next != after {
                             to.next.set(after);
                         }
-                        store.free.set(next);
+                        self.free.set(next);
                         break 'moved (free, &from.next);
                     }
                     read = from.next.get();
                     if next == end {
                         to.next.set(fresh);
-                        store.free.set(end);
+                        self.free.set(end);
                         break;
                     }
                     free = next;
@@ -269,13 +306,16 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
                 let from = unsafe { &*input.add(read as usize) };
                 let next = index + 1;
                 unsafe {
-                    output.add(index as usize).write(Node {
-                        value: cell::UnsafeCell::new(from.value.get().read()),
-                        next: cell::Cell::new(if read == stop { after } else { next }),
-                    })
+                    Node::write(
+                        output.add(index as usize),
+                        (*from.value.get()).assume_init_read(),
+                        if read == stop { after } else { next },
+                    )
                 };
                 if read == stop {
-                    store.initialized.set(next);
+                    if !PRIVATE {
+                        self.initialized.set(next);
+                    }
                     break 'moved (index, &from.next);
                 }
                 read = from.next.get();
@@ -284,14 +324,8 @@ impl<T, Tag> slots::Reserve<'_, T, Tag> {
         };
         // The emptied source chain is already linked in reusable order.
         tail.set(source.free.replace(head));
-        source.refund(reserve.remaining);
-        // SAFETY: both ends now delimit all transferred values in the destination store.
-        let tail = if after == end {
-            slots::Index::new(last)
-        } else {
-            successor
-        };
-        unsafe { fifo::ends::Exclusive::from_ends(slots::Index::new(first), tail) }
+        source.refund(count);
+        (slots::Index::new(first), slots::Index::new(last))
     }
 }
 
@@ -310,6 +344,31 @@ pub(crate) struct Node<T> {
 }
 
 impl<T> Node<T> {
+    /// # Safety
+    /// The caller exclusively initializes this unpublished slot. Its value and link
+    /// must both be initialized before extending the live prefix.
+    #[inline]
+    pub(crate) unsafe fn parts(node: *mut Self) -> (*mut T, *mut u32) {
+        // Both cells and MaybeUninit are transparent over their contents.
+        unsafe {
+            (
+                (&raw mut (*node).value).cast(),
+                (&raw mut (*node).next).cast(),
+            )
+        }
+    }
+
+    /// # Safety
+    /// The caller owns this uninitialized slot and establishes its successor before publication.
+    #[inline]
+    pub(crate) unsafe fn write(node: *mut Self, value: T, next: u32) {
+        let (slot, link) = unsafe { Self::parts(node) };
+        unsafe {
+            slot.write(value);
+            link.write(next);
+        }
+    }
+
     pub(crate) const fn vacant(index: u32) -> Self {
         Self {
             value: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),

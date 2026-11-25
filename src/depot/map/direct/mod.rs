@@ -1,6 +1,6 @@
 //! Fixed direct-address maps.
 
-use std::{marker, mem};
+use std::{marker, ptr};
 
 pub use error::Error;
 pub use occupied::Occupied;
@@ -8,7 +8,12 @@ pub use vacant::Vacant;
 
 use crate::{
     alloc::array,
-    depot::{capacity, index::Initialized, map::direct, queue::links},
+    depot::{
+        capacity,
+        index::{Initialized, Stored},
+        map::direct,
+        queue::links,
+    },
 };
 
 mod error;
@@ -56,17 +61,17 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
     }
 
     /// # Safety
-    /// `index` is occupied in this exact table for the retained exclusive borrow.
-    pub(in crate::depot) unsafe fn vacate(
-        &mut self,
-        index: links::Index,
-    ) -> &mut mem::MaybeUninit<V> {
-        let (len, entries) = self.block.parts_mut();
-        // SAFETY: the caller retains this table's exact occupied index.
-        let slot = unsafe { entries.get_unchecked_mut(index.get()) };
+    /// `index` is occupied in this exact table, which remains exclusively owned.
+    pub(in crate::depot) unsafe fn vacate(&mut self, index: links::Index) -> ptr::NonNull<V> {
+        // SAFETY: this occupied index belongs to the retained allocation.
+        let slot = unsafe { self.block.as_mut_ptr().add(index.get()) };
+        let len = self.block.state_mut();
         *len = capacity::Count::new((len.get() - 1) as u32);
-        slot.key = K::VACANT;
-        &mut slot.value
+        // SAFETY: only the exact key is changed; the payload stays at its original address.
+        unsafe {
+            ptr::addr_of_mut!((*slot).key).write(K::VACANT);
+            ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*slot).value).cast())
+        }
     }
 
     pub fn get(&self, key: K) -> Option<&V> {
@@ -86,16 +91,17 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
         self.block.iter().filter_map(raw::Entry::read)
     }
 
-    /// Preserves the original value, complete identity, and operation plane.
+    /// Returns the raw address and complete identity of the admitted slot.
     pub fn project<P>(
         live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>,
-    ) -> crate::depot::raw::Proof<(&V, K), Initialized<P>> {
+    ) -> (ptr::NonNull<V>, K) {
+        let (read, index) = live.into_inner();
+        // SAFETY: the retained proof names this initialized slot and its emitted key.
         unsafe {
-            live.map(|(read, index)| {
-                let slot = read.block.get_unchecked(index.get());
-                let (key, value) = slot.live();
-                (value, key)
-            })
+            let slot = read.block.as_ptr().add(index.get());
+            let key = K::from_raw(Stored::new(ptr::addr_of!((*slot).key).read()));
+            let value = ptr::NonNull::new_unchecked(ptr::addr_of!((*slot).value).cast_mut().cast());
+            (value, key)
         }
     }
 }

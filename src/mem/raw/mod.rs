@@ -8,7 +8,7 @@ use crate::{
 };
 mod account;
 mod balance;
-pub use balance::Balance;
+pub use balance::{acquire_raw, demand, release_raw, try_acquire};
 mod owner;
 pub use owner::Owner;
 
@@ -84,7 +84,12 @@ pub(crate) unsafe fn vacancy<T, M>(storage: &mut slot::Storage<T, M>) -> Vacant<
 
 impl<'a, T> Occupied<'a, T> {
     pub fn clear(self) {
-        *self.source = None;
+        // SAFETY: this exclusive loan retains Some. Retire its value in place,
+        // then clear the stale representation without another destructor.
+        unsafe {
+            ptr::drop_in_place(self.source.as_mut_slice().as_mut_ptr());
+            ptr::write(self.source, None);
+        }
     }
 
     pub fn get(&self) -> &T {
@@ -155,6 +160,17 @@ impl<W: Counter> Count<W> {
             thread: ThreadBound::NEW,
         }
     }
+
+    /// # Safety
+    /// Retain a live domain. On success the caller owns exactly `amount` new edges.
+    #[inline]
+    pub(crate) unsafe fn try_add(&self, amount: W::NonZero) -> Result<(), W> {
+        // SAFETY: the caller retains a live edge throughout this operation.
+        let current: W = unsafe { self.value.get().nonzero() }.into();
+        self.value
+            .set(current.checked_add(amount.into()).ok_or(current)?);
+        Ok(())
+    }
 }
 
 const _: () = assert!(size_of::<Count>() == size_of::<u32>());
@@ -203,14 +219,8 @@ pub unsafe trait Edge<W: Counter = u32> {
     /// No edge may be released meanwhile; success transfers one new edge to the caller.
     #[inline]
     unsafe fn try_retain(&self) -> Result<(), rc::Error> {
-        let count = self.count();
-        // SAFETY: the retained domain's count is proved nonzero throughout admission.
-        let current = unsafe { count.value.get().nonzero() };
-        let next = W::get(current)
-            .checked_add(W::ONE)
-            .ok_or(rc::Error::Exhausted)?;
-        count.value.set(next);
-        Ok(())
+        // SAFETY: one is nonzero and the caller retains this live domain.
+        unsafe { self.count().try_add(W::ONE.nonzero()) }.map_err(|_| rc::Error::Exhausted)
     }
 
     /// Consumes exactly one live owner edge and stores the resulting count.
@@ -220,8 +230,8 @@ pub unsafe trait Edge<W: Counter = u32> {
     unsafe fn release(&self) -> rc::Release {
         let count = self.count();
         // SAFETY: the caller transfers one live edge from this exact domain.
-        let current = unsafe { count.value.get().nonzero() };
-        let next = W::get(current) - W::ONE;
+        let current: W = unsafe { count.value.get().nonzero() }.into();
+        let next = current - W::ONE;
         let release = if next == W::ZERO {
             rc::Release::Last
         } else {
@@ -244,8 +254,10 @@ pub unsafe trait Target<W: Counter = u32>: crate::mem::raw::Edge<W> + Sized {
 
 /// Compact representation of one exact fair-credit amount.
 /// # Safety
-/// `get` must always return this value's exact immutable component vector.
+/// `get` returns the immutable component vector; AXES is within 0..N and omitted axes are zero.
 pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
+    const AXES: ops::Range<usize> = 0..N;
+
     fn get(self) -> [W; N];
 }
 
@@ -339,7 +351,7 @@ const _: () = assert!(size_of::<Unused<'static>>() == size_of::<usize>());
 
 /// Supported local reference-count integers and their nonzero representations.
 pub trait Counter: Word {
-    type NonZero: Copy + Debug;
+    type NonZero: Copy + Debug + Into<Self>;
 
     const ONE: Self;
     const TWO: Self;
@@ -347,8 +359,6 @@ pub trait Counter: Word {
     /// # Safety
     /// The value is nonzero.
     unsafe fn nonzero(self) -> Self::NonZero;
-
-    fn get(value: Self::NonZero) -> Self;
 }
 
 impl Counter for u32 {
@@ -361,10 +371,6 @@ impl Counter for u32 {
         // SAFETY: the caller proves the count is nonzero.
         unsafe { NonZero::new_unchecked(self) }
     }
-
-    fn get(value: Self::NonZero) -> Self {
-        value.get()
-    }
 }
 
 impl Counter for usize {
@@ -376,9 +382,5 @@ impl Counter for usize {
     unsafe fn nonzero(self) -> Self::NonZero {
         // SAFETY: the caller proves the count is nonzero.
         unsafe { NonZero::new_unchecked(self) }
-    }
-
-    fn get(value: Self::NonZero) -> Self {
-        value.get()
     }
 }

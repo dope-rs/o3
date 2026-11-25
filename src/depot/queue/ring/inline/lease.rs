@@ -37,19 +37,17 @@ impl<T, const N: usize, P: Copy> Lease<'_, T, N, P> {
     /// Links this detached slot into a list projected from its retained pool.
     fn link(self, list: &ends::Cell<Option<index::Index<N>>>) {
         self.index.get(&self.pool.entries).next.set(None);
+        let tail = list.back();
+        if let Some(tail) = tail {
+            tail.get(&self.pool.entries).next.set(Some(self.index));
+        }
         // SAFETY: this lease exclusively owns the detached slot and list belongs
         // to its original pool; its prior tail is linked before publication.
-        ends::Cell::push_back(unsafe {
-            depot::raw::Proof::new((list, self.index, |tail: Option<index::Index<N>>| {
-                if let Some(tail) = tail {
-                    tail.get(&self.pool.entries).next.set(Some(self.index));
-                }
-            }))
-        });
+        ends::Cell::push_back(unsafe { depot::raw::Proof::new((list, self.index, tail)) });
     }
 }
 
 const _: () = {
-    assert!(size_of::<Lease<'static, u64, 64>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Option<Lease<'static, u64, 64>>>() == size_of::<Lease<'static, u64, 64>>());
+    let _: [(); size_of::<Lease<'static, u64, 64>>()] = [(); 2 * size_of::<usize>()];
+    let _: [(); size_of::<Option<Lease<'static, u64, 64>>>()] = [(); size_of::<Lease<'static, u64, 64>>()];
 };

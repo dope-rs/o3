@@ -78,7 +78,7 @@ pub unsafe trait Hooks {
     /// # Safety
     /// This detached hook and the chain's reciprocal endpoints belong to this exact store.
     unsafe fn push(&self, detached: links::Detached<'_>, chain: &links::Chain) {
-        unsafe { chain.push(self, detached) }
+        unsafe { chain.push(self, detached) };
     }
 
     /// # Safety

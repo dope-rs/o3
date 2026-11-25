@@ -152,13 +152,8 @@ impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
         self.into_phase(phase::Detached)
     }
     pub fn push_back(self) {
-        if self.core.chain.last() != Some(self.index) {
-            unsafe {
-                self.core
-                    .chain
-                    .move_back(&self.core.chain, &self.core.block, self.index)
-            };
-        }
+        // SAFETY: this occupied slot retains its reciprocal membership.
+        unsafe { self.core.chain.rotate(&self.core.block, self.index, false) };
     }
     pub fn remove(self) -> T {
         self.detach().read()

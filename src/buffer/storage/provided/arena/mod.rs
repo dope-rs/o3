@@ -5,16 +5,17 @@ pub(in crate::buffer::storage::provided) mod owner;
 pub(in crate::buffer::storage::provided) mod root;
 pub(in crate::buffer::storage::provided) mod vacant;
 
-mod domain;
 mod entry;
 mod nodes;
 
 use std::{cell, marker, mem, num, pin, ptr, slice};
 
-pub(in crate::buffer::storage::provided) use domain::{Domain, State};
 pub(in crate::buffer::storage::provided) use entry::Entry;
 pub(in crate::buffer::storage::provided) use nodes::{Empty, Ready};
 use root::Root;
+pub(in crate::buffer::storage::provided) use root::State;
+
+type Link<'d> = ptr::NonNull<Entry<'d>>;
 
 use crate::{
     alloc,
@@ -31,14 +32,8 @@ pub struct Arena<T, C = (), L = cell::Cell<u32>> {
 }
 
 #[repr(C)]
-struct Header<C> {
-    memory: cell::UnsafeCell<mem::MaybeUninit<State<'static>>>,
-    context: C,
-}
-
-#[repr(C)]
-struct Active<'d, T, C, L> {
-    domain: arena::Domain<'d, T, L>,
+struct Header<C, S = mem::MaybeUninit<State<'static>>> {
+    state: S,
     context: C,
 }
 
@@ -60,7 +55,7 @@ impl<T, C, L> Arena<T, C, L> {
         context: C,
     ) -> Self {
         let header = Header {
-            memory: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
+            state: mem::MaybeUninit::uninit(),
             context,
         };
         Self {
@@ -76,66 +71,6 @@ impl<T, C, L> Arena<T, C, L> {
     }
     pub fn into_context(self) -> C {
         self.entries.into_header().context
-    }
-
-    /// # Safety
-    /// The arena is inactive with every prior scope reclaimed. End all issued access,
-    /// then finish the returned scope before releasing its exclusive generation borrow.
-    /// For fixed storage, `resident` is initialized to this context's admitted ceiling.
-    pub(in crate::buffer::storage::provided) unsafe fn enter<'d>(
-        &'d mut self,
-        limit: u32,
-        resident: mem::MaybeUninit<usize>,
-    ) -> (Root<'d, T, C, L>, Scope<'d, T, L>) {
-        const {
-            assert!(size_of::<Header<C>>() == size_of::<Active<'_, T, C, L>>());
-            assert!(align_of::<Header<C>>() == align_of::<Active<'_, T, C, L>>());
-            assert!(
-                mem::offset_of!(Header<C>, context)
-                    == mem::offset_of!(Active<'_, T, C, L>, context)
-            );
-        }
-        let capacity = self.entries.extent();
-        let (header, values) = self.entries.parts_mut();
-        // SAFETY: this inactive memory is uninitialized and exclusively owned;
-        // initialization preserves the original header and tail allocation.
-        unsafe {
-            header
-                .memory
-                .get()
-                .cast::<arena::Domain<'d, T, L>>()
-                .write(arena::Domain::new(capacity, limit))
-        };
-        // SAFETY: the assertions preserve the live context's layout, and the
-        // domain was initialized in the disjoint header storage immediately above.
-        let header = unsafe { &*ptr::from_ref(header).cast::<Active<'d, T, C, L>>() };
-        let mut free = None;
-        for slot in values.iter_mut() {
-            let entry = ptr::NonNull::from(slot).cast::<arena::Entry<'d>>();
-            // SAFETY: this generation exclusively initializes each complete slot;
-            // its item remains in UnsafeCell<MaybeUninit<T>> until insertion.
-            unsafe {
-                entry
-                    .as_ptr()
-                    .write(arena::Entry::new(&header.domain.state, resident, free))
-            };
-            free = Some(arena::Empty { entry });
-        }
-        header.domain.state.free.set(free);
-        // SAFETY: every Entry is initialized; the remaining Slot fields are
-        // PhantomData and UnsafeCell<MaybeUninit<T>>, which admit uninitialized bytes.
-        let slots = unsafe {
-            slice::from_raw_parts(
-                values.as_ptr().cast::<arena::Slot<'d, T, L>>(),
-                values.len(),
-            )
-        };
-        (
-            Root { header },
-            Scope {
-                slots: slots.iter(),
-            },
-        )
     }
 
     fn scope_in<S, R>(
@@ -201,7 +136,7 @@ impl<'d, T, L> Scope<'d, T, L> {
 }
 
 const _: () = {
-    assert!(!mem::needs_drop::<arena::Domain<'_, (), ()>>());
+    assert!(!mem::needs_drop::<State<'_>>());
     assert!(size_of::<Arena<(), (), ()>>() == size_of::<usize>());
     assert!(size_of::<Root<'_, (), (), ()>>() == size_of::<usize>());
 };

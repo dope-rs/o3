@@ -26,8 +26,4 @@ impl<T, const MAX: u32> Record<T, MAX> {
     pub(in crate::depot::map::resident) fn id(&self) -> resident::Id {
         resident::Id::mask(self.id)
     }
-
-    pub(in crate::depot::map::resident) fn matches(&self, key: resident::Key<MAX>) -> bool {
-        self.is_live() && self.generation.get() == key.generation()
-    }
 }

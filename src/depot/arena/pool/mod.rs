@@ -85,9 +85,26 @@ impl<T, C, P: crate::depot::raw::PoolMutable<T, C>> Unique<'_, T, C, P> {
     }
 }
 
+impl<'a, T> Unique<'a, T> {
+    /// Transfers this reservation without recycling its slot.
+    pub fn into_raw(self) -> ptr::NonNull<Entry<T>> {
+        mem::ManuallyDrop::new(self).entry
+    }
+
+    /// # Safety
+    /// The original Store's allocation and initialized slot stay live for 'a.
+    /// This is its sole unrecycled default-policy reservation, with no value loan.
+    pub unsafe fn from_raw(entry: ptr::NonNull<Entry<T>>) -> Self {
+        Self {
+            entry,
+            owner: marker::PhantomData,
+        }
+    }
+}
+
 impl<'a, T> Unique<'a, Resident<T>, (), Initialized> {
     pub fn freeze(self) -> Shared<'a, T> {
-        // SAFETY: begin/try_unique retain an initialized value with an empty reference domain.
+        // SAFETY: begin/into_unique retain an initialized value with an empty reference domain.
         unsafe { self.get().get_ref().activate() };
         let this = mem::ManuallyDrop::new(self);
         Shared {
@@ -126,8 +143,31 @@ impl<T, C, P: crate::depot::raw::PoolPolicy<T, C>, M> Drop for Unique<'_, T, C, 
 }
 
 impl<'a, T> Shared<'a, T> {
-    fn get(&self) -> &Resident<T> {
-        &self.entry.get().entry.value
+    /// # Safety
+    /// The exact initialized entry must stay live for every use of the result.
+    pub unsafe fn value_ptr(entry: ptr::NonNull<Entry<Resident<T>>>) -> ptr::NonNull<T> {
+        // SAFETY: both value wrappers preserve T's address at this exact field offset.
+        unsafe {
+            entry
+                .byte_add(mem::offset_of!(Entry<Resident<T>>, value.value))
+                .cast()
+        }
+    }
+
+    /// Transfers this counted edge without changing its reference count.
+    pub fn into_raw(self) -> ptr::NonNull<Entry<Resident<T>>> {
+        self.entry.into_raw().cast()
+    }
+
+    /// # Safety
+    /// This is one unreleased edge from into_raw in the same live Store.
+    /// The initialized allocation and count must remain valid for 'a.
+    pub unsafe fn from_raw(entry: ptr::NonNull<Entry<Resident<T>>>) -> Self {
+        Self {
+            // SAFETY: the exact transferred edge and initialized target stay live.
+            entry: unsafe { crate::mem::raw::Owner::from_raw(entry.cast()) },
+            owner: marker::PhantomData,
+        }
     }
 
     pub fn is_same(&self, other: &Self) -> bool {
@@ -141,15 +181,17 @@ impl<'a, T> Shared<'a, T> {
         })
     }
 
-    pub fn try_unique(self) -> Result<Unique<'a, Resident<T>, (), Initialized>, Self> {
-        if !self.get().is_unique() {
-            return Err(self);
+    /// Consumes this edge and returns the initialized slot only on the last release.
+    pub fn into_unique(self) -> Option<Unique<'a, Resident<T>, (), Initialized>> {
+        let entry = self.entry.into_raw();
+        // SAFETY: the consumed Shared retains one live edge in this exact allocation.
+        match unsafe { entry.as_ref().release() } {
+            rc::Release::Shared => None,
+            rc::Release::Last => Some(Unique {
+                entry: entry.cast(),
+                owner: marker::PhantomData,
+            }),
         }
-        unsafe { self.get().retire() };
-        Ok(Unique {
-            entry: self.entry.into_raw().cast(),
-            owner: marker::PhantomData,
-        })
     }
 }
 
@@ -184,7 +226,7 @@ impl<T> ops::Deref for pool::Shared<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        unsafe { (*self.get().value.get()).assume_init_ref() }
+        unsafe { Self::value_ptr(self.entry.as_ptr().cast()).as_ref() }
     }
 }
 
@@ -226,7 +268,7 @@ pub struct Entry<T, C = ()> {
 /// Counted view of the same initialized shared-value slot.
 #[derive(Debug)]
 #[repr(transparent)]
-struct Counted<T> {
+pub struct Counted<T> {
     entry: Entry<Resident<T>>,
 }
 
@@ -257,6 +299,21 @@ impl<'a, T, C> Terminal<'a, T, C> {
         let owner = unsafe { &*self.entry.as_ref().state.get() };
         unsafe { Entry::recycle(self.entry, &owner.free) };
         owner
+    }
+}
+
+impl<T> Entry<T> {
+    /// # Safety
+    /// This is value_ptr's exact result for the same live, unrecycled Entry.
+    /// The caller retains its sole reservation in the original pool.
+    pub unsafe fn from_value_ptr(value: ptr::NonNull<T>) -> ptr::NonNull<Self> {
+        value.cast()
+    }
+
+    /// Projects the exact value address without borrowing or recycling it.
+    pub fn value_ptr(entry: ptr::NonNull<Self>) -> ptr::NonNull<T> {
+        // Entry is repr(C), and value is its first field.
+        entry.cast()
     }
 }
 

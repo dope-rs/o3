@@ -62,6 +62,13 @@ pub unsafe trait Retain: Sized {
     fn try_retain(&self) -> Result<Self, rc::Error>;
 }
 
+// SAFETY: cloning this counted edge preserves its target, access, and lifetime.
+unsafe impl<T: crate::mem::raw::Target> Retain for crate::mem::raw::Owner<T> {
+    fn try_retain(&self) -> Result<Self, rc::Error> {
+        self.try_clone()
+    }
+}
+
 // SAFETY: Some retains the same owner and lifetime; None retains no backing.
 unsafe impl<T: Retain> Retain for Option<T> {
     fn try_retain(&self) -> Result<Self, rc::Error> {
@@ -321,6 +328,7 @@ pub(in crate::buffer) use store::{Debit, Header, Heap, Policy, Rc};
 
 mod length;
 pub use length::Length;
+pub(in crate::buffer) use length::truncate;
 mod limit;
 pub use limit::Limit;
 mod selection;

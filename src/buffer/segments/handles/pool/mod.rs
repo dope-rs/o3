@@ -1,8 +1,4 @@
-use crate::{
-    buffer,
-    depot::arena::linked::{fifo::ends, slots},
-    mem,
-};
+use crate::{buffer, depot::arena::linked::slots, mem};
 pub(in crate::buffer::segments) mod exact;
 
 use crate::{
@@ -126,9 +122,8 @@ impl<T> Pool<T> {
         T: buffer::raw::Segment,
     {
         let count = segments::Count::new(plan.count().raw());
-        let nodes = handles::nodes(self);
         let descs = handles::descriptors(self);
-        let reserve = slots::Input::try_new(nodes, plan)?;
+        let reserve = slots::Input::try_new(handles::nodes(self), plan)?;
         let state = match count.kind() {
             segments::Kind::Empty => State::Empty,
             segments::Kind::One => State::One,
@@ -140,16 +135,7 @@ impl<T> Pool<T> {
             },
         };
         let handle = self.try_clone().map_err(segments::Error::Retain)?;
-        let mut links = ends::Exclusive::empty();
-        // SAFETY: the empty partition belongs to nodes; rejection leaves its live prefix here.
-        let (len, resident) = match unsafe { reserve.try_append(&mut links) } {
-            Ok(totals) => totals,
-            Err(error) => {
-                // SAFETY: the rejected reservation owns precisely this initialized prefix.
-                unsafe { links.clear(nodes, |_| {}) };
-                return Err(error);
-            }
-        };
+        let (links, (len, resident)) = reserve.try_collect()?;
         let key = match state {
             State::Empty => Key::EMPTY,
             State::One => Key::single(links.head_raw()),

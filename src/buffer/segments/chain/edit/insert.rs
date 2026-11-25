@@ -4,12 +4,15 @@ use crate::{
         segments,
         segments::{
             Chain, Front, Handle, Totals,
-            chain::edit::{Cause, Promotion},
+            chain::edit::{Cause, Promotion, Rejected},
             handles::{self, Occupied},
         },
         storage::NonEmpty,
     },
-    depot::{arena::linked::fifo::ends, capacity},
+    depot::{
+        arena::linked::{fifo::ends, slots},
+        capacity,
+    },
 };
 
 impl<T: buffer::raw::Segment, H: Handle<T>> Chain<T, H> {
@@ -17,34 +20,48 @@ impl<T: buffer::raw::Segment, H: Handle<T>> Chain<T, H> {
         &mut self,
         item: NonEmpty<T>,
     ) -> Result<Front<'_, T, H>, crate::mem::Rejected<NonEmpty<T>, segments::Error>> {
-        let error = 'rejected: {
-            let prior = self.key.state();
-            // SAFETY: this exclusive chain retains the partition selected by its key.
-            let (count, len, resident) = unsafe { self.totals_at(prior.as_ref()) };
-            let growth = match Totals::try_new(count, len, resident, &item) {
-                Ok(growth) => growth,
-                Err(error) => break 'rejected error.into(),
-            };
-            let Some(node) = handles::nodes(&self.handle).vacant() else {
-                break 'rejected Cause::ONE_NODE.into_error();
-            };
-            let promotion = if matches!(prior, Some(Occupied::Single(_))) {
-                let Some(desc) = handles::descriptors(&self.handle).vacant() else {
-                    break 'rejected segments::Error::ChainCapacity(capacity::Shortage::ONE);
-                };
-                Some(Promotion::Vacant(desc))
-            } else {
-                None
-            };
-            // SAFETY: the new singleton and any descriptor claim belong to this unchanged target.
-            unsafe {
-                let index = node.insert(item).into_index();
-                let moved = ends::Exclusive::from_ends(index, index);
-                self.key
-                    .append(&self.handle, prior, promotion, moved, growth);
-            }
-            return Ok(Front { sequence: self });
+        let prior = self.key.state();
+        // SAFETY: the decoded key belongs to this exclusively borrowed chain.
+        let growth = match unsafe { self.try_growth_at(prior.as_ref(), &item) } {
+            Ok(growth) => growth,
+            Err(error) => return Err(crate::mem::Rejected::new(item, error.into())),
         };
-        Err(crate::mem::Rejected::new(item, error))
+        let promotion = if matches!(prior, Some(Occupied::Single(_))) {
+            match Promotion::try_reserve(handles::descriptors(&self.handle)) {
+                Ok(promotion) => Some(promotion),
+                Err(shortage) => {
+                    return Err(crate::mem::Rejected::new(
+                        item,
+                        segments::Error::ChainCapacity(shortage),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        // SAFETY: insertion owns the admitted node and any required descriptor.
+        unsafe {
+            let index = slots::Vacant::insert_one(handles::nodes(&self.handle), item).into_index();
+            let moved = ends::Exclusive::from_ends(index, index);
+            self.key
+                .append(&self.handle, prior, promotion, moved, growth);
+        };
+        Ok(Front { sequence: self })
+    }
+
+    /// # Safety
+    /// The decoded key belongs to this unchanged chain.
+    #[inline(always)]
+    pub(in crate::buffer::segments::chain) unsafe fn try_growth_at(
+        &self,
+        prior: Option<&Occupied>,
+        item: &NonEmpty<T>,
+    ) -> Result<Totals, Rejected> {
+        let (count, len, resident) = unsafe { self.totals_at(prior) };
+        let growth = Totals::try_new(count, len, resident, item).map_err(Rejected::Total)?;
+        handles::nodes(&self.handle)
+            .check(capacity::Count::new(1))
+            .map_err(|shortage| Rejected::Capacity(count, growth, Cause::Nodes(shortage)))?;
+        Ok(growth)
     }
 }

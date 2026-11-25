@@ -101,7 +101,7 @@ impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Tabl
         let live = unsafe {
             crate::depot::raw::Proof::<(_, _), Initialized<()>>::new((&self.values, index))
         };
-        Some(direct::Table::project(live).into_inner().1)
+        Some(direct::Table::project(live).1)
     }
 
     pub fn is_vacant(&self, lane: Index<N>) -> bool {

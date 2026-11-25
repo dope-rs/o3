@@ -42,10 +42,19 @@ pub enum Admission<T> {
     Exhausted,
 }
 
-#[must_use = "take reports whether the requested quota was consumed"]
-pub enum Take {
-    Taken,
-    Exhausted,
+/// An exclusive loan admitting one quota debit after acquisition succeeds.
+#[must_use = "commit only after acquiring an item"]
+#[repr(transparent)]
+pub struct Take<'a> {
+    remaining: &'a mut usize,
+    thread: crate::base::marker::ThreadBound,
+}
+
+impl Take<'_> {
+    pub fn commit(self) {
+        // The private constructor admitted nonzero; this loan prevents changes.
+        *self.remaining -= 1;
+    }
 }
 
 impl<Tag> Ledger<Tag> {
@@ -65,43 +74,27 @@ impl<Tag> Ledger<Tag> {
         self.remaining = crate::mem::raw::Account::new(left);
     }
 
-    pub fn take(&self) -> Take {
+    pub fn take(&self) -> Option<()> {
         self.remaining.reserve(1)
     }
 
     /// Reserves one refundable unit whose owner may consume its parts.
     pub fn open(&self) -> Option<crate::mem::Lease<Return<'_, Tag>, lease::Open>> {
-        Some(crate::mem::Lease::open(self.reserve()?, ()))
-    }
-
-    fn reserve(&self) -> Option<Return<'_, Tag>> {
-        if let Take::Exhausted = self.take() {
-            return None;
-        }
-        Some(Return {
-            source: &self.remaining,
-            tag: marker::PhantomData,
-        })
-    }
-
-    pub fn admit_with<T>(&self, acquire: impl FnOnce() -> Option<T>) -> Admission<T> {
-        let Some(reserved) = self.reserve() else {
-            return Admission::Exhausted;
-        };
-        let Some(value) = acquire() else {
-            crate::mem::Return::return_item(reserved, ());
-            return Admission::Empty;
-        };
-        Admission::Item(value)
+        self.take()?;
+        Some(crate::mem::Lease::open(
+            Return {
+                source: &self.remaining,
+                tag: marker::PhantomData,
+            },
+            (),
+        ))
     }
 }
 
 impl<'source, Tag, M> Shared<'source, Tag, M> {
     pub fn reserve<SourceTag>(source: &'source Ledger<SourceTag>, count: usize) -> Option<Self> {
         let source = &source.remaining;
-        if let Take::Exhausted = source.reserve(count) {
-            return None;
-        }
+        source.reserve(count)?;
         Some(Self {
             source,
             remaining: Ledger::new(count),
@@ -170,15 +163,14 @@ impl<'source, Tag> Lease<'source, Tag> {
         self.remaining
     }
 
-    pub fn admit_with<T>(&mut self, acquire: impl FnOnce() -> Option<T>) -> Admission<T> {
+    pub fn take(&mut self) -> Option<Take<'_>> {
         if self.remaining == 0 {
-            return Admission::Exhausted;
+            return None;
         }
-        let Some(value) = acquire() else {
-            return Admission::Empty;
-        };
-        self.remaining -= 1;
-        Admission::Item(value)
+        Some(Take {
+            remaining: &mut self.remaining,
+            thread: crate::base::marker::ThreadBound::NEW,
+        })
     }
 }
 
@@ -224,4 +216,5 @@ const _: () = {
     assert!(mem::size_of::<Shared<'static, (), lease::Open>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Lease<'static>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Admission<usize>>() == 2 * mem::size_of::<usize>());
+    let _: [(); mem::size_of::<Option<Take<'static>>>()] = [(); mem::size_of::<usize>()];
 };

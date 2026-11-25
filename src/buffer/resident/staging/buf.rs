@@ -366,10 +366,10 @@ unsafe impl<'d> hold::raw::Retain<'d> for Buf<'d> {
     where
         Self: 'a,
     {
-        Self::try_share(plan, budget, (), |owner, plan, budget| match owner {
+        match Self::try_share(plan, budget, ())? {
             Some(owner) => Ok(owner),
             None => Self::try_copy(plan, budget).map(Into::into),
-        })
+        }
     }
 
     fn try_retain_with<'a>(
@@ -380,45 +380,40 @@ unsafe impl<'d> hold::raw::Retain<'d> for Buf<'d> {
     where
         Self: 'a,
     {
-        Self::try_share(plan, budget, resident::Cap(limit), |owner, _, _| Ok(owner))
+        Ok(Self::try_share(plan, budget, resident::Cap(limit))?)
     }
 }
 
 impl<'d> Buf<'d> {
-    fn try_share<'a, A: resident::Admission, R, F>(
-        plan: &buffer::View<'a, Self>,
+    #[inline(always)]
+    fn try_share<A: resident::Admission>(
+        plan: &buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         admission: A,
-        finish: F,
-    ) -> Result<R, hold::Error>
-    where
-        F: FnOnce(
-            Option<hold::Retained<'d>>,
-            &buffer::View<'a, Self>,
-            &resident::Budget<'d>,
-        ) -> Result<R, hold::Error>,
-    {
+    ) -> Result<Option<hold::Retained<'d>>, resident::AllocError> {
         use buffer::raw::Retain as _;
+        use storage::regions::ResidentBacking as _;
 
-        if plan.is_empty() {
-            return finish(Some(resident::Shared::new().into()), plan, budget);
-        }
-        let owner = match &plan.source.backing {
-            State::Empty | State::Cold(_) => {
-                return finish(Some(resident::Shared::new().into()), plan, budget);
-            }
-            State::Live(Backing::Warm(cursor) | Backing::Accounted(cursor)) => {
+        let backing = if !plan.is_empty()
+            && let State::Live(backing) = &plan.source.backing
+        {
+            backing
+        } else {
+            return Ok(Some(hold::Retained::EMPTY));
+        };
+        let owner = match backing {
+            Backing::Warm(cursor) | Backing::Accounted(cursor) => {
                 let Some(owner) = owners::Account::try_bind(cursor, budget, admission)? else {
-                    return finish(None, plan, budget);
+                    return Ok(None);
                 };
                 resident::Kind::Accounted(owner)
             }
-            State::Live(Backing::Local(state)) => {
-                if admission
-                    .check(*budget, state.capacity().get() as usize)
-                    .is_break()
-                {
-                    return finish(None, plan, budget);
+            Backing::Local(state) => {
+                let additional = state
+                    .buf
+                    .additional(*budget, state.capacity().get() as usize);
+                if admission.check(*budget, additional).is_break() {
+                    return Ok(None);
                 }
                 let owner = state
                     .buf
@@ -427,9 +422,11 @@ impl<'d> Buf<'d> {
                 resident::Kind::Resident(owner)
             }
         };
+        let owner = storage::regions::retained::Owner::shared(owner);
         // SAFETY: the admitted owner retains this exact initialized selection.
-        let region = unsafe { resident::Shared::assume(plan.as_slice(), resident::State(owner)) };
-        finish(Some(region.into()), plan, budget)
+        Ok(Some(unsafe {
+            hold::Retained::assume(plan.as_slice(), owner)
+        }))
     }
 }
 

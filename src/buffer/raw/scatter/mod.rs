@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use crate::{buffer, buffer::segments::scatter};
+use crate::{base::Either, buffer, buffer::segments::scatter};
 /// Exact-progress traversal over one immutable scattered source.
 ///
 /// # Safety
@@ -73,5 +73,35 @@ unsafe impl<'data> Scatter<'data> for &'data [u8] {
         unsafe { buffer::raw::Chunk::new(bytes) }
     }
 }
+
+// SAFETY: the active variant retains one complete cursor unchanged. Each
+// operation forwards the same exact remaining-byte proof to that cursor.
+unsafe impl<'a, L, R> Scatter<'a> for Either<L, R>
+where
+    L: Scatter<'a>,
+    R: Scatter<'a>,
+{
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Left(cursor) => cursor.remaining(),
+            Self::Right(cursor) => cursor.remaining(),
+        }
+    }
+
+    unsafe fn advance<const MAX: usize>(
+        &mut self,
+        cap: NonZero<usize>,
+    ) -> buffer::raw::Chunk<'a, MAX> {
+        match self {
+            // SAFETY: the active cursor retains the admitted remaining bytes.
+            Self::Left(cursor) => unsafe { cursor.advance(cap) },
+            // SAFETY: same proof as the left branch.
+            Self::Right(cursor) => unsafe { cursor.advance(cap) },
+        }
+    }
+}
+
+const _: [(); 3 * std::mem::size_of::<usize>()] =
+    [(); std::mem::size_of::<Either<&'static [u8], &'static [u8]>>()];
 
 mod queues;

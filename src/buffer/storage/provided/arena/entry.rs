@@ -25,7 +25,7 @@ pub(super) struct Counter(cell::Cell<u32>);
 /// A live edge retains the slot and its paying budget.
 #[derive(Debug)]
 #[repr(transparent)]
-pub(super) struct Registration<'d> {
+pub struct Registration<'d> {
     count: raw::Count,
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
 }
@@ -41,8 +41,8 @@ enum State {
 /// An account can only exist while the slot is detached from both lists.
 #[derive(Clone, Copy)]
 pub(super) union Data<'d> {
-    pub(super) free: Option<ptr::NonNull<Entry<'d>>>,
-    pub(super) returned: ptr::NonNull<Entry<'d>>,
+    pub(super) free: Option<arena::Link<'d>>,
+    pub(super) returned: arena::Link<'d>,
     budget: resident::Budget<'d>,
 }
 
@@ -55,18 +55,32 @@ pub(in crate::buffer::storage::provided) struct Entry<'d> {
     pub(super) domain: &'d arena::State<'d>,
 }
 
-impl<'d> storage::NonEmpty<provided::Prefix<'_, 'd, &[u8]>> {
+impl<'d> provided::Account<'d> {
+    pub(in crate::buffer) fn charge(&self) -> (&usize, resident::Budget<'d>) {
+        // SAFETY: this live edge points at the first field of the complete entry.
+        // The debit keeps its capacity initialized and the budget arm active.
+        unsafe {
+            let entry = self.as_ptr().cast::<Entry<'d>>().as_ref();
+            (entry.capacity(), entry.data.get().budget)
+        }
+    }
+}
+
+impl<'d> provided::Prefix<'_, 'd, &[u8]> {
     #[inline]
-    pub(in crate::buffer::storage::provided) fn try_account<A: resident::Admission>(
-        self,
+    pub(in crate::buffer) fn try_account_with<A, T>(
+        &self,
         budget: resident::Budget<'d>,
         admission: A,
-    ) -> Result<
-        ops::ControlFlow<A::Declined, storage::Shared<Option<provided::Account<'d>>>>,
-        account::Cause,
-    > {
-        let prefix = self.into_storage();
-        let pointer = prefix.owner.entry;
+    ) -> Result<ops::ControlFlow<A::Declined, T>, account::Cause>
+    where
+        A: resident::Admission,
+        T: From<storage::Shared<Option<provided::Account<'d>>>>,
+    {
+        if self.bytes.is_empty() {
+            return Ok(ops::ControlFlow::Continue(storage::Shared::new().into()));
+        }
+        let pointer = self.owner.entry;
         // SAFETY: the owner retains this scope's stable slot. Occupied
         // registrations remain shared; admission invokes no user callbacks.
         let entry: &'d Entry<'d> = unsafe { pointer.as_ref() };
@@ -107,13 +121,10 @@ impl<'d> storage::NonEmpty<provided::Prefix<'_, 'd, &[u8]>> {
             unsafe { registration.activate() };
         }
         // SAFETY: admission transfers one edge to the first field of this repr(C) entry.
-        let owner = provided::Account {
-            registration: unsafe { raw::Owner::from_raw(pointer.cast()) },
-        };
+        let owner = unsafe { provided::Account::from_raw(pointer.cast()) };
         // SAFETY: the counted edge retains the same slot as these admitted prefix bytes.
-        Ok(ops::ControlFlow::Continue(unsafe {
-            storage::Shared::assume(prefix.bytes, Some(owner))
-        }))
+        let extent = unsafe { storage::Shared::assume(self.bytes, Some(owner)) };
+        Ok(ops::ControlFlow::Continue(extent.into()))
     }
 }
 
@@ -121,7 +132,7 @@ impl<'d> Entry<'d> {
     pub(super) fn new(
         domain: &'d arena::State<'d>,
         resident: MaybeUninit<usize>,
-        next: Option<arena::Empty<'d>>,
+        free: Option<arena::Link<'d>>,
     ) -> Self {
         Self {
             registration: Registration {
@@ -130,9 +141,7 @@ impl<'d> Entry<'d> {
             },
             state: cell::Cell::new(State::Empty),
             resident: cell::Cell::new(resident),
-            data: cell::Cell::new(Data {
-                free: next.map(|node| node.entry),
-            }),
+            data: cell::Cell::new(Data { free }),
             domain,
         }
     }
@@ -163,13 +172,6 @@ impl<'d> Entry<'d> {
         }
     }
 
-    pub(super) fn recycle(node: arena::Ready<'d>) {
-        // SAFETY: the consumed ready node retains the exact slot through its free-list return.
-        let entry = unsafe { node.entry.as_ref() };
-        entry.state.set(State::Empty);
-        entry.domain.push_free(arena::Empty { entry: node.entry });
-    }
-
     /// # Safety
     /// The hidden scope has ended every issued access to the complete slot.
     pub(super) unsafe fn revoke<T, L>(
@@ -189,6 +191,17 @@ impl<'d> Entry<'d> {
                 Some(unsafe { slot.occupied() })
             }
         }
+    }
+}
+
+impl<T, L> arena::Slot<'_, T, L> {
+    /// # Safety
+    /// The caller detached this returned slot and exclusively owns its initialized item.
+    pub(super) unsafe fn take_returned(&self) -> T {
+        // SAFETY: the detached slot owns the item until this move.
+        let value = unsafe { self.occupied() }.into_inner();
+        self.entry.state.set(State::Empty);
+        value
     }
 }
 

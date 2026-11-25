@@ -19,45 +19,36 @@ pub unsafe trait Target: AsRef<[u8]> {
     unsafe fn complete(&mut self, amount: usize);
 }
 
-// SAFETY: Owned retains its exclusive heap and initialized prefix across moves.
-unsafe impl Target for storage::Owned<resident::Budget<'_>> {
-    fn capacity(&self) -> usize {
-        self.capacity()
-    }
+/// # Safety
+/// Moving the owner preserves the exclusive allocation and its capacity.
+unsafe trait Stable: raw::Exclusive + AsRef<[u8]> {}
 
-    fn truncate(&mut self, len: usize) {
-        self.truncate(len);
-    }
-
-    unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>] {
-        raw::Exclusive::spare_parts(self).1
-    }
-
-    unsafe fn complete(&mut self, amount: usize) {
-        // The caller proves the exact initialized extension fits the u32 capacity.
-        *raw::Exclusive::len_mut(self) += amount as u32;
-    }
-}
+// SAFETY: moving the charged owner does not move or resize its heap.
+unsafe impl Stable for storage::Owned<resident::Budget<'_>> {}
 
 // SAFETY: Span retains stable slot storage; Exclusive excludes live prefix aliases.
-unsafe impl<K: raw::Backing, S: pool::state::State> Target for pool::Span<K, pool::Owned, S>
-where
-    Self: raw::Exclusive,
+unsafe impl<K: raw::Backing, S: pool::state::State> Stable for pool::Span<K, pool::Owned, S> where
+    Self: raw::Exclusive
 {
+}
+
+// SAFETY: the stable backing and exclusive prefix remain paired through native completion.
+unsafe impl<T: Stable> Target for T {
     fn capacity(&self) -> usize {
-        self.capacity().get() as usize
+        raw::Exclusive::capacity(self) as usize
     }
 
     fn truncate(&mut self, len: usize) {
-        self.truncate(len);
+        raw::truncate(self.len_mut(), len);
     }
 
+    #[inline(always)]
     unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>] {
-        raw::Exclusive::spare_parts(self).1
+        self.spare_parts().1
     }
 
     unsafe fn complete(&mut self, amount: usize) {
         // The caller proves the exact initialized extension fits the u32 capacity.
-        *raw::Exclusive::len_mut(self) += amount as u32;
+        *self.len_mut() += amount as u32;
     }
 }

@@ -7,7 +7,6 @@ pub struct Axis<const N: usize>(usize);
 
 impl<const N: usize> Axis<N> {
     pub const ALL: [Self; N] = {
-        assert!(N != 0);
         let mut axes = [Self(0); N];
         let mut index = 0;
         while index < N {
@@ -17,14 +16,9 @@ impl<const N: usize> Axis<N> {
         axes
     };
 
-    pub const fn at<const I: usize>() -> Self {
-        const { assert!(I < N) };
-        Self(I)
-    }
-
     pub const fn index(self) -> usize {
         self.0
     }
 }
 
-const _: () = assert!(mem::size_of::<Axis<1>>() == mem::size_of::<usize>());
+const _: [(); mem::size_of::<Axis<1>>()] = [(); mem::size_of::<usize>()];

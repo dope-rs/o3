@@ -42,6 +42,7 @@ impl<const N: usize> Bound for AtMost<N> {
 }
 
 /// Proof that resident backing has no finite static bound.
+#[derive(Debug)]
 pub enum Unbounded {}
 
 impl Bound for Unbounded {

@@ -116,6 +116,15 @@ where
         capacity::Count::new(self.len.get())
     }
 
+    pub(in crate::depot::arena::slab) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let slots = self.slots.as_ref();
+        let dense = unsafe { self.slots.tail().get_unchecked(..self.len().get()) };
+        dense.iter().map(move |index| {
+            let slot = unsafe { slots.get_unchecked(index.get().assume_init() as usize) };
+            unsafe { &mut *slot.value_ptr() }
+        })
+    }
+
     pub(in crate::depot) fn clear(&mut self) {
         while let Some(len) = self.len().nonzero() {
             let pos = len.get() - 1;
@@ -197,6 +206,10 @@ where
     S: storage::Storage,
 {
     fn drop(&mut self) {
+        if !std::mem::needs_drop::<T>() {
+            return;
+        }
+
         // SAFETY: the consumed core owns this initialized dense prefix and its
         // values, including forgotten interior guards. No slot is reused here.
         let dense = unsafe { self.slots.tail().get_unchecked(..self.len().get()) };

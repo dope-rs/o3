@@ -124,10 +124,10 @@ pub fn try_item(bytes: &[u8]) -> Result<storage::NonEmpty<storage::Shared>, Erro
     storage::NonEmpty::try_new(owner).map_err(|empty| Error::Empty(empty.into_parts().0))
 }
 
-pub struct ThreeBytes(pub [u8; 3]);
+pub struct FailingSequence(pub [u8; 3]);
 
-// SAFETY: each of the three inputs allocates one exact one-byte owner or fails.
-unsafe impl buffer::raw::Sequence<storage::Shared> for ThreeBytes {
+// SAFETY: allocation failure or the terminal error follows at most three one-byte owners.
+unsafe impl buffer::raw::Sequence<storage::Shared> for FailingSequence {
     type Error = Error;
 
     fn totals(&self) -> &segments::Totals {
@@ -141,7 +141,12 @@ unsafe impl buffer::raw::Sequence<storage::Shared> for ThreeBytes {
     }
 
     fn owners(&self) -> impl Iterator<Item = Result<storage::NonEmpty<storage::Shared>, Error>> {
-        self.0.into_iter().map(|byte| try_item(&[byte]))
+        self.0
+            .into_iter()
+            .map(|byte| try_item(&[byte]))
+            .chain(std::iter::once_with(|| {
+                Err(Error::Empty(storage::Shared::new()))
+            }))
     }
 }
 

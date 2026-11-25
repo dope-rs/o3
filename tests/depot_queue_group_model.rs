@@ -5,7 +5,7 @@ use std::array;
 use common::{alloc::system::Tracker, depot::model::Random};
 use o3::depot::{
     array::Index,
-    queue::group::{self, Ledger, capacity, drain, vacant},
+    queue::group::{self, Ledger, capacity, drain},
 };
 
 #[global_allocator]
@@ -54,12 +54,12 @@ fn models_root_changes() {
         let free = ledger.available();
         match seed % 7 {
             0 if free >= 3 => {
-                let items = [owner, owner ^ u64::MAX, owner]
-                    .map(|owner| vacant::Item::new(lane, owner, step));
+                let owners = [owner, owner ^ u64::MAX, owner].map(|owner| (lane, owner));
                 let (result, counts) = Tracker::measure(|| {
                     let batch = group::Batch::new(&mut ledger);
                     let batch = batch.expect("the prepared batch must be available");
-                    batch.publish(items, (), |()| {}, |value| value)
+                    batch.bind(owners)?.insert([step; 3]);
+                    Ok::<(), group::Error<2>>(())
                 });
                 assert!((result).is_ok(), "required fixture outcome");
                 assert_eq!(counts, [0; 4]);
@@ -112,7 +112,7 @@ fn models_root_changes() {
                 let ((), counts) = Tracker::measure(|| {
                     assert!(
                         group::Batch::<_, 2, 1>::new(&mut ledger)
-                            .and_then(|batch| batch.bind(lane, owner))
+                            .and_then(|batch| batch.bind([(lane, owner)]))
                             .is_ok(),
                         "queue group must fit its declared capacity"
                     );

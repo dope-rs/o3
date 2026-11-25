@@ -23,8 +23,6 @@ impl<'a, T: consume::Consume> Drain<'a, T> {
 
 impl<T: buffer::raw::Segment> Drain<'_, queue::Fifo<T>> {
     pub fn commit(self) {
-        use segments::Tail;
-
         let queue = self.target;
         queue.len -= self.amount as u32;
         let mut left = NonZero::new(self.amount);
@@ -33,7 +31,7 @@ impl<T: buffer::raw::Segment> Drain<'_, queue::Fifo<T>> {
             // owner. Positive remaining bytes prove this initialized front.
             let mut front = unsafe { crate::depot::raw::RingEdit::front_raw(&mut queue.owners) };
             let len = front.get().len();
-            if let Some(tail) = Tail::positive(front.get_mut(), amount) {
+            if let Some(tail) = front.get_mut().tail(amount.get()) {
                 tail.commit();
                 return;
             }
@@ -45,45 +43,50 @@ impl<T: buffer::raw::Segment> Drain<'_, queue::Fifo<T>> {
 
 impl<T: buffer::raw::Segment> Drain<'_, segments::Chain<T>> {
     pub fn commit(self) {
-        use segments::{Tail, chain::edit, handles};
+        use segments::{chain::edit, handles};
 
         let Some(mut amount) = NonZero::new(self.amount) else {
             return;
         };
-        // The admitted positive prefix retains a nonempty exclusive chain.
-        let head = segments::Front {
-            sequence: self.target,
-        };
+        let sequence = self.target;
+        // SAFETY: the admitted positive prefix retains this nonempty exclusive chain.
+        let mut position = unsafe { sequence.key.occupied() };
+        if let handles::Occupied::Multi(index) = position
+            && amount.get()
+                == unsafe { handles::descriptors(&sequence.handle).value(index) }
+                    .totals
+                    .len
+        {
+            drop(unsafe { sequence.detach(position) });
+            return;
+        }
         loop {
-            match head.position() {
+            match position {
                 handles::Occupied::Single(index) => {
-                    let mut single = edit::Single {
-                        sequence: head.sequence,
-                        index,
-                    };
-                    let owner = single.get_mut();
-                    match Tail::positive(owner, amount) {
+                    // SAFETY: the exclusive chain retains this unchanged single node.
+                    let owner = unsafe { &mut *handles::nodes(&sequence.handle).value_ptr(index) };
+                    match owner.tail(amount.get()) {
                         Some(tail) => tail.commit(),
-                        None => single.discard(),
+                        None => drop(unsafe { sequence.unlink_one(index) }),
                     }
                     return;
                 }
                 handles::Occupied::Multi(index) => {
-                    let mut multi = edit::Multi {
-                        sequence: &mut *head.sequence,
-                        index,
-                    };
+                    let mut multi = edit::Multi { sequence, index };
                     let (desc, owner) = multi.front();
-                    if let Some(tail) = Tail::positive(owner, amount) {
+                    if let Some(tail) = owner.tail(amount.get()) {
                         tail.commit();
                         desc.totals.len -= amount.get();
                         return;
                     }
-                    let owner = multi.take_front().0;
-                    let Some(left) = NonZero::new(amount.get() - owner.len().get()) else {
+                    let left = amount.get() - owner.len().get();
+                    drop(multi.unlink::<false>());
+                    let Some(left) = NonZero::new(left) else {
                         return;
                     };
                     amount = left;
+                    // SAFETY: a positive remainder still belongs to this same chain.
+                    position = unsafe { sequence.key.occupied() };
                 }
             }
         }

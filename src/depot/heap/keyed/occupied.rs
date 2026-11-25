@@ -1,4 +1,4 @@
-use crate::depot::{capacity, heap, index::Position};
+use crate::depot::{heap, index::Position};
 
 /// Retains the exact heap and the authority for this entry phase.
 #[repr(transparent)]
@@ -28,22 +28,10 @@ impl<K: crate::depot::raw::Address, P: Ord, I: Position> keyed::Occupied<'_, K, 
     }
 }
 
-impl<'a, K: crate::depot::raw::Address, P: Ord, I: Position>
-    keyed::Occupied<'_, K, P, I, capacity::Domain<'a>>
-{
-    pub fn key(&self) -> capacity::Key<'a, K> {
-        // SAFETY: this retained entry was admitted by its exact domain owner.
-        capacity::Key::new(unsafe { crate::depot::raw::Proof::new(self.entry.next) })
-    }
-}
-
-impl<'a, 'h, K: crate::depot::raw::Address, P: Ord, I: Position>
-    keyed::Occupied<'a, K, P, I, capacity::Domain<'h>>
-{
+impl<'a, K: crate::depot::raw::Address, P: Ord, I: Position> keyed::Occupied<'a, K, P, I> {
     /// Consumes one exact occupied membership and its retained heap owner.
-    pub fn from_live<C>(live: keyed::Admission<'a, 'h, K, P, I, C, Self>) -> (Self, C) {
+    pub fn from_live<C>(live: keyed::Admission<'a, K, P, I, C, Self>) -> (Self, C) {
         let ((heap, context), key) = live.into_inner();
-        let key = key.into_inner();
         // SAFETY: the occupied plane retains this complete identity at its live offset.
         let position = unsafe { *heap.storage.tail().get_unchecked(key.index()) };
         // SAFETY: the admission retains the exclusive heap and this key's exact

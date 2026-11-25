@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, convert, hint, mem, num};
+use std::{cell::Cell, hint, mem, ptr};
 
 use common::{Counted, alloc::system::Tracker, depot::arena::slab::external::Wide};
 use o3::depot::{
@@ -61,8 +61,12 @@ fn reuse_and_capacity() {
     assert_eq!(next.index(), old.index());
     assert!((next.generation()) != (old.generation()));
     assert_eq!(slab.try_get(old).ok(), None);
+    assert!(slab.try_get_ptr(old).is_err());
     assert_eq!(slab.remove(old), None);
     assert_eq!(slab.try_get(next).ok(), Some(&"B"));
+    let value = slab.try_get_ptr(next).expect("current initialized slot");
+    // SAFETY: this original table retains the admitted value unchanged.
+    assert_eq!(unsafe { *value }, "B");
 
     {
         let mut entry =
@@ -90,10 +94,9 @@ fn entry_paths_preserve() {
     assert_eq!(slab.try_get(first).ok(), Some(&1));
     assert_eq!(slab.try_get(second).ok(), Some(&3));
 
-    let free = slab.vacant_at(130).expect("high vacancy");
-    let high = free.insert_with(|key| key.index());
-    let free = slab.vacant_at(70).expect("middle vacancy");
-    let middle = free.insert_with(|key| key.index());
+    let high = slab.vacant_at(130).expect("high vacancy").insert(130);
+    let middle = slab.vacant_at(70).expect("middle vacancy").insert(70);
+    assert_eq!((high.index(), middle.index()), (130, 70));
     assert!(slab.vacant_at(70).is_none());
     let next = slab.insert(4).expect("next free slot available");
     assert_eq!(next.index(), 2);
@@ -126,11 +129,8 @@ fn range_stays_partitioned() {
     let first = slab.vacant_at(2).expect("slot two vacant").insert(2);
     let second = slab.vacant_at(3).expect("slot three vacant").insert(3);
 
-    let pick = slab.vacant_in(2..5).expect("free slot in range");
-    let pick = pick.insert_with(|key| {
-        assert_eq!(key.index(), 4);
-        4
-    });
+    let pick = slab.vacant_in(2..5).expect("free slot in range").insert(4);
+    assert_eq!(pick.index(), 4);
     assert_eq!(slab.try_get(pick).ok(), Some(&4));
 
     assert!(slab.vacant_in(2..4).is_none());
@@ -308,57 +308,120 @@ fn lookup_retains_storage() {
 }
 
 #[test]
-fn retains_rollback_owner() {
+fn retains_detached_owner() {
     let drops = Cell::new(Some(0));
-    {
-        let mut slab = (external::Exclusive::<(u32, _), Wide>::try_new(capacity::Count::new(1)))
-            .expect("one external slot must allocate");
-        let grant = (slab.try_grant_in(0..1)).expect("initial slot must be vacant");
-        let vacant = grant.reserve();
-        let key = vacant.key();
-        vacant.commit((0, Counted(&drops)));
-        let ((), hot) = Tracker::measure(|| {
-            {
-                let entry = slab.try_occupied(key);
-                let mut entry =
-                    entry.expect("external key must retain its original logical generation");
-                for expected in 1..=64 {
-                    let result = entry.try_remove(|mut value| {
-                        value.0 += 1;
-                        Err::<convert::Infallible, _>((
-                            value,
-                            num::NonZero::<u32>::MIN.saturating_add(expected),
-                        ))
-                    });
-                    entry = match result {
-                        Ok(never) => match never {},
-                        Err((entry, cause)) => {
-                            assert_eq!(cause.get(), expected + 1);
-                            entry
-                        }
-                    };
-                    assert_eq!(entry.get().0, expected);
-                    assert_eq!(drops.get(), Some(0));
-                }
-            }
-            let entry = slab.try_occupied(key);
-            let entry = entry.expect("external key must retain its original logical generation");
-            match entry.try_remove(Ok::<_, (_, convert::Infallible)>) {
-                Ok(value) => {
-                    assert_eq!(value.0, 64);
-                }
-                Err((_, never)) => match never {},
-            }
-            assert_eq!(drops.get(), Some(1));
-        });
-        assert_eq!(hot, [0; 4]);
-        assert_eq!(slab.len(), o3::depot::capacity::Count::EMPTY);
-        let grant = (slab.try_grant_in(0..1)).expect("retirement must release the physical slot");
-        let vacant = grant.reserve();
-        assert_eq!(vacant.key().index(), key.index());
-        assert_eq!(vacant.key().generation().get(), key.generation().get() + 1);
-        vacant.commit((65, Counted(&drops)));
+    let mut slab = (external::Exclusive::<(u32, _), Wide>::try_new(capacity::Count::new(1)))
+        .expect("one external slot must allocate");
+    let ((), hot) = Tracker::measure(|| {
+        let vacant = slab.try_grant_in(0..1).expect("initial slot").reserve();
+        let first = vacant.key();
+        vacant.commit((1, Counted(&drops)));
+        let entry = slab.try_occupied(first).expect("initialized slot");
+        let address = ptr::from_ref(entry.get());
+        let mut retired = entry.retire();
+        assert_eq!(ptr::from_mut(retired.get_mut()).cast_const(), address);
+        retired.get_mut().0 = 5;
+        let mut retired = retired.into_uninit();
+        assert_eq!(retired.get_mut().as_ptr(), address);
+        // SAFETY: retirement retained this exact initialized payload without reading it.
+        drop(unsafe { o3::mem::slot::Vacant::new(retired.get_mut()).assume_init() });
+        assert_eq!(drops.get(), Some(1));
+        drop(retired);
+        assert_eq!(slab.len(), capacity::Count::EMPTY);
+
+        let vacant = slab.try_grant_in(0..1).expect("retired slot").reserve();
+        let second = vacant.key();
+        assert_eq!(second.index(), first.index());
+        assert_eq!(second.generation().get(), first.generation().get() + 1);
+        vacant.commit((2, Counted(&drops)));
+        assert!(slab.get_mut(first).is_none());
+        drop(slab.try_occupied(second).expect("second slot").retire());
+        assert_eq!(drops.get(), Some(2));
+
+        let vacant = slab
+            .try_grant_in(0..1)
+            .expect("second retirement")
+            .reserve();
+        let third = vacant.key();
+        vacant.commit((3, Counted(&drops)));
+        let (owner, ()) = slab
+            .try_occupied(third)
+            .expect("third slot")
+            .retire()
+            .into_parts();
+        drop(owner);
+        assert_eq!(drops.get(), Some(2));
+
+        let vacant = slab.try_grant_in(0..1).expect("disarmed slot").reserve();
+        let fourth = vacant.key();
+        assert_eq!(fourth.generation().get(), third.generation().get() + 1);
+        vacant.commit((4, Counted(&drops)));
+        mem::forget(slab.try_occupied(fourth).expect("fourth slot").retire());
+        assert_eq!(slab.len(), capacity::Count::EMPTY);
+        assert!(matches!(slab.try_grant_in(0..1), Err(slab::Vacancy::Full)));
+    });
+    assert_eq!(hot, [0; 4]);
+    drop(slab);
+    assert_eq!(drops.get(), Some(2));
+}
+
+#[test]
+fn dense_order_retains_in_place_destruction() {
+    let drops = Cell::new(Some(0));
+    let mut slab =
+        external::Exclusive::<_, Wide>::try_new(Count::new(3)).expect("three physical slots");
+    let keys: [_; 3] = std::array::from_fn(|index| {
+        let slot = slab.try_grant_in(0..3).expect("fresh slot").reserve();
+        let key = slot.key();
+        slot.commit((index, mem::ManuallyDrop::new(Counted(&drops))));
+        key
+    });
+    let mut removed = slab.try_occupied(keys[0]).expect("first resident").remove();
+    // SAFETY: the removed owner remains initialized and is destroyed exactly once.
+    unsafe { mem::ManuallyDrop::drop(&mut removed.1) };
+    let mut dense = slab.iter_mut();
+    for expected in [2, 1] {
+        let value = dense.next().expect("dense resident");
+        assert_eq!(value.0, expected);
+        // SAFETY: each unique resident stays initialized until this one destruction.
+        unsafe { mem::ManuallyDrop::drop(&mut value.1) };
     }
+    assert!(dense.next().is_none());
+    drop(dense);
+    drop(slab);
+    assert_eq!(drops.get(), Some(3));
+}
+
+#[test]
+fn anchored_recycles_after_value_destruction() {
+    let drops = Cell::new(Some(0));
+    let mut owner =
+        std::pin::pin!(slab::Pinned::<_, (), 2>::try_new(Count::new(1)).expect("one pinned slot"));
+    let key = owner
+        .as_mut()
+        .vacant()
+        .expect("vacant slot")
+        .insert(Counted(&drops));
+    let mut entry = owner.as_mut().anchor(key.parts()).expect("pinned value");
+    // SAFETY: the pinned value is destroyed in place; its loan ends before recycling.
+    unsafe {
+        ptr::drop_in_place(entry.value().get_unchecked_mut());
+        entry.discard_uninit();
+    }
+    assert_eq!(drops.get(), Some(1));
+    assert!(owner.as_mut().anchor(key.parts()).is_none());
+    let next = owner
+        .as_mut()
+        .vacant()
+        .expect("returned slot")
+        .insert(Counted(&drops));
+    assert_eq!(next.index(), key.index());
+    assert_eq!(next.generation().get(), key.generation().get() + 1);
+    owner
+        .as_mut()
+        .anchor(next.parts())
+        .expect("replacement")
+        .discard();
     assert_eq!(drops.get(), Some(2));
 }
 

@@ -10,6 +10,9 @@ pub trait State: Copy {
 pub struct Vacant;
 #[derive(Clone, Copy, Debug)]
 pub struct Occupied;
+/// An unpublished reservation whose generation key has been issued.
+#[derive(Clone, Copy, Debug)]
+pub struct Issued;
 #[derive(Clone, Copy, Debug)]
 pub(in crate::depot) struct Metadata;
 #[derive(Clone, Copy, Debug)]
@@ -23,6 +26,10 @@ pub struct Restore<const N: usize>(pub(in crate::depot) Index<N>);
 impl State for Vacant {
     const RELEASE: bool = true;
     const RETIRE: bool = false;
+}
+impl State for Issued {
+    const RELEASE: bool = false;
+    const RETIRE: bool = true;
 }
 impl State for Occupied {
     const RELEASE: bool = false;

@@ -182,6 +182,24 @@ where
         ))
     }
 
+    /// # Safety
+    /// Until the reservation or staged value is consumed, no other lookup may
+    /// borrow its slot; the staged key must remain unpublished.
+    pub unsafe fn reserve(
+        &self,
+    ) -> Result<
+        slab::Vacant<
+            entries::Pending<'_, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS>,
+            Tag,
+            false,
+        >,
+        Vacancy,
+    > {
+        Ok(slab::Vacant::new(
+            self.core.free().ok_or_else(|| self.core.refusal())?,
+        ))
+    }
+
     /// Reserves free slots under one exclusive owner loan.
     /// Each yielded reservation owns only its distinct slot.
     pub fn vacancies(
@@ -204,6 +222,18 @@ where
         })
     }
 
+    pub fn try_get_ptr(
+        &self,
+        key: key::Handle<Tag, MAX>,
+    ) -> Result<
+        *mut T,
+        key::Error<Tag, MAX, convert::Infallible, <cycle::Mode<RECYCLE> as Policy>::Retired>,
+    > {
+        let entry = entries::Occupied::try_key(&self.core, key)?;
+        // SAFETY: full key validation retains this exact initialized payload.
+        Ok(unsafe { entry.slot.value_ptr() })
+    }
+
     pub fn try_get(
         &self,
         key: key::Handle<Tag, MAX>,
@@ -211,7 +241,8 @@ where
         &T,
         key::Error<Tag, MAX, convert::Infallible, <cycle::Mode<RECYCLE> as Policy>::Retired>,
     > {
-        Ok(entries::Occupied::try_key(&self.core, key)?.read())
+        // SAFETY: validation retains this initialized slot in the owner's shared loan.
+        Ok(unsafe { &*self.try_get_ptr(key)? })
     }
 
     pub fn get_mut(&mut self, key: key::Handle<Tag, MAX>) -> Option<&mut T> {
@@ -274,25 +305,19 @@ const _: () = {
     );
 };
 
-impl<'a, 'h, T, Tag, const MAX: u32>
+impl<'a, T, Tag, const MAX: u32>
     TryFrom<
         crate::depot::raw::Proof<
-            (
-                &'a mut slab::Store<T, Tag, MAX>,
-                capacity::Key<'h, key::Handle<Tag, MAX>>,
-            ),
+            (&'a mut slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>),
             Physical,
         >,
     > for slab::Occupied<entries::Busy<'a, T, MAX>, Tag>
 {
-    type Error = key::Stale<'h, Tag, MAX>;
+    type Error = key::Stale<Tag, MAX>;
 
     fn try_from(
         proof: crate::depot::raw::Proof<
-            (
-                &'a mut slab::Store<T, Tag, MAX>,
-                capacity::Key<'h, key::Handle<Tag, MAX>>,
-            ),
+            (&'a mut slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>),
             Physical,
         >,
     ) -> Result<Self, Self::Error> {

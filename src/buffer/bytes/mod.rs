@@ -1,13 +1,8 @@
-use std::{iter, mem, num::NonZero, ops};
+use std::{iter, mem, num::NonZero};
 
 pub use prefix::Prefix;
 pub(crate) use retain::Retain;
-use storage::range;
-
-use crate::{
-    buffer,
-    buffer::{Complete as _, hold, pool, pool::owners, resident, storage, write::consume},
-};
+use crate::buffer::storage;
 
 pub mod bounded;
 mod prefix;
@@ -19,11 +14,11 @@ pub trait TryRetain: Retain + AsRef<[u8]> + Sized {
     fn try_retain(self) -> Result<storage::Shared, storage::AllocError>;
 }
 /// An explicit choice between borrowed bytes and an independently retained result.
-pub enum Source<'a, R: TryRetain> {
+pub enum Source<'a, R> {
     Borrowed(&'a [u8]),
     Owned(R),
 }
-impl<R: TryRetain> AsRef<[u8]> for Source<'_, R> {
+impl<R: AsRef<[u8]>> AsRef<[u8]> for Source<'_, R> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Borrowed(bytes) => bytes,
@@ -44,112 +39,6 @@ impl<R: TryRetain> TryRetain for Source<'_, R> {
         }
     }
 }
-
-/// A pooled read transaction; dropping it leaves the original owner unchanged.
-pub struct Cursor<'a, 'pool> {
-    pub(in crate::buffer) target:
-        &'a mut storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>>,
-    pub(in crate::buffer) consumed: usize,
-}
-
-impl<'a, 'pool> Cursor<'a, 'pool> {
-    pub fn new(
-        target: &'a mut storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>>,
-    ) -> Self {
-        Self {
-            target,
-            consumed: 0,
-        }
-    }
-}
-
-impl<'pool> buffer::Source for Cursor<'_, 'pool> {
-    type View<'input>
-        = buffer::View<'input, storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>>>
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize {
-        self.target.len() - self.consumed
-    }
-}
-
-impl AsRef<[u8]> for Cursor<'_, '_> {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: `consumed` advances only through checked cursor operations.
-        unsafe { self.target.as_slice().get_unchecked(self.consumed..) }
-    }
-}
-
-impl consume::Consume for Cursor<'_, '_> {
-    fn remaining(&self) -> usize {
-        self.target.len() - self.consumed
-    }
-
-    fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        consume::Error::check(amount, self.target.len() - self.consumed)?;
-        self.consumed += amount;
-        Ok(())
-    }
-
-    fn consume_max(&mut self, max: usize) -> usize {
-        let amount = max.min(self.target.len() - self.consumed);
-        self.consumed += amount;
-        amount
-    }
-}
-
-// SAFETY: the target remains exclusively borrowed until commit or cancellation.
-unsafe impl buffer::raw::Consume for Cursor<'_, '_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
-        let (cursor, end) = prefix.into_parts();
-        cursor.consumed += end.count().get() as usize;
-    }
-}
-
-impl buffer::Cursor for Cursor<'_, '_> {
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.view().try_get(range)
-    }
-}
-
-impl<'pool> buffer::Complete for Cursor<'_, 'pool> {
-    fn view(&self) -> Self::View<'_> {
-        buffer::View {
-            source: self.target,
-            bytes: self.as_ref(),
-        }
-    }
-}
-
-// SAFETY: The selected immutable pool view delegates retention to its original owner.
-unsafe impl<'pool> hold::raw::Retain<'pool> for Cursor<'_, 'pool> {
-    fn resident<'a>(plan: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        <storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>> as hold::raw::Retain<
-            'pool,
-        >>::resident(plan)
-    }
-
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
-        budget: &resident::Budget<'pool>,
-    ) -> Result<hold::Retained<'pool>, hold::Error>
-    where
-        Self: 'a,
-    {
-        <storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>> as hold::raw::Retain<
-            'pool,
-        >>::try_retain(plan, budget)
-    }
-}
-
-const _: () = assert!(size_of::<Cursor<'static, 'static>>() == 2 * size_of::<usize>());
 
 /// Disjoint mutable chunks retaining their admitted nonzero width.
 #[derive(Debug)]

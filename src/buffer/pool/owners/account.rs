@@ -10,7 +10,6 @@ use crate::{
         resident::{self, staging},
         storage::regions,
     },
-    mem::rc,
 };
 
 #[repr(C, align(8))]
@@ -266,13 +265,6 @@ unsafe impl crate::mem::raw::Target for Account<'_> {
 
 /// One registered pool edge carrying its resident-domain lifetime.
 pub(in crate::buffer) type Registered<'d> = crate::mem::raw::Owner<Account<'d>>;
-
-// SAFETY: the concrete edge retains its original allocation, ownership, and lifetime.
-unsafe impl<'d> buffer::raw::Retain for Registered<'d> {
-    fn try_retain(&self) -> Result<Self, rc::Error> {
-        self.try_clone()
-    }
-}
 
 const _: () = {
     assert!(size_of::<Accounts<'static>>() == 24);

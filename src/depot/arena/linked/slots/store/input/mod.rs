@@ -27,46 +27,34 @@ impl<'a, T, S: raw::Input<T>> Input<'a, T, S> {
         (input.store, unsafe { ptr::read(&input.source) })
     }
 
-    /// # Safety
-    /// The queue owns its unchanged disjoint partition in this input's store.
-    pub(in crate::depot) unsafe fn append(self, queue: &mut fifo::Fifo) -> S::Output
-    where
-        S: raw::Start<T, Item = T, Context = ()>,
-    {
-        let (store, source) = self.into_parts();
-        let (mut items, ()) = source.start();
-        for value in &mut items {
-            // SAFETY: each exact item consumes one debit in the queue's store.
-            unsafe { slots::Live::claim(store, value).append_to(queue) };
-        }
-        // SAFETY: iteration reached its terminal None.
-        unsafe { items.finish() }
-    }
-
-    /// # Safety
-    /// The links belong to this input's store. On failure they retain every successful item.
-    pub(crate) unsafe fn try_append<E>(
+    pub(crate) fn try_collect<E>(
         self,
-        links: &mut fifo::ends::Exclusive<slots::Index>,
-    ) -> Result<S::Output, E>
+    ) -> Result<(fifo::ends::Exclusive<slots::Index>, S::Output), E>
     where
         S: raw::Start<T, Item = Result<T, E>, Context = ()>,
     {
         let (store, source) = self.into_parts();
         let (mut items, ()) = source.start();
+        let mut links = fifo::ends::Exclusive::empty();
         while let Some(item) = items.next() {
             let value = match item {
                 Ok(value) => value,
                 Err(error) => {
                     // The failed item and unread suffix fit the original debit.
                     store.refund(items.remaining().raw().wrapping_add(1));
+                    drop(items);
+                    // SAFETY: only the initialized prefix was linked in this store.
+                    drop(unsafe { slots::Drain::new(store, links.head_raw()) });
                     return Err(error);
                 }
             };
-            unsafe { slots::Live::claim(store, value).append(links) };
+            // SAFETY: the new singleton and destination are disjoint in this admitted store.
+            slots::Live::append_ends(unsafe {
+                raw::Proof::new((slots::Live::claim(store, value), &mut links))
+            });
         }
         // SAFETY: every item was linked and iteration returned None.
-        Ok(unsafe { items.finish() })
+        Ok((links, unsafe { items.finish() }))
     }
 }
 

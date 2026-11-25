@@ -115,41 +115,17 @@ impl<K: crate::depot::raw::Address, P: Ord, I: Position> Min<K, P, I> {
     }
 }
 
-impl<'a, K: crate::depot::raw::Address, P: Ord, I: Position> Min<K, P, I, capacity::Domain<'a>> {
-    pub fn try_in(domain: capacity::Domain<'a>) -> Result<Self, heap::Error> {
-        Self::allocate(domain.count())
-    }
-
-    /// Replaces this bounded index with the supplied source identity and priority.
-    pub fn replace(&mut self, key: capacity::Key<'a, K>, priority: P) {
-        self.slot(key).replace(priority);
-    }
-
-    pub fn retire(&mut self, key: capacity::Key<'a, K>) {
-        self.slot(key).retire();
-    }
-
-    fn slot(&mut self, key: capacity::Key<'a, K>) -> heap::Slot<'_, Self> {
-        // SAFETY: this key and heap retain the same invariant capacity domain.
-        let live = unsafe { crate::depot::raw::Proof::new(((self, ()), key.into_inner())) };
-        heap::Slot::from_source(live).0
-    }
-
-    pub fn peek(&self) -> Option<(capacity::Key<'a, K>, &P)> {
-        let (key, priority) = heap::raw::Store::peek(self)?;
-        // SAFETY: every stored identity entered through this exact domain.
-        Some((
-            capacity::Key::new(unsafe { crate::depot::raw::Proof::new(key) }),
-            priority,
-        ))
-    }
-}
-
 impl<K: crate::depot::raw::Address, P: Ord, C, I: Position> Live<(&'_ mut Min<K, P, I>, C), K> {
     /// Replaces the admitted physical position and returns its original authority.
     pub fn replace(self, priority: P) -> C {
         let (entry, source) = heap::Slot::from_source(self);
         entry.replace(priority);
+        source
+    }
+
+    pub fn retire(self) -> C {
+        let (entry, source) = heap::Slot::from_source(self);
+        entry.retire();
         source
     }
 
@@ -162,19 +138,10 @@ impl<K: crate::depot::raw::Address, P: Ord, C, I: Position> Live<(&'_ mut Min<K,
 }
 
 const _: () = {
-    assert!(
-        mem::size_of::<keyed::Occupied<'static, key::Handle<(), 1>, usize>>()
-            == 3 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<keyed::Occupied<'static, key::Handle<(), 1>, usize>>>()
-            == mem::size_of::<keyed::Occupied<'static, key::Handle<(), 1>, usize>>()
-    );
+    let _: [(); mem::size_of::<keyed::Occupied<'static, key::Handle<(), 1>, usize>>()] =
+        [(); 3 * mem::size_of::<usize>()];
+    let _: [(); mem::size_of::<Option<keyed::Occupied<'static, key::Handle<(), 1>, usize>>>()] =
+        [(); mem::size_of::<keyed::Occupied<'static, key::Handle<(), 1>, usize>>()];
 };
 
-/// Heap owner and identity share one admitted capacity domain.
-type Bound<'h, K, P, I> = keyed::Min<K, P, I, capacity::Domain<'h>>;
-
-/// Admission couples the heap loan, complete bounded identity, and caller context.
-type Admission<'a, 'h, K, P, I, C, F> =
-    Live<(&'a mut Bound<'h, K, P, I>, C), capacity::Key<'h, K>, F>;
+type Admission<'a, K, P, I, C, F> = Live<(&'a mut keyed::Min<K, P, I>, C), K, F>;
