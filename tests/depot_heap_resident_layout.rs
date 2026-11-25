@@ -113,30 +113,30 @@ fn retains_generations() {
             let size =
                 mem::size_of_val(&current) + mem::size_of_val(&key) + mem::size_of::<usize>();
             // SAFETY: current is the native source in the paired one-slot allocation domain.
-            let slot = unsafe { depot::raw::Proof::new(((&mut heap, current), key)) }.into();
+            let slot = unsafe { depot::raw::Proof::new(((&mut heap, current), key)) };
             assert_eq!(mem::size_of_val(&slot), size);
-            let (current, ()) = slot.with(|entry| {
-                assert!(!matches!(&entry, resident::Entry::Occupied(_)));
-                match entry {
-                    resident::Entry::Vacant(mut entry) => {
-                        assert_eq!(value % 8, 0);
-                        assert_eq!(*entry.resident(), value);
-                        *entry.resident_mut() += 1;
-                        entry.insert(value);
-                    }
-                    resident::Entry::Conflict(mut entry) => {
-                        assert!(value % 8 != 0);
-                        assert_eq!(*entry.resident_mut(), value);
-                        *entry.resident_mut() += 1;
-                        entry.set(value);
-                    }
-                    resident::Entry::Occupied(_) => {}
+            let (current, entry) = resident::Entry::from_source(slot);
+            assert!(!matches!(&entry, resident::Entry::Occupied(_)));
+            match entry {
+                resident::Entry::Vacant(mut entry) => {
+                    assert_eq!(value % 8, 0);
+                    assert_eq!(*entry.resident(), value);
+                    *entry.resident_mut() += 1;
+                    entry.insert(value);
                 }
-            });
+                resident::Entry::Conflict(mut entry) => {
+                    assert!(value % 8 != 0);
+                    assert_eq!(*entry.resident_mut(), value);
+                    *entry.resident_mut() += 1;
+                    entry.set(value);
+                }
+                resident::Entry::Occupied(_) => {}
+            }
             assert_eq!(*current.get(), value);
             // SAFETY: the previous operation returned the unchanged native source owner.
-            let slot = unsafe { depot::raw::Proof::new(((&mut heap, current), key)) }.into();
-            let (current, ()) = slot.with(|entry| {
+            let slot = unsafe { depot::raw::Proof::new(((&mut heap, current), key)) };
+            let (current, entry) = resident::Entry::from_source(slot);
+            {
                 let entry = match entry {
                     resident::Entry::Occupied(entry) => Some(entry),
                     resident::Entry::Vacant(_) | resident::Entry::Conflict(_) => None,
@@ -147,7 +147,7 @@ fn retains_generations() {
                 if value % 8 == 7 {
                     entry.retire();
                 }
-            });
+            }
             assert_eq!(current.remove(), value);
         }
     });

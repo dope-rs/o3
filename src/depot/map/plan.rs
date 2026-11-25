@@ -58,4 +58,13 @@ impl Plan {
     }
 }
 
+// SAFETY: every copy retains the original count admitted within the map index domain.
+unsafe impl crate::depot::raw::Count for Plan {
+    const MAX: u32 = Plan::MAX.get() as u32;
+
+    fn count(self) -> capacity::Count {
+        self.capacity
+    }
+}
+
 const _: () = assert!(size_of::<Plan>() == size_of::<u32>());

@@ -25,7 +25,7 @@ pub(in crate::depot) struct Core<T, Tag = ()> {
     pub(in crate::depot) meta: ptr::NonNull<hash::Meta>,
     pub(in crate::depot) dense: ptr::NonNull<bounded::U32<0, { u32::MAX - 1 }>>,
     pub(in crate::depot) values: ptr::NonNull<MaybeUninit<T>>,
-    shape: hash::Layout<T>,
+    plan: hash::Plan,
     pub(in crate::depot) len: u32,
     pub(in crate::depot) free: Option<links::Index>,
     tag: marker::PhantomData<fn(Tag) -> Tag>,
@@ -33,14 +33,10 @@ pub(in crate::depot) struct Core<T, Tag = ()> {
 
 impl<T, Tag> Core<T, Tag> {
     pub(in crate::depot) fn try_new(plan: hash::Plan) -> Result<Self, crate::alloc::Error> {
-        let shape = hash::Layout {
-            table: plan.table,
-            value: marker::PhantomData,
-        };
-        let capacity = shape.capacity();
-        let table = shape.table.layout();
+        let capacity = plan.capacity().get();
+        let table = plan.table.layout();
         let buckets = table.buckets();
-        let bundle = alloc::raw::Recipe::try_build(hash::Layout::<T>::recipe(table, capacity))?;
+        let bundle = alloc::raw::Recipe::try_build(Self::recipe(table))?;
         let fields = bundle.try_allocate()?;
         // SAFETY: the freshly allocated bundle carries exactly the directory planes
         // admitted by `buckets`, which one `Layout` proved for this recipe.
@@ -65,7 +61,7 @@ impl<T, Tag> Core<T, Tag> {
             meta,
             dense,
             values,
-            shape,
+            plan,
             len: 0,
             free: if capacity == 0 {
                 None
@@ -78,7 +74,7 @@ impl<T, Tag> Core<T, Tag> {
     }
 
     pub(in crate::depot) const fn capacity(&self) -> usize {
-        self.shape.capacity()
+        self.plan.capacity().get()
     }
 
     fn position(&self, index: usize) -> Option<bounded::U32<0, { u32::MAX - 1 }>> {
@@ -254,8 +250,8 @@ unsafe impl<T, Tag> map::raw::Mutation for &mut Core<T, Tag> {
 
 impl<T, Tag> Drop for Core<T, Tag> {
     fn drop(&mut self) {
-        let recipe = hash::Layout::<T>::recipe(self.shape.table.layout(), self.shape.capacity());
-        // SAFETY: the value-bound layout proves this exact extension.
+        let recipe = Self::recipe(self.plan.table.layout());
+        // SAFETY: this exclusive owner reconstructs the recipe-bound bundle.
         let layout = unsafe { alloc::raw::Recipe::build(recipe) };
         let pointer = self.directory.base();
         if needs_drop::<T>() {

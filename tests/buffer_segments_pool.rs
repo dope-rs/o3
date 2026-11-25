@@ -9,7 +9,7 @@ use common::{
 use o3::{
     buffer::{
         raw::{Chunks as _, Scatter as _},
-        segments::{self, queue, scatter},
+        segments::{self, Shape, queue, scatter},
         storage,
         write::consume::Consume as _,
     },
@@ -21,17 +21,20 @@ static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn failed_private_prefix_releases_backings() {
-    let (result, activity) = Tracker::counts(|| {
-        let exact = segments::Exact::try_new(common::buffer::ThreeBytes(*b"abc")).expect("pool");
-        Tracker::fail_after(2, || exact.try_collect())
-    });
-    assert!(matches!(
-        result,
-        Err(common::buffer::Error::Allocation(
-            storage::AllocError::Exhausted(_)
-        ))
-    ));
-    assert_eq!(activity, [3, 3]);
+    use common::buffer::{Error, FailingSequence};
+
+    for written in [2, 3] {
+        let (result, activity) = Tracker::counts(|| {
+            let exact = segments::Exact::try_new(FailingSequence(*b"abc")).expect("pool");
+            Tracker::fail_after(written, || exact.try_collect())
+        });
+        assert!(matches!(
+            (written, result),
+            (2, Err(Error::Allocation(storage::AllocError::Exhausted(_))))
+                | (3, Err(Error::Empty(_)))
+        ));
+        assert_eq!(activity, [written + 1; 2]);
+    }
 }
 
 #[test]
@@ -43,14 +46,17 @@ fn insert_amortizes_growth() {
         let mut items = items.into_iter();
         let first = items.next().expect("first owner");
         let second = items.next().expect("second owner");
-        let mut chain = segments::Many::try_from((first, second)).expect("initial pair");
+        let mut chain = Shape::One(first);
+        chain.try_insert(second).expect("initial pair");
         let (chain, allocs) = Tracker::count(|| {
             for item in items {
-                chain = if front {
-                    segments::Many::try_from((item, chain)).expect("growing chain")
+                if front {
+                    let mut head = Shape::One(item);
+                    head.try_append(chain).expect("growing chain");
+                    chain = head;
                 } else {
-                    segments::Many::try_from((chain, item)).expect("growing chain")
-                };
+                    chain.try_insert(item).expect("growing chain");
+                }
             }
             chain
         });
@@ -58,14 +64,14 @@ fn insert_amortizes_growth() {
             allocs <= 5,
             "repeated insertion must amortize metadata growth"
         );
-        assert_eq!(chain.as_chain().segments().len(), pointers.len());
-        for (index, owner) in chain.as_chain().segments().enumerate() {
+        assert_eq!(chain.segments().len(), pointers.len());
+        for (index, owner) in chain.segments().enumerate() {
             let original = if front {
                 if index < 30 { 31 - index } else { index - 30 }
             } else {
                 index
             };
-            assert_eq!(owner.as_slice().as_ptr(), pointers[original]);
+            assert_eq!(owner.as_ptr(), pointers[original]);
         }
     }
 }
@@ -75,24 +81,21 @@ fn joining_amortizes_growth() {
     let chains: [_; 16] = array::from_fn(|index| {
         let first = try_item(&[(index * 2) as u8]).expect("first owner");
         let second = try_item(&[(index * 2 + 1) as u8]).expect("second owner");
-        segments::Many::try_from((first, second)).expect("input pair")
+        let mut pair = Shape::One(first);
+        pair.try_insert(second).expect("input pair");
+        pair
     });
     let mut chains = chains.into_iter();
     let mut chain = chains.next().expect("first pair");
-    let (chain, allocs) = Tracker::count(|| {
+    let incoming_pools = chains.len();
+    let (_, [allocs, frees]) = Tracker::counts(|| {
         for source in chains {
-            chain = segments::Many::try_from((chain, source)).expect("joined owners");
+            chain.try_append(source).expect("joined owners");
         }
-        chain
     });
     assert!(allocs <= 5, "repeated joins must amortize metadata growth");
-    assert!(
-        chain
-            .as_chain()
-            .segments()
-            .map(|owner| owner.as_slice()[0])
-            .eq(0..32)
-    );
+    assert_eq!(frees, incoming_pools + allocs);
+    assert!(chain.segments().map(|owner| owner[0]).eq(0..32));
 }
 
 #[test]
@@ -102,7 +105,7 @@ fn growth_uses_local_count() {
         chains: 2,
     })
     .expect("shared metadata pool");
-    let chain = try_many(&pool).expect("small chain");
+    let mut chain = Shape::Many(try_many(&pool).expect("small chain"));
     let mut other = pool.try_chain().expect("other chain");
     for _ in 0..62 {
         other
@@ -120,10 +123,9 @@ fn growth_uses_local_count() {
         });
         measured.1.1
     };
-    let (chain, activity) =
-        Tracker::measure(|| segments::Many::try_from((chain, item)).expect("detached small chain"));
+    let (_, activity) = Tracker::measure(|| chain.try_insert(item).expect("detached small chain"));
     assert_eq!(activity, [1, bytes, 0, 0]);
-    assert_eq!(chain.as_chain().segments().len(), 3);
+    assert_eq!(chain.segments().len(), 3);
     assert_eq!(other.segments().len(), 62);
 }
 
@@ -306,39 +308,20 @@ fn releases_front_slot() {
         .as_ref()
         .expect("metadata admits the owner");
 
-    let (chain,) = match chain.into_shape() {
-        segments::Shape::Many(chain) => Some((chain,)),
-        _ => None,
-    }
-    .expect("the fixture retains three segment owners");
-    let (owner, chain) = chain.take_front();
+    let mut chain = chain.into_shape();
+    let owner = chain.pop_front().expect("the retained first owner");
     assert_eq!(owner.as_slice().as_ptr(), ptr);
     assert_eq!(owner.as_slice(), b"first");
-    let (chain,) = match chain {
-        segments::Nonempty::Many(chain) => Some((chain,)),
-        segments::Nonempty::One(_) => None,
-    }
-    .expect("two remaining owners must keep their descriptor");
-    assert!(
-        chain
-            .as_chain()
-            .chunks()
-            .take_bytes(usize::MAX)
-            .flat_map(|chunk| chunk.bytes())
-            .eq(b"secondthird")
-    );
-    assert_eq!(chain.as_chain().len(), 11);
-    assert!(chain.as_chain().count() == segments::Count::TWO);
+    assert!(matches!(&chain, segments::Shape::Many(_)));
+    assert!(chain.segments().flatten().eq(b"secondthird"));
+    assert_eq!(chain.len(), 11);
+    assert_eq!(chain.count(), segments::Count::TWO);
     assert_eq!(pool.available().segments, 1);
     assert_eq!(pool.available().chains, 0);
-    let (owner, chain) = chain.take_front();
+    let owner = chain.pop_front().expect("the retained second owner");
     assert_eq!(owner.as_slice(), b"second");
-    let (owner,) = match chain {
-        segments::Nonempty::One(owner) => Some((owner,)),
-        segments::Nonempty::Many(_) => None,
-    }
-    .expect("the last owner must leave the descriptor inline");
-    assert_eq!(owner.as_ref(), b"third");
+    assert!(matches!(&chain, segments::Shape::One(_)));
+    assert_eq!(chain.contiguous(), Some(b"third".as_slice()));
     assert_eq!(pool.available().segments, 3);
     assert_eq!(pool.available().chains, 1);
 }

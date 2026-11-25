@@ -10,15 +10,6 @@ pub(in crate::depot) struct Owned<V, S: State<V> = ()> {
     state: S,
 }
 
-impl<V> Owned<V> {
-    pub(in crate::depot) fn new(value: V) -> Self {
-        Self {
-            value: mem::ManuallyDrop::new(value),
-            state: (),
-        }
-    }
-}
-
 impl<V, S: State<V>> Owned<V, S> {
     /// # Safety
     /// The initialized payload must match its destruction state.

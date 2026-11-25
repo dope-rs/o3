@@ -1,3 +1,5 @@
+use std::{cell, ptr};
+
 pub use error::Error;
 
 use crate::depot::{
@@ -56,22 +58,22 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>>
 
     pub fn move_to_back(self, target: Index<N>) {
         let index = unsafe { links::Index::new_usize(self.slot.index()) };
+        let hooks = self.slot.table();
         // SAFETY: the retained occupied key proves this exact initialized node.
-        let node = unsafe { self.slot.table().value(index) };
+        let node = unsafe { hooks.value(index) };
         let queue = target.get(self.queues);
-        match node.lane.get() {
-            Some(source) => {
-                if source == target && queue.last() == Some(index) {
-                    return;
-                }
-                unsafe {
-                    source
-                        .get(self.queues)
-                        .move_back(queue, self.slot.table(), index);
-                }
+        // SAFETY: the slot owns this hook and its exact lane, or its vacancy.
+        let vacant = match node.lane.get() {
+            Some(source) if source == target => {
+                return unsafe { queue.rotate(hooks, index, false) };
             }
-            None => unsafe { queue.link_back(self.slot.table(), index) },
-        }
+            Some(source) => {
+                let chain = source.get(self.queues);
+                unsafe { chain.detach_hook::<false, _>(hooks, index, &node.hook) }.0
+            }
+            None => unsafe { links::Detached::new(&node.hook, index) },
+        };
+        unsafe { queue.push(hooks, vacant) };
         node.lane.set(Some(target));
     }
 
@@ -127,6 +129,23 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>>
 }
 
 impl<'a, K: crate::depot::raw::Key, V, const N: usize> Occupied<'a, K, V, N> {
+    /// Retires queue and table ownership without reading or dropping the value.
+    pub fn into_uninit(self) -> Vacancy<'a, K, V, N> {
+        self.detach::<false>();
+        Slot::new(self.slot.into_uninit(), self.queues)
+    }
+
+    /// Retires metadata and transfers destruction of the same resident value.
+    pub fn into_owner(self) -> crate::mem::slot::Occupied<'a, V> {
+        let mut vacant = self.into_uninit();
+        let value = vacant.as_mut_ptr();
+        std::mem::forget(vacant);
+        unsafe {
+            crate::mem::slot::Vacant::new(&mut *value.as_ptr().cast::<std::mem::MaybeUninit<V>>())
+                .assume_init()
+        }
+    }
+
     pub fn remove(self) -> V {
         let (_, value) = self.take_owned();
         value.into_parts().0
@@ -174,8 +193,30 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>>
 }
 
 impl<'a, K: crate::depot::raw::Key, V, const N: usize> Vacancy<'a, K, V, N> {
-    pub fn insert(self, value: V) -> Occupied<'a, K, V, N> {
-        self.insert_with(lanes::raw::Owned::new(value))
+    pub fn as_mut_ptr(&mut self) -> ptr::NonNull<V> {
+        let node = self.slot.as_mut_ptr().as_ptr();
+        // SAFETY: this vacancy owns the whole node; no reference is created.
+        unsafe { ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*node).value).cast()) }
+    }
+
+    /// # Safety
+    /// This vacancy's exact value is initialized and has no other owner or loan.
+    pub unsafe fn assume_init(mut self) -> Occupied<'a, K, V, N> {
+        // SAFETY: the retained key names this allocation's exact admitted node.
+        let index = unsafe { links::Index::new_usize(self.slot.key().index()) };
+        let node = self.slot.as_mut_ptr().as_ptr();
+        unsafe {
+            ptr::addr_of_mut!((*node).lane).write(cell::Cell::new(None));
+            ptr::addr_of_mut!((*node).hook).write(links::Hook::new(index));
+            ptr::addr_of_mut!((*node).state).write(());
+            Slot::new(self.slot.assume_init(), self.queues)
+        }
+    }
+
+    pub fn insert(mut self, value: V) -> Occupied<'a, K, V, N> {
+        // SAFETY: the vacancy retains this uninitialized node's only publication right.
+        unsafe { self.as_mut_ptr().as_ptr().write(value) };
+        unsafe { self.assume_init() }
     }
 }
 

@@ -33,8 +33,12 @@ impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
     }
 
     pub fn front(self) -> Option<&'a T> {
+        self.front_entry().map(|(_, value)| value)
+    }
+
+    pub fn front_entry(self) -> Option<(slots::Index, &'a T)> {
         let index = self.slot.queue.links.head()?;
-        Some(unsafe { self.store.value(index) })
+        Some((index, unsafe { self.store.value(index) }))
     }
 
     pub fn back(self) -> Option<&'a T> {

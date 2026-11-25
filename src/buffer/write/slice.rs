@@ -59,7 +59,39 @@ impl<'a, L: BorrowMut<usize>> Slice<'a, L> {
         self.capacity - self.len()
     }
 
-    fn spare_parts(&mut self) -> (&mut usize, &mut [MaybeUninit<u8>]) {
+    /// Appends `len` bytes by repeating the last `width` initialized bytes.
+    #[inline(always)]
+    pub fn try_repeat(
+        &mut self,
+        width: std::num::NonZero<usize>,
+        len: usize,
+    ) -> Result<(), consume::Error> {
+        let old = self.len();
+        consume::Error::check(width.get(), old)?;
+        consume::Error::check(len, self.remaining())?;
+        let start = old - width.get();
+        let end = old + len;
+        let mut written = old;
+        while written < end {
+            let copied = (written - start).min(end - written);
+            // SAFETY: the initialized source and its unwritten suffix are disjoint;
+            // both remain inside this writer's admitted exclusive range.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.base.as_ptr().add(start),
+                    self.base.as_ptr().add(written),
+                    copied,
+                );
+            }
+            written += copied;
+        }
+        *self.len.borrow_mut() = end;
+        Ok(())
+    }
+
+    /// # Safety
+    /// Advance the count only over initialized bytes within the returned suffix.
+    pub unsafe fn spare_parts(&mut self) -> (&mut usize, &mut [MaybeUninit<u8>]) {
         let len = self.len.borrow_mut();
         // SAFETY: this writer retains its entire exclusive range and its disjoint count.
         let out = unsafe {
@@ -115,7 +147,8 @@ impl<L: BorrowMut<usize>> write::Sink for Slice<'_, L> {
     type Error = consume::Error;
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        write::try_append(self.spare_parts(), slices)
+        // SAFETY: checked append initializes the suffix before advancing its count.
+        write::try_append(unsafe { self.spare_parts() }, slices)
     }
 }
 
@@ -125,7 +158,8 @@ impl<L: BorrowMut<usize>> write::Init for Slice<'_, L> {
         &mut self,
         source: &I,
     ) -> Result<(), consume::Error> {
-        write::try_initialize(self.spare_parts(), source)
+        // SAFETY: checked initialization completes before advancing the count.
+        write::try_initialize(unsafe { self.spare_parts() }, source)
     }
 }
 

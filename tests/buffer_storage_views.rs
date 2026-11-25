@@ -37,27 +37,32 @@ fn preserves_returns() {
             let right = arena
                 .try_vacant()
                 .expect("the second slot must be available");
-            {
-                let (returned, stats) = Tracker::activity(|| {
-                    {
-                        let other;
-                        {
-                            // SAFETY: both four-byte items admit this unchanged context's
-                            // two-byte prefix within its four-byte resident ceiling.
-                            let first = unsafe { buffer::raw::Fixed::insert(left, first) };
-                            // SAFETY: the second item has the same admitted fixed layout.
-                            other = unsafe { buffer::raw::Fixed::insert(right, second) };
-                            assert_eq!(first.as_slice(), b"ab");
-                            assert_eq!(other.as_slice(), b"wx");
-                        }
-                    }
-                    arena.pop_returned()
-                });
-                assert_eq!(stats.allocations, 0);
-                assert_eq!(stats.deallocations, 0);
-                assert!(matches!(&returned, Some(item)
-                    if &*item.bytes == b"abcd" && item.bytes.as_ptr() == pointer));
-            }
+            let (second, stats) = Tracker::activity(|| {
+                // SAFETY: both four-byte items admit the context's two-byte projection.
+                let (first, second) = unsafe {
+                    (
+                        buffer::raw::Fixed::insert(left, first),
+                        buffer::raw::Fixed::insert(right, second),
+                    )
+                };
+                assert_eq!(first.as_slice(), b"ab");
+                assert_eq!(second.as_slice(), b"wx");
+                drop(first);
+                drop(second);
+                let first = arena.pop_returned().expect("oldest return");
+                assert_eq!(&*first.bytes, b"abcd");
+                assert_eq!(first.bytes.as_ptr(), pointer);
+                let vacant = arena.try_vacant().expect("reclaimed slot");
+                // SAFETY: the returned item retains its original fixed layout.
+                drop(unsafe { buffer::raw::Fixed::insert(vacant, first) });
+                arena
+                    .pop_returned()
+                    .expect("the pending return precedes reuse")
+            });
+            assert_eq!(stats.allocations, 0);
+            assert_eq!(stats.deallocations, 0);
+            assert_eq!(&*second.bytes, b"wxyz");
+            drop(second);
             assert_eq!(drops.get(), Some(1));
         })
     });

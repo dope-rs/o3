@@ -8,7 +8,7 @@ pub use lanes::Lanes;
 use crate::{
     base::cell::region,
     depot::{capacity, queue::pool},
-    mem::{credit, raw::Balance},
+    mem::credit,
 };
 
 mod lanes;
@@ -26,7 +26,7 @@ pub enum Error {
     Capacity(capacity::Error),
 }
 
-const _: () = assert!(std::mem::size_of::<Plan>() == 2 * std::mem::size_of::<u32>());
+const _: [(); mem::size_of::<Plan>()] = [(); 2 * mem::size_of::<u32>()];
 
 impl Plan {
     #[inline]
@@ -107,22 +107,23 @@ impl<'a, 'd, T, S> Binding<'a, 'd, T, S> {
         unsafe { &(*self.slot.get()).state.held }
     }
 
-    fn balance(self) -> Balance<1, usize> {
-        Balance::new(
-            [self.held().get().get()],
-            [self.owner.inner.store.available()],
-        )
-    }
-
-    fn set_balance(self, balance: Balance<1, usize>) {
-        let ([held], [shared]) = balance.into_parts();
-        // Both admitted counts are bounded by this allocation's u32 capacity.
-        self.held().set(capacity::Count::new(held as u32));
-        self.owner.inner.store.available.set(shared as u32);
-    }
-
     pub fn reserve(self) -> Result<Permit<'a, 'd, T, S>, fair::Cause<usize>> {
-        self.set_balance(self.balance().try_acquire([1], [1])?);
+        let held = self.held();
+        let count = held.get().raw();
+        if count != 0 {
+            let shared = &self.owner.inner.store.available;
+            let Some(remaining) = shared.get().checked_sub(1) else {
+                let [axis] = fair::Axis::ALL;
+                return Err(fair::Cause::Exhausted {
+                    axis,
+                    required: 1,
+                    available: 0,
+                });
+            };
+            shared.set(remaining);
+        }
+        // The original slot extent excludes u32::MAX; its capacity bounds held.
+        held.set(capacity::Count::new(count + 1));
         Ok(Permit { binding: self })
     }
 
@@ -130,25 +131,51 @@ impl<'a, 'd, T, S> Binding<'a, 'd, T, S> {
         self,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<(T, Permit<'a, 'd, T, S>)> {
-        self.front_entry(token).map(|take| take())
+        Some(self.front_entry(token)?.into())
     }
 
     /// Retains this exact head until consumed; dropping it leaves the lane unchanged.
     pub fn front_entry<'t>(
         self,
         token: &'t mut region::Token<region::Identity<'d>>,
-    ) -> Option<impl FnOnce() -> (T, Permit<'a, 'd, T, S>) + 't>
+    ) -> Option<
+        crate::depot::raw::Proof<
+            (
+                (Self, &'t mut region::Token<region::Identity<'d>>),
+                crate::depot::arena::linked::slots::Index,
+            ),
+            crate::depot::index::Initialized<pool::Head>,
+        >,
+    >
     where
         'a: 't,
     {
         let index = self.lane_mut(token).slot.queue.links.head()?;
-        Some(move || {
-            let lane = self.lane_mut(token);
-            // SAFETY: the exclusive token retained this unchanged head. No lane
-            // reference survived admission, so independent ledger changes remain valid.
+        // SAFETY: the returned exclusive token retains this unchanged head.
+        Some(unsafe { crate::depot::raw::Proof::new(((self, token), index)) })
+    }
+}
+
+mod raw {
+    use super::{Binding, Permit, pool, region};
+    use crate::depot::arena::linked::slots;
+
+    // SAFETY: the exact head and original exclusive token are consumed once.
+    unsafe impl<'lane: 'token, 'token, 'd, T, S>
+        crate::depot::raw::Project<slots::Index, pool::Head>
+        for (
+            Binding<'lane, 'd, T, S>,
+            &'token mut region::Token<region::Identity<'d>>,
+        )
+    {
+        type Output = (T, Permit<'lane, 'd, T, S>);
+
+        unsafe fn project(self, index: slots::Index) -> Self::Output {
+            let (binding, token) = self;
+            let lane = binding.lane_mut(token);
             let value = unsafe { lane.slot.queue.pop::<_, false>(lane.store, index) };
-            (value, Permit { binding: self })
-        })
+            (value, Permit { binding })
+        }
     }
 }
 
@@ -193,16 +220,21 @@ impl<'a, 'd, T, S> Permit<'a, 'd, T, S> {
 impl<T, S> Drop for Permit<'_, '_, T, S> {
     fn drop(&mut self) {
         let binding = self.binding;
-        // SAFETY: the unpublished permit owns one held unit in its issuing lane.
-        binding.set_balance(unsafe { binding.balance().release_raw([1], [1]) });
+        let held = binding.held();
+        let count = held.get().raw();
+        held.set(capacity::Count::new(count - 1));
+        if count > 1 {
+            let shared = &binding.owner.inner.store.available;
+            shared.set(shared.get() + 1);
+        }
     }
 }
 
 const _: () = {
     const WORD: usize = mem::size_of::<usize>();
 
-    assert!(mem::size_of::<State<u64>>() == 2 * WORD);
-    assert!(mem::size_of::<Binding<'static, 'static, u64>>() == 2 * WORD);
-    assert!(mem::size_of::<Permit<'static, 'static, u64>>() == 2 * WORD);
-    assert!(mem::size_of::<Option<Permit<'static, 'static, u64>>>() == 2 * WORD);
+    let _: [(); 2 * WORD] = [(); mem::size_of::<State<u64>>()];
+    let _: [(); 2 * WORD] = [(); mem::size_of::<Binding<'static, 'static, u64>>()];
+    let _: [(); 2 * WORD] = [(); mem::size_of::<Permit<'static, 'static, u64>>()];
+    let _: [(); 2 * WORD] = [(); mem::size_of::<Option<Permit<'static, 'static, u64>>>()];
 };

@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::mem::{Child, Root};
-use o3::mem::quota::{self, Admission, Lease, Ledger, Shared};
+use o3::mem::quota::{Lease, Ledger, Shared};
 
 #[test]
 fn refunds_unused_quota() {
@@ -12,7 +12,7 @@ fn refunds_unused_quota() {
 
         {
             let mut child = shared.lease_up_to::<Child>(2);
-            assert!(matches!(child.admit_with(|| Some(())), Admission::Item(())));
+            child.take().expect("one admitted unit").commit();
             assert_eq!(child.remaining(), 1);
         }
 
@@ -30,8 +30,8 @@ fn preserves_reservations() {
     {
         let mut lease = Lease::<Child>::reserve_up(&ledger, 8);
         assert_eq!(lease.remaining(), 3);
-        assert!(matches!(lease.admit_with(|| Some(())), Admission::Item(())));
-        assert!(matches!(lease.admit_with(|| Some(())), Admission::Item(())));
+        lease.take().expect("first admitted unit").commit();
+        lease.take().expect("second admitted unit").commit();
     }
     assert_eq!(ledger.remaining(), 1);
 
@@ -45,43 +45,15 @@ fn preserves_reservations() {
 
 #[test]
 fn charges_acquired_item() {
-    let mut ledger = Ledger::<Root>::new(1);
-    assert!(matches!(
-        ledger.admit_with(|| None::<usize>),
-        Admission::Empty
-    ));
-    assert_eq!(ledger.remaining(), 1);
-    assert!(matches!(ledger.admit_with(|| Some(5)), Admission::Item(5)));
-
-    let mut called = false;
-    assert!(matches!(
-        ledger.admit_with(|| {
-            called = true;
-            Some(6)
-        }),
-        Admission::Exhausted
-    ));
-    assert!(!called);
-
-    ledger.reset(1);
+    let ledger = Ledger::<Root>::new(1);
     let mut lease = Lease::<Child>::reserve_all(&ledger);
-
-    assert!(matches!(
-        lease.admit_with(|| None::<usize>),
-        Admission::Empty
-    ));
+    drop(lease.take().expect("one admitted unit"));
     assert_eq!(lease.remaining(), 1);
-    assert!(matches!(lease.admit_with(|| Some(7)), Admission::Item(7)));
-
-    let mut called = false;
-    assert!(matches!(
-        lease.admit_with(|| {
-            called = true;
-            Some(9)
-        }),
-        Admission::Exhausted
-    ));
-    assert!(!called);
+    std::mem::forget(lease.take().expect("uncharged exclusive loan"));
+    assert_eq!(lease.remaining(), 1);
+    lease.take().expect("acquisition succeeded").commit();
+    assert_eq!(lease.remaining(), 0);
+    assert!(lease.take().is_none());
 }
 
 #[test]
@@ -103,32 +75,19 @@ fn refunds_or_consumes_open_unit() {
 #[test]
 fn debits_before_reentry() {
     let ledger = Ledger::<Root>::new(2);
-    assert!(matches!(
-        ledger.admit_with(|| {
-            assert_eq!(ledger.remaining(), 1);
-            let _ = ledger.admit_with(|| {
-                assert_eq!(ledger.remaining(), 0);
-                assert!(matches!(ledger.take(), quota::Take::Exhausted));
-                None::<()>
-            });
-            assert_eq!(ledger.remaining(), 1);
-            assert!(matches!(ledger.take(), quota::Take::Taken));
-            None::<()>
-        }),
-        Admission::Empty
-    ));
+    let first = ledger.open().expect("outer reservation");
     assert_eq!(ledger.remaining(), 1);
-    let _ = ledger.admit_with(|| {
-        assert_eq!(ledger.remaining(), 0);
-        Some(())
-    });
+    let second = ledger.open().expect("nested reservation");
     assert_eq!(ledger.remaining(), 0);
-    let mut called = false;
-    let _ = ledger.admit_with(|| {
-        called = true;
-        None::<()>
-    });
-    assert!(!called);
+    assert!(ledger.take().is_none());
+    drop(second);
+    assert_eq!(ledger.remaining(), 1);
+    ledger.take().expect("refunded nested unit");
+    drop(first);
+    assert_eq!(ledger.remaining(), 1);
+    let (_, ()) = ledger.open().expect("refunded outer unit").into_parts();
+    assert_eq!(ledger.remaining(), 0);
+    assert!(ledger.open().is_none());
 }
 
 #[test]

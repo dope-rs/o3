@@ -19,6 +19,11 @@ impl<'a, T, G: external::Generation, Tag> Borrowed<'a, T, G, Tag> {
     pub fn take(self) -> T {
         self.entry.remove().value
     }
+
+    /// Returns the physical slot without reading or dropping its value.
+    pub fn forget(self) {
+        self.entry.detach().reject();
+    }
 }
 
 impl<'a, T, G: external::Generation, Tag>

@@ -4,7 +4,7 @@ use crate::buffer::{
     self,
     hold::{Error, Retained},
     resident, storage,
-    storage::{provided, provided::Frozen as _},
+    storage::{provided, regions::ResidentBacking},
 };
 
 /// # Safety
@@ -72,10 +72,10 @@ unsafe impl<'d> Retain<'d> for storage::Shared<provided::Owner<'d>> {
     where
         Self: 'a,
     {
-        let owner = provided::Prefix::from_view(*plan)
-            .try_account(budget)
+        let std::ops::ControlFlow::Continue(owner) = provided::Prefix::from_view(*plan)
+            .try_account_with(*budget, ())
             .map_err(Error::Account)?;
-        Ok(resident::Shared::from(owner).into())
+        Ok(owner)
     }
 
     fn try_retain_with<'a>(
@@ -86,21 +86,17 @@ unsafe impl<'d> Retain<'d> for storage::Shared<provided::Owner<'d>> {
     where
         Self: 'a,
     {
-        let std::ops::ControlFlow::Continue(owner) = provided::Prefix::from_view(*plan)
-            .try_account_with(budget, resident::Cap(limit))
+        Ok(provided::Prefix::from_view(*plan)
+            .try_account_with(*budget, resident::Cap(limit))
             .map_err(Error::Account)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(resident::Shared::from(owner).into()))
+            .continue_value())
     }
 }
 
 // SAFETY: The immutable view clones its original owner and preserves its exact range.
 unsafe impl<'d, O> Retain<'d> for storage::Shared<Option<O>>
 where
-    Option<O>: buffer::raw::Retain + buffer::Residency + Unpin,
-    Self: Into<resident::Shared<'d>>,
+    Option<O>: buffer::raw::Retain + buffer::Residency + ResidentBacking<'d> + Unpin,
 {
     fn resident<'a>(plan: &Self::View<'a>) -> usize
     where
@@ -117,10 +113,9 @@ where
         Self: 'a,
     {
         if plan.is_empty() {
-            return Ok(resident::Shared::new().into());
+            return Ok(Retained::EMPTY);
         }
         let inner = plan.try_clone().map_err(resident::AllocError::Retain)?;
-        let inner: resident::Shared<'d> = inner.into();
         Ok(inner.into())
     }
 
@@ -133,7 +128,8 @@ where
         Self: 'a,
     {
         let resident = plan.as_slice().len().max(Self::resident(plan));
-        if resident::Cap(limit).check(*budget, resident).is_break() {
+        let additional = plan.source.owner().additional(*budget, resident);
+        if resident::Cap(limit).check(*budget, additional).is_break() {
             return Ok(None);
         }
         Self::try_retain(plan, budget).map(Some)

@@ -114,9 +114,7 @@ impl<const CAP: usize, L: crate::buffer::raw::Length> Bytes<CAP, L> {
     }
 
     pub fn truncate(&mut self, len: usize) {
-        if len < self.len() {
-            self.len = L::from_usize(len);
-        }
+        buffer::raw::truncate(&mut self.len, len);
     }
 
     pub fn clear(&mut self) {

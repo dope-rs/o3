@@ -1,32 +1,59 @@
-//! FIFO values with an independent minimum-heap order.
+use std::{mem, ptr};
 
-use std::{mem, num, ops::ControlFlow, ptr};
-
-use crate::alloc;
-
-use crate::depot::{
-    capacity,
-    heap::{self, queue},
-    queue::links,
+use crate::{
+    alloc,
+    depot::{
+        capacity,
+        heap,
+        queue::{links, Sweep},
+    },
 };
 
-const _: () = assert!(std::mem::size_of::<Min<(), ()>>() == 6 * std::mem::size_of::<usize>());
-
-/// A bounded FIFO whose minimum priority can be removed independently.
 pub struct Min<P: Ord, V> {
-    pub(in crate::depot::heap::queue) storage: Storage<P, V>,
-    pub(in crate::depot::heap::queue) ready: links::Chain<()>,
-    pub(in crate::depot::heap::queue) free: links::Free,
+    storage: Storage<P, V>,
+    ready: links::Chain<()>,
+    free: links::Free,
 }
+
+pub type Vacant<'a, P, V> = heap::Vacancy<&'a mut Min<P, V>, heap::Direct>;
+pub type Minimum<'a, P, V> = heap::Entry<&'a mut Min<P, V>, heap::indexed::Full>;
+
+pub struct Front<'a, P: Ord, V> {
+    owner: &'a mut Min<P, V>,
+    index: links::Index,
+}
+
+pub(in crate::depot) struct Node<V> {
+    hook: links::Hook,
+    value: mem::MaybeUninit<V>,
+}
+
+type Storage<P, V> = alloc::raw::Block<
+    heap::Capacity<heap::Stored<heap::Direct, P>, u32, Node<V>>,
+    u32,
+    ptr::NonNull<Node<V>>,
+>;
 
 impl<P: Ord, V> Min<P, V> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
+        let count = capacity.get();
+        let storage = heap::Capacity::try_new(capacity)?
+            .allocate()?
+            .enumerate(|index| Node {
+                hook: links::Hook::vacant(
+                    index as u32,
+                    if index + 1 == count {
+                        links::Index::END
+                    } else {
+                        (index + 1) as u32
+                    },
+                ),
+                value: mem::MaybeUninit::uninit(),
+            });
         Ok(Self {
-            storage: heap::Capacity::try_new(capacity)?
-                .allocate()?
-                .enumerate(|index| Node::vacant(index, capacity.get())),
+            storage,
             ready: links::Chain::new(),
-            free: links::Free::seeded(capacity.get()),
+            free: links::Free::seeded(count),
         })
     }
 
@@ -42,226 +69,119 @@ impl<P: Ord, V> Min<P, V> {
         self.len() == 0
     }
 
-    pub fn front(&mut self) -> Option<Occupied<'_, P, V>> {
-        let index = self.ready.first()?;
-        Some(Occupied {
-            state: self,
-            index,
-            position: None,
-        })
-    }
-
-    /// Visits only the admitted heads after acquiring one exclusive context.
-    pub fn try_sweep<C, E, B>(
-        &mut self,
-        acquire: impl FnOnce() -> Result<C, E>,
-        mut visit: impl FnMut(C, Occupied<'_, P, V>) -> ControlFlow<B, C>,
-    ) -> Result<Option<ControlFlow<B, C>>, E> {
-        let Some(count) = num::NonZero::new(self.len()) else {
-            return Ok(None);
-        };
-        Ok(Some((0..count.get()).try_fold(acquire()?, |context, _| {
-            // SAFETY: the initial FIFO cardinality admits this visit, and each
-            // earlier exclusive entry can remove only its own current head.
-            let index = unsafe { self.ready.front_key() };
-            visit(
-                context,
-                Occupied {
-                    state: self,
-                    index,
-                    position: None,
-                },
-            )
-        })))
-    }
-
     pub fn min(&self) -> Option<&P> {
         Some(heap::raw::Store::peek(self)?.1)
     }
 
-    pub fn min_entry(&mut self) -> Option<Occupied<'_, P, V>> {
-        let (key, _) = heap::raw::Store::peek(self)?;
-        // SAFETY: the initialized root retains a compact non-sentinel resident index.
-        let index = unsafe { links::Index::new_usize(key.get()) };
-        Some(Occupied {
-            state: self,
-            index,
-            // SAFETY: the nonempty store retains this index at its initialized root.
-            position: Some(unsafe { links::Index::new_usize(0) }),
-        })
+    pub fn min_entry(&mut self) -> Option<Minimum<'_, P, V>> {
+        Some(heap::Entry::first(self)?.with_key(heap::indexed::Full))
+    }
+
+    pub fn front(&mut self) -> Option<Front<'_, P, V>> {
+        let index = self.ready.first()?;
+        Some(Front { owner: self, index })
     }
 
     pub fn vacant(&mut self) -> Option<Vacant<'_, P, V>> {
         let index = self.free.front()?;
-        Some(Vacant { state: self, index })
+        // The retained free head proves spare capacity and this exact absent identity.
+        let key = unsafe { heap::Direct::from_index(index.get()) };
+        Some(unsafe { heap::Vacancy::new(self, key) })
+    }
+
+    pub fn sweep(&mut self) -> Sweep<'_, Self> {
+        let remaining = self.len();
+        Sweep { owner: self, remaining }
+    }
+
+    // The private callers retain this exact live resident in the reverse map.
+    unsafe fn position(&self, index: links::Index) -> usize {
+        unsafe { *self.storage.tail().get_unchecked(index.get()) as usize }
+    }
+
+    fn remove<const FRONT: bool>(entry: heap::Entry<&mut Self>) -> (P, V) {
+        let (vacant, priority) = entry.remove_slot();
+        let owner = vacant.owner;
+        // Heap removal returns the same admitted resident identity.
+        let index = unsafe { links::Index::new_usize(vacant.value.get()) };
+        let value = unsafe {
+            owner.storage.values_mut().get_unchecked_mut(index.get())
+                .value.assume_init_read()
+        };
+        // Only Front::remove supplies FRONT; minimum removal may select any FIFO position.
+        let vacant = unsafe {
+            if FRONT {
+                owner.ready.pop(&owner.storage, index).0
+            } else {
+                owner.ready.unlink(&owner.storage, index)
+            }
+        };
+        owner.free.recycle(vacant);
+        (priority, value)
     }
 }
 
-/// A linked value retained under an exclusive queue borrow.
-#[must_use = "an occupied entry retains its exclusive owner borrow"]
-pub struct Occupied<'a, P: Ord, V> {
-    pub(in crate::depot::heap::queue) state: &'a mut queue::Min<P, V>,
-    pub(in crate::depot::heap::queue) index: links::Index,
-    pub(in crate::depot::heap::queue) position: Option<links::Index>,
-}
-
-impl<P: Ord, V> Occupied<'_, P, V> {
+impl<P: Ord, V> Front<'_, P, V> {
     pub fn priority(&self) -> &P {
-        // SAFETY: the exclusive queue loan retains this live index and any known
-        // heap position; payload access and FIFO relinking cannot change either.
-        unsafe { self.state.priority(self.index, self.position) }
+        // This front retains the initialized resident and its exact heap position.
+        let position = unsafe { self.owner.position(self.index) };
+        unsafe {
+            &self.owner.storage.as_ref().get_unchecked(position)
+                .assume_init_ref().priority
+        }
     }
 
     pub fn get_mut(&mut self) -> &mut V {
-        // SAFETY: this entry retains the exact occupied index and the exclusive queue borrow.
-        unsafe { self.state.value_mut(self.index) }
+        // This exact front owns the sole mutable payload loan.
+        unsafe {
+            self.owner.storage.values_mut().get_unchecked_mut(self.index.get())
+                .value.assume_init_mut()
+        }
     }
 
     pub fn move_to_back(self) {
-        if self.state.ready.last() == Some(self.index) {
-            return;
-        }
-        // SAFETY: this entry retains the exact live index in the ready chain and
-        // owns the exclusive queue borrow, so the relink preserves the topology.
-        unsafe {
-            self.state
-                .ready
-                .move_back(&self.state.ready, &self.state.storage, self.index)
-        };
+        // Every Front is the original ready head; rotation changes no priority.
+        unsafe { self.owner.ready.rotate(&self.owner.storage, self.index, true) };
     }
 
     pub fn remove(self) -> (P, V) {
-        // SAFETY: this entry retains the exact live index and any known heap
-        // position under the same exclusive queue loan until removal begins.
-        let output = unsafe { self.state.remove(self.index, self.position) };
-        // SAFETY: the same index is still linked, so unlinking returns its exact vacancy hook.
-        let vacant = unsafe { self.state.ready.unlink(&self.state.storage, self.index) };
-        self.state.free.recycle(vacant);
-        output
+        let position = unsafe { self.owner.position(self.index) };
+        // The reverse map and exclusive front loan retain this initialized heap slot.
+        let entry = unsafe { heap::Entry::new(self.owner, position, ()) };
+        Min::remove::<true>(entry)
     }
 }
 
-/// The exact vacant slot reserved by an exclusive queue borrow.
-#[must_use = "a vacant queue slot has not inserted a value"]
-pub struct Vacant<'a, P: Ord, V> {
-    pub(in crate::depot::heap::queue) state: &'a mut queue::Min<P, V>,
-    pub(in crate::depot::heap::queue) index: links::Index,
+impl<P: Ord, V> Minimum<'_, P, V> {
+    pub fn priority(&self) -> &P {
+        &self.value().priority
+    }
+
+    pub fn pop(self) -> (P, V) {
+        Min::remove::<false>(self.with_key(()))
+    }
 }
 
 impl<P: Ord, V> Vacant<'_, P, V> {
     pub fn push_back(self, priority: P, value: V) {
-        let state = self.state;
-        // SAFETY: this admitted free head is absent from the heap. Ordering
-        // completes before its resident and FIFO membership are published below.
-        unsafe { state.insert(self.index, priority) };
-        // SAFETY: this capability retains the exact free head and the exclusive state loan.
-        unsafe { state.free.acquire_at(&state.storage, self.index) };
-        // SAFETY: the acquired slot is vacant with uninitialized value storage.
-        unsafe { state.write(self.index, value) };
-        // SAFETY: the same slot now holds a live value and its FIFO hook is detached.
-        unsafe { state.ready.link_back(&state.storage, self.index) };
-    }
-}
-
-const _: () =
-    assert!(std::mem::size_of::<Vacant<'static, u64, u64>>() == 2 * std::mem::size_of::<usize>());
-
-pub(in crate::depot) struct Node<V> {
-    hook: links::Hook,
-    value: mem::MaybeUninit<V>,
-}
-
-impl<V> Node<V> {
-    fn vacant(index: usize, capacity: usize) -> Self {
-        let next = if index + 1 == capacity {
-            links::Index::END
-        } else {
-            (index + 1) as u32
-        };
-        Self {
-            hook: links::Hook::vacant(index as u32, next),
-            value: mem::MaybeUninit::uninit(),
+        let (owner, key) = self.into_inner();
+        let index = unsafe { links::Index::new_usize(key.get()) };
+        // Complete ordering before consuming the free hook or publishing the payload.
+        unsafe { heap::Vacancy::new(&mut *owner, key) }.prepare(priority).store();
+        unsafe { owner.free.acquire_at(&owner.storage, index) };
+        unsafe {
+            owner.storage.values_mut().get_unchecked_mut(index.get()).value.write(value);
+            owner.ready.link_back(&owner.storage, index);
         }
     }
 }
 
-impl<P: Ord, V> Min<P, V> {
-    /// # Safety
-    /// `index` is occupied by this store; any supplied `position` belongs to it.
-    unsafe fn position(&self, index: links::Index, position: Option<links::Index>) -> usize {
-        match position {
-            Some(position) => position.get(),
-            None => (unsafe { *self.storage.tail().get_unchecked(index.get()) }) as usize,
-        }
-    }
-
-    /// # Safety
-    /// `index` is occupied by this store; any supplied `position` belongs to it.
-    pub(in crate::depot) unsafe fn priority(
-        &self,
-        index: links::Index,
-        position: Option<links::Index>,
-    ) -> &P {
-        let position = unsafe { self.position(index, position) };
-        let entry = unsafe {
-            self.storage
-                .as_ref()
-                .get_unchecked(position)
-                .assume_init_ref()
-        };
-        &entry.priority
-    }
-
-    /// # Safety
-    /// `index` must be occupied by this store and its returned borrow unique.
-    pub(in crate::depot) unsafe fn value_mut(&mut self, index: links::Index) -> &mut V {
-        let node = unsafe {
-            self.storage
-                .values_mut()
-                .get_unchecked_mut(index.raw() as usize)
-        };
-        unsafe { node.value.assume_init_mut() }
-    }
-
-    /// # Safety
-    /// `index` must be a vacant resident with uninitialized value storage.
-    pub(in crate::depot) unsafe fn write(&mut self, index: links::Index, value: V) {
-        let node = unsafe {
-            self.storage
-                .values_mut()
-                .get_unchecked_mut(index.raw() as usize)
-        };
-        node.value.write(value);
-    }
-
-    /// # Safety
-    /// `index` is an admitted absent resident. Initialize its value and publish
-    /// its FIFO membership before releasing the enclosing exclusive queue loan.
-    pub(in crate::depot) unsafe fn insert(&mut self, index: links::Index, priority: P) {
-        let key = unsafe { heap::Direct::from_index(index.raw() as usize) };
-        unsafe { heap::Vacancy::new(self, key) }
-            .prepare(priority)
-            .store();
-    }
-
-    /// # Safety
-    /// `index` is occupied by this store; any supplied `position` belongs to it.
-    pub(in crate::depot) unsafe fn remove(
-        &mut self,
-        index: links::Index,
-        position: Option<links::Index>,
-    ) -> (P, V) {
-        let position = unsafe { self.position(index, position) };
-        let (vacant, priority) = unsafe { heap::Entry::new(self, position, ()) }.remove_slot();
-        let node = unsafe {
-            vacant
-                .owner
-                .storage
-                .values_mut()
-                .get_unchecked_mut(vacant.value.get())
-        };
-        let value = unsafe { node.value.assume_init_read() };
-        (priority, value)
+impl<P: Ord, V> Sweep<'_, Min<P, V>> {
+    pub fn next(&mut self) -> Option<Front<'_, P, V>> {
+        let owner = self.take()?;
+        // Initial cardinality survives: each previous loan can remove only its own head.
+        let index = unsafe { owner.ready.front_key() };
+        Some(Front { owner, index })
     }
 }
 
@@ -269,13 +189,14 @@ impl<P: Ord, V> Drop for Min<P, V> {
     fn drop(&mut self) {
         if mem::needs_drop::<P>() || mem::needs_drop::<V>() {
             for position in 0..self.len() {
-                // SAFETY: terminal ownership retains the initialized heap prefix
-                // and its bijection to live residents until both are destroyed.
+                // Terminal ownership retains the initialized prefix and resident bijection.
                 let entry = unsafe { self.storage.as_mut().get_unchecked_mut(position) };
-                let index = unsafe { entry.assume_init_ref() }.identity.get();
+                let index = unsafe { entry.assume_init_ref().identity.get() };
                 unsafe { entry.assume_init_drop() };
-                let node = unsafe { self.storage.values_mut().get_unchecked_mut(index) };
-                unsafe { node.value.assume_init_drop() };
+                unsafe {
+                    self.storage.values_mut().get_unchecked_mut(index)
+                        .value.assume_init_drop();
+                }
             }
         }
     }
@@ -299,13 +220,7 @@ unsafe impl<P: Ord, V> heap::raw::Store for Min<P, V> {
 
 unsafe impl<P: Ord, V> crate::depot::raw::Hooks for Storage<P, V> {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        &unsafe { self.values().get_unchecked(index.raw() as usize) }.hook
+        // Every topology mutation retains this exact allocation's admitted index.
+        &unsafe { self.values().get_unchecked(index.get()) }.hook
     }
 }
-
-/// The single allocation binds heap priorities and resident payload nodes.
-type Storage<P, V> = alloc::raw::Block<
-    heap::Capacity<heap::Stored<heap::Direct, P>, u32, Node<V>>,
-    u32,
-    ptr::NonNull<Node<V>>,
->;

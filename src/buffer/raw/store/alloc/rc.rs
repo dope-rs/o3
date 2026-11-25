@@ -3,7 +3,6 @@ use std::{num, ptr};
 use crate::{
     buffer,
     buffer::{raw::Policy as _, resident, storage},
-    mem::rc,
 };
 
 pub(in crate::buffer) type Rc<P = ()> = crate::mem::raw::Owner<crate::buffer::raw::Header<P>>;
@@ -67,13 +66,6 @@ impl Rc<resident::Budget<'_>> {
             pointer.as_mut().set_capacity(capacity);
             Ok(Rc::from_raw(pointer))
         }
-    }
-}
-
-// SAFETY: retaining Rc preserves its allocation and the policy's owner lifetime.
-unsafe impl<P: crate::buffer::raw::Policy> buffer::raw::Retain for Rc<P> {
-    fn try_retain(&self) -> Result<Self, rc::Error> {
-        self.try_clone()
     }
 }
 

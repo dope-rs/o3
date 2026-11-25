@@ -275,30 +275,26 @@ fn matches_churn_model() {
                 });
                 assert_eq!(slots.get(key), expected);
             }
-            2 => {
-                let expected = model.get_mut(index).and_then(|entry| match entry {
-                    Some((current, value)) if *current == key => {
-                        *value = value.wrapping_add(turn as u64);
-                        Some(*value)
+            action @ (2 | 3) => {
+                let expected = model.get_mut(index).and_then(|slot| {
+                    let (current, value) = slot.as_mut()?;
+                    if *current != key {
+                        return None;
                     }
-                    _ => None,
+                    let updated = value.wrapping_add(turn as u64);
+                    if action == 3 {
+                        *slot = None;
+                    } else {
+                        *value = updated;
+                    }
+                    Some(updated)
                 });
-                let actual = slots.entry(key).map(|entry| {
-                    let stored = entry.into_mut();
+                let actual = slots.entry(key).map(|mut entry| {
+                    let stored = entry.get_mut();
                     *stored = stored.wrapping_add(turn as u64);
-                    *stored
+                    if action == 3 { entry.remove() } else { *stored }
                 });
                 assert_eq!(actual, expected);
-            }
-            3 => {
-                let expected = model.get_mut(index).and_then(|entry| {
-                    if entry.as_ref().is_some_and(|entry| entry.0 == key) {
-                        entry.take().map(|entry| entry.1)
-                    } else {
-                        None
-                    }
-                });
-                assert_eq!(slots.entry(key).map(|entry| entry.remove()), expected);
             }
             4 => {
                 let expected = model

@@ -111,3 +111,9 @@ impl map::Hasher<resident::Id> for ResidentHash<'_> {
         self.0.get()
     }
 }
+
+impl std::borrow::Borrow<usize> for crate::common::Owner<'_> {
+    fn borrow(&self) -> &usize {
+        &self.value
+    }
+}

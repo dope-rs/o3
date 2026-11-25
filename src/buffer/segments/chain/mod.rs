@@ -45,11 +45,8 @@ impl<T: buffer::raw::Segment> Chain<T> {
             // SAFETY: this decoded multi key owns its exact initialized descriptor.
             Some(Occupied::Multi(_)) => return segments::Shape::Many(unsafe { Many::new(self) }),
         };
-        let single = edit::Single {
-            sequence: &mut self,
-            index,
-        };
-        segments::Shape::One(single.take())
+        // SAFETY: this decoded single key transfers its original slot.
+        segments::Shape::One(unsafe { self.unlink_one(index) }.take().0)
     }
 }
 
@@ -127,7 +124,6 @@ impl<T, H: Handle<T>> Chain<T, H> {
     }
 }
 
-mod assemble;
 pub(in crate::buffer::segments) mod edit;
 pub(in crate::buffer::segments) mod prefix;
 pub(in crate::buffer::segments) mod view;
@@ -163,20 +159,27 @@ impl<T: buffer::raw::Segment, H: segments::Handle<T>> Chain<T, H> {
     pub fn try_drain(&mut self, target: &mut write::Spare<'_>) -> Result<(), consume::Error> {
         use buffer::raw::SliceExt as _;
 
-        let len = self.len();
+        let Some(key) = self.key.state() else {
+            return Ok(());
+        };
+        // SAFETY: this exclusive loan retains the selected owner through admission.
+        let len = unsafe { self.occupied_at(&key) }.len();
         consume::Error::check(len, target.remaining())?;
         // SAFETY: admission retains this exclusive suffix for the complete chain.
         let mut pointer = unsafe { target.pointer.as_ptr().add(target.len()).cast::<u8>() };
-        let key = mem::replace(&mut self.key, Key::EMPTY);
-        Self::release(&self.handle, &key, |owner| {
-            let bytes = owner.as_ref();
-            // SAFETY: this live owner retains the next disjoint source until its
-            // admitted bytes are copied; remaining owners retain their own ranges.
-            unsafe {
-                bytes.copy_to(pointer);
-                pointer = pointer.add(bytes.len());
+        match unsafe { self.detach(key) } {
+            sequence::Retiring::One(owner) => unsafe { owner.get().as_ref().copy_to(pointer) },
+            sequence::Retiring::Many(nodes, _descriptor) => {
+                for owner in nodes {
+                    let bytes = owner.get().as_ref();
+                    // SAFETY: admission covers every segment, kept live through its own copy.
+                    unsafe {
+                        bytes.copy_to(pointer);
+                        pointer = pointer.add(bytes.len());
+                    }
+                }
             }
-        });
+        }
         target.len += len as u32;
         Ok(())
     }

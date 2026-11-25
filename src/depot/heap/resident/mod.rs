@@ -117,22 +117,19 @@ impl<K: crate::depot::raw::Address, P: Ord, R: Copy, I: Position> Min<K, P, R, I
 impl<'a, K: crate::depot::raw::Address, P: Ord, R: Copy, I: Position>
     resident::Entry<'a, K, P, R, I>
 {
+    /// Resolves this admitted resident under its original exclusive loan.
+    pub fn from_source<C>(
+        source: Live<(&'a mut Min<K, P, R, I>, C), K, ()>,
+    ) -> (C, Self) {
+        let (slot, context) = heap::Slot::from_source(source);
+        (context, Self::from_lookup(slot.lookup()))
+    }
+
     fn from_lookup(entry: heap::Lookup<'a, Min<K, P, R, I>>) -> Self {
         match entry {
             heap::Lookup::Vacant(entry) => Self::Vacant(resident::Vacant { entry }),
             heap::Lookup::Occupied(entry) => Self::Occupied(resident::Occupied { entry }),
             heap::Lookup::Conflict(entry) => Self::Conflict(resident::Conflict { entry }),
         }
-    }
-}
-
-impl<K: crate::depot::raw::Address, P: Ord, R: Copy, C, I: Position>
-    Live<(&'_ mut Min<K, P, R, I>, C), K, ()>
-{
-    /// Resolves one resident state before returning its unchanged source owner.
-    pub fn with<O>(self, run: impl for<'a> FnOnce(resident::Entry<'a, K, P, R, I>) -> O) -> (C, O) {
-        let (slot, context) = heap::Slot::from_source(self);
-        let output = run(resident::Entry::from_lookup(slot.lookup()));
-        (context, output)
     }
 }

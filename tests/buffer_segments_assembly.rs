@@ -7,67 +7,39 @@ use std::num::NonZero;
 
 use common::{
     alloc::system::Tracker,
-    buffer::{try_bytes, try_fill, try_item, try_many},
+    buffer::{try_fill, try_item, try_many},
 };
 use o3::{
     alloc,
     buffer::{
         Residency as _,
         raw::{Slice, Store},
-        segments::{self, Drain, assembly, queue},
+        resident,
+        segments::{self, Drain, Shape, assembly, queue},
         storage,
         write::consume::Consume as _,
     },
     depot::capacity::{self, Count},
 };
 
-const _: () = {
-    assert!(
-        size_of::<
-            Result<
-                segments::Many<storage::Shared>,
-                o3::mem::Rejected<
-                    (
-                        segments::Many<storage::Shared>,
-                        segments::Many<storage::Shared>
-                    ),
-                    assembly::Error,
-                >,
-            >,
-        >() == usize::BITS as usize
-    );
-    assert!(
-        size_of::<
-            Result<
-                segments::Many<storage::Shared>,
-                o3::mem::Rejected<
-                    (
-                        segments::Many<storage::Shared>,
-                        storage::NonEmpty<storage::Shared>
-                    ),
-                    assembly::Error,
-                >,
-            >,
-        >() == 9 * size_of::<usize>()
-    );
-};
-
 #[test]
-fn initial_allocation_returns_pair() {
+fn initial_allocation_preserves_both_owners() {
     let first = try_item(b"left").expect("first owner");
     let last = try_item(b"right").expect("last owner");
     let pointers = [first.as_ptr(), last.as_ptr()];
-    let rejected = Tracker::fail_after(0, || segments::Many::try_from((first, last)))
-        .expect_err("metadata allocation");
-    let (pair, error) = rejected.into_parts();
+    let mut target = Shape::<resident::Shared<'_>>::Empty;
+    Tracker::fail_after(0, || target.try_insert(first.into())).expect("inline first owner");
+    let rejected =
+        Tracker::fail_after(0, || target.try_insert(last.into())).expect_err("metadata allocation");
+    let (incoming, error) = rejected.into_parts();
     assert_eq!(error, assembly::Error::Metadata(alloc::Error::Exhausted));
-    let many = segments::Many::try_from(pair).expect("original pair");
-    assert!(
-        many.as_chain()
-            .segments()
-            .map(|owner| owner.as_slice().as_ptr())
-            .eq(pointers)
+    assert_eq!(
+        target.contiguous().expect("original target").as_ptr(),
+        pointers[0]
     );
+    assert_eq!(incoming.as_ptr(), pointers[1]);
+    target.try_insert(incoming).expect("original pair");
+    assert!(target.segments().map(<[u8]>::as_ptr).eq(pointers));
 }
 
 #[test]
@@ -86,16 +58,15 @@ fn joins_without_allocation() {
         .map(|owner| owner.as_slice().as_ptr())
         .collect::<Vec<_>>();
 
-    let (joined, allocs) = Tracker::count(|| segments::Many::try_from((left, right)));
+    let mut joined = Shape::Empty;
+    let (result, allocs) = Tracker::count(|| {
+        joined.try_append(Shape::Many(left))?;
+        joined.try_append(Shape::Empty)?;
+        joined.try_append(Shape::Many(right))
+    });
     assert_eq!(allocs, 0);
-    let joined = joined.expect("same-pool join");
-    assert!(
-        joined
-            .as_chain()
-            .segments()
-            .map(|owner| owner.as_slice().as_ptr())
-            .eq(pointers)
-    );
+    result.expect("same-pool join");
+    assert!(joined.segments().map(<[u8]>::as_ptr).eq(pointers));
     drop(joined);
     assert!(pool.is_idle());
 }
@@ -117,19 +88,16 @@ fn keeps_insert_cause() {
             .chain([item.as_ptr()])
             .collect::<Vec<_>>();
         let before = pool.available();
-        let (result, hot) = Tracker::measure(|| {
-            Tracker::fail_after(0, || {
-                if front {
-                    segments::Many::try_from((item, chain))
-                        .map_err(|error| error.map(|(item, chain)| (chain, item)))
-                } else {
-                    segments::Many::try_from((chain, item))
-                }
-            })
-        });
+        let (mut target, input) = if front {
+            (Shape::One(item), Shape::Many(chain))
+        } else {
+            (Shape::Many(chain), Shape::One(item))
+        };
+        let (result, hot) =
+            Tracker::measure(|| Tracker::fail_after(0, || target.try_append(input)));
         assert_eq!(hot, [0; 4]);
         let rejected = result.expect_err("fresh metadata allocation must fail");
-        let ((chain, item), error) = rejected.into_parts();
+        let (input, error) = rejected.into_parts();
         assert_eq!(
             error,
             assembly::Error::Nodes {
@@ -142,28 +110,21 @@ fn keeps_insert_cause() {
         );
         assert_eq!(pool.available().segments, before.segments);
         assert_eq!(pool.available().chains, before.chains);
-        assert!(
-            chain
-                .as_chain()
-                .segments()
-                .map(|owner| owner.as_slice())
-                .eq([b"first".as_slice(), b"second"])
-        );
-        assert_eq!(item.as_ref(), b"last");
-        let (chain, allocs) = Tracker::count(|| {
-            if front {
-                segments::Many::try_from((item, chain)).expect("fallback assembly")
-            } else {
-                segments::Many::try_from((chain, item)).expect("fallback assembly")
-            }
-        });
+        let (chain, item) = if front {
+            (&input, &target)
+        } else {
+            (&target, &input)
+        };
+        assert!(chain.segments().eq([b"first".as_slice(), b"second"]));
+        assert_eq!(item.contiguous(), Some(b"last".as_slice()));
+        let (result, allocs) = Tracker::count(|| target.try_append(input));
+        result.expect("fallback assembly");
         assert_eq!(allocs, 1);
         let order = if front { [2, 0, 1] } else { [0, 1, 2] };
         assert!(
-            chain
-                .as_chain()
+            target
                 .segments()
-                .map(|owner| owner.as_slice().as_ptr())
+                .map(<[u8]>::as_ptr)
                 .eq(order.map(|index| pointers[index]))
         );
         assert!(pool.is_idle());
@@ -177,84 +138,88 @@ fn inserts_without_alloc() {
         chains: 1,
     })
     .expect("local assembly pool");
-    let chain = try_many(&pool).expect("retained chain");
+    let mut target = Shape::Many(try_many(&pool).expect("retained chain"));
     let item = try_item(b"last").expect("incoming owner");
-    let (local, hot) = Tracker::measure(|| segments::Many::try_from((chain, item)));
+    let (local, hot) = Tracker::measure(|| target.try_insert(item));
     local.expect("available metadata admits locally");
     assert_eq!(hot, [0; 4]);
 }
 
 #[test]
-fn joins_with_one_alloc() {
-    let values: [&[u8]; 3] = [b"ab", b"cde", b"fghi"];
-    for free in [0, 3] {
-        let first = (segments::Pool::try_new(segments::Plan {
-            segments: 2 + free,
-            chains: 1,
-        }))
-        .expect("target pool allocation");
-        let second = (segments::Pool::try_new(segments::Plan {
-            segments: 3,
-            chains: 1,
-        }))
-        .expect("source pool allocation");
-        {
-            let mut target = (first.try_chain()).expect("target chain edge");
-            let mut source = (second.try_chain()).expect("source chain edge");
-            try_fill(&mut target, &values[..2]).expect("fixture segments fit");
-            try_fill(&mut source, &values).expect("fixture segments fit");
-            let mut target = match target.into_shape() {
-                segments::Shape::Many(many) => Some(many),
-                _ => None,
-            }
-            .expect("target contains two owners");
-            let mut source = match source.into_shape() {
-                segments::Shape::Many(many) => Some(many),
-                _ => None,
-            }
-            .expect("source contains three owners");
-            if free == 0 {
-                let result = Tracker::fail_after(0, || segments::Many::try_from((target, source)));
-
-                let rejected = result.expect_err("fallback allocation must fail");
-                let ((left, right), error) = rejected.into_parts();
-                assert!(matches!(
-                    error,
-                    segments::assembly::Error::Nodes {
-                        shortage,
-                        allocation: o3::alloc::Error::Exhausted,
-                    } if shortage.requested.get() == 3 && shortage.available == 0
-                ));
-                assert_eq!(
-                    try_bytes(left.as_chain()).expect("chain bytes must allocate"),
-                    values[..2].concat()
-                );
-                assert_eq!(
-                    try_bytes(right.as_chain()).expect("chain bytes must allocate"),
-                    values.concat()
-                );
-                target = left;
-                source = right;
-            }
-            let (result, hot) = Tracker::measure(|| segments::Many::try_from((target, source)));
-            let joined = (result).expect("segment transition accepted");
-
-            assert_eq!(hot[0], usize::from(free == 0));
-            assert_eq!(hot[2], 0);
+fn joins_distinct_pools() {
+    let values: [&[u8]; 4] = [b"ab", b"cde", b"fghi", b"jk"];
+    for (counts, room, destination) in [
+        ([2, 3], [1, 0], None),
+        ([3, 2], [0, 1], None),
+        ([2, 3], [3, 0], Some(0)),
+        ([2, 4], [0, 2], Some(1)),
+        ([2, 4], [4, 2], Some(1)),
+        ([3, 2], [2, 3], Some(0)),
+        ([3, 2], [0, 3], Some(1)),
+        ([2, 2], [2, 2], Some(0)),
+    ] {
+        let pools = [0, 1].map(|i| {
+            segments::Pool::try_new(segments::Plan {
+                segments: counts[i] + room[i],
+                chains: 1,
+            })
+            .expect("pool allocation")
+        });
+        let [mut target, mut source] = [0, 1].map(|i| {
+            let mut chain = pools[i].try_chain().expect("chain edge");
+            chain
+                .try_insert(try_item(values[0]).expect("owned head").into())
+                .expect("head slot");
+            try_fill(&mut chain, &values[1..counts[i]]).expect("borrowed suffix");
+            chain.into_shape()
+        });
+        let range = |owner: &o3::buffer::resident::Shared<'_>| owner.as_slice().as_ptr_range();
+        let original = [&target, &source].map(|part| part.owners().map(range).collect::<Vec<_>>());
+        let len = target.len() + source.len();
+        let resident = target
+            .owners()
+            .chain(source.owners())
+            .map(|owner| owner.resident())
+            .sum();
+        if destination.is_none() {
+            let (result, activity) =
+                Tracker::measure(|| Tracker::fail_after(0, || target.try_append(source)));
+            assert_eq!(activity, [0; 4]);
+            let (incoming, error) = result.expect_err("fresh pool allocation").into_parts();
+            source = incoming;
             assert_eq!(
-                try_bytes(joined.as_chain()).expect("chain bytes must allocate"),
-                [values[..2].concat(), values.concat()].concat()
+                error,
+                assembly::Error::Nodes {
+                    shortage: capacity::Shortage {
+                        requested: NonZero::new(counts[1]).expect("source nodes"),
+                        available: room[0]
+                    },
+                    allocation: alloc::Error::Exhausted,
+                }
             );
-            assert!(
-                joined
-                    .as_chain()
-                    .segments()
-                    .zip(values[..2].iter().chain(values.iter()))
-                    .all(|(owner, value)| { owner.as_slice().as_ptr() == value.as_ptr() })
-            );
+            assert_eq!(pools.each_ref().map(|pool| pool.available().segments), room);
+            for (part, spans) in [&target, &source].into_iter().zip(&original) {
+                assert!(part.owners().map(range).eq(spans.iter().cloned()));
+            }
         }
-        assert!(first.is_idle());
-        assert!(second.is_idle());
+        let (joined, activity) = Tracker::measure(|| target.try_append(source));
+        joined.expect("admitted join");
+        assert_eq!(activity[0], usize::from(destination.is_none()));
+        assert_eq!(activity[2], 0);
+        for (i, pool) in pools.iter().enumerate() {
+            assert_eq!(pool.is_idle(), Some(i) != destination);
+        }
+        let Shape::Many(joined) = target else {
+            panic!("joined owners")
+        };
+        let mut joined = segments::Chain::from(joined);
+        assert_eq!((joined.len(), joined.resident()), (len, resident));
+        for span in original.into_iter().flatten() {
+            let owner = joined.front_entry().expect("ordered owner").take();
+            assert_eq!(range(owner.get_ref()), span);
+        }
+        assert!(joined.is_empty());
+        assert!(pools.iter().all(segments::Pool::is_idle));
     }
 }
 

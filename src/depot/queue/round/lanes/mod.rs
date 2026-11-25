@@ -129,10 +129,13 @@ impl<T, const G: usize, const N: usize> Lanes<T, G, N> {
         })
     }
 
-    pub fn try_slot(&self, index: usize) -> Result<round::Slot<'_, T, G, N>, round::Bounds> {
+    pub fn try_slot(
+        &self,
+        index: usize,
+    ) -> Result<round::Slot<'_, T, G, N>, crate::depot::queue::indexed::shared::Bounds> {
         let capacity = self.block.as_ref().len();
         if index >= capacity {
-            return Err(round::Bounds::Slot { index, capacity });
+            return Err(crate::depot::queue::indexed::shared::Bounds { index, capacity });
         }
         Ok(round::Slot {
             owner: self,

@@ -3,6 +3,7 @@
 use std::{marker, mem};
 
 pub use cursor::Cursor;
+pub(crate) use entry::Drain;
 pub use entry::Entry;
 pub use index::Index;
 pub use reserve::Reserve;

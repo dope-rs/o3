@@ -109,6 +109,11 @@ fn query<Q: map::raw::Query, E>(
     matches: impl Fn(&Q::Value) -> Result<bool, E>,
 ) -> Result<Option<super::Bucket>, E> {
     let matches = |bucket| matches(Q::value(map::Found { owner, bucket }));
+    if Q::NONEMPTY && Q::SPARE {
+        let table = owner.table();
+        // SAFETY: the same owner retains a nonempty directory and a physical vacancy.
+        return unsafe { super::scan_spare(table, hash, table.buckets - 1, matches) }.map(Some);
+    }
     if Q::SPARE {
         super::scan::<_, _, true>(owner.table(), hash, matches)
     } else {

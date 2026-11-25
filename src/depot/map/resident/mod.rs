@@ -115,21 +115,18 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
     }
 
     pub fn get(&self, key: Key<MAX>) -> Option<&T> {
-        let record = self.record(key)?;
+        let record = self.record(key, None)?;
         // SAFETY: record admitted this exact initialized generation.
         Some(unsafe { record.value.assume_init_ref() })
     }
 
     pub fn lookup(&self, key: Key<MAX>, id: Id) -> Option<&T> {
-        let record = self.record(key)?;
-        if record.id != id.get() {
-            return None;
-        }
+        let record = self.record(key, Some(id))?;
         Some(unsafe { record.value.assume_init_ref() })
     }
 
     pub fn id(&self, key: Key<MAX>) -> Option<Id> {
-        Some(self.record(key)?.id())
+        Some(self.record(key, None)?.id())
     }
 
     pub fn find(&self, id: Id) -> Option<(Key<MAX>, &T)> {
@@ -174,7 +171,7 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
 
     /// Admits identity and generation once, retaining the owner even on rejection.
     pub fn exact(&mut self, key: Key<MAX>, id: Id) -> Result<Occupied<'_, T, H, MAX>, &mut Self> {
-        if !self.record(key).is_some_and(|record| record.id == id.get()) {
+        if self.record(key, Some(id)).is_none() {
             return Err(self);
         }
         Ok(Occupied {
@@ -191,9 +188,14 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
         run(scoped::Scope::new(self))
     }
 
-    fn record(&self, key: Key<MAX>) -> Option<&raw::Record<T, MAX>> {
+    fn record(&self, key: Key<MAX>, id: Option<Id>) -> Option<&raw::Record<T, MAX>> {
         let record = self.records.get(key.index() as usize)?;
-        record.matches(key).then_some(record)
+        let matches = match id {
+            // FREE sets a bit outside every admitted Id.
+            Some(id) => record.id == id.get(),
+            None => record.is_live(),
+        };
+        (matches && record.generation.get() == key.generation()).then_some(record)
     }
 
     fn scan(&self, id: Id) -> Option<map::raw::Bucket> {

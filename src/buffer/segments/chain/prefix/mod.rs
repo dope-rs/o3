@@ -64,8 +64,7 @@ impl<T: buffer::raw::Segment> Destination<T> for &mut Chain<T> {
 
     unsafe fn try_whole(self, source: (Occupied, &mut Chain<T>)) -> Result<Self, segments::Error> {
         let same = self.is_same(source.1);
-        unsafe { Chain::join_from(same, (self.key.state(), &mut *self), source) }
-            .map_err(|error| error.into_error())?;
+        unsafe { Chain::join_from::<false>(same, (self.key.state(), &mut *self), source) }?;
         Ok(self)
     }
 }
@@ -151,8 +150,9 @@ impl<T: buffer::raw::Segment> Chain<T> {
             let resident = total::Error::resident(resident, added_resident)?;
             let same = self.handle.is_same(&target.handle);
             let output = handles::nodes(&target.handle);
-            let needed = if same { split_count } else { added.into_raw() };
-            let mut reserve = slots::Reserve::try_new(output, capacity::Count::new(needed))
+            let needed = capacity::Count::new(if same { split_count } else { added.into_raw() });
+            output
+                .check(needed)
                 .map_err(segments::Error::SegmentCapacity)?;
             let source_table = handles::descriptors(&self.handle);
             let target_table = handles::descriptors(&target.handle);
@@ -173,16 +173,15 @@ impl<T: buffer::raw::Segment> Chain<T> {
                         // SAFETY: the source now owns its suffix directly. Its live descriptor is free to transfer.
                         Promotion::Occupied(unsafe { source_table.detached(index) })
                     }
-                    None => Promotion::Vacant(
-                        target_table
-                            .vacant()
-                            .ok_or(segments::Error::ChainCapacity(capacity::Shortage::ONE))?,
-                    ),
+                    None => Promotion::try_reserve(target_table)
+                        .map_err(segments::Error::ChainCapacity)?,
                 })
             } else {
                 None
             };
 
+            // SAFETY: only the disjoint descriptor store could change after node admission.
+            let mut reserve = unsafe { slots::Reserve::new(output, needed) };
             if let Some(index) = source_descriptor {
                 if let segments::Kind::Many(count) = remains.kind() {
                     let desc = unsafe { &mut *source_table.value_ptr(index) };
@@ -211,22 +210,22 @@ impl<T: buffer::raw::Segment> Chain<T> {
                 }
                 None => slots::Index::NONE,
             };
-            let moved = if full.is_empty() {
-                // SAFETY: the positive amount consisted solely of this admitted split node.
-                unsafe { ends::Exclusive::from_ends(split, split) }
-            } else if same {
-                // SAFETY: the measured whole run and optional new singleton belong to this store.
-                unsafe { input.set_next(last, split) };
-                let tail = if split == slots::Index::NONE {
-                    last
+            // SAFETY: the split is an exclusively owned singleton or absent.
+            let mut moved = unsafe { ends::Exclusive::from_ends(split, split) };
+            if !full.is_empty() {
+                if same {
+                    unsafe { input.set_next(last, split) };
+                    let tail = if split == slots::Index::NONE {
+                        last
+                    } else {
+                        split
+                    };
+                    moved = unsafe { ends::Exclusive::from_ends(first, tail) };
                 } else {
-                    split
-                };
-                unsafe { ends::Exclusive::from_ends(first, tail) }
-            } else {
-                // SAFETY: the suffix has its own key and the remaining debit exactly covers the whole run.
-                unsafe { reserve.move_through(input, first, last, split) }
-            };
+                    // SAFETY: the remaining debit covers the full nodes before the split.
+                    unsafe { reserve.move_through::<false>(input, first, last, &mut moved) };
+                }
+            }
 
             // SAFETY: at least one measured node was added and the total was checked.
             let count = unsafe { NonZero::new_unchecked(count.into_raw()) };

@@ -30,8 +30,24 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
         Ok(Self(round::Lanes::try_fixed(capacity)?))
     }
 
-    pub fn try_slot(&self, index: usize) -> Result<Slot<'_, T, G, N>, round::Bounds> {
+    pub fn try_slot(
+        &self,
+        index: usize,
+    ) -> Result<Slot<'_, T, G, N>, crate::depot::queue::indexed::shared::Bounds> {
         self.0.try_slot(index).map(Slot)
+    }
+
+    pub fn slot(
+        source: crate::depot::raw::Proof<
+            (&Self, crate::depot::queue::links::Index),
+            crate::depot::capacity::Physical,
+        >,
+    ) -> Slot<'_, T, G, N> {
+        let (owner, index) = source.into_inner();
+        Slot(round::Slot {
+            owner: &owner.0,
+            index,
+        })
     }
 
     pub fn try_lane(&self, index: usize) -> Result<Lane<'_, T, G, N>, round::Bounds> {

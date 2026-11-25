@@ -101,13 +101,13 @@ impl Slots<'_> {
     /// # Safety
     /// `chain` must own only these exact links, and `index` must name a detached slot in them.
     pub unsafe fn push_back(self, chain: &mut ends::Exclusive, index: u32) {
+        let tail = chain.back();
+        self.0[index as usize].set(NONE);
+        if let Some(tail) = tail {
+            self.0[tail as usize].set(index);
+        }
         unsafe {
-            ends::Exclusive::push_back(depot::raw::Proof::new((chain, index, |tail| {
-                self.0[index as usize].set(NONE);
-                if let Some(tail) = tail {
-                    self.0[tail as usize].set(index);
-                }
-            })));
+            ends::Exclusive::push_back(depot::raw::Proof::new((chain, index, tail)));
         }
     }
 

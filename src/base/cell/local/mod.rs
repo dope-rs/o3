@@ -1,4 +1,4 @@
-//! Closure-scoped capabilities that prevent region-owned references escaping.
+//! Borrowed capabilities retaining their original region token loans.
 
 mod access;
 mod read;

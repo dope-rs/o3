@@ -69,11 +69,23 @@ pub(super) struct Tree<const LANES: usize> {
 #[repr(transparent)]
 pub(super) struct Root<'a, const LANES: usize>(&'a mut Tree<LANES>);
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct Change {
-    owner: links::Index,
-    branch: Option<Place>,
+pub(super) struct Binding {
+    pub(super) owner: Node<Tag>,
+    pub(super) origin: Origin,
+}
+
+pub(super) enum Origin {
+    Existing,
+    Inserted(Option<Place>),
+}
+
+impl Binding {
+    pub(super) fn existing(owner: &Node<Tag>) -> Self {
+        Self {
+            owner: Node::new(owner.index()),
+            origin: Origin::Existing,
+        }
+    }
 }
 
 pub(super) type Place = (links::Index, Option<links::Index>);
@@ -141,46 +153,28 @@ impl<const LANES: usize> Tree<LANES> {
         owner.bind(&mut self.map).into_mut()
     }
 
-    pub(in crate::depot::queue::group) fn intern(
-        &mut self,
-        key: u64,
-        change: &mut Option<Change>,
-    ) -> Result<Node<Tag>, Error<LANES>> {
-        let (mut root, owner) = self.start(key, change)?;
-        match owner {
-            Some(owner) => Ok(owner),
-            None => root.intern(key, change),
-        }
-    }
-
     #[inline(always)]
-    pub(super) fn start(
-        &mut self,
-        key: u64,
-        change: &mut Option<Change>,
-    ) -> Result<(Root<'_, LANES>, Option<Node<Tag>>), Error<LANES>> {
-        let owner = if self.map.is_empty() {
+    pub(super) fn intern(&mut self, key: u64) -> Result<(Root<'_, LANES>, Binding), Error<LANES>> {
+        let binding = if self.map.is_empty() {
             let capacity = self.map.capacity();
             let owner = self
                 .map
                 .vacant()
                 .ok_or(Error::Owners(capacity))?
                 .insert(Entry::new(key));
-            let handle = owner.key();
-            self.root.write(Link::Owner(Node::inserted(handle)));
-            *change = Some(Change {
-                owner: owner.index,
-                branch: None,
-            });
-            Some(Node::inserted(handle))
+            self.root.write(Link::Owner(Node::new(owner.index)));
+            Binding {
+                owner: Node::new(owner.index),
+                origin: Origin::Inserted(None),
+            }
         } else {
-            None
+            Root(self).intern(key)?
         };
-        Ok((Root(self), owner))
+        Ok((Root(self), binding))
     }
 
-    pub(super) fn remove(&mut self, change: Change, key: u64) {
-        if let Some((index, parent)) = change.branch {
+    pub(super) fn remove(&mut self, owner: &Node<Tag>, branch: Option<Place>, key: u64) {
+        if let Some((index, parent)) = branch {
             let branch = Node::<BranchTag>::new(index).bind(&mut self.branches);
             let (removed, spare) = branch.detach().into_spare();
             // SAFETY: a retained branch keeps this tree's root initialized until unlink completes.
@@ -188,8 +182,7 @@ impl<const LANES: usize> Tree<LANES> {
             *root.edge(spare.core, parent, key) = removed.sibling(key);
             spare.cancel();
         }
-        let owner = Node::<Tag>::new(change.owner).bind(&mut self.map);
-        owner.detach().discard();
+        owner.bind(&mut self.map).detach().discard();
     }
 }
 
@@ -199,11 +192,7 @@ impl<'a, const LANES: usize> Root<'a, LANES> {
     }
 
     #[inline(always)]
-    pub(super) fn intern(
-        &mut self,
-        key: u64,
-        change: &mut Option<Change>,
-    ) -> Result<Node<Tag>, Error<LANES>> {
+    pub(super) fn intern(&mut self, key: u64) -> Result<Binding, Error<LANES>> {
         let Tree {
             map,
             branches,
@@ -237,7 +226,7 @@ impl<'a, const LANES: usize> Root<'a, LANES> {
         };
         let entry: &Entry<LANES> = existing.bind(&*map);
         let Some(mask) = mask::Mask::between(key, entry.key) else {
-            return Ok(Node::new(existing.index()));
+            return Ok(Binding::existing(existing));
         };
         let owner = map
             .vacant()
@@ -266,30 +255,23 @@ impl<'a, const LANES: usize> Root<'a, LANES> {
             owner.detach().discard();
             return Err(Error::Branches(capacity));
         };
-        let handle = owner.key();
-        let added = Node::inserted(vacant.handle());
+        let added = Node::new(vacant.index);
         let value = Branch::insert(
             root.edge(vacant.core, parent, key),
             mask,
             added,
-            Node::inserted(handle),
+            Node::new(owner.index),
             key,
         );
         let branch = vacant.insert(value);
-        *change = Some(Change {
-            owner: owner.index,
-            branch: Some((branch.index, parent)),
-        });
-        Ok(Node::inserted(handle))
+        Ok(Binding {
+            owner: Node::new(owner.index),
+            origin: Origin::Inserted(Some((branch.index, parent))),
+        })
     }
 }
 
 impl<const LANES: usize> Tree<LANES> {
-    pub(in crate::depot::queue::group) fn rollback(&mut self, change: Change) {
-        let key = self.get(&Node::new(change.owner)).key;
-        self.remove(change, key);
-    }
-
     pub(in crate::depot::queue::group) fn restore(
         &mut self,
         owner: Node<Tag>,
@@ -338,13 +320,7 @@ impl<const LANES: usize> Tree<LANES> {
         let entry = self.get(owner);
         if entry.heads.iter().all(Option::is_none) {
             let key = entry.key;
-            self.remove(
-                Change {
-                    owner: owner.index(),
-                    branch,
-                },
-                key,
-            );
+            self.remove(owner, branch, key);
         }
     }
 
@@ -352,13 +328,7 @@ impl<const LANES: usize> Tree<LANES> {
         let key = self.get(owner).key;
         // SAFETY: the retained owner keeps this tree's root initialized.
         let (_, branch) = unsafe { self.root.assume_init_ref() }.leaf(&self.branches, key);
-        self.remove(
-            Change {
-                owner: owner.index(),
-                branch,
-            },
-            key,
-        );
+        self.remove(owner, branch, key);
     }
 }
 
@@ -367,8 +337,8 @@ const _: () = {
     assert!(mem::size_of::<Entry<1>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Entry<2>>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Place>>() == 2 * mem::size_of::<u32>());
-    assert!(mem::size_of::<Option<Change>>() == 3 * mem::size_of::<u32>());
-    assert!(mem::size_of::<Result<Node<Tag>, Error<1>>>() <= 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Binding>() <= 4 * mem::size_of::<u32>());
+    assert!(mem::size_of::<Result<Binding, Error<1>>>() <= 2 * mem::size_of::<usize>());
 };
 
 /// Radix nodes and branches share the same admitted lane capacity.

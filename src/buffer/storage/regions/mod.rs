@@ -37,31 +37,33 @@ mod tag;
 mod value;
 
 pub(in crate::buffer) mod retained {
-    use super::{Extent, Shared, resident};
+    use super::{Extent, ResidentBacking, Shared, resident};
     use crate::buffer::{self, raw, storage};
 
     #[derive(Debug)]
-    enum Owner<'d> {
+    enum Backing<'d> {
         Unique(raw::Heap<resident::Budget<'d>>),
         Shared(resident::State<'d>),
     }
 
     #[derive(Debug)]
-    #[repr(C)]
-    pub struct Retained<'d> {
-        bytes: Extent,
-        owner: Owner<'d>,
-    }
+    #[repr(transparent)]
+    pub struct Owner<'d>(Backing<'d>);
+
+    pub type Retained<'d> = Shared<Owner<'d>>;
 
     impl<'d> From<storage::Owned<resident::Budget<'d>>> for Retained<'d> {
         #[inline]
         fn from(value: storage::Owned<resident::Budget<'d>>) -> Self {
             let bytes = Extent::from_bytes(value.as_slice());
             let owner = match value.allocation {
-                Some(heap) => Owner::Unique(heap),
-                None => Owner::Shared(resident::State(resident::Kind::Slice)),
+                Some(heap) => Backing::Unique(heap),
+                None => Backing::Shared(resident::State(resident::Kind::Slice)),
             };
-            Self { bytes, owner }
+            Self {
+                owner: Owner(owner),
+                bytes,
+            }
         }
     }
 
@@ -69,36 +71,49 @@ pub(in crate::buffer) mod retained {
         fn from(value: resident::Shared<'d>) -> Self {
             let Shared { owner, bytes } = value;
             Self {
+                owner: Owner(Backing::Shared(owner)),
                 bytes,
-                owner: Owner::Shared(owner),
             }
         }
     }
 
-    impl<'d> Retained<'d> {
-        pub fn as_slice(&self) -> &[u8] {
-            // SAFETY: constructors retain this exact immutable extent in owner.
-            unsafe { self.bytes.0.as_ref() }
+    impl<'d, O: ResidentBacking<'d>> From<Shared<O>> for Retained<'d> {
+        fn from(value: Shared<O>) -> Self {
+            Self {
+                owner: Owner::shared(value.owner.into_kind()),
+                bytes: value.bytes,
+            }
         }
+    }
+
+    impl<'d> Owner<'d> {
+        pub(in crate::buffer) const fn shared(kind: resident::Kind<'d>) -> Self {
+            Self(Backing::Shared(resident::State(kind)))
+        }
+    }
+
+    impl<'d> Retained<'d> {
+        pub(in crate::buffer) const EMPTY: Self =
+            Shared::empty(Owner::shared(resident::Kind::Slice));
 
         pub fn into_shared(self) -> resident::Shared<'d> {
             let Self { bytes, owner } = self;
-            let owner = match owner {
-                Owner::Unique(heap) => {
+            let owner = match owner.0 {
+                Backing::Unique(heap) => {
                     resident::State(resident::Kind::Resident(heap.into_shared()))
                 }
-                Owner::Shared(owner) => owner,
+                Backing::Shared(owner) => owner,
             };
             Shared { owner, bytes }
         }
     }
 
-    impl buffer::Residency for Retained<'_> {
+    impl buffer::Residency for Owner<'_> {
         #[inline]
         fn resident(&self) -> usize {
-            match &self.owner {
-                Owner::Unique(heap) => heap.capacity().get() as usize,
-                Owner::Shared(owner) => owner.resident(),
+            match &self.0 {
+                Backing::Unique(heap) => heap.capacity().get() as usize,
+                Backing::Shared(owner) => owner.resident(),
             }
         }
     }
@@ -300,53 +315,67 @@ impl<'a: 'd, 'd> From<&'a [u8]> for resident::Shared<'d> {
     }
 }
 
-impl<'d> From<regions::Shared<Option<regions::Tag>>> for resident::Shared<'d> {
+// Each implementation moves the owner of the same initialized extent.
+pub(in crate::buffer) trait ResidentBacking<'d> {
+    fn into_kind(self) -> resident::Kind<'d>;
+
+    fn payer(&self) -> Option<resident::Budget<'d>> {
+        None
+    }
+
+    fn additional(&self, budget: resident::Budget<'d>, bytes: usize) -> usize {
+        match self.payer() {
+            Some(payer) if ptr::eq(payer.core(), budget.core()) => 0,
+            _ => bytes,
+        }
+    }
+}
+
+impl<'d, O: ResidentBacking<'d>> From<Shared<O>> for resident::Shared<'d> {
     #[inline]
-    fn from(region: regions::Shared<Option<regions::Tag>>) -> Self {
+    fn from(region: Shared<O>) -> Self {
         Self {
-            owner: resident::State(
-                region
-                    .owner
-                    .map_or(resident::Kind::Static, resident::Kind::Owned),
-            ),
+            owner: resident::State(region.owner.into_kind()),
             bytes: region.bytes,
         }
     }
 }
 
-impl<'d> From<regions::Shared<crate::buffer::raw::Rc<resident::Budget<'d>>>>
-    for resident::Shared<'d>
-{
-    fn from(region: regions::Shared<crate::buffer::raw::Rc<resident::Budget<'d>>>) -> Self {
-        Self {
-            owner: resident::State(resident::Kind::Resident(region.owner)),
-            bytes: region.bytes,
-        }
+impl<'d> ResidentBacking<'d> for Option<regions::Tag> {
+    fn into_kind(self) -> resident::Kind<'d> {
+        self.map_or(resident::Kind::Static, resident::Kind::Owned)
     }
 }
 
-impl<'pool, 'd, L> From<regions::Shared<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>>>
-    for resident::Shared<'d>
+impl<'d> ResidentBacking<'d> for crate::buffer::raw::Rc<resident::Budget<'d>> {
+    fn into_kind(self) -> resident::Kind<'d> {
+        resident::Kind::Resident(self)
+    }
+
+    fn payer(&self) -> Option<resident::Budget<'d>> {
+        Some(self.seed())
+    }
+}
+
+impl<'d, L> ResidentBacking<'d> for owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    fn from(
-        region: regions::Shared<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>>,
-    ) -> Self {
-        Shared::<Option<Tag>>::from(region).into()
+    fn into_kind(self) -> resident::Kind<'d> {
+        regions::Tag::pool(self).into_kind()
     }
 }
 
-impl<'d> From<regions::Shared<Option<provided::Account<'d>>>> for resident::Shared<'d> {
-    fn from(region: regions::Shared<Option<provided::Account<'d>>>) -> Self {
-        Self {
-            owner: resident::State(
-                region
-                    .owner
-                    .map_or(resident::Kind::Slice, resident::Kind::Provided),
-            ),
-            bytes: region.bytes,
+impl<'d> ResidentBacking<'d> for Option<provided::Account<'d>> {
+    fn into_kind(self) -> resident::Kind<'d> {
+        match self {
+            Some(owner) => resident::Kind::Provided(owner),
+            None => resident::Kind::Slice,
         }
+    }
+
+    fn payer(&self) -> Option<resident::Budget<'d>> {
+        self.as_ref().map(|owner| owner.charge().1)
     }
 }
 

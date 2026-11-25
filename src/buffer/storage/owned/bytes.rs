@@ -44,9 +44,7 @@ impl<P: crate::buffer::raw::Policy> Owned<P> {
     }
 
     pub fn truncate(&mut self, len: usize) {
-        if len < self.len() {
-            self.len = len as u32;
-        }
+        buffer::raw::truncate(&mut self.len, len);
     }
 
     pub fn as_slice(&self) -> &[u8] {

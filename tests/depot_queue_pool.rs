@@ -7,7 +7,6 @@ use common::{
     depot::{
         arena::{linked::RoomAtDrop, pool::Pinned},
         model::drops::{Aligned, Tracked},
-        queue::{Error, Source},
     },
 };
 use o3::{
@@ -85,34 +84,37 @@ fn move_keeps_address() {
 fn admission_is_atomic() {
     let plan = pool::Plan::new(4, 2).expect("four slots and two lanes");
     let mut queues = pool::Lanes::<_>::try_new(plan).expect("queue allocation");
-    let started = cell::Cell::new(Some(0));
     {
         let mut lanes = queues.iter_mut();
         let mut first = lanes.next().expect("first lane");
         let mut second = lanes.next().expect("second lane");
-        assert!(
-            first
-                .try_extend(Source::try_new([10, 11, 12], &started).expect("count"))
-                .expect("first flight fits")
-                .as_slice()
-                .is_empty()
-        );
-        let input = Source::try_new([20, 21], &started).expect("count");
-        let Error { input, cause } = second
-            .try_extend(input)
-            .expect_err("whole flight cannot fit");
+        let reserved = first
+            .borrow_mut()
+            .try_reserve(depot::capacity::Count::new(3))
+            .expect("first flight fits");
+        let input = [20, 21];
+        let cause = second
+            .borrow_mut()
+            .try_reserve(depot::capacity::Count::new(2))
+            .err()
+            .expect("whole flight must remain blocked");
         assert_eq!(cause.requested.get(), 2);
         assert_eq!(cause.available, 1);
-        assert_eq!(input.items, [20, 21]);
-        assert_eq!(started.get(), Some(1));
+        assert_eq!(input, [20, 21]);
+        drop(reserved);
+        let reserved = first
+            .borrow_mut()
+            .try_reserve(depot::capacity::Count::new(3))
+            .expect("cancellation refunded the first flight");
+        // SAFETY: these three items consume the complete three-slot reservation.
+        unsafe { reserved.append([10, 11, 12]) };
         assert_eq!(first.pop_front(), Some(10));
-        assert!(
-            second
-                .try_extend(input)
-                .expect("released slot admits the flight")
-                .as_slice()
-                .is_empty()
-        );
+        let reserved = second
+            .borrow_mut()
+            .try_reserve(depot::capacity::Count::new(2))
+            .expect("released slot admits the flight");
+        // SAFETY: this unchanged input owns exactly the two admitted items.
+        unsafe { reserved.append(input) };
         assert_eq!([first.pop_front(), first.pop_front()], [Some(11), Some(12)]);
         assert_eq!(
             [second.pop_front(), second.pop_front()],
@@ -517,20 +519,28 @@ fn lanes_pack_states() {
 
 #[test]
 fn detached_front_keeps_address_and_credit() {
+    use depot::arena::linked::slots;
+
     let room = [cell::Cell::new(None), cell::Cell::new(None)];
     let arena = Rc::new(depot::raw::Arena::try_new(2usize).expect("two nodes"));
     let (retained, address) = {
-        let mut queue = arena.fifo();
+        let mut ends = fifo::ends::Exclusive::empty();
         for observed in &room {
-            queue
-                .vacant()
-                .expect("unused slot")
-                .push_back(RoomAtDrop(Rc::downgrade(&arena), observed));
+            // SAFETY: these two iterations consume this arena's two admitted nodes.
+            let node =
+                unsafe { arena.reserve() }.insert(RoomAtDrop(Rc::downgrade(&arena), observed));
+            slots::Live::append_ends(unsafe { Proof::new((node, &mut ends)) });
         }
-        let front = std::hint::black_box(queue.front().expect("nonempty queue"));
-        let address = ptr::from_ref(front.get());
-        let retained = front.detach();
-        assert!(queue.vacant().is_none());
+        let (index, front) =
+            std::hint::black_box(unsafe { arena.fifo_front(&ends) }).expect("nonempty queue");
+        let address = ptr::from_ref(front);
+        let retained =
+            depot::raw::Arena::fifo_detach(unsafe { Proof::new(((&*arena, &mut ends), index)) });
+        assert_eq!(arena.available(), 0);
+        let index = ends.head().expect("remaining node");
+        let remaining =
+            depot::raw::Arena::fifo_detach(unsafe { Proof::new(((&*arena, &mut ends), index)) });
+        drop(remaining.into_inner());
         (retained, address)
     };
     assert_eq!(ptr::from_ref(retained.get()), address);

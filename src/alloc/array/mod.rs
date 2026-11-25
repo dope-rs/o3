@@ -1,12 +1,18 @@
-use std::{iter, marker, mem, ops, ptr, slice};
+use std::{mem, ops, ptr, slice};
 
-use crate::{
-    alloc::{self, array},
-    base::cell::region,
-};
+use crate::alloc::{self, array};
 
 mod plan;
 pub use plan::Plan;
+
+/// Allocates an exact array and copies one value into every final slot.
+pub fn try_repeat<T: Copy, const N: usize>(value: T) -> Result<Box<[T; N]>, alloc::Exhausted> {
+    let mut rows = <Box<[mem::MaybeUninit<T>; N]> as alloc::BoxArrayExt<T, N>>::try_uninit()?;
+    rows.fill(mem::MaybeUninit::new(value));
+    // SAFETY: fill initialized every element of this sole exact array allocation.
+    // MaybeUninit<T> preserves T's layout; no element or allocation is moved.
+    Ok(unsafe { Box::from_raw(Box::into_raw(rows).cast::<[T; N]>()) })
+}
 
 /// Owns a completely initialized array and its exact allocation extent.
 #[must_use]
@@ -16,39 +22,6 @@ pub struct Block<T, E: alloc::raw::Extent, S = ()> {
     pub(in crate::alloc::array) extent: E,
     pub(in crate::alloc::array) state: S,
     pub(in crate::alloc::array) pointer: ptr::NonNull<T>,
-}
-
-/// One admitted final position and its exclusively borrowed initialized prefix.
-#[must_use]
-#[derive(Debug)]
-#[repr(C)]
-pub struct Slot<'slot, T> {
-    pub(in crate::alloc) pointer: ptr::NonNull<T>,
-    pub(in crate::alloc) filled: &'slot mut usize,
-    pub(in crate::alloc) value: marker::PhantomData<(region::Identity<'slot>, *mut T)>,
-}
-
-/// Completion of the single insertion admitted by this invariant scope.
-#[must_use]
-#[derive(Debug)]
-#[repr(transparent)]
-pub struct Written<'slot> {
-    value: marker::PhantomData<region::Identity<'slot>>,
-}
-
-impl<'slot, T> Slot<'slot, T> {
-    /// Initializes the admitted position and transfers destruction to its prefix.
-    /// Admission keeps `filled` below the retained extent, so the single consuming
-    /// insertion cannot overflow the initialized prefix.
-    pub fn insert(self, value: T) -> Written<'slot> {
-        // SAFETY: private admission retains this exact uninitialized position
-        // and its backing throughout the invariant callback scope.
-        unsafe { self.pointer.write(value) };
-        *self.filled += 1;
-        Written {
-            value: marker::PhantomData,
-        }
-    }
 }
 
 impl<T, E: alloc::raw::Extent, S> array::Block<mem::MaybeUninit<T>, E, S> {
@@ -69,14 +42,13 @@ impl<T, E: alloc::raw::Extent, S> array::Block<mem::MaybeUninit<T>, E, S> {
         self,
         mut make: impl FnMut(ptr::NonNull<T>) -> Result<T, F>,
     ) -> Result<array::Block<T, E, S>, F> {
-        let source = iter::repeat_n((), self.extent.len());
-        // SAFETY: this source yields exactly the retained allocation's extent.
-        unsafe {
-            alloc::raw::try_map(self, source, move |slot, ()| {
-                let value = make(slot.pointer)?;
-                Ok(slot.insert(value))
-            })
-        }
+        let base = self.pointer.cast::<T>();
+        let values = (0..self.extent.len()).map(move |index| {
+            // SAFETY: each index names a final position in the live backing.
+            make(unsafe { base.add(index) })
+        });
+        // SAFETY: the range covers exactly the extent of this backing.
+        unsafe { alloc::raw::try_fill(self, values) }
     }
 
     /// Initializes every element without requiring its storage index.
@@ -127,16 +99,12 @@ impl<T> Block<T, usize, ()> {
     /// Clones an exact slice in order through a fallible element factory.
     pub fn try_clone(
         source: &[T],
-        mut make: impl FnMut(&T) -> Result<T, alloc::Exhausted>,
+        make: impl FnMut(&T) -> Result<T, alloc::Exhausted>,
     ) -> Result<Self, alloc::Exhausted> {
         let block = array::Plan::from_slice(source).try_allocate(())?;
         // SAFETY: the retained slice supplies exactly the same element type,
         // count and order as the allocation planned from this source.
-        unsafe {
-            alloc::raw::try_map(block, source.iter(), move |slot, item| {
-                Ok(slot.insert(make(item)?))
-            })
-        }
+        unsafe { alloc::raw::try_fill(block, source.iter().map(make)) }
     }
 
     /// Transfers the initialized allocation without copying its elements.

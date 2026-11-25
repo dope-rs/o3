@@ -38,18 +38,6 @@ impl<'a, S: ?Sized, P> Selection<'a, S, P> {
     }
 }
 
-impl buffer::bytes::Cursor<'_, '_> {
-    #[inline]
-    pub fn commit(self) -> usize {
-        Selection {
-            source: self.target,
-            proof: self.consumed,
-        }
-        .consume();
-        self.consumed
-    }
-}
-
 impl<S> Selection<'_, S> {
     pub(in crate::buffer) const fn len(&self) -> usize {
         self.proof

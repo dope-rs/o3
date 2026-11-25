@@ -9,7 +9,10 @@ pub use chain::{
     Chain,
     edit::drain::Drain,
     front::Front,
-    many::{Many, flatten::Flatten},
+    many::{
+        Many,
+        flatten::{self, Flatten},
+    },
     pooled::{Members, Pooled},
     view::{cursor::Cursor, iter::Iter},
 };
@@ -19,7 +22,11 @@ pub use handles::{
     header::Header,
     pool::{Pool, exact::Exact},
 };
-pub use shape::{Shape, nonempty::Nonempty, owners::Owners};
+pub use shape::{
+    Shape,
+    nonempty::Nonempty,
+    owners::Owners,
+};
 
 use crate::{buffer::write::consume, depot::capacity, mem::rc};
 
@@ -168,3 +175,20 @@ const _: () = {
 
 mod tail;
 pub(in crate::buffer) use tail::Tail;
+
+#[derive(Debug)]
+pub enum Chunks<'a, I> {
+    One(Option<&'a [u8]>),
+    Many(I),
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Iterator for Chunks<'a, I> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(value) => value.take(),
+            Self::Many(values) => values.next(),
+        }
+    }
+}

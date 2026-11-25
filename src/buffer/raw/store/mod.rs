@@ -19,7 +19,9 @@ pub unsafe trait Store: AsRef<[u8]> + Sized {
     /// Returns a canonical empty owner, or `None` to restrict the current owner
     /// according to its own empty-storage policy.
     /// A returned owner must expose no bytes and require no allocation.
-    fn empty() -> Option<Self>;
+    fn empty() -> Option<Self> {
+        None
+    }
 
     fn project(slice: buffer::raw::Slice<'_, '_, Self>) {
         slice.apply();
@@ -46,10 +48,6 @@ unsafe impl Store for &mut [u8] {
 
 // SAFETY: View retains its immutable source borrow and only narrows its selected bytes.
 unsafe impl<S: ?Sized> Store for buffer::View<'_, S> {
-    fn empty() -> Option<Self> {
-        None
-    }
-
     fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
         let (target, range) = slice.into_parts();
         // SAFETY: this selection retains the view and bounds within its unchanged bytes.
@@ -59,10 +57,6 @@ unsafe impl<S: ?Sized> Store for buffer::View<'_, S> {
 
 // SAFETY: shared Vec access preserves its bytes; projection keeps its allocation.
 unsafe impl Store for Vec<u8> {
-    fn empty() -> Option<Self> {
-        None
-    }
-
     #[inline]
     fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
         let (target, range) = slice.into_parts();

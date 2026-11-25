@@ -36,3 +36,34 @@ impl<'a, 'b, T, Tag> Entry<'a, 'b, T, Tag> {
 
 const _: () =
     assert!(mem::size_of::<Entry<'static, 'static, u64, ()>>() == 2 * mem::size_of::<usize>());
+
+pub(crate) struct Drain<'a, T, Tag = ()> {
+    store: &'a slots::Store<T>,
+    next: slots::Index<Tag>,
+}
+
+impl<'a, T, Tag> Drain<'a, T, Tag> {
+    /// # Safety
+    /// Transfer the complete, disjoint, tracked partition starting at `next` in this store.
+    pub(crate) unsafe fn new(store: &'a slots::Store<T>, next: slots::Index<Tag>) -> Self {
+        Self { store, next }
+    }
+}
+
+impl<'a, T, Tag> Iterator for Drain<'a, T, Tag> {
+    type Item = slots::Live<T, &'a slots::Store<T>, Tag>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let head = self.next;
+        head.get()?;
+        // SAFETY: keep the successor before transferring this initialized slot and its return right.
+        self.next = unsafe { self.store.next(head) };
+        Some(unsafe { self.store.detached(head) })
+    }
+}
+
+impl<T, Tag> Drop for Drain<'_, T, Tag> {
+    fn drop(&mut self) {
+        for _ in self {}
+    }
+}

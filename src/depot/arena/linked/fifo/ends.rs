@@ -25,24 +25,12 @@ impl<L: crate::depot::raw::Link> State<L> {
         self.head == L::NONE
     }
 
-    unsafe fn push_front(
-        ends: &cell::Cell<Self>,
-        index: L::Item,
-        publish: impl FnOnce(Option<L::Item>),
-    ) {
-        let previous = ends.get().head.item();
-        publish(previous);
+    unsafe fn push_front(ends: &cell::Cell<Self>, index: L::Item, previous: Option<L::Item>) {
         let link = unsafe { L::some(index) };
         Self::set_front(ends, link, link, previous.is_none());
     }
 
-    unsafe fn push_back(
-        ends: &cell::Cell<Self>,
-        index: L::Item,
-        publish: impl FnOnce(Option<L::Item>),
-    ) {
-        let previous = ends.get().tail.item();
-        publish(previous);
+    unsafe fn push_back(ends: &cell::Cell<Self>, index: L::Item, previous: Option<L::Item>) {
         let link = unsafe { L::some(index) };
         Self::set_back(ends, link, link, previous.is_none());
     }
@@ -56,16 +44,7 @@ impl<L: crate::depot::raw::Link> State<L> {
         state.tail = tail;
     }
 
-    unsafe fn append(
-        ends: &cell::Cell<Self>,
-        source: &mut Self,
-        publish: impl FnOnce(Option<L::Item>, L::Item),
-    ) {
-        let Some(front) = source.head.item() else {
-            return;
-        };
-        let previous = ends.get().tail.item();
-        publish(previous, front);
+    unsafe fn append(ends: &cell::Cell<Self>, source: &mut Self, previous: Option<L::Item>) {
         Self::set_back(ends, source.head, source.tail, previous.is_none());
         *source = Self::EMPTY;
     }
@@ -144,6 +123,10 @@ impl<L: crate::depot::raw::Link> Exclusive<L> {
         self.0.head.item()
     }
 
+    pub fn back(&self) -> Option<L::Item> {
+        self.0.tail.item()
+    }
+
     pub(crate) const fn head_raw(&self) -> L {
         self.0.head
     }
@@ -164,28 +147,20 @@ impl<L: crate::depot::raw::Link> Exclusive<L> {
         })
     }
 
-    /// Prepends the retained detached slot through its exact publication callback.
-    pub fn push_front<F: FnOnce(Option<L::Item>)>(
-        proof: depot::raw::Proof<(&mut Self, L::Item, F), fifo::Prepend>,
+    /// Publishes the initialized slot after linking its exact previous head.
+    pub fn push_front(
+        proof: depot::raw::Proof<(&mut Self, L::Item, Option<L::Item>), fifo::Prepend>,
     ) {
-        let (owner, index, publish) = proof.into_inner();
-        unsafe { State::push_front(cell::Cell::from_mut(&mut owner.0), index, publish) };
+        let (owner, index, previous) = proof.into_inner();
+        unsafe { State::push_front(cell::Cell::from_mut(&mut owner.0), index, previous) };
     }
 
-    /// Appends the retained detached tail through its exact publication callback.
-    pub fn push_back<F: FnOnce(Option<L::Item>)>(
-        proof: depot::raw::Proof<(&mut Self, L::Item, F), fifo::Append>,
+    /// Publishes the initialized slot after its exact previous tail was linked.
+    pub fn push_back(
+        proof: depot::raw::Proof<(&mut Self, L::Item, Option<L::Item>), fifo::Append>,
     ) {
-        let (owner, index, publish) = proof.into_inner();
-        unsafe { State::push_back(cell::Cell::from_mut(&mut owner.0), index, publish) };
-    }
-
-    /// Appends the proved disjoint source chain and empties its original owner.
-    pub fn append<F: FnOnce(Option<L::Item>, L::Item)>(
-        proof: depot::raw::Proof<(&mut Self, &mut Self, F), fifo::Join>,
-    ) {
-        let (owner, source, publish) = proof.into_inner();
-        unsafe { State::append(cell::Cell::from_mut(&mut owner.0), &mut source.0, publish) };
+        let (owner, index, previous) = proof.into_inner();
+        unsafe { State::push_back(cell::Cell::from_mut(&mut owner.0), index, previous) };
     }
 }
 
@@ -231,28 +206,24 @@ impl<L: crate::depot::raw::Link> Cell<L> {
         Some(result)
     }
 
-    /// Prepends the retained detached slot through its exact publication callback.
-    pub fn push_front<F: FnOnce(Option<L::Item>)>(
-        proof: depot::raw::Proof<(&Self, L::Item, F), fifo::Prepend>,
-    ) {
-        let (owner, index, publish) = proof.into_inner();
-        unsafe { State::push_front(&owner.0, index, publish) };
+    /// Publishes the initialized slot after linking its exact previous head.
+    pub fn push_front(proof: depot::raw::Proof<(&Self, L::Item, Option<L::Item>), fifo::Prepend>) {
+        let (owner, index, previous) = proof.into_inner();
+        unsafe { State::push_front(&owner.0, index, previous) };
     }
 
-    /// Appends the retained detached tail through its exact publication callback.
-    pub fn push_back<F: FnOnce(Option<L::Item>)>(
-        proof: depot::raw::Proof<(&Self, L::Item, F), fifo::Append>,
-    ) {
-        let (owner, index, publish) = proof.into_inner();
-        unsafe { State::push_back(&owner.0, index, publish) };
+    /// Publishes the initialized slot after its exact previous tail was linked.
+    pub fn push_back(proof: depot::raw::Proof<(&Self, L::Item, Option<L::Item>), fifo::Append>) {
+        let (owner, index, previous) = proof.into_inner();
+        unsafe { State::push_back(&owner.0, index, previous) };
     }
 
     /// Appends the proved disjoint source chain and empties its original owner.
-    pub fn append<F: FnOnce(Option<L::Item>, L::Item)>(
-        proof: depot::raw::Proof<(&Self, &mut Exclusive<L>, F), fifo::Join>,
+    pub fn append(
+        proof: depot::raw::Proof<(&Self, &mut Exclusive<L>, Option<L::Item>), fifo::Join>,
     ) {
-        let (owner, source, publish) = proof.into_inner();
-        unsafe { State::append(&owner.0, &mut source.0, publish) };
+        let (owner, source, previous) = proof.into_inner();
+        unsafe { State::append(&owner.0, &mut source.0, previous) };
     }
 }
 
@@ -269,22 +240,25 @@ unsafe impl<L: depot::raw::Link> EndsPop<L> for &Cell<L> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<State<u16>>() == 2 * mem::size_of::<u16>());
-    assert!(mem::size_of::<State<u32>>() == 2 * mem::size_of::<u32>());
-    assert!(mem::size_of::<Exclusive<u16>>() == 2 * mem::size_of::<u16>());
-    assert!(mem::size_of::<Exclusive<u32>>() == 2 * mem::size_of::<u32>());
-    assert!(mem::size_of::<Cell<u16>>() == 2 * mem::size_of::<u16>());
-    assert!(mem::size_of::<Cell<u32>>() == 2 * mem::size_of::<u32>());
-    assert!(mem::align_of::<Exclusive<u32>>() == mem::align_of::<State<u32>>());
-    assert!(mem::size_of::<Option<Exclusive<u16>>>() == mem::size_of::<Option<State<u16>>>());
-    assert!(mem::size_of::<Option<Exclusive<u32>>>() == mem::size_of::<Option<State<u32>>>());
-    assert!(mem::size_of::<Front<&'static mut Exclusive>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Front<&'static Cell>>() == 2 * mem::size_of::<usize>());
+    let _: [(); mem::size_of::<State<u16>>()] = [(); 2 * mem::size_of::<u16>()];
+    let _: [(); mem::size_of::<State<u32>>()] = [(); 2 * mem::size_of::<u32>()];
+    let _: [(); mem::size_of::<Exclusive<u16>>()] = [(); 2 * mem::size_of::<u16>()];
+    let _: [(); mem::size_of::<Exclusive<u32>>()] = [(); 2 * mem::size_of::<u32>()];
+    let _: [(); mem::size_of::<Cell<u16>>()] = [(); 2 * mem::size_of::<u16>()];
+    let _: [(); mem::size_of::<Cell<u32>>()] = [(); 2 * mem::size_of::<u32>()];
+    let _: [(); mem::align_of::<Exclusive<u32>>()] = [(); mem::align_of::<State<u32>>()];
+    let _: [(); mem::size_of::<Option<Exclusive<u16>>>()] =
+        [(); mem::size_of::<Option<State<u16>>>()];
+    let _: [(); mem::size_of::<Option<Exclusive<u32>>>()] =
+        [(); mem::size_of::<Option<State<u32>>>()];
+    let _: [(); mem::size_of::<Front<&'static mut Exclusive>>()] =
+        [(); 2 * mem::size_of::<usize>()];
+    let _: [(); mem::size_of::<Front<&'static Cell>>()] = [(); 2 * mem::size_of::<usize>()];
 };
 
 impl<Tag> ends::Exclusive<slots::Index<Tag>> {
     /// # Safety
-    /// Both ends delimit the same exclusively owned, nonempty partition.
+    /// Both ends delimit the same exclusive partition, or both are absent.
     pub(crate) const unsafe fn from_ends(head: slots::Index<Tag>, tail: slots::Index<Tag>) -> Self {
         Self(State { head, tail })
     }
@@ -296,12 +270,12 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
         store: &slots::Store<T>,
         index: slots::Index<Tag>,
     ) {
+        let previous = self.back();
         unsafe {
-            State::push_back(cell::Cell::from_mut(&mut self.0), index, |previous| {
-                if let Some(previous) = previous {
-                    store.set_next(previous, index);
-                }
-            });
+            if let Some(previous) = previous {
+                store.set_next(previous, index);
+            }
+            State::push_back(cell::Cell::from_mut(&mut self.0), index, previous);
         }
     }
 
@@ -329,6 +303,29 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
     }
 
     /// # Safety
+    /// This nonempty chain has one available tracked slot. The disjoint input
+    /// is transferred here and must subsequently be overwritten or forgotten.
+    pub(crate) unsafe fn move_one<const FRONT: bool, T>(
+        &mut self,
+        store: &slots::Store<T>,
+        value: &mut T,
+    ) {
+        store.debit(depot::capacity::Count::new(1));
+        let next = if FRONT {
+            self.0.head
+        } else {
+            slots::Index::NONE
+        };
+        let (index, slot) = unsafe { store.claim(Some(next)) };
+        unsafe { std::ptr::copy_nonoverlapping(value, slot.cast(), 1) };
+        if FRONT {
+            self.0.head = index;
+        } else {
+            unsafe { self.append_chain(store, Self::from_ends(index, index)) };
+        }
+    }
+
+    /// # Safety
     /// Both partitions are nonempty, disjoint, and belong to `store`.
     pub(crate) unsafe fn append_chain<T>(&mut self, store: &slots::Store<T>, source: Self) {
         unsafe { store.set_next(self.0.tail, source.0.head) };
@@ -340,19 +337,6 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
     pub(crate) unsafe fn unlink<T>(&mut self, store: &slots::Store<T>, index: slots::Index<Tag>) {
         unsafe { self.advance(store.next(index)) };
     }
-
-    /// # Safety
-    /// This owner retains a disjoint live partition in `store`, with tracked reclamation.
-    pub(crate) unsafe fn clear<T>(self, store: &slots::Store<T>, mut before: impl FnMut(&T)) {
-        let mut head = self.0.head;
-        while head != slots::Index::NONE {
-            let index = head;
-            // SAFETY: consuming the partition transfers its suffix before this slot is reclaimed.
-            head = unsafe { store.next(index) };
-            let item = unsafe { store.detached(index) };
-            before(item.get());
-        }
-    }
 }
 
-const _: () = assert!(mem::size_of::<ends::Exclusive<slots::Index>>() == 2 * mem::size_of::<u32>());
+const _: [(); mem::size_of::<ends::Exclusive<slots::Index>>()] = [(); 2 * mem::size_of::<u32>()];

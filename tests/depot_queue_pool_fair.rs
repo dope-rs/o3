@@ -52,6 +52,7 @@ fn plan_bounds() {
 
 #[test]
 fn settles_permits() {
+    let [axis] = Axis::ALL;
     region::Token::scope(|mut token| {
         let plan = (fair::Plan::new(2, 1)).expect("two slots must fit one lane");
         let lanes = (fair::Lanes::<u64>::try_new(plan, &token))
@@ -70,7 +71,7 @@ fn settles_permits() {
             assert!(
                 cause
                     == Cause::Exhausted {
-                        axis: Axis::at::<0>(),
+                        axis,
                         required: 1,
                         available: 0,
                     }
@@ -87,7 +88,7 @@ fn settles_permits() {
         assert_eq!(lane.view(&token).front(), Some(&7));
 
         let take = lane.front_entry(&mut token).expect("retained head");
-        let (value, permit) = take();
+        let (value, permit) = take.into();
         assert_eq!(value, 7);
         assert_eq!(lane.view(&token).len(), 0);
         permit.push_back(&mut token, 9);
@@ -113,6 +114,7 @@ fn settles_permits() {
 
 #[test]
 fn protects_idle_lanes() {
+    let [axis] = Axis::ALL;
     for first in 0..3 {
         region::Token::scope(|mut token| {
             let plan = (fair::Plan::new(5, 3)).expect("five slots must fit three lanes");
@@ -136,7 +138,7 @@ fn protects_idle_lanes() {
                 permit.push_back(&mut token, value);
             }
             let full = Cause::Exhausted {
-                axis: Axis::at::<0>(),
+                axis,
                 required: 1,
                 available: 0,
             };

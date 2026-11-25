@@ -107,7 +107,7 @@ impl<const MIN: u32, const MAX: u32> NonZeroU32<MIN, MAX> {
     }
 
     pub const fn from_usize(value: usize) -> Option<Self> {
-        if usize::BITS <= u32::BITS || value <= u32::MAX as usize {
+        if value <= u32::MAX as usize {
             Self::new(value as u32)
         } else {
             None

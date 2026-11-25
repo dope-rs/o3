@@ -1,88 +1,111 @@
-use std::{array, hint};
+use std::{array, cell::Cell, hint, mem::MaybeUninit};
 
-use crate::mem::{self, credit::fair};
+use crate::mem::{
+    credit::fair,
+    raw::{Amount, Word},
+};
 
-/// Pure accounting values; source ownership and commit authority stay with the caller.
-#[derive(Clone, Copy, Debug)]
-#[must_use]
-pub struct Balance<const N: usize, W: mem::raw::Word> {
-    held: [W; N],
-    shared: [W; N],
+pub fn try_acquire<
+    const COMMIT: bool,
+    const N: usize,
+    W: Word,
+    A: Amount<N, W>,
+    E: From<fair::Cause<W, N>>,
+>(
+    held: &Cell<[W; N]>,
+    shared: &Cell<[W; N]>,
+    reserve: &[W; N],
+    amount: A,
+) -> Result<(), E> {
+    let amount = amount.get();
+    let held = held.as_array_of_cells();
+    let shared = shared.as_array_of_cells();
+    let mut next = [const { MaybeUninit::<(W, W)>::uninit() }; N];
+    for index in A::AXES {
+        let current = held[index].get();
+        let request = amount[index];
+        let Some(total) = current.checked_add(request) else {
+            hint::cold_path();
+            return Err(fair::Cause::Overflow {
+                axis: fair::Axis::<N>::ALL[index],
+                held: current,
+                requested: request,
+            }
+            .into());
+        };
+        let required = required(current, reserve[index], request);
+        let available = shared[index].get();
+        if required > available {
+            return Err(fair::Cause::Exhausted {
+                axis: fair::Axis::<N>::ALL[index],
+                required,
+                available,
+            }
+            .into());
+        }
+        if COMMIT {
+            next[index].write((total, available - required));
+        }
+    }
+    if COMMIT {
+        for index in A::AXES {
+            // SAFETY: the completed first loop initialized every active-axis pair.
+            let (next_held, next_shared) = unsafe { next[index].assume_init() };
+            held[index].set(next_held);
+            shared[index].set(next_shared);
+        }
+    }
+    Ok(())
 }
 
-impl<const N: usize, W: mem::raw::Word> Balance<N, W> {
-    pub const fn new(held: [W; N], shared: [W; N]) -> Self {
-        const { assert!(N != 0) };
-        Self { held, shared }
+/// # Safety
+/// Exact held-plus-amount sums fit W and all shared demand remains available.
+pub unsafe fn acquire_raw<const N: usize, W: Word, A: Amount<N, W>>(
+    held: &Cell<[W; N]>,
+    shared: &Cell<[W; N]>,
+    reserve: &[W; N],
+    amount: A,
+) {
+    let amount = amount.get();
+    let held = held.as_array_of_cells();
+    let shared = shared.as_array_of_cells();
+    for axis in A::AXES {
+        let current = held[axis].get();
+        let required = required(current, reserve[axis], amount[axis]);
+        held[axis].set(current + amount[axis]);
+        shared[axis].set(shared[axis].get() - required);
     }
+}
 
-    pub fn into_parts(self) -> ([W; N], [W; N]) {
-        (self.held, self.shared)
-    }
+pub fn demand<const N: usize, W: Word, A: Amount<N, W>>(
+    held: &Cell<[W; N]>,
+    reserve: &[W; N],
+    amount: A,
+) -> [W; N] {
+    let amount = amount.get();
+    let held = held.as_array_of_cells();
+    array::from_fn(|axis| required(held[axis].get(), reserve[axis], amount[axis]))
+}
 
-    /// Admits the exact amount without changing source accounts.
-    pub fn try_acquire(
-        mut self,
-        reserve: [W; N],
-        amount: [W; N],
-    ) -> Result<Self, fair::Cause<W, N>> {
-        for index in 0..N {
-            let current = self.held[index];
-            let request = amount[index];
-            let Some(total) = current.checked_add(request) else {
-                hint::cold_path();
-                return Err(fair::Cause::Overflow {
-                    axis: fair::Axis::<N>::ALL[index],
-                    held: current,
-                    requested: request,
-                });
-            };
-            let required = Self::required(current, reserve[index], request);
-            if required > self.shared[index] {
-                return Err(fair::Cause::Exhausted {
-                    axis: fair::Axis::<N>::ALL[index],
-                    required,
-                    available: self.shared[index],
-                });
-            }
-            self.held[index] = total;
-            self.shared[index] = self.shared[index] - required;
-        }
-        Ok(self)
+/// # Safety
+/// These exact accounts hold the disjoint acquisition; conserved shared capacity bounds every refund.
+pub unsafe fn release_raw<const N: usize, W: Word, A: Amount<N, W>>(
+    held: &Cell<[W; N]>,
+    shared: &Cell<[W; N]>,
+    reserve: &[W; N],
+    amount: A,
+) {
+    let amount = amount.get();
+    let held = held.as_array_of_cells();
+    let shared = shared.as_array_of_cells();
+    for axis in A::AXES {
+        let current = held[axis].get();
+        let returned = current.sub_or_zero(reserve[axis]).min(amount[axis]);
+        held[axis].set(current - amount[axis]);
+        shared[axis].set(shared[axis].get() + returned);
     }
+}
 
-    /// # Safety
-    /// Exact held-plus-amount sums fit `W`, and every shared demand is available.
-    /// Sealed word operations cannot reenter between the admitted reads and commit.
-    pub unsafe fn acquire_raw(mut self, reserve: [W; N], amount: [W; N]) -> Self {
-        for axis in 0..N {
-            let total = self.held[axis] + amount[axis];
-            let required = Self::required(self.held[axis], reserve[axis], amount[axis]);
-            self.held[axis] = total;
-            self.shared[axis] = self.shared[axis] - required;
-        }
-        self
-    }
-
-    /// Computes incremental shared demand without requiring the requested sum to fit.
-    /// This does not admit the request or change either account.
-    pub fn demand(self, reserve: [W; N], amount: [W; N]) -> [W; N] {
-        array::from_fn(|axis| Self::required(self.held[axis], reserve[axis], amount[axis]))
-    }
-
-    /// # Safety
-    /// This state holds the amount; returning its disjoint acquisition conserves
-    /// the issuing shared capacity, so every refund fits `W` regardless of order.
-    pub unsafe fn release_raw(mut self, reserve: [W; N], amount: [W; N]) -> Self {
-        for axis in 0..N {
-            let returned = self.held[axis].sub_or_zero(reserve[axis]).min(amount[axis]);
-            self.held[axis] = self.held[axis] - amount[axis];
-            self.shared[axis] = self.shared[axis] + returned;
-        }
-        self
-    }
-
-    fn required(held: W, reserve: W, amount: W) -> W {
-        amount.sub_or_zero(reserve.sub_or_zero(held))
-    }
+fn required<W: Word>(held: W, reserve: W, amount: W) -> W {
+    amount.sub_or_zero(reserve.sub_or_zero(held))
 }

@@ -28,6 +28,7 @@ pub struct Input<'input, R: buffer::Source, B = ()> {
 
 impl<'input, R: buffer::Source> Input<'input, R> {
     /// Parses and consumes within one exclusive source borrow and fresh brand.
+    #[inline(always)]
     pub fn consume<T, const MAX: u32>(
         source: &mut R,
         run: impl for<'id, 'a> FnOnce(Input<'a, R, Brand<'id>>) -> (Option<End<'id, MAX>>, T),

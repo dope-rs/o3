@@ -16,12 +16,22 @@ use crate::{
     depot::{
         arena::linked::{fifo::ends, slots},
         capacity,
+        raw::Proof,
     },
 };
 
 pub(in crate::buffer::segments::chain) enum Promotion<'a> {
-    Vacant(slots::Vacant<Descriptor, &'a slots::Store<Descriptor>>),
+    Reserved(slots::Reserve<Descriptor, &'a slots::Store<Descriptor>>),
     Occupied(slots::Live<Descriptor, &'a slots::Store<Descriptor>>),
+}
+
+impl<'a> Promotion<'a> {
+    #[inline(always)]
+    pub(in crate::buffer::segments::chain) fn try_reserve(
+        store: &'a slots::Store<Descriptor>,
+    ) -> Result<Self, capacity::Shortage> {
+        slots::Reserve::try_new(store, capacity::Count::new(1)).map(Self::Reserved)
+    }
 }
 
 impl Key {
@@ -53,7 +63,12 @@ impl Key {
                     totals,
                 };
                 let index = match promotion {
-                    Promotion::Vacant(slot) => unsafe { slot.insert(desc).into_index() },
+                    Promotion::Reserved(mut reserve) => {
+                        // SAFETY: promotion owns exactly one unused descriptor credit.
+                        unsafe {
+                            slots::Reserve::claim(Proof::new(&mut reserve), desc).into_index()
+                        }
+                    }
                     Promotion::Occupied(slot) => {
                         // SAFETY: the donated initialized slot owns no remaining source nodes.
                         let (store, index) = unsafe { slot.into_raw_parts() };
@@ -80,6 +95,11 @@ pub(in crate::buffer::segments) enum Rejected {
     Capacity(segments::Count, Totals, Cause),
 }
 
+pub(in crate::buffer::segments::chain) enum Joined {
+    Target,
+    Source,
+}
+
 impl<T: buffer::raw::Segment> Chain<T> {
     /// Joins two chains from this exact pool without touching payload owners.
     pub fn try_append(&mut self, source: &mut Self) -> Result<(), segments::Error> {
@@ -88,8 +108,7 @@ impl<T: buffer::raw::Segment> Chain<T> {
         }
         if let Some(from) = source.key.state() {
             // SAFETY: these disjoint chains own the decoded keys in the same pool.
-            unsafe { Self::join::<true>((self.key.state(), self), (from, source)) }
-                .map_err(Rejected::into_error)?;
+            unsafe { Self::join::<true, false>((self.key.state(), self), (from, source)) }?;
         }
         Ok(())
     }
@@ -101,33 +120,41 @@ impl<T: buffer::raw::Segment> Chain<T> {
     ) -> Result<(), crate::mem::Rejected<segments::Many<T>, segments::Error>> {
         let same = self.is_same(source.as_chain());
         // SAFETY: the exclusive Many edit retains its descriptor and both pools are unchanged.
-        unsafe { Self::join_from(same, (self.key.state(), self), source.edit()) }
-            .map_err(|error| crate::mem::Rejected::new(source, error.into_error()))
-    }
-
-    /// # Safety
-    /// Both keys belong to their exclusive chains and `same` is their pool identity.
-    pub(in crate::buffer::segments::chain) unsafe fn join_from<'a>(
-        same: bool,
-        target: impl Into<(Option<Occupied>, &'a mut Self)>,
-        source: impl Into<(Occupied, &'a mut Self)>,
-    ) -> Result<(), Rejected>
-    where
-        T: 'a,
-    {
-        if same {
-            unsafe { Self::join::<true>(target, source) }
-        } else {
-            unsafe { Self::join::<false>(target, source) }
+        match unsafe { Self::join_from::<false>(same, (self.key.state(), self), source.edit()) } {
+            // SAFETY: the fixed target accepted the source's complete partition.
+            Ok(_) => {
+                unsafe { source.0.release_empty() };
+                Ok(())
+            }
+            Err(error) => Err(crate::mem::Rejected::new(source, error.into())),
         }
     }
 
     /// # Safety
-    /// Each owner retains its supplied key. SAME is their pool identity.
-    unsafe fn join<'a, const SAME: bool>(
+    /// Both keys belong to their exclusive chains and `same` is their pool identity.
+    /// EITHER permits the target to take the source's pool when both are consumed.
+    pub(in crate::buffer::segments::chain) unsafe fn join_from<'a, const EITHER: bool>(
+        same: bool,
         target: impl Into<(Option<Occupied>, &'a mut Self)>,
         source: impl Into<(Occupied, &'a mut Self)>,
-    ) -> Result<(), Rejected>
+    ) -> Result<Joined, Rejected>
+    where
+        T: 'a,
+    {
+        if same {
+            unsafe { Self::join::<true, false>(target, source) }
+        } else {
+            unsafe { Self::join::<false, EITHER>(target, source) }
+        }
+    }
+
+    /// # Safety
+    /// Each owner retains its supplied key. SAME is their pool identity. Only a
+    /// consuming join may select EITHER pool for the result.
+    unsafe fn join<'a, const SAME: bool, const EITHER: bool>(
+        target: impl Into<(Option<Occupied>, &'a mut Self)>,
+        source: impl Into<(Occupied, &'a mut Self)>,
+    ) -> Result<Joined, Rejected>
     where
         T: 'a,
     {
@@ -135,7 +162,7 @@ impl<T: buffer::raw::Segment> Chain<T> {
         let (from, source) = source.into();
         if SAME && prior.is_none() {
             mem::swap(&mut target.key, &mut source.key);
-            return Ok(());
+            return Ok(Joined::Target);
         }
         let (current, len, resident) = unsafe { target.totals_at(prior.as_ref()) };
         let (added, bytes, retained) = unsafe { source.totals_at(Some(&from)) };
@@ -163,27 +190,60 @@ impl<T: buffer::raw::Segment> Chain<T> {
             unsafe { desc.links.link_front(nodes, *left) };
             desc.totals = sum;
             target.key = mem::replace(&mut source.key, Key::EMPTY);
-            return Ok(());
+            return Ok(Joined::Target);
         }
+        let needed = capacity::Count::new(added.into_raw());
+        if !SAME {
+            let reject = |shortage| Rejected::Capacity(current, sum, Cause::Nodes(shortage));
+            if EITHER && let (Some(Occupied::Multi(left)), Occupied::Multi(right)) = (&prior, &from)
+            {
+                let source_nodes = handles::nodes(&source.handle);
+                let prefix_count = capacity::Count::new(current.into_raw());
+                let prefer_prefix = current < added;
+                let prepend = if prefer_prefix && source_nodes.check(prefix_count).is_ok() {
+                    true
+                } else if let Err(shortage) = nodes.check(needed) {
+                    if prefer_prefix || source_nodes.check(prefix_count).is_err() {
+                        return Err(reject(shortage));
+                    }
+                    true
+                } else {
+                    false
+                };
+                if prepend {
+                    // SAFETY: the destination admitted the prefix. Its descriptor keeps its own tail.
+                    let reserve = unsafe { slots::Reserve::new(source_nodes, prefix_count) };
+                    let prefix = unsafe { descs.take::<_, true>(*left) }.links;
+                    let desc =
+                        unsafe { &mut *handles::descriptors(&source.handle).value_ptr(*right) };
+                    unsafe {
+                        reserve.move_through::<true>(
+                            nodes,
+                            prefix.head_raw(),
+                            prefix.tail_raw(),
+                            &mut desc.links,
+                        )
+                    };
+                    desc.totals = sum;
+                    target.key = Key::EMPTY;
+                    return Ok(Joined::Source);
+                }
+            } else {
+                nodes.check(needed).map_err(reject)?;
+            }
+        }
+        let promotion = if sum.count.get() > 1 && !matches!(prior, Some(Occupied::Multi(_))) {
+            Some(Promotion::try_reserve(descs).map_err(|shortage| {
+                Rejected::Capacity(current, sum, Cause::Descriptors(shortage))
+            })?)
+        } else {
+            None
+        };
+        // All fallible admissions are complete. Debit the destination before recycling any source slot.
         let reserve = if SAME {
             None
         } else {
-            Some(
-                slots::Reserve::try_new(nodes, capacity::Count::new(added.into_raw()))
-                    .map_err(|shortage| Rejected::Capacity(current, sum, Cause::Nodes(shortage)))?,
-            )
-        };
-        let promotion = if sum.count.get() > 1 && !matches!(prior, Some(Occupied::Multi(_))) {
-            let Some(slot) = descs.vacant() else {
-                return Err(Rejected::Capacity(
-                    current,
-                    sum,
-                    Cause::Descriptors(capacity::Shortage::ONE),
-                ));
-            };
-            Some(Promotion::Vacant(slot))
-        } else {
-            None
+            Some(unsafe { slots::Reserve::new(nodes, needed) })
         };
         let input = match from {
             // SAFETY: the exclusive source owns this singleton or the descriptor's whole partition.
@@ -193,7 +253,6 @@ impl<T: buffer::raw::Segment> Chain<T> {
             }
         };
         let moved = match reserve {
-            // SAFETY: the distinct target has admitted the entire nonempty source.
             Some(reserve) => unsafe { reserve.move_from(handles::nodes(&source.handle), input) },
             None => input,
         };
@@ -204,41 +263,29 @@ impl<T: buffer::raw::Segment> Chain<T> {
                 .append(&target.handle, prior, promotion, moved, sum)
         };
         source.key = Key::EMPTY;
-        Ok(())
+        Ok(Joined::Target)
     }
 }
 
-impl<T: buffer::raw::Segment> TryFrom<(Self, Self)> for segments::Many<T> {
-    type Error = crate::mem::Rejected<(Self, Self), assembly::Error>;
-
-    fn try_from((mut first, mut second): (Self, Self)) -> Result<Self, Self::Error> {
-        let same = first.as_chain().is_same(second.as_chain());
-        // SAFETY: the two exclusive edits retain the compared pools and their live descriptors.
-        match unsafe { Chain::<T>::join_from(same, first.edit(), second.edit()) } {
-            Ok(()) => Ok(first),
-            Err(Rejected::Total(cause)) => Err(crate::mem::Rejected::new(
-                (first, second),
-                assembly::Error::Total(cause),
-            )),
-            Err(Rejected::Capacity(current, sum, cause)) => {
-                match segments::Exact::try_reserve(current, sum) {
-                    // SAFETY: capacity rejection leaves both admitted source chains untouched.
-                    Ok(exact) => Ok(unsafe { exact.join(first, second) }),
-                    Err(error) => Err(crate::mem::Rejected::new(
-                        (first, second),
-                        cause.allocation(error),
-                    )),
-                }
+impl Rejected {
+    #[inline(always)]
+    pub(in crate::buffer::segments::chain) fn try_reserve<T: buffer::raw::Segment>(
+        self,
+    ) -> Result<segments::Exact<T, ()>, assembly::Error> {
+        match self {
+            Self::Total(error) => Err(assembly::Error::Total(error)),
+            Self::Capacity(current, sum, cause) => {
+                segments::Exact::try_reserve(current, sum).map_err(|error| cause.allocation(error))
             }
         }
     }
 }
 
-impl Rejected {
-    pub(in crate::buffer::segments) fn into_error(self) -> segments::Error {
-        match self {
-            Self::Total(cause) => cause.into(),
-            Self::Capacity(_, _, cause) => cause.into_error(),
+impl From<Rejected> for segments::Error {
+    fn from(rejection: Rejected) -> Self {
+        match rejection {
+            Rejected::Total(cause) => cause.into(),
+            Rejected::Capacity(_, _, cause) => cause.into_error(),
         }
     }
 }

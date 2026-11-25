@@ -1,20 +1,17 @@
 use std::num::NonZero;
 
-pub(in crate::buffer::segments::chain) use join::Promotion;
-pub(in crate::buffer::segments) use remove::{Multi, Remaining};
-use segments::{Many, assembly, assembly::total};
+pub(in crate::buffer::segments::chain) use join::{Joined, Promotion, Rejected};
+pub(in crate::buffer::segments) use remove::Multi;
+use segments::{assembly, assembly::total};
 
 use crate::{
     buffer,
     buffer::{
         segments,
-        segments::{Chain, Handle, Key, handles},
+        segments::{Key, handles},
         storage::NonEmpty,
     },
-    depot::{
-        arena::linked::{fifo::ends, slots},
-        capacity,
-    },
+    depot::{arena::linked::slots, capacity},
 };
 
 pub(in crate::buffer::segments) mod drain;
@@ -23,43 +20,12 @@ mod insert;
 mod join;
 mod remove;
 
-pub(in crate::buffer::segments) struct Single<'a, T, H: Handle<T>> {
-    pub(in crate::buffer::segments) sequence: &'a mut Chain<T, H>,
-    pub(in crate::buffer::segments) index: slots::Index,
-}
-
-impl<T: buffer::raw::Segment, H: Handle<T>> Single<'_, T, H> {
-    pub(in crate::buffer::segments::chain::edit) fn get_mut(&mut self) -> &mut NonEmpty<T> {
-        // SAFETY: Single retains this live index and the sequence's exclusive loan.
-        unsafe { &mut *handles::nodes(&self.sequence.handle).value_ptr(self.index) }
-    }
-
-    pub(in crate::buffer::segments) fn take(self) -> NonEmpty<T> {
-        self.sequence.key = Key::EMPTY;
-        unsafe { handles::nodes(&self.sequence.handle).detached(self.index) }
-            .take()
-            .0
-    }
-
-    /// Consumes this whole live key: the retained segment is destroyed and its
-    /// slot returns to the store, exactly as releasing the taken owner would.
-    pub(in crate::buffer::segments) fn discard(self) {
-        self.sequence.key = Key::EMPTY;
-        // SAFETY: the nonempty key names this live node exclusively, so the
-        // detached slot owns its initialized value and its vacant entitlement.
-        drop(unsafe { handles::nodes(&self.sequence.handle).detached(self.index) });
-    }
-}
-
 pub(in crate::buffer::segments) enum Cause {
     Nodes(capacity::Shortage),
     Descriptors(capacity::Shortage),
 }
 
 impl Cause {
-    pub(in crate::buffer::segments::chain) const ONE_NODE: Self =
-        Self::Nodes(capacity::Shortage::ONE);
-
     pub(in crate::buffer::segments) fn into_error(self) -> segments::Error {
         match self {
             Self::Nodes(cause) => segments::Error::SegmentCapacity(cause),
@@ -84,19 +50,23 @@ impl Cause {
     }
 }
 
-impl segments::Totals {
-    pub(in crate::buffer::segments) fn try_pair<T: buffer::raw::Segment>(
+impl<T: buffer::raw::Segment> segments::Exact<T, ()> {
+    pub(in crate::buffer::segments::chain) fn try_pair(
         first: &NonEmpty<T>,
         second: &NonEmpty<T>,
-    ) -> Result<Self, total::Error> {
-        Self::try_new(
+    ) -> Result<Self, assembly::Error> {
+        let sum = segments::Totals::try_new(
             segments::Count::ONE,
             first.len().get(),
             buffer::Residency::resident(first),
             second,
         )
+        .map_err(assembly::Error::Total)?;
+        Self::try_reserve(segments::Count::TWO, sum).map_err(assembly::Error::Metadata)
     }
+}
 
+impl segments::Totals {
     pub(in crate::buffer::segments::chain) fn try_new<T: buffer::raw::Segment>(
         current: segments::Count,
         len: usize,
@@ -120,30 +90,56 @@ impl segments::Totals {
 
 pub(in crate::buffer::segments) trait Part<T> {
     /// # Safety
-    /// The distinct target has room for the entire part. The returned partition owns its nonempty run.
-    unsafe fn move_to(self, nodes: &slots::Store<NonEmpty<T>>) -> ends::Exclusive<slots::Index>;
+    /// The private target has an uninitialized run for this part at `start`.
+    /// Unless LAST, the next part starts at the returned index.
+    unsafe fn move_to<const LAST: bool>(self, nodes: &slots::Store<NonEmpty<T>>, start: u32)
+    -> u32;
 }
 
 impl<T> Part<T> for NonEmpty<T> {
-    unsafe fn move_to(self, nodes: &slots::Store<NonEmpty<T>>) -> ends::Exclusive<slots::Index> {
-        let index = unsafe { slots::Vacant::insert_one(nodes, self).into_index() };
-        unsafe { ends::Exclusive::from_ends(index, index) }
+    unsafe fn move_to<const LAST: bool>(
+        self,
+        nodes: &slots::Store<NonEmpty<T>>,
+        start: u32,
+    ) -> u32 {
+        let next = start + 1;
+        let after = if LAST {
+            slots::Index::<()>::NONE.raw()
+        } else {
+            next
+        };
+        unsafe { slots::Node::write(nodes.pointer().as_ptr().add(start as usize), self, after) };
+        next
     }
 }
 
-impl<T: buffer::raw::Segment> Part<T> for Many<T> {
-    unsafe fn move_to(
-        mut self,
+impl<T: buffer::raw::Segment> Part<T> for &mut Multi<'_, T, segments::Pool<T>> {
+    unsafe fn move_to<const LAST: bool>(
+        self,
         nodes: &slots::Store<NonEmpty<T>>,
-    ) -> ends::Exclusive<slots::Index> {
-        let source = &mut self.0;
-        // SAFETY: this Many owns the whole descriptor and its tracked node partition.
-        let index = unsafe { source.key.multi_index() };
-        let desc = unsafe { handles::descriptors(&source.handle).take::<_, true>(index) };
+        start: u32,
+    ) -> u32 {
+        let source = &mut *self.sequence;
+        // SAFETY: the exclusive edit holds the source's live descriptor and whole partition.
+        let desc = unsafe { handles::descriptors(&source.handle).take::<_, true>(self.index) };
         source.key = Key::EMPTY;
-        // SAFETY: the fresh target owns capacity for this entire unchanged source.
-        let reserve =
-            unsafe { slots::Reserve::new(nodes, capacity::Count::new(desc.totals.count.get())) };
-        unsafe { reserve.move_from(handles::nodes(&source.handle), desc.links) }
+        let count = desc.totals.count.get();
+        let next = start + count;
+        let after = if LAST {
+            slots::Index::<()>::NONE.raw()
+        } else {
+            next
+        };
+        // SAFETY: the complete source partition fits at the target's private frontier.
+        unsafe {
+            nodes.move_run::<true, _>(
+                handles::nodes(&source.handle),
+                (desc.links.head_raw(), desc.links.tail_raw()),
+                after,
+                count,
+                start,
+            )
+        };
+        next
     }
 }

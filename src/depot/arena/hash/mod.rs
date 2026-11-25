@@ -1,7 +1,7 @@
 //! Generation-aware resident values indexed by the fixed hash directory.
 //! Values stay stable while compact positions form the directory.
 
-use std::{marker, mem};
+use std::mem;
 
 pub use plan::Plan;
 
@@ -29,39 +29,15 @@ type Fields<T> = alloc::raw::Tail<
     mem::MaybeUninit<T>,
 >;
 
-/// A value-bound resident hash layout proof.
-#[repr(transparent)]
-pub struct Layout<T> {
-    table: map::raw::Shape<bounded::U32<0, { u32::MAX - 1 }>>,
-    value: marker::PhantomData<fn() -> T>,
-}
-
-impl<T> Layout<T> {
-    pub const fn capacity(self) -> usize {
-        self.table.capacity().get()
-    }
-
+impl<T, Tag> Core<T, Tag> {
     fn recipe(
         table: map::raw::Layout<bounded::U32<0, { u32::MAX - 1 }>>,
-        capacity: usize,
     ) -> impl alloc::raw::Recipe<Fields = Fields<T>> {
         use alloc::raw::Recipe as _;
 
+        let capacity = table.shape().capacity().get();
         alloc::raw::Recipe::tail::<Meta>(table, capacity)
             .tail::<bounded::U32<0, { u32::MAX - 1 }>>(capacity)
             .tail::<mem::MaybeUninit<T>>(capacity)
     }
 }
-
-impl<T> Copy for Layout<T> {}
-
-impl<T> Clone for Layout<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Layout<u64>>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Option<Layout<u64>>>() == mem::size_of::<Option<u32>>());
-};

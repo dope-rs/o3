@@ -56,7 +56,7 @@ impl Store {
     pub fn try_find(&self, hash: u64) -> Result<Vec<usize>, alloc::Error> {
         use compact::Access as _;
         let mut found = Vec::try_new(self.records.len())?;
-        Read(self).scan(hash, |value| found.push(value));
+        found.extend(Read(self).scan(hash));
         found.sort_unstable();
         Ok(found)
     }

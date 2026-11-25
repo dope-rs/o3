@@ -27,20 +27,6 @@ impl<T> Clone for Slice<'_, T> {
 impl<T> Copy for Slice<'_, T> {}
 
 impl<'a, T> Slice<'a, T> {
-    pub(in crate::buffer::segments::queue) fn new(
-        queue: &'a queue::Fifo<T>,
-        range: ops::Range<usize>,
-    ) -> Option<Self> {
-        if !is_within(&range, queue.len()) {
-            return None;
-        }
-        Some(Self {
-            queue,
-            start: range.start as u32,
-            end: range.end as u32,
-        })
-    }
-
     pub(in crate::buffer::segments::queue) const fn all(queue: &'a queue::Fifo<T>) -> Self {
         Self {
             queue,

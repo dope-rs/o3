@@ -1,17 +1,14 @@
 use std::{convert, mem, num::NonZero};
 
-use crate::{
-    depot::{arena::slab::key, capacity},
-    mem::Rejected,
-};
+use crate::{depot::arena::slab::key, mem::Rejected};
 
 /// The exact key and physical observation that rejected an exclusive lookup.
 pub type Error<Tag = (), const MAX: u32 = { u32::MAX }, B = convert::Infallible, R = ()> =
     Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, B, R>>;
 
 /// A bounded identity whose resident state or generation no longer matches.
-pub type Stale<'h, Tag = (), const MAX: u32 = { u32::MAX }> = (
-    capacity::Key<'h, key::Handle<Tag, MAX>>,
+pub type Stale<Tag = (), const MAX: u32 = { u32::MAX }> = (
+    key::Handle<Tag, MAX>,
     key::Observation<MAX, convert::Infallible, (), convert::Infallible>,
 );
 
@@ -38,8 +35,8 @@ impl<Tag, const MAX: u32, B, R> Error<Tag, MAX, B, R> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Error>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Option<Error>>() == mem::size_of::<Error>());
-    assert!(size_of::<Stale<'static>>() == size_of::<Error>());
-    assert!(size_of::<Option<Stale<'static>>>() == size_of::<Stale<'static>>());
+    let _: [(); mem::size_of::<Error>()] = [(); 2 * mem::size_of::<u64>()];
+    let _: [(); mem::size_of::<Option<Error>>()] = [(); mem::size_of::<Error>()];
+    let _: [(); size_of::<Stale>()] = [(); size_of::<Error>()];
+    let _: [(); size_of::<Option<Stale>>()] = [(); size_of::<Stale>()];
 };

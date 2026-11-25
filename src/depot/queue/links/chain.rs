@@ -65,25 +65,25 @@ impl<C: crate::depot::raw::ChainCount> Chain<C> {
         &self,
         hooks: &H,
         vacant: links::Detached<'_>,
-    ) {
-        let end = unsafe { self.tail_edge(hooks) };
+    ) -> bool {
+        let last = self.last();
+        let edge = unsafe { self.next_edge(hooks, last) };
         let count = C::storage(&self.count);
-        unsafe { self.attach(vacant, end) };
+        unsafe { self.attach(vacant, (links::Index::encode(last), edge)) };
         if let Some(count) = count {
             count.set(count.get() + 1);
         }
+        last.is_none()
     }
 
     /// # Safety
-    /// This chain's current tail is reciprocal in the retained store.
-    unsafe fn tail_edge<'a, H: raw::Hooks + ?Sized>(
+    /// Any predecessor belongs to this chain in the retained store.
+    unsafe fn next_edge<'a, H: raw::Hooks + ?Sized>(
         &'a self,
         hooks: &'a H,
-    ) -> (u32, &'a cell::Cell<u32>) {
-        let last = self.tail.get();
-        let edge = links::Index::decode(last)
-            .map_or(&self.head, |index| &unsafe { hooks.hook_raw(index) }.next);
-        (last, edge)
+        before: Option<links::Index>,
+    ) -> &'a cell::Cell<u32> {
+        before.map_or(&self.head, |i| &unsafe { hooks.hook_raw(i) }.next)
     }
 
     /// # Safety
@@ -127,24 +127,29 @@ impl<C: crate::depot::raw::ChainCount> Chain<C> {
         index: links::Index,
         hook: &'a links::Hook,
     ) -> (links::Detached<'a>, bool) {
-        let before = if FRONT {
-            links::Index::END
-        } else {
-            hook.previous.get()
-        };
-        let after = hook.next.get();
-        let (left, right) = unsafe { self.neighbors(hooks, before, after) };
-        let count = C::storage(&self.count);
-        left.set(after);
-        right.set(before);
-        if let Some(count) = count {
+        let after = hook.next_index();
+        let vacant = unsafe { self.bypass(hooks, index, hook, FRONT, after) };
+        if let Some(count) = C::storage(&self.count) {
             count.set(count.get() - 1);
         }
-        // SAFETY: the two reciprocal neighbors now bypass this exact hook.
-        (
-            unsafe { links::Detached::new(hook, index) },
-            after == links::Index::END,
-        )
+        (vacant, after.is_none())
+    }
+
+    /// # Safety
+    /// The linked hook is at `index`, `after` is its successor, and `front` may be true only at the head.
+    unsafe fn bypass<'a, H: raw::Hooks + ?Sized>(
+        &self,
+        hooks: &H,
+        index: links::Index,
+        hook: &'a links::Hook,
+        front: bool,
+        after: Option<links::Index>,
+    ) -> links::Detached<'a> {
+        let before = if front { None } else { hook.prev_index() };
+        let (left, right) = unsafe { self.neighbors(hooks, before, after) };
+        left.set(links::Index::encode(after));
+        right.set(links::Index::encode(before));
+        unsafe { links::Detached::new(hook, index) }
     }
 
     /// # Safety
@@ -152,35 +157,31 @@ impl<C: crate::depot::raw::ChainCount> Chain<C> {
     unsafe fn neighbors<'a, H: raw::Hooks + ?Sized>(
         &'a self,
         hooks: &'a H,
-        before: u32,
-        after: u32,
+        before: Option<links::Index>,
+        after: Option<links::Index>,
     ) -> (&'a cell::Cell<u32>, &'a cell::Cell<u32>) {
-        let left =
-            links::Index::decode(before).map_or(&self.head, |i| &unsafe { hooks.hook_raw(i) }.next);
-        let right = links::Index::decode(after)
-            .map_or(&self.tail, |i| &unsafe { hooks.hook_raw(i) }.previous);
+        let left = unsafe { self.next_edge(hooks, before) };
+        let right = after.map_or(&self.tail, |i| &unsafe { hooks.hook_raw(i) }.previous);
         (left, right)
     }
 
     /// # Safety
-    /// The index identifies this nonempty chain's front in the same reciprocal store.
-    pub(in crate::depot) unsafe fn rotate_front<H: raw::Hooks + ?Sized>(
+    /// The index belongs to this reciprocal chain and `front` may be true only at its head.
+    pub(in crate::depot) unsafe fn rotate<H: raw::Hooks + ?Sized>(
         &self,
         hooks: &H,
         index: links::Index,
+        front: bool,
     ) {
         let hook = unsafe { hooks.hook_raw(index) };
         let Some(next) = hook.next_index() else {
             return;
         };
-        let successor = unsafe { hooks.hook_raw(next) };
         // SAFETY: the successor proves a distinct live tail in this nonempty chain.
         let last = self.tail.get();
         let edge = &unsafe { hooks.hook_raw(links::Index::new_raw(last)) }.next;
-        self.head.set(next.raw());
-        successor.previous.set(links::Index::END);
-        // SAFETY: only this front was detached; the same chain retains its cardinality.
-        unsafe { self.attach(links::Detached::new(hook, index), (last, edge)) };
+        let vacant = unsafe { self.bypass(hooks, index, hook, front, Some(next)) };
+        unsafe { self.attach(vacant, (last, edge)) };
     }
 }
 
@@ -221,23 +222,9 @@ impl Chain {
         index: links::Index,
     ) {
         let hook = unsafe { hooks.hook_raw(index) };
-        let (left, right) = unsafe { self.neighbors(hooks, hook.previous.get(), hook.next.get()) };
+        let (left, right) = unsafe { self.neighbors(hooks, hook.prev_index(), hook.next_index()) };
         left.set(index.raw());
         right.set(index.raw());
-    }
-
-    /// # Safety
-    /// `index` is not the target tail and every involved edge is reciprocal.
-    pub(in crate::depot) unsafe fn move_back<H: crate::depot::raw::Hooks + ?Sized>(
-        &self,
-        target: &Self,
-        hooks: &H,
-        index: links::Index,
-    ) {
-        // SAFETY: removing this member preserves the target tail, even in the same chain.
-        let end = unsafe { target.tail_edge(hooks) };
-        let vacant = unsafe { self.unlink(hooks, index) };
-        unsafe { target.attach(vacant, end) };
     }
 }
 

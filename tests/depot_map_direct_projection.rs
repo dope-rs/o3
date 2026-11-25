@@ -30,10 +30,10 @@ fn retains_key_and_plane() {
                 )
             })
         };
-        let read: depot::raw::Proof<(&u64, Id<'_>), Initialized<Sent>> =
-            direct::Table::project(read);
-        assert!(*read.key() == key);
-        assert_eq!(**read.source(), 31);
+        let (value, observed) = direct::Table::project(read);
+        assert!(observed == key);
+        // SAFETY: the original live table loan still retains this initialized value.
+        assert_eq!(unsafe { *value.as_ptr() }, 31);
         // SAFETY: this consumes the same original owner and keeps its caller context and plane.
         let live = unsafe {
             live.map(|(table, key)| {
@@ -43,11 +43,15 @@ fn retains_key_and_plane() {
                 )
             })
         };
-        let (slot, count): (direct::Occupied<'_, Id<'_>, u64, Sent>, _) =
+        let (mut slot, count): (direct::Occupied<'_, Id<'_>, u64, Sent>, _) =
             direct::Occupied::from_live(live);
         let observed = slot.key();
-        let (vacant, value): (direct::Vacant<'_, Id<'_>, u64, Sent>, _) = slot.take();
-        let value = value + 11;
+        let value = slot.get_mut() as *mut u64;
+        // SAFETY: the parent slot remains owned, and its transition touches metadata only.
+        let value = unsafe { &mut *value };
+        let vacant: direct::Vacant<'_, Id<'_>, u64, Sent> = slot.into_uninit();
+        assert!(vacant.table().is_empty());
+        let value = *value + 11;
         *count = count.checked_add(1).expect("caller context increment");
         vacant.insert(value);
         observed

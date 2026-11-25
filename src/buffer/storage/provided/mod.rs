@@ -120,10 +120,6 @@ unsafe impl buffer::raw::Consume for Unique<'_> {
 
 // SAFETY: narrowing this disjoint slice keeps its owned or borrowed slot edge, even when empty.
 unsafe impl<O> buffer::raw::Store for Slice<&mut [u8], O> {
-    fn empty() -> Option<Self> {
-        None
-    }
-
     fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
         // SAFETY: the selection belongs to these bytes and the owner stays in place.
         let slice = unsafe { slice.map(|source| &mut source.bytes) };
@@ -226,10 +222,8 @@ impl<'a, 'd> Frozen<'d> for Prefix<'a, 'd, &'a [u8]> {
         &self,
         budget: &resident::Budget<'d>,
     ) -> Result<storage::Shared<Option<provided::Account<'d>>>, account::Cause> {
-        match self.try_account_with(budget, ())? {
-            ops::ControlFlow::Continue(owner) => Ok(owner),
-            ops::ControlFlow::Break(never) => match never {},
-        }
+        let ops::ControlFlow::Continue(owner) = self.try_account_with(*budget, ())?;
+        Ok(owner)
     }
 }
 
@@ -239,21 +233,6 @@ impl<'a, 'd> Prefix<'a, 'd, &'a [u8]> {
             bytes: view.as_slice(),
             owner: view.source.owner(),
         }
-    }
-
-    #[inline]
-    pub(in crate::buffer) fn try_account_with<A: resident::Admission>(
-        &self,
-        budget: &resident::Budget<'d>,
-        admission: A,
-    ) -> Result<
-        ops::ControlFlow<A::Declined, storage::Shared<Option<provided::Account<'d>>>>,
-        account::Cause,
-    > {
-        let Ok(prefix) = storage::NonEmpty::try_new(Self { ..*self }) else {
-            return Ok(ops::ControlFlow::Continue(storage::Shared::new()));
-        };
-        prefix.try_account(*budget, admission)
     }
 }
 

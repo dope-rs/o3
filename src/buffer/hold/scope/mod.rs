@@ -1,17 +1,12 @@
 use std::{mem, num, ops};
 
-pub use bound::Bound;
-pub use deferred::Deferred;
 use scope::{Brand, End};
 use storage::range;
 
 use crate::{
     buffer,
-    buffer::{resident, storage, write::consume::scope},
+    buffer::{Read as _, hold, resident, storage, write::consume, write::consume::scope},
 };
-
-mod bound;
-mod deferred;
 
 /// A source scope paired with its exact resident-accounting authority.
 pub struct Input<'input, 'd, R: buffer::Source, B = ()> {
@@ -58,12 +53,7 @@ impl<'id, 'input, 'd, R: buffer::Cursor> Input<'input, 'd, R, Brand<'id>> {
         count: num::NonZero<usize>,
     ) -> Result<(Deferred<'input, 'd, R>, End<'id, MAX>), scope::Error> {
         let (plan, end) = self.source.try_prefix(start, count)?;
-        Ok((
-            Deferred {
-                input: (plan, self.budget),
-            },
-            end,
-        ))
+        Ok((Deferred::new(plan, self.budget), end))
     }
 }
 
@@ -72,10 +62,10 @@ impl<'input, 'd, R: buffer::Cursor, B> Input<'input, 'd, R, B> {
         &self,
         range: ops::Range<usize>,
     ) -> Result<Deferred<'input, 'd, R>, range::Error> {
-        let plan = self.source.source().try_get(range)?;
-        Ok(Deferred {
-            input: (plan, self.budget),
-        })
+        Ok(Deferred::new(
+            self.source.source().try_get(range)?,
+            self.budget,
+        ))
     }
 
     pub fn as_slice(&self) -> &'input [u8] {
@@ -85,9 +75,102 @@ impl<'input, 'd, R: buffer::Cursor, B> Input<'input, 'd, R, B> {
 
 impl<'input, 'd, R: buffer::Complete, B> Input<'input, 'd, R, B> {
     pub fn defer_all(&self) -> Deferred<'input, 'd, R> {
-        Deferred {
-            input: (self.source.source().view(), self.budget),
+        Deferred::new(self.source.source().view(), self.budget)
+    }
+}
+
+#[must_use]
+pub struct Deferred<'input, 'd, R: buffer::Source + 'input, P = ()> {
+    view: R::View<'input>,
+    budget: &'input resident::Budget<'d>,
+    choice: P,
+}
+
+/// One deferred range with its retention policy and resident ceiling locked.
+pub type Bound<'input, 'd, R> = Deferred<'input, 'd, R, hold::Choice>;
+
+impl<'input, 'd, R: buffer::Source + 'input, P> Deferred<'input, 'd, R, P> {
+    pub fn as_slice(&self) -> &'input [u8] {
+        self.view.as_slice()
+    }
+
+    pub const fn budget(&self) -> &'input resident::Budget<'d> {
+        self.budget
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl<'input, 'd, R: buffer::Source + 'input> Deferred<'input, 'd, R> {
+    fn new(view: R::View<'input>, budget: &'input resident::Budget<'d>) -> Self {
+        Self {
+            view,
+            budget,
+            choice: (),
         }
+    }
+
+    pub fn try_split<const N: usize>(self) -> Result<(&'input [u8; N], Self), consume::Error> {
+        let (head, tail) = self.view.try_split()?;
+        Ok((head, Self::new(tail, self.budget)))
+    }
+
+    pub fn bind(self, policy: hold::Policy) -> Bound<'input, 'd, R>
+    where
+        R: hold::raw::Retain<'d>,
+    {
+        let choice = policy.choose(self.len(), || R::resident(&self.view));
+        Bound {
+            view: self.view,
+            budget: self.budget,
+            choice,
+        }
+    }
+}
+
+impl<'input, 'd, R: buffer::Source + 'input> Bound<'input, 'd, R> {
+    pub fn defer(self) -> Deferred<'input, 'd, R> {
+        Deferred::new(self.view, self.budget)
+    }
+}
+
+impl<'input, 'd, R: hold::raw::Retain<'d> + 'input> Bound<'input, 'd, R> {
+    /// Maximum resident bytes produced when this exact bound is retained.
+    pub fn ceiling(&self) -> usize {
+        match self.choice {
+            hold::Choice::Empty => 0,
+            hold::Choice::Copy => self.len(),
+            hold::Choice::Share => self.len().max(R::resident(&self.view)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn try_retain(&self) -> Result<hold::Retained<'d>, hold::Error> {
+        match self.choice {
+            hold::Choice::Empty => Ok(resident::Shared::new().into()),
+            hold::Choice::Copy => R::try_copy(&self.view, self.budget).map(hold::Retained::from),
+            hold::Choice::Share => R::try_retain(&self.view, self.budget),
+        }
+    }
+
+    /// Attempts optional Share retention without copying payload bytes.
+    /// A decline or error preserves this bound for the caller's fallback.
+    pub fn try_retain_with(&self, limit: usize) -> Result<Option<hold::Retained<'d>>, hold::Error> {
+        if self.choice != hold::Choice::Share {
+            return Ok(None);
+        }
+        R::try_retain_with(&self.view, self.budget, limit)
+    }
+
+    /// Retains this range and ends the bound if resident admission fails.
+    pub fn try_into(self) -> Result<resident::Shared<'d>, hold::Error> {
+        self.try_retain().map(hold::Retained::into_shared)
     }
 }
 
@@ -95,4 +178,8 @@ const _: () = {
     let word = mem::size_of::<usize>();
     assert!(mem::size_of::<Deferred<'static, 'static, storage::Shared>>() == 4 * word);
     assert!(mem::size_of::<Input<'static, 'static, storage::Shared, Brand<'static>>>() == 2 * word);
+    assert!(size_of::<Bound<'static, 'static, storage::Shared>>() == 5 * word);
+    assert!(size_of::<Option<Bound<'static, 'static, storage::Shared>>>() == 5 * word);
+    assert!(size_of::<Result<resident::Shared<'static>, hold::Error>>() == 5 * word);
+    assert!(size_of::<Result<hold::Retained<'static>, hold::Error>>() == 5 * word);
 };

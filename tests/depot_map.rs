@@ -146,7 +146,7 @@ fn binds_probe_to_mutation() {
     let mut table = (Table::try_new(plan)).expect("the one-slot flat table must allocate");
 
     let compared = Cell::new(false);
-    let Some(Entry::Vacant(entry)) = table.entry(7, |_| compared.replace(true)) else {
+    let Some(Entry::Vacant(entry)) = table.try_entry(7, |_| compared.replace(true)) else {
         panic!("the first probe must find the sole slot vacant");
     };
     entry.insert(String::from("value"));
@@ -156,12 +156,12 @@ fn binds_probe_to_mutation() {
         Err(Insert::Occupied(value)) if value == "duplicate"
     ));
 
-    let Some(Entry::Occupied(entry)) = table.entry(7, |value| value == "value") else {
+    let Some(Entry::Occupied(entry)) = table.try_entry(7, |value| value == "value") else {
         panic!("inserted probe remains occupied");
     };
     entry.into_mut().push_str(" probed");
 
-    assert!(table.entry(9, |_| false).is_none());
+    assert!(table.try_entry(9, |_| false).is_none());
     table
         .get_mut(7, |value| value == "value probed")
         .expect("inserted value")
@@ -174,7 +174,7 @@ fn binds_probe_to_mutation() {
     assert_eq!(entry.remove(), "value probed direct updated");
     assert_eq!(table.values().count(), 0);
 
-    let Some(Entry::Vacant(entry)) = table.entry(11, |_| false) else {
+    let Some(Entry::Vacant(entry)) = table.try_entry(11, |_| false) else {
         panic!("removal must restore the sole slot's vacancy");
     };
     entry.insert(String::from("reused"));

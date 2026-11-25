@@ -209,10 +209,15 @@ fn edits_owned_slot() {
 fn recycles_after_remove() {
     let mut queue = (slab::Slab::<String, Domain>::try_from(capacity::Count::new(3)))
         .expect("the three-slot generational FIFO must allocate");
-    let first = (queue
-        .vacant()
-        .map(|vacant| vacant.insert(String::from("first")).key()))
-    .expect("the first value fits");
+    let (cancelled, vacant) = queue.vacant().expect("the first reservation fits").key();
+    drop(vacant);
+    let (first, vacant) = queue.vacant().expect("the cancelled slot is reusable").key();
+    let occupied = vacant.insert(String::from("first"));
+    assert!(occupied.key() == first);
+    drop(occupied);
+    assert_eq!(first.index(), cancelled.index());
+    assert!(matches!(queue.try_get(cancelled), Err(slab::Error::Generation { key, actual })
+        if key == cancelled && actual == first.generation()));
     let second = (queue
         .vacant()
         .map(|vacant| vacant.insert(String::from("second")).key()))

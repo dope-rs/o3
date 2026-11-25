@@ -22,6 +22,15 @@ pub enum Bounds {
     Lane { index: usize, capacity: usize },
 }
 
+impl From<crate::depot::queue::indexed::shared::Bounds> for Bounds {
+    fn from(cause: crate::depot::queue::indexed::shared::Bounds) -> Self {
+        Self::Slot {
+            index: cause.index,
+            capacity: cause.capacity,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub(in crate::depot::queue::round) struct Position {
@@ -36,7 +45,7 @@ mod snapshot;
 pub mod values;
 
 /// Generation-addressed residents and their insertion-ordered fair schedule.
-pub struct Set<'h, T, Tag = (), const MAX: u32 = { u32::MAX }> {
+pub struct Set<T, Tag = (), const MAX: u32 = { u32::MAX }> {
     values: slab::Store<T, Tag, MAX>,
-    order: set::Order<'h, Tag>,
+    order: set::Order<Tag>,
 }

@@ -252,7 +252,7 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
         owner: u64,
         value: V,
     ) -> Result<(), Rejected<V, LANES>> {
-        let slot = match Batch::new(self).and_then(|slot| slot.bind(lane, owner)) {
+        let slot = match Batch::new(self).and_then(|slot| slot.bind([(lane, owner)])) {
             Ok(slot) => slot,
             Err(error) => {
                 return Err(Rejected {
@@ -263,7 +263,7 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
                 });
             }
         };
-        slot.insert(value);
+        slot.insert([value]);
         Ok(())
     }
 

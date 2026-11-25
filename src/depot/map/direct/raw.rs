@@ -15,14 +15,6 @@ pub(in crate::depot) struct Entry<K: crate::depot::raw::Key, V> {
 }
 
 impl<K: crate::depot::raw::Key, V> Entry<K, V> {
-    pub(in crate::depot) fn new(key: K, value: V) -> Self {
-        Self {
-            key: key.into_raw(),
-            value: mem::MaybeUninit::new(value),
-            domain: marker::PhantomData,
-        }
-    }
-
     pub(in crate::depot) fn vacant() -> Self {
         Self {
             key: K::VACANT,

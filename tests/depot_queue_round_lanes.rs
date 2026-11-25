@@ -16,7 +16,10 @@ fn rejects_bounds() {
     let ((), counts) = Tracker::measure(|| {
         for index in [2, usize::MAX] {
             let error = queue.try_slot(index).err().expect("resident bounds");
-            assert_eq!(error, round::Bounds::Slot { index, capacity: 2 });
+            assert_eq!(
+                error,
+                o3::depot::queue::indexed::shared::Bounds { index, capacity: 2 }
+            );
         }
         for index in [2, usize::MAX] {
             let error = round::Lane::try_new(&queue, index)
@@ -57,7 +60,7 @@ fn rejects_bounds() {
         .expect("empty domain has no resident");
     assert_eq!(
         error,
-        round::Bounds::Slot {
+        o3::depot::queue::indexed::shared::Bounds {
             index: 0,
             capacity: 0
         }
@@ -176,6 +179,8 @@ fn relinquishes_handles() {
 fn values_retain_detached() {
     let queue = values::Values::<num::NonZero<u64>, 2, 2>::try_fixed(1).expect("value owner");
     let slot = queue.try_slot(0).expect("resident");
+    // SAFETY: this index was admitted by this exact unchanged queue.
+    let slot = values::Values::slot(unsafe { o3::depot::raw::Proof::new((&queue, slot.index())) });
     let first = slot.try_lane(0).expect("first lane");
     let second = slot.try_lane(1).expect("second lane");
     let value = num::NonZero::<u64>::MIN;
@@ -186,8 +191,14 @@ fn values_retain_detached() {
     slot.write(value.saturating_add(1));
     assert_eq!(slot.get(), Some(value.saturating_add(1)));
     assert!(!queue.has_pending());
-    assert!(matches!(first.set(Some), Some((true, _))));
-    assert!(matches!(first.set(Some), Some((false, _))));
+    let lane = o3::base::num::bounded::U32::<0, 1>::exact::<0>();
+    // SAFETY: the slot remains initialized; insertion changes links only.
+    assert!(values::Snapshot::insert(unsafe {
+        o3::depot::raw::Proof::new(slot.lane(lane))
+    }));
+    assert!(!values::Snapshot::insert(unsafe {
+        o3::depot::raw::Proof::new(slot.lane(lane))
+    }));
     assert!(matches!(second.set(Some), Some((true, _))));
     assert!(queue.group::<0>().active().is_none());
     assert!(queue.has_pending());

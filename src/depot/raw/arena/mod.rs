@@ -7,7 +7,9 @@ use crate::{
             linked,
             linked::{fifo, head, slots},
         },
+        index::Initialized,
         queue::pool::fifo::Fifo,
+        raw::Proof,
     },
 };
 
@@ -32,12 +34,62 @@ impl<T, Tag, const TRACK: bool> Arena<T, Tag, TRACK> {
             domain: marker::PhantomData,
         })
     }
+
+    pub fn value<'a, P>(live: Proof<(&'a Self, slots::Index<Tag>), Initialized<P>>) -> &'a T {
+        let (arena, index) = live.into_inner();
+        unsafe { arena.inner.value(index) }
+    }
+}
+
+impl<T> Arena<T> {
+    /// Borrows an independent FIFO from this exact region.
+    pub const fn fifo(&self) -> Fifo<'_, T> {
+        Fifo::new(self)
+    }
 }
 
 impl<T, const TRACK: bool> Arena<T, (), TRACK> {
-    /// Borrows a FIFO from this exact region. Untracked regions require external credits.
-    pub const fn fifo(&self) -> Fifo<'_, T, TRACK> {
-        Fifo::new(self)
+    /// # Safety
+    /// The ends retain one unchanged live partition in this arena for the borrow.
+    pub unsafe fn fifo_iter<'a>(
+        &'a self,
+        ends: &'a fifo::ends::Exclusive<slots::Index>,
+    ) -> linked::Iter<'a, T> {
+        unsafe { linked::Iter::new(&self.inner, ends.head_raw()) }
+    }
+
+    /// # Safety
+    /// The ends retain one unchanged live partition in this arena for the borrow.
+    pub unsafe fn fifo_front<'a>(
+        &'a self,
+        ends: &'a fifo::ends::Exclusive<slots::Index>,
+    ) -> Option<(slots::Index, &'a T)> {
+        let index = ends.head()?;
+        Some((
+            index,
+            Self::value(unsafe { Proof::<_, Initialized<()>>::new((self, index)) }),
+        ))
+    }
+
+    pub fn fifo_detach<'a>(
+        proof: Proof<
+            (
+                (&'a Self, &mut fifo::ends::Exclusive<slots::Index>),
+                slots::Index,
+            ),
+            fifo::Detach,
+        >,
+    ) -> slots::Live<T, slots::Borrow<'a, T, TRACK>> {
+        let ((arena, ends), index) = proof.into_inner();
+        unsafe { ends.unlink(&arena.inner, index) };
+        unsafe { slots::Live::detached(slots::Borrow(&arena.inner), index) }
+    }
+
+    /// # Safety
+    /// One unused node in this exact arena remains reserved through this call.
+    /// When TRACK is false, its external credit outlives insertion or cancellation.
+    pub unsafe fn reserve(&self) -> slots::Vacant<T, slots::Borrow<'_, T, TRACK>> {
+        unsafe { slots::Vacant::reserve(slots::Borrow(&self.inner)) }
     }
 }
 
@@ -101,11 +153,11 @@ impl<T, Tag, const TRACK: bool> Drop for Arena<T, Tag, TRACK> {
     fn drop(&mut self) {
         unsafe { self.inner.drop_values() };
         let bundle = self.inner.capacity().bundle();
-        unsafe { bundle.deallocate(self.inner.pointer()) };
+        unsafe { bundle.deallocate(self.inner.pointer().cast()) };
     }
 }
 
-const _: () = assert!(mem::size_of::<Arena<u64>>() == 3 * mem::size_of::<usize>());
+const _: [(); mem::size_of::<Arena<u64>>()] = [(); 3 * mem::size_of::<usize>()];
 
 mod pool;
 pub(in crate::depot) use pool::{PoolMutable, PoolPolicy};
@@ -123,4 +175,4 @@ mod staged;
 pub(in crate::depot) use staged::{StagedNode, StagedPhase, StagedState};
 
 mod ends;
-pub(crate) use ends::EndsPop;
+pub use ends::EndsPop;

@@ -9,6 +9,7 @@ use crate::{
     depot::{
         capacity,
         queue::{indexed::lanes::runtime, tagged},
+        raw::Proof,
     },
 };
 
@@ -53,16 +54,20 @@ impl<'id, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Fifo<'id,
         if index >= lanes.count().get() {
             return Err(lane::Error { lane: index, lanes });
         }
-        // SAFETY: the immutable count came from this queue's validated allocation.
-        let endpoint = unsafe { NonZero::new_unchecked(u32::MAX - index as u32) };
-        Ok(Head {
-            owner: self,
-            endpoint,
-        })
+        // SAFETY: the checked index retains this exact owner's immutable lane extent.
+        Ok(Head::from_source(unsafe { Proof::new((self, index)) }))
     }
 }
 
 impl<'a, 'id, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Head<'a, 'id, T, C, L> {
+    /// `Physical` names this owner's lane extent, not its resident value slots.
+    pub fn from_source(source: Proof<(&'a Fifo<'id, T, C, L>, usize), capacity::Physical>) -> Self {
+        let (owner, index) = source.into_inner();
+        // SAFETY: the same owner's admitted u32 lane count excludes the endpoint sentinel.
+        let endpoint = unsafe { NonZero::new_unchecked(u32::MAX - index as u32) };
+        Self { owner, endpoint }
+    }
+
     pub const fn index(&self) -> usize {
         (u32::MAX - self.endpoint.get()) as usize
     }
