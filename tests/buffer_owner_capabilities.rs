@@ -61,19 +61,19 @@ fn keeps_retained_backing() {
 
 #[test]
 fn keeps_metadata_store() {
-    let first = segments::Pool::try_new(segments::Plan {
+    let first = segments::source::ContiguousPool::try_new(segments::Plan {
         segments: 1,
         chains: 0,
     })
     .expect("single pool");
-    let second = segments::Pool::try_new(segments::Plan {
+    let second = segments::source::ContiguousPool::try_new(segments::Plan {
         segments: 2,
         chains: 1,
     })
     .expect("multi pool");
-    let mut left = first.try_chain().expect("first chain");
+    let mut left = first.try_partition().expect("first partition");
     {
-        let mut right = second.try_chain().expect("second chain");
+        let mut right = second.try_partition().expect("second partition");
         left.try_push(resident::Shared::from(&b"a"[..]))
             .expect("single node");
         right

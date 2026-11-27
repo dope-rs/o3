@@ -1,6 +1,6 @@
 //! Fixed direct-address maps.
 
-use std::{marker, ptr};
+use std::{marker, ops::ControlFlow, ptr};
 
 pub use error::Error;
 pub use occupied::Occupied;
@@ -61,16 +61,26 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
     }
 
     /// # Safety
-    /// `index` is occupied in this exact table, which remains exclusively owned.
-    pub(in crate::depot) unsafe fn vacate(&mut self, index: links::Index) -> ptr::NonNull<V> {
-        // SAFETY: this occupied index belongs to the retained allocation.
-        let slot = unsafe { self.block.as_mut_ptr().add(index.get()) };
+    /// This table exclusively retains a vacant row at `key`'s admitted index.
+    /// Its value is fully initialized without other loans.
+    pub(in crate::depot) unsafe fn publish(&mut self, row: ptr::NonNull<raw::Entry<K, V>>, key: K) {
+        unsafe { ptr::addr_of_mut!((*row.as_ptr()).key).write(key.into_raw()) };
+        let len = self.block.state_mut();
+        *len = capacity::Count::new((len.get() + 1) as u32);
+    }
+
+    /// # Safety
+    /// This table exclusively retains this exact occupied row without other loans.
+    pub(in crate::depot) unsafe fn vacate(
+        &mut self,
+        row: ptr::NonNull<raw::Entry<K, V>>,
+    ) -> ptr::NonNull<V> {
         let len = self.block.state_mut();
         *len = capacity::Count::new((len.get() - 1) as u32);
-        // SAFETY: only the exact key is changed; the payload stays at its original address.
+        // SAFETY: only the exact key changes; the payload retains its original address.
         unsafe {
-            ptr::addr_of_mut!((*slot).key).write(K::VACANT);
-            ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*slot).value).cast())
+            ptr::addr_of_mut!((*row.as_ptr()).key).write(K::VACANT);
+            ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*row.as_ptr()).value).cast())
         }
     }
 
@@ -81,6 +91,24 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
 
     pub fn entry_at(&self, index: usize) -> Option<(K, &V)> {
         self.block.get(index)?.read()
+    }
+
+    pub(in crate::depot) fn entry_row(
+        &mut self,
+        index: usize,
+    ) -> Option<(K, ptr::NonNull<raw::Entry<K, V>>)> {
+        let row = self.block.get_mut(index)?;
+        let key = row.read()?.0;
+        Some((key, ptr::NonNull::from(row)))
+    }
+
+    pub fn entry_at_mut(&mut self, index: usize) -> Option<direct::Occupied<'_, K, V>> {
+        let (key, _) = self.entry_row(index)?;
+        Some(direct::Occupied {
+            table: self,
+            key,
+            plane: marker::PhantomData,
+        })
     }
 
     pub fn key_at(&self, index: usize) -> Option<K> {
@@ -108,38 +136,67 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
 
 impl<K: crate::depot::raw::Key, V> Table<K, V> {
     pub fn entry(&mut self, key: K) -> Option<direct::Occupied<'_, K, V>> {
-        let slot = self.block.get(key.index())?;
-        (slot.key == key.into_raw()).then_some(direct::Occupied {
-            table: self,
-            key,
-            plane: marker::PhantomData,
-        })
+        self.select(key).ok()?.break_value()
     }
 
     pub fn try_vacant(&mut self, key: K) -> Result<direct::Vacant<'_, K, V>, direct::Error<K>> {
-        let index = key.index();
-        let slot = self.block.get(index).ok_or(direct::Error::Outside {
-            key,
-            index,
-            capacity: self.capacity(),
-        })?;
-        if let Some((stored, _)) = slot.read() {
-            return Err(direct::Error::Occupied { key, stored });
+        match self.select(key)? {
+            ControlFlow::Continue(vacant) => Ok(vacant),
+            ControlFlow::Break(occupied) => Err(direct::Error::Occupied {
+                key,
+                stored: occupied.key(),
+            }),
         }
-        Ok(direct::Vacant {
-            table: self,
-            key,
-            plane: marker::PhantomData,
-        })
     }
 
     pub fn vacant(&mut self, key: K) -> Option<direct::Vacant<'_, K, V>> {
-        let slot = self.block.get(key.index())?;
-        (slot.key == K::VACANT).then_some(direct::Vacant {
-            table: self,
-            key,
-            plane: marker::PhantomData,
+        self.select(key).ok()?.continue_value()
+    }
+
+    pub fn select(
+        &mut self,
+        key: K,
+    ) -> Result<ControlFlow<direct::Occupied<'_, K, V>, direct::Vacant<'_, K, V>>, direct::Error<K>>
+    {
+        Ok(match self.select_row(key)? {
+            ControlFlow::Break(_) => ControlFlow::Break(direct::Occupied {
+                table: self,
+                key,
+                plane: marker::PhantomData,
+            }),
+            ControlFlow::Continue(_) => ControlFlow::Continue(direct::Vacant {
+                table: self,
+                key,
+                plane: marker::PhantomData,
+            }),
         })
+    }
+
+    pub(in crate::depot) fn select_row(
+        &mut self,
+        key: K,
+    ) -> Result<
+        ControlFlow<ptr::NonNull<raw::Entry<K, V>>, ptr::NonNull<raw::Entry<K, V>>>,
+        direct::Error<K>,
+    > {
+        let index = key.index();
+        let capacity = self.capacity();
+        let row = self.block.get_mut(index).ok_or(direct::Error::Outside {
+            key,
+            index,
+            capacity,
+        })?;
+        let stored = row.key;
+        let row = ptr::NonNull::from(row);
+        if stored == key.into_raw() {
+            return Ok(ControlFlow::Break(row));
+        }
+        if stored == K::VACANT {
+            return Ok(ControlFlow::Continue(row));
+        }
+        // SAFETY: this initialized row retains its complete non-vacant key encoding.
+        let stored = K::from_raw(unsafe { Stored::new(stored) });
+        Err(direct::Error::Occupied { key, stored })
     }
 
     pub fn clear(&mut self) {

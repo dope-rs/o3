@@ -5,7 +5,7 @@ use crate::buffer;
 /// Shared access preserves the visible range, backing and contents until mutation.
 /// Projection applies the proved range and preserves the owner's empty-storage policy.
 pub unsafe trait Store: AsRef<[u8]> + Sized {
-    fn advance<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn advance<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
         buffer::raw::Selection::from(prefix).consume();
     }
 
@@ -51,7 +51,7 @@ unsafe impl<S: ?Sized> Store for buffer::View<'_, S> {
     fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
         let (target, range) = slice.into_parts();
         // SAFETY: this selection retains the view and bounds within its unchanged bytes.
-        target.bytes = unsafe { target.bytes.get_unchecked(range.into_inner()) };
+        target.proof = unsafe { target.proof.get_unchecked(range.into_inner()) };
     }
 }
 

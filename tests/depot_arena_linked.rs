@@ -68,15 +68,9 @@ fn keeps_affine_chains() {
 
     let previous = queue.back();
     assert_eq!(previous, None);
+    drop(first);
     unsafe {
-        ends::Cell::append(depot::raw::Proof::new((&queue, &mut first, previous)));
-    }
-    assert!(first.is_empty());
-    // SAFETY: append emptied first; slot 4 is detached in these same links.
-    unsafe {
-        Slots(&links).push_back(&mut first, 4);
-        assert_eq!(Slots(&links).pop_front(&mut first), Some(4));
-        assert_eq!(Slots(&links).pop_front(&mut first), None);
+        ends::Cell::append(depot::raw::Proof::new((&queue, 1, 2, previous)));
     }
 
     unsafe {
@@ -133,12 +127,14 @@ fn matches_fifo_churn() {
                     model.push_back(index);
                 }
                 let head = chain.head().expect("nonempty source");
+                let tail = chain.back().unwrap_or(NONE);
+                drop(chain);
                 let previous = queue.back();
                 if let Some(tail) = previous {
                     links[tail as usize].set(head);
                 }
                 unsafe {
-                    ends::Cell::append(depot::raw::Proof::new((&queue, &mut chain, previous)));
+                    ends::Cell::append(depot::raw::Proof::new((&queue, head, tail, previous)));
                 }
             }
             3 => {

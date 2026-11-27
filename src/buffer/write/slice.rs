@@ -59,16 +59,10 @@ impl<'a, L: BorrowMut<usize>> Slice<'a, L> {
         self.capacity - self.len()
     }
 
-    /// Appends `len` bytes by repeating the last `width` initialized bytes.
-    #[inline(always)]
-    pub fn try_repeat(
-        &mut self,
-        width: std::num::NonZero<usize>,
-        len: usize,
-    ) -> Result<(), consume::Error> {
+    /// # Safety
+    /// The last `width` bytes are initialized and `len` fits the unchanged suffix.
+    pub unsafe fn repeat(&mut self, width: std::num::NonZero<usize>, len: usize) {
         let old = self.len();
-        consume::Error::check(width.get(), old)?;
-        consume::Error::check(len, self.remaining())?;
         let start = old - width.get();
         let end = old + len;
         let mut written = old;
@@ -86,7 +80,6 @@ impl<'a, L: BorrowMut<usize>> Slice<'a, L> {
             written += copied;
         }
         *self.len.borrow_mut() = end;
-        Ok(())
     }
 
     /// # Safety
@@ -154,9 +147,9 @@ impl<L: BorrowMut<usize>> write::Sink for Slice<'_, L> {
 
 impl<L: BorrowMut<usize>> write::Init for Slice<'_, L> {
     #[inline(always)]
-    fn try_init<I: buffer::raw::Initializer + ?Sized>(
+    fn try_init<I: buffer::raw::Initializer>(
         &mut self,
-        source: &I,
+        source: I,
     ) -> Result<(), consume::Error> {
         // SAFETY: checked initialization completes before advancing the count.
         write::try_initialize(unsafe { self.spare_parts() }, source)

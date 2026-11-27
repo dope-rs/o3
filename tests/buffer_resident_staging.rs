@@ -11,7 +11,7 @@ use o3::buffer::{
     Residency as _,
     hold::{
         self,
-        scope::{self, Input},
+        scope::{self, Deferred},
     },
     resident::{
         self,
@@ -50,8 +50,7 @@ fn accounted_geometry() {
                         assert_eq!(build.allocated_bytes, bytes + 32);
                         assert_eq!(budget.resident(), 51);
                         let (held, hot) = Tracker::activity(|| {
-                            scope::Input::new(&window, &budget)
-                                .defer_all()
+                            scope::Deferred::all(&window, &budget)
                                 .bind(hold::Policy::share())
                                 .try_into()
                         });
@@ -101,8 +100,7 @@ fn optional_retention_preserves_staging_accounts() {
         let pool = staging::Pool::try_account(&storage, layout).expect("staging pool");
         let mut source = staging::Buf::try_from(&pool).expect("staging owner");
         source.write_slice(b"abcd").expect("first backing");
-        let bound = Input::new(&source, &retained)
-            .defer_all()
+        let bound = Deferred::all(&source, &retained)
             .bind(hold::Policy::share());
         assert!(bound.try_retain_with(3).expect("fresh cap").is_none());
         {
@@ -131,8 +129,7 @@ fn optional_retention_preserves_staging_accounts() {
         assert_eq!(retained.resident(), 4);
         assert_eq!(reuse.as_slice().as_ptr(), source.as_slice().as_ptr());
         assert!(bound.try_retain_with(3).expect("occupied cap").is_none());
-        let foreign_bound = Input::new(&source, &foreign)
-            .defer_all()
+        let foreign_bound = Deferred::all(&source, &foreign)
             .bind(hold::Policy::share());
         let (declined, hot) = Tracker::activity(|| foreign_bound.try_retain_with(4));
         assert!(declined.expect("foreign account").is_none());
@@ -140,8 +137,7 @@ fn optional_retention_preserves_staging_accounts() {
         drop(reuse);
         source.try_consume(4).expect("first frame consumed");
         source.write_slice(b"efgh").expect("second backing");
-        let bound = Input::new(&source, &retained)
-            .defer_all()
+        let bound = Deferred::all(&source, &retained)
             .bind(hold::Policy::share());
         let (declined, hot) = Tracker::activity(|| bound.try_retain_with(8));
         assert!(declined.expect("full account table").is_none());
@@ -240,13 +236,11 @@ fn preserves_accounted_growth_owners() {
             source.write_slice(b"abcdefg").expect("initialized prefix");
             source.try_consume(2).expect("consumed prefix");
             let pointer = source.as_slice().as_ptr();
-            let held = Input::new(&source, &retained)
-                .defer_all()
+            let held = Deferred::all(&source, &retained)
                 .bind(hold::Policy::share())
                 .try_into()
                 .expect("retained suffix");
-            let copy = Input::new(&source, &copied)
-                .defer_all()
+            let copy = Deferred::all(&source, &copied)
                 .bind(hold::Policy::share())
                 .try_into()
                 .expect("foreign budget copy");
@@ -292,8 +286,7 @@ fn preserves_accounted_growth_owners() {
             } else {
                 b"cdefg"
             };
-            let held = Input::new(&source, &retained)
-                .defer_all()
+            let held = Deferred::all(&source, &retained)
                 .bind(hold::Policy::share())
                 .try_into()
                 .expect("relocated account");
@@ -326,8 +319,7 @@ fn releases_empty_staging_before_retained_budget_retry() {
         let mut source = staging::Buf::try_from(&pool).expect("staging owner");
         source.try_reserve(12).expect("initial backing");
         source.write_slice(b"abcd").expect("initialized prefix");
-        let held = Input::new(&source, &retained)
-            .defer_all()
+        let held = Deferred::all(&source, &retained)
             .bind(hold::Policy::share())
             .try_into()
             .expect("retained input");
@@ -492,8 +484,7 @@ fn growth_retries() {
                 let mut buf = fixture.try_buf(&budget).expect("local staging fixture");
                 {
                     let held = if shared {
-                        let retained = Input::new(&buf, &budget)
-                            .defer_all()
+                        let retained = Deferred::all(&buf, &budget)
                             .bind(hold::Policy::share())
                             .try_into();
                         let held = (retained).expect("local backing retention");
@@ -563,8 +554,7 @@ fn grows_shifted_local() {
             assert_eq!((allocations, resizes), ([1, 1], 0));
             assert_eq!((buf.resident(), budget.resident()), (8, 9));
             assert_eq!(buf.as_slice(), b"bcdefghi");
-            let retained = Input::new(&buf, &budget)
-                .try_plan(1..4)
+            let retained = Deferred::try_plan(&buf, &budget, 1..4)
                 .expect("staged range")
                 .bind(hold::Policy::share())
                 .try_retain_with(budget.resident())
@@ -589,8 +579,7 @@ fn growth_preserves_failure() {
                 .try_scope(|budget| {
                     let mut buf = fixture.try_buf(&budget).expect("local staging fixture");
                     let held = if shared {
-                        let retained = Input::new(&buf, &budget)
-                            .defer_all()
+                        let retained = Deferred::all(&buf, &budget)
                             .bind(hold::Policy::share())
                             .try_into();
                         let held = (retained).expect("local backing retention");
@@ -691,8 +680,7 @@ fn preserves_vectored_tail() {
                 occupied
                     .write_slice(b"x")
                     .expect("occupy warm rotation slot");
-                let held = Input::new(&source, &budget)
-                    .defer_all()
+                let held = Deferred::all(&source, &budget)
                     .bind(hold::Policy::share())
                     .try_into()
                     .expect("shared backing");

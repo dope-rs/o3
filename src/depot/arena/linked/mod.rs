@@ -75,21 +75,6 @@ mod sealed {
     pub trait Sealed<T> {}
 }
 
-/// Admits one traversal's peak slot claims and returns unused credits on completion.
-pub trait Batch<'a, T: 'a, Tag: 'a>: depot::raw::LinkedBatch<'a, T, Tag> {
-    fn try_apply(self) -> Result<Self::Output, Self::Error> {
-        let store = &self.nodes().inner;
-        let count = self.count();
-        let mut reserve = match slots::Reserve::try_new(store, count) {
-            Ok(reserve) => reserve,
-            Err(error) => return Err(self.reject(error)),
-        };
-        Ok(self.run(&mut reserve))
-    }
-}
-
-impl<'a, T: 'a, Tag: 'a, B: depot::raw::LinkedBatch<'a, T, Tag>> Batch<'a, T, Tag> for B {}
-
 /// Both retained capabilities belong to the same exact linked Store and slot namespace.
 /// Their native phases, lifetimes, and sole return rights remain unchanged until consumption.
 #[derive(Debug)]

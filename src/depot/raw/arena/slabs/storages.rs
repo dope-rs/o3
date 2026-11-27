@@ -15,7 +15,7 @@ pub(in crate::depot) struct SlabLinks {
     pub(in crate::depot) prev: u32,
 }
 
-union Data<T> {
+pub union Data<T> {
     links: SlabLinks,
     value: mem::ManuallyDrop<T>,
 }
@@ -24,12 +24,14 @@ union Data<T> {
 ///
 /// Declared `pub` (like the other sealed-module items) so the sealed `slab::storage::Plane`
 /// bound can name it, while this private module keeps it unnameable outside `depot`.
-pub struct SlabSlot<T, G: Copy, B: Copy, R: Copy> {
+pub struct SlabMetadata<G: Copy, B: Copy, R: Copy> {
     pub(in crate::depot) state: cell::Cell<slab::State<B, R>>,
     pub(in crate::depot) generation: cell::Cell<G>,
     pub(in crate::depot) position: cell::Cell<u32>,
-    data: cell::UnsafeCell<Data<T>>,
 }
+
+pub(in crate::depot) type SlabSlot<T, G, B, R> =
+    crate::depot::raw::RawSlot<SlabMetadata<G, B, R>, Data<T>>;
 
 impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
     /// # Safety
@@ -40,9 +42,11 @@ impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
 
     pub(in crate::depot) fn free(epoch: G, next: u32, prev: u32) -> Self {
         Self {
-            state: cell::Cell::new(slab::State::Free),
-            generation: cell::Cell::new(epoch),
-            position: cell::Cell::new(entries::NONE),
+            metadata: SlabMetadata {
+                state: cell::Cell::new(slab::State::Free),
+                generation: cell::Cell::new(epoch),
+                position: cell::Cell::new(entries::NONE),
+            },
             data: cell::UnsafeCell::new(Data {
                 links: SlabLinks { next, prev },
             }),
@@ -75,13 +79,9 @@ impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
     }
 
     pub(in crate::depot) unsafe fn value_ptr(&self) -> *mut T {
-        // SAFETY: caller proves exclusive access to the initialized value member.
+        // SAFETY: caller owns this value storage. Reserved bytes may only be
+        // initialized; an initialized value retains its existing access bounds.
         unsafe { (&raw mut (*self.data.get()).value).cast::<T>() }
-    }
-
-    pub(in crate::depot) unsafe fn write_value(&self, value: T) {
-        // SAFETY: caller owns Reserved state and initializes the inactive union member once.
-        unsafe { (*self.data.get()).value = mem::ManuallyDrop::new(value) };
     }
 
     pub(in crate::depot) unsafe fn take_value(&self) -> T {

@@ -3,9 +3,8 @@ use std::{mem, ptr};
 use crate::{
     alloc,
     depot::{
-        capacity,
-        heap,
-        queue::{links, Sweep},
+        capacity, heap,
+        queue::{Sweep, links},
     },
 };
 
@@ -91,7 +90,10 @@ impl<P: Ord, V> Min<P, V> {
 
     pub fn sweep(&mut self) -> Sweep<'_, Self> {
         let remaining = self.len();
-        Sweep { owner: self, remaining }
+        Sweep {
+            owner: self,
+            remaining,
+        }
     }
 
     // The private callers retain this exact live resident in the reverse map.
@@ -105,8 +107,12 @@ impl<P: Ord, V> Min<P, V> {
         // Heap removal returns the same admitted resident identity.
         let index = unsafe { links::Index::new_usize(vacant.value.get()) };
         let value = unsafe {
-            owner.storage.values_mut().get_unchecked_mut(index.get())
-                .value.assume_init_read()
+            owner
+                .storage
+                .values_mut()
+                .get_unchecked_mut(index.get())
+                .value
+                .assume_init_read()
         };
         // Only Front::remove supplies FRONT; minimum removal may select any FIFO position.
         let vacant = unsafe {
@@ -126,22 +132,36 @@ impl<P: Ord, V> Front<'_, P, V> {
         // This front retains the initialized resident and its exact heap position.
         let position = unsafe { self.owner.position(self.index) };
         unsafe {
-            &self.owner.storage.as_ref().get_unchecked(position)
-                .assume_init_ref().priority
+            &self
+                .owner
+                .storage
+                .as_ref()
+                .get_unchecked(position)
+                .assume_init_ref()
+                .priority
         }
     }
 
     pub fn get_mut(&mut self) -> &mut V {
         // This exact front owns the sole mutable payload loan.
         unsafe {
-            self.owner.storage.values_mut().get_unchecked_mut(self.index.get())
-                .value.assume_init_mut()
+            self.owner
+                .storage
+                .values_mut()
+                .get_unchecked_mut(self.index.get())
+                .value
+                .assume_init_mut()
         }
     }
 
     pub fn move_to_back(self) {
         // Every Front is the original ready head; rotation changes no priority.
-        unsafe { self.owner.ready.rotate(&self.owner.storage, self.index, true) };
+        let hook = unsafe { crate::depot::raw::Hooks::hook_raw(&self.owner.storage, self.index) };
+        unsafe {
+            self.owner
+                .ready
+                .rotate(&self.owner.storage, self.index, hook, true)
+        };
     }
 
     pub fn remove(self) -> (P, V) {
@@ -167,10 +187,17 @@ impl<P: Ord, V> Vacant<'_, P, V> {
         let (owner, key) = self.into_inner();
         let index = unsafe { links::Index::new_usize(key.get()) };
         // Complete ordering before consuming the free hook or publishing the payload.
-        unsafe { heap::Vacancy::new(&mut *owner, key) }.prepare(priority).store();
+        unsafe { heap::Vacancy::new(&mut *owner, key) }
+            .prepare(priority)
+            .store();
         unsafe { owner.free.acquire_at(&owner.storage, index) };
         unsafe {
-            owner.storage.values_mut().get_unchecked_mut(index.get()).value.write(value);
+            owner
+                .storage
+                .values_mut()
+                .get_unchecked_mut(index.get())
+                .value
+                .write(value);
             owner.ready.link_back(&owner.storage, index);
         }
     }
@@ -194,8 +221,11 @@ impl<P: Ord, V> Drop for Min<P, V> {
                 let index = unsafe { entry.assume_init_ref().identity.get() };
                 unsafe { entry.assume_init_drop() };
                 unsafe {
-                    self.storage.values_mut().get_unchecked_mut(index)
-                        .value.assume_init_drop();
+                    self.storage
+                        .values_mut()
+                        .get_unchecked_mut(index)
+                        .value
+                        .assume_init_drop();
                 }
             }
         }

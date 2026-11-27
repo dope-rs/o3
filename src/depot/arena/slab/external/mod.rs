@@ -341,7 +341,7 @@ pub type OccupiedSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
 pub type VacantSlot<'a, T, G, Tag = (), const N: usize = 1> =
     Vacant<Pending<'a, T, G, N>, Tag, true, G>;
 pub type StagedSlot<'a, T, G, Tag = (), const N: usize = 1> =
-    Staged<crate::mem::Lease<Busy<'a, T, G, entries::Exclusive<true>, N>, lease::Open>, Tag, true>;
+    Staged<entries::Installed<'a, Stamped<T, G>, 1, entries::Exclusive<true>, N>, Tag, true>;
 
 pub type WithdrawnSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
     crate::mem::Lease<Staged<Pending<'a, T, G, N, P>, Tag>, lease::Open>;

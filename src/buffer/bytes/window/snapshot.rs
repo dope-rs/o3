@@ -1,4 +1,4 @@
-use std::{mem, num, slice};
+use std::num;
 
 use crate::{
     buffer,
@@ -49,14 +49,7 @@ impl<const MAX_CAPACITY: usize> Snapshot<MAX_CAPACITY> {
             // SAFETY: an absent allocation has no initialized or writable bytes.
             return unsafe { write::Spare::from_parts(&mut [], &mut self.tail) };
         };
-        let pointer = state.buf.data().cast_mut().cast::<mem::MaybeUninit<u8>>();
-        let start = state.head as usize;
-        let len = (state.cap.get() - state.head) as usize;
-        // SAFETY: head excludes every published snapshot. This exclusive borrow
-        // keeps the disjoint unpublished suffix and its initialization word live.
-        let spare = unsafe { slice::from_raw_parts_mut(pointer.add(start), len) };
-        // SAFETY: the same allocation owns this suffix and its unchanged u32 head.
-        unsafe { write::Spare::from_parts(spare, &mut state.head) }
+        state.spare()
     }
 
     /// Transfers the visible suffix without retaining another reference.

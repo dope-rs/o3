@@ -80,6 +80,19 @@ impl Hook {
         self.next.get().0
     }
 
+    /// # Safety
+    /// This hook is linked to this endpoint. Every other successor is an
+    /// initialized node in the same frozen owner.
+    pub unsafe fn next_in(&self, endpoint: NonZero<u32>) -> Option<links::Index> {
+        let next = self.next.get();
+        if next == Link::endpoint(endpoint) {
+            None
+        } else {
+            // SAFETY: the non-endpoint link retains this lane's initialized successor.
+            Some(unsafe { links::Index::new_raw(next.0) })
+        }
+    }
+
     pub(in crate::depot) fn is_linked(&self, index: links::Index) -> bool {
         self.previous.get() != Link::node(index)
     }

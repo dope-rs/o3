@@ -341,6 +341,13 @@ impl<'d, O: ResidentBacking<'d>> From<Shared<O>> for resident::Shared<'d> {
     }
 }
 
+// SAFETY: the existing conversion moves the same owner and initialized extent.
+unsafe impl<'d> buffer::raw::Convert<resident::Shared<'d>> for Shared<Option<regions::Tag>> {
+    fn into(self) -> resident::Shared<'d> {
+        From::from(self)
+    }
+}
+
 impl<'d> ResidentBacking<'d> for Option<regions::Tag> {
     fn into_kind(self) -> resident::Kind<'d> {
         self.map_or(resident::Kind::Static, resident::Kind::Owned)
@@ -366,16 +373,19 @@ where
     }
 }
 
-impl<'d> ResidentBacking<'d> for Option<provided::Account<'d>> {
+impl<'d, L: provided::Layout> ResidentBacking<'d> for Option<provided::Account<'d, L>>
+where
+    resident::Kind<'d>: From<provided::Account<'d, L>>,
+{
     fn into_kind(self) -> resident::Kind<'d> {
         match self {
-            Some(owner) => resident::Kind::Provided(owner),
+            Some(owner) => owner.into(),
             None => resident::Kind::Slice,
         }
     }
 
     fn payer(&self) -> Option<resident::Budget<'d>> {
-        self.as_ref().map(|owner| owner.charge().1)
+        self.as_ref().map(|owner| owner.payer())
     }
 }
 
@@ -384,13 +394,28 @@ impl<'d> resident::Shared<'d> {
     /// Resident transfers refund their domain charge without changing the range.
     /// A backing that cannot become independent is returned unchanged.
     pub fn try_owned(mut self) -> Result<regions::Shared<Option<regions::Tag>>, Self> {
-        if let resident::Kind::Resident(owner) = self.owner.0 {
-            self.owner.0 = match owner.try_own() {
+        self.prepare_owner();
+        self.try_detach()
+    }
+
+    /// Makes unique resident backing independent without moving its extent.
+    pub fn prepare_owned(&mut self) -> Option<&Self> {
+        self.prepare_owner();
+        self.scope()
+    }
+
+    fn prepare_owner(&mut self) {
+        if let resident::Kind::Resident(owner) = &mut self.owner.0 {
+            // SAFETY: this exclusive match transfers the actual Rc. try_own has
+            // no external execution, and both outcomes republish its owner here.
+            let owner = unsafe { ptr::read(owner) };
+            let owner = match owner.try_own() {
                 Ok(owner) => resident::Kind::Owned(regions::Tag::allocation(owner)),
                 Err(owner) => resident::Kind::Resident(owner),
             };
+            // SAFETY: the previous Rc was consumed; this writes its sole resulting owner.
+            unsafe { ptr::write(&mut self.owner.0, owner) };
         }
-        self.try_detach()
     }
 
     pub fn try_detach(self) -> Result<regions::Shared<Option<regions::Tag>>, Self> {

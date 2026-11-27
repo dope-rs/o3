@@ -153,18 +153,21 @@ fn mapped_prefix_reuses() {
                     .insert(Cell::new(Some(0)));
             }
             let mut next = 0;
-            let (guard, error) = init::Guard::<_, 4>::try_map(&mut backing, source, |value| {
+            let mut guard = init::Guard::<_, 4>::from_source(&mut backing, source);
+            while let Some(row) = guard.next_source() {
                 let index = next;
                 next += 1;
                 match index {
-                    1 => Ok(None),
-                    3 => Err(Fault::Element(3)),
-                    _ => Ok(Some(Counted(value))),
+                    1 => {}
+                    3 => break,
+                    _ => {
+                        let value = Counted(row.source());
+                        row.insert(value);
+                    }
                 }
-            })
-            .err()
-            .expect("partial mapping");
-            assert_eq!(error, Fault::Element(3));
+            }
+            let guard = guard.finish();
+            assert_eq!(next, 4);
             assert_eq!(guard.as_slice().len(), 2);
             assert_eq!(guard.as_slice().as_ptr().cast::<()>(), pointer);
             assert!(std::ptr::eq(guard.as_slice()[1].0, &source.as_slice()[2]));
@@ -180,11 +183,11 @@ fn mapped_prefix_reuses() {
             ]));
             drop(first);
 
-            let guard = init::Guard::<_, 4>::try_map(&mut backing, source, |value| {
-                Ok::<_, Fault>(Some(Counted(value)))
-            })
-            .map_err(|(_, error)| error)
-            .expect("complete mapping");
+            let mut guard = init::Guard::<_, 4>::from_source(&mut backing, source);
+            while let Some(row) = guard.next_source() {
+                let value = Counted(row.source());
+                row.insert(value);
+            }
             assert_eq!(guard.as_slice().as_ptr().cast::<()>(), pointer);
             drop(guard);
             assert!(source.as_slice().iter().map(Cell::get).eq([

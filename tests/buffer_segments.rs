@@ -1,479 +1,632 @@
 pub mod common;
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker;
+use std::{cell::Cell, num::NonZero, ops::ControlFlow, ptr};
 
-use std::{cell::Cell, mem, ptr};
-
-use common::{
-    alloc::system::Tracker,
-    buffer::{try_bytes, try_fill},
-};
+use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
     buffer::{
         self, Residency as _,
         hold::ranges,
-        raw::Scatter as _,
+        raw::{Chunks as _, Scatter as _},
         resident,
-        segments::{self, queue},
+        segments::{self, Source},
         storage,
     },
-    depot::capacity::Count,
+    mem::rc,
 };
 
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker;
+
 #[test]
-fn resumes_after_whole_owner_removal() {
-    let pool = segments::Pool::try_new(segments::Plan {
-        segments: 4,
-        chains: 1,
-    })
-    .expect("metadata pool");
-    let mut chain = pool.try_chain().expect("chain edge");
-    try_fill(&mut chain, &[b"ab", b"cde", b"fg", b"hij"]).expect("four owners");
-    let mut ahead = segments::scatter::raw::Position::new();
-    let mut removed = segments::scatter::raw::Position::new();
-    // SAFETY: both offsets are in this unchanged chain.
-    unsafe {
-        let _ = ahead.resume(&chain, 5);
-        let _ = removed.resume(&chain, 1);
+fn compact_ranges_keep_one_backing() -> Result<(), &'static str> {
+    let page = storage::Shared::try_copy(b"_abcdef_").map_err(|_| "page")?;
+    let address = page.as_ptr();
+    let spans = [(1u16, 3), (3, 5), (6, 7)];
+    let plan = ranges::Set::try_new(&page, &spans, 5).map_err(|_| "ranges")?;
+    let direct = plan.get(1).ok_or("second range")?;
+    let iterated = plan.iter().next().ok_or("first range")?;
+    assert_eq!(direct.as_slice().as_ptr(), address.wrapping_add(3));
+    assert_eq!(iterated.as_slice().as_ptr(), address.wrapping_add(1));
+    assert_eq!(plan.contiguous(), None);
+    let (retained, counts) = Tracker::counts(|| plan.try_retain());
+    let mut retained = retained.map_err(|_| "retained")?;
+    assert_eq!(counts, [1, 0]);
+    assert_eq!(retained.count().into_raw(), 3);
+    assert_eq!(retained.resident(), page.resident());
+    assert_eq!(
+        buffer::hold::Charge::from(&retained),
+        buffer::hold::Charge::from_commit(5, page.resident(), 1)
+    );
+    assert!(retained.segments().eq([b"ab".as_slice(), b"cd", b"f"]));
+    assert!(retained.runs().eq([b"abcd".as_slice(), b"f"]));
+    assert!(retained.segments().map(|s| s.as_ptr()).eq([
+        address.wrapping_add(1),
+        address.wrapping_add(3),
+        address.wrapping_add(6),
+    ]));
+    drop(page);
+    assert!(retained.segments().flatten().eq(b"abcdf"));
+    for expected in [b"cdf".as_slice(), b"f"] {
+        // SAFETY: the unchanged front is the original two-byte span; no sum is retained.
+        assert_eq!(
+            Tracker::counts(|| unsafe {
+                segments::source::raw::pop_front::<false, 0>(&mut retained, 2, [])
+            }).1,
+            [0, 0]
+        );
+        assert!(retained.segments().flatten().eq(expected));
+        assert_eq!(
+            buffer::hold::Charge::from(&retained),
+            buffer::hold::Charge::from_commit(expected.len(), 8, 1)
+        );
     }
-    let segments::Shape::Many(owners) = chain.into_shape() else {
-        panic!("many");
-    };
-    let mut owners = segments::Pooled::from(owners);
-    let (bytes, _) = owners.discard_before(2).expect("covered first owner");
-    let segments::Members::Many(rest) = owners.members() else {
-        panic!("many");
-    };
-    // SAFETY: one whole head was removed; the same chain retains every suffix node and byte.
-    unsafe {
-        ahead.rebase_prefix(bytes);
-        removed.rebase_prefix(bytes);
-        let mut kept = ahead.resume(rest.as_chain(), 3);
-        let mut reset = removed.resume(rest.as_chain(), 0);
-        assert_eq!(kept.take_bytes(2).next().expect("chunk").bytes(), b"fg");
-        assert_eq!(reset.take_bytes(3).next().expect("chunk").bytes(), b"cde");
-    }
+    // SAFETY: only the original one-byte final span remains; no sum is retained.
+    assert_eq!(
+        Tracker::counts(|| unsafe {
+            segments::source::raw::pop_front::<false, 0>(&mut retained, 1, [])
+        }).1,
+        [0, 2]
+    );
+    assert!(retained.is_empty());
+    Ok(())
 }
 
 #[test]
-fn snapshots_retain_owners() {
-    let values: [&[u8]; 3] = [b"ab", b"cde", b"fghi"];
-    let pool = (segments::Pool::try_new(segments::Plan {
-        segments: 3,
-        chains: 1,
-    }))
-    .expect("the segmented cursor fixture must allocate");
-    for count in 0..=values.len() {
-        {
-            let mut chain = (pool.try_chain()).expect("the chain edge must be available");
-            try_fill(&mut chain, &values[..count]).expect("fixture segments fit");
+fn retains_after_rejection() -> Result<(), &'static str> {
+    let source = storage::Shared::try_copy(b"head_ab__cde_tail").map_err(|_| "page")?;
+    // SAFETY: these fixed bounds select this unchanged initialized owner.
+    let view = unsafe { buffer::raw::view(&source, 4..13) };
+    let spans = [(1u16, 3), (5, 8)];
+    let plan = ranges::Set::try_new(view, &spans, 5).map_err(|_| "ranges")?;
+    // SAFETY: the existing Shared representation stores Option<Tag> first;
+    // Count is transparent over Cell<u32>. This test owns all real edges.
+    let count = unsafe {
+        let tag = &*ptr::from_ref(&source).cast::<Option<storage::regions::Tag>>();
+        let tag = tag.as_ref().ok_or("owned page")?;
+        &*ptr::from_ref(o3::mem::raw::Edge::count(tag)).cast::<Cell<u32>>()
+    };
+    let original = count.replace(u32::MAX);
+    let (metadata, first) = Tracker::counts(|| Tracker::fail_after(0, || plan.try_retain()));
+    let (retain, second) = Tracker::counts(|| plan.try_retain());
+    assert_eq!(count.replace(original), u32::MAX);
+    assert!(matches!(
+        metadata,
+        Err(ranges::retain::Error::Metadata(o3::alloc::Error::Exhausted))
+    ));
+    assert!(matches!(
+        retain,
+        Err(ranges::retain::Error::Retain(rc::Error::Exhausted))
+    ));
+    assert_eq!(first, [0, 0]);
+    assert_eq!(second, [1, 1]);
+    let retained = plan.try_retain().map_err(|_| "retry")?;
+    assert_eq!(count.get(), original + 1);
+    assert!(retained.segments().flatten().eq(b"abcde"));
+    drop(retained);
+    assert_eq!(count.get(), original);
+
+    let owner: resident::Shared<'_> = source.into();
+    let address = owner.as_ptr();
+    let spans = [(5u16, 7), (9, 12)];
+    let plan = ranges::Set::try_new(owner, &spans, 5).map_err(|_| "owned ranges")?;
+    let rejected = Tracker::fail_after(0, || plan.try_retain())
+        .err()
+        .ok_or("metadata failure")?;
+    let (owner, error) = rejected.into_parts();
+    assert!(matches!(error, o3::alloc::Error::Exhausted));
+    assert_eq!(owner.as_ptr(), address);
+    assert_eq!(owner.as_slice(), b"head_ab__cde_tail");
+    let retained = ranges::Set::try_new(owner, &spans, 5)
+        .map_err(|_| "retry ranges")?
+        .try_retain()
+        .map_err(|_| "retry owner")?;
+    assert!(retained.segments().flatten().eq(b"abcde"));
+    Ok(())
+}
+
+#[test]
+fn empty_and_single_move_without_metadata() -> Result<(), &'static str> {
+    for (spans, expected) in [
+        (&[][..], b"".as_slice()),
+        (&[(1u16, 3)][..], b"ab".as_slice()),
+    ] {
+        let owner: resident::Shared<'_> = storage::Shared::try_copy(b"_ab_")
+            .map_err(|_| "page")?
+            .into();
+        let address = owner.as_ptr();
+        let plan = ranges::Set::try_new(owner, spans, expected.len()).map_err(|_| "ranges")?;
+        assert_eq!(plan.contiguous(), Some(expected));
+        let (retained, counts) = Tracker::counts(|| Tracker::fail_after(0, || plan.try_retain()));
+        let retained = retained.map_err(|_| "terminal")?;
+        assert_eq!(counts, [0, usize::from(spans.is_empty())]);
+        assert_eq!(retained.contiguous(), Some(expected));
+        if !expected.is_empty() {
+            assert_eq!(
+                retained.front().ok_or("front")?.as_ptr(),
+                address.wrapping_add(1)
+            );
+        }
+        let mut copy = retained.normalize();
+        let (done, activity) =
+            Tracker::counts(|| Tracker::fail_after(0, || copy.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY)));
+        let done = done
+            .map_err(|_| "direct normalize")?
+            .break_value()
+            .ok_or("direct completion")?;
+        assert_eq!(activity, [0, 0]);
+        assert_eq!(done.as_slice(), expected);
+        if !expected.is_empty() {
+            assert_eq!(done.as_ptr(), address.wrapping_add(1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn append_failure_returns_the_same_owner() -> Result<(), &'static str> {
+    let first: resident::Shared<'_> = storage::Shared::try_copy(b"first")
+        .map_err(|_| "first")?
+        .into();
+    let second: resident::Shared<'_> = storage::Shared::try_copy(b"second")
+        .map_err(|_| "second")?
+        .into();
+    let addresses = [first.as_ptr(), second.as_ptr()];
+    let mut source = Source::from(first);
+    let (result, counts) =
+        Tracker::counts(|| Tracker::fail_after(0, || source.try_append(Source::from(second))));
+    let rejected = result.err().ok_or("metadata failure")?;
+    let (second, cause) = rejected.into_parts();
+    assert!(matches!(
+        cause,
+        segments::assembly::Error::Metadata(o3::alloc::Error::Exhausted)
+    ));
+    assert_eq!(counts, [0, 0]);
+    assert_eq!(source.front().ok_or("first front")?.as_ptr(), addresses[0]);
+    assert_eq!(second.front().ok_or("second front")?.as_ptr(), addresses[1]);
+    assert_eq!(source.contiguous(), Some(b"first".as_slice()));
+    source.try_append(second).map_err(|_| "append retry")?;
+    assert!(source.segments().map(|s| s.as_ptr()).eq(addresses));
+    assert!(source.segments().flatten().eq(b"firstsecond"));
+    Ok(())
+}
+
+#[test]
+fn native_cursor_preserves_ranges() -> Result<(), &'static str> {
+    let page: resident::Shared<'_> = storage::Shared::try_copy(b"_abcdef_")
+        .map_err(|_| "page")?
+        .into();
+    let spans = [(1u16, 3), (3, 5), (6, 7)];
+    let mut source = ranges::Set::try_new(page, &spans, 5)
+        .map_err(|_| "ranges")?
+        .try_retain()
+        .map_err(|_| "retained")?;
+    source
+        .try_append(Source::from(resident::Shared::from(b"gh".as_slice())))
+        .map_err(|_| "mixed")?;
+    let whole = b"abcdfgh";
+    for offset in 0..=whole.len() {
+        for limit in [1, 2, 5, usize::MAX] {
             let ((), activity) = Tracker::measure(|| {
-                let mut cursor = chain.segments();
-                for position in 0..=count {
-                    let mut snapshot = cursor.clone();
-                    assert_eq!(snapshot.len(), count - position);
-                    for expected in &values[position..count] {
-                        let owner =
-                            (snapshot.next()).expect("the snapshot retains its remaining owners");
-                        assert_eq!(owner.as_slice(), *expected);
-                        assert_eq!(owner.as_slice().as_ptr(), expected.as_ptr());
-                    }
-                    assert!(snapshot.next().is_none());
-                    assert_eq!(cursor.len(), count - position);
-                    assert_eq!(
-                        cursor.next().map(|owner| owner.as_slice()),
-                        values[..count].get(position).copied()
-                    );
-                }
+                let mut cursor = source.chunks();
+                let _ = cursor.take_bytes(offset).count();
+                assert_eq!(cursor.remaining(), whole.len() - offset);
+                assert!(
+                    cursor
+                        .take_bytes(limit)
+                        .flat_map(|part| part.bytes().iter())
+                        .eq(whole[offset..offset + limit.min(whole.len() - offset)].iter())
+                );
             });
             assert_eq!(activity, [0; 4]);
         }
-        assert!(pool.is_idle());
     }
-}
-
-#[test]
-fn retains_full_page_ranges() {
-    let page = storage::Shared::try_copy(b"_ab_cde").expect("page");
-    let spans = [(1u16, 3), (4, 7)];
-    let plan = ranges::Set::try_new(&page, &spans, 5).expect("ranges");
-    let retained = plan.try_retain().expect("retained page");
-    drop(page);
-    assert!(retained.segments().eq([b"ab".as_slice(), b"cde"]));
-}
-
-#[test]
-fn retries_range_retention() {
-    for (spans, expected) in [
-        (&[][..], &b""[..]),
-        (&[(1, 3)][..], &b"ab"[..]),
-        (&[(1, 3), (5, 8)][..], &b"abcde"[..]),
-    ] {
-        let retained = {
-            let source =
-                (storage::Shared::try_copy(b"head_ab__cde_tail")).expect("range source allocation");
-            // SAFETY: these fixed bounds select the unchanged initialized body.
-            let view = unsafe { buffer::raw::view(&source, 4..13) };
-            let plan = (ranges::Set::<_, u16>::try_new(&view, spans, expected.len()))
-                .expect("complete source ranges");
-            if spans.len() > 1 {
-                // SAFETY: Shared is repr(C) with Option<Tag> first. Count is transparent over
-                // Cell<u32>. This test alone owns the page and models other live edges.
-                let count = unsafe {
-                    let tag = &*ptr::from_ref(&source).cast::<Option<storage::regions::Tag>>();
-                    let refs = o3::mem::raw::Edge::count(tag.as_ref().expect("owned page"));
-                    &*ptr::from_ref(refs).cast::<Cell<u32>>()
-                };
-                let original = count.replace(u32::MAX - 1);
-                let (failed, hot) =
-                    Tracker::measure(|| Tracker::fail_after(0, || plan.try_retain()));
-                assert!(matches!(
-                    failed,
-                    Err(ranges::retain::Error::Metadata(o3::alloc::Error::Exhausted))
-                ));
-                assert_eq!(hot, [0; 4]);
-                assert!(matches!(
-                    plan.try_retain(),
-                    Err(ranges::retain::Error::Retain {
-                        index: 1,
-                        error: o3::mem::rc::Error::Exhausted,
-                    })
-                ));
-                assert_eq!(count.replace(original), u32::MAX - 1);
-            }
-
-            let (result, hot) = Tracker::measure(|| plan.try_retain());
-            let retained = (result).expect("the unchanged plan must retry successfully");
-            assert_eq!(hot[0], usize::from(spans.len() > 1));
-            assert_eq!(hot[2], 0);
-            assert!(retained.count() == plan.count());
-            assert_eq!(retained.len(), plan.len());
-            if let segments::Shape::Many(parts) = &retained {
-                assert_eq!(parts.as_chain().resident(), source.resident() * spans.len());
-            }
+    let mut position = segments::scatter::raw::Position::new();
+    for offset in [0, 3, 5, 2, 6, 4] {
+        let moved = source;
+        let ((), activity) = Tracker::measure(|| {
+            // SAFETY: this checkpoint belongs to the same moved source;
+            // every offset is below its unchanged length.
             assert!(
-                plan.iter()
-                    .zip(retained.segments())
-                    .all(|(view, owner)| { view.as_slice().as_ptr() == owner.as_ptr() })
+                unsafe { moved.resume(&mut position, offset) }
+                    .flatten()
+                    .eq(&whole[offset..])
             );
-            retained
-        };
-        assert!(retained.segments().flatten().eq(expected));
+        });
+        assert_eq!(activity, [0; 4]);
+        source = moved;
     }
+    let mut removed = segments::scatter::raw::Position::new();
+    // SAFETY: both positions refer to this unchanged retained source.
+    unsafe {
+        let _ = source.resume(&mut position, 4);
+        let _ = source.resume(&mut removed, 1);
+    }
+    // SAFETY: the unchanged first logical span has length two; no sum is retained.
+    unsafe { segments::source::raw::pop_front::<false, 0>(&mut source, 2, []) };
+    // SAFETY: the complete first logical span was removed; all remaining
+    // range identities, physical parts and bytes are unchanged.
+    unsafe {
+        let consumed = NonZero::<usize>::MIN.saturating_add(1);
+        position.rebase_prefix(consumed);
+        removed.rebase_prefix(consumed);
+        assert!(source.resume(&mut position, 2).flatten().eq(b"fgh"));
+        assert!(source.resume(&mut removed, 0).flatten().eq(b"cdfgh"));
+    }
+    Ok(())
 }
 
 #[test]
-fn drains_every_boundary() {
-    let values: [&[u8]; 3] = [b"ab", b"cde", b"fghi"];
-    let whole = values.concat();
-    for count in 0..=values.len() {
-        let len = values[..count]
-            .iter()
-            .map(|value| value.len())
-            .sum::<usize>();
-        for amount in 0..=len {
-            let pool = (segments::Pool::try_new(segments::Plan {
+fn splits_prefixes_without_moving_payload() -> Result<(), &'static str> {
+    Capacity(12)
+        .try_scope(|budget| -> Result<(), &'static str> {
+            for layout in 0..3 {
+                for amount in 0..=9 {
+                    let mut source = match layout {
+                        0 => Source::from(
+                            resident::Exact::try_copy(&budget, b"abcdefghi")
+                                .map_err(|_| "contiguous")?
+                                .into_shared(),
+                        ),
+                        1 => {
+                            let owner = resident::Exact::try_copy(&budget, b"_ab_cde_fghi")
+                                .map_err(|_| "compact")?
+                                .into_shared();
+                            let spans = [(1u16, 3), (4, 7), (8, 12)];
+                            ranges::Set::try_new(owner, &spans, 9)
+                                .map_err(|_| "ranges")?
+                                .try_retain()
+                                .map_err(|_| "compact owner")?
+                        }
+                        _ => {
+                            let first = resident::Exact::try_copy(&budget, b"abcde")
+                                .map_err(|_| "first")?
+                                .into_shared();
+                            let second = resident::Exact::try_copy(&budget, b"fghi")
+                                .map_err(|_| "second")?
+                                .into_shared();
+                            let mut source = Source::from(first);
+                            source
+                                .try_append(Source::from(second))
+                                .map_err(|_| "mixed")?;
+                            source
+                        }
+                    };
+                    let mut addresses = [ptr::null(); 9];
+                    for (address, byte) in addresses.iter_mut().zip(source.segments().flatten()) {
+                        *address = ptr::from_ref(byte);
+                    }
+                    if amount == 0 {
+                        let error = source.try_take::<false>(10).err().ok_or("oversized prefix")?;
+                        assert!(matches!(error, segments::Error::Boundary(error)
+                        if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(9), 9)));
+                    }
+                    let (prefix, activity) = Tracker::counts(|| source.try_take::<false>(amount));
+                    let prefix = prefix.map_err(|_| "prefix")?;
+                    assert_eq!(activity[0], 0);
+                    assert!(prefix.segments().flatten().eq(&b"abcdefghi"[..amount]));
+                    assert!(source.segments().flatten().eq(&b"abcdefghi"[amount..]));
+                    assert!(
+                        prefix
+                            .segments()
+                            .flatten()
+                            .map(ptr::from_ref)
+                            .eq(addresses[..amount].iter().copied())
+                    );
+                    assert!(
+                        source
+                            .segments()
+                            .flatten()
+                            .map(ptr::from_ref)
+                            .eq(addresses[amount..].iter().copied())
+                    );
+                    drop(source);
+                    let held = match (layout, amount) {
+                        (_, 0) => 0,
+                        (0, _) => 9,
+                        (1, _) => 12,
+                        (2, 1..=5) => 5,
+                        _ => 9,
+                    };
+                    assert_eq!(budget.resident(), held);
+                    assert!(prefix.segments().flatten().eq(&b"abcdefghi"[..amount]));
+                    drop(prefix);
+                    assert_eq!(budget.resident(), 0);
+                }
+            }
+            let mut source = Source::EMPTY;
+            let parts = [b"ab", b"cd", b"ef", b"gh"];
+            for part in parts {
+                source
+                    .try_append(Source::from(resident::Shared::from(part.as_slice())))
+                    .map_err(|_| "parts")?;
+            }
+            let (failed, counts) = Tracker::counts(|| source.try_take::<false>(4));
+            assert!(
+                matches!(failed, Err(segments::Error::ChainCapacity(shortage))
+            if shortage.requested.get() == 1 && shortage.available == 0)
+            );
+            assert_eq!(counts, [0, 0]);
+            assert!(
+                source
+                    .segments()
+                    .map(|s| s.as_ptr())
+                    .eq(parts.map(|s| s.as_ptr()))
+            );
+            assert!(source.segments().flatten().eq(b"abcdefgh"));
+            let (whole, counts) = Tracker::counts(|| source.try_take::<false>(8));
+            let whole = whole.map_err(|_| "whole")?;
+            assert_eq!(counts, [0, 0]);
+            assert!(source.is_empty());
+            assert!(
+                whole
+                    .segments()
+                    .map(|s| s.as_ptr())
+                    .eq(parts.map(|s| s.as_ptr()))
+            );
+            Ok(())
+        })
+        .map_err(|_| "domain")?
+}
+
+#[test]
+fn normalization_releases_completed_inputs() -> Result<(), &'static str> {
+    Capacity(6)
+        .try_scope(|budget| -> Result<(), &'static str> {
+            let first = resident::Exact::try_copy(&budget, b"abc")
+                .map_err(|_| "first")?
+                .into_shared();
+            let second = resident::Exact::try_copy(&budget, b"def")
+                .map_err(|_| "second")?
+                .into_shared();
+            let mut source = Source::from(first);
+            source
+                .try_append(Source::from(second))
+                .map_err(|_| "mixed")?;
+            assert_eq!(budget.resident(), 6);
+            let mut copy = source.normalize();
+            let (failed, allocations) =
+                Tracker::counts(|| Tracker::fail_after(0, || copy.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY)));
+            assert!(matches!(failed, Err(storage::AllocError::Exhausted(_))));
+            assert_eq!(allocations, [0, 0]);
+            assert_eq!(budget.resident(), 6);
+            let (first, allocations) = Tracker::count(|| copy.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY));
+            assert!(matches!(first, Ok(ControlFlow::Continue(()))));
+            assert_eq!(allocations, 1);
+            assert_eq!(budget.resident(), 6);
+            assert!(matches!(
+                copy.try_step::<true>(NonZero::<usize>::MIN.saturating_add(1), &segments::Count::EMPTY),
+                Ok(ControlFlow::Continue(()))
+            ));
+            assert_eq!(budget.resident(), 3);
+            let (done, allocations) =
+                Tracker::count(|| copy.try_step::<true>(NonZero::<usize>::MIN.saturating_add(2), &segments::Count::EMPTY));
+            let output = done
+                .map_err(|_| "completion")?
+                .break_value()
+                .ok_or("complete")?;
+            assert_eq!(allocations, 0);
+            assert_eq!(output.as_slice(), b"abcdef");
+            assert_eq!(budget.resident(), 0);
+            let owner = resident::Exact::try_copy(&budget, b"_ab_cd")
+                .map_err(|_| "cancel source")?
+                .into_shared();
+            let spans = [(1u16, 3), (4, 6)];
+            let source = ranges::Set::try_new(owner, &spans, 4)
+                .map_err(|_| "cancel ranges")?
+                .try_retain()
+                .map_err(|_| "cancel owner")?;
+            let mut pending = source.normalize();
+            assert!(matches!(
+                pending.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY),
+                Ok(ControlFlow::Continue(()))
+            ));
+            assert_eq!(budget.resident(), 6);
+            assert_eq!(Tracker::counts(|| drop(pending)).1, [0, 3]);
+            assert_eq!(budget.resident(), 0);
+            Ok(())
+        })
+        .map_err(|_| "domain")?
+}
+
+#[test]
+fn prepared_move_retries_without_consuming_sources() -> Result<(), &'static str> {
+    Capacity(9)
+        .try_scope(|budget| -> Result<(), &'static str> {
+            let pool = segments::source::Pool::try_new(segments::Plan {
                 segments: 3,
                 chains: 1,
-            }))
-            .expect("pool allocation");
-            let mut chain = (pool.try_chain()).expect("chain edge");
-            try_fill(&mut chain, &values[..count]).expect("fixture segments fit");
-            assert!(segments::Drain::try_new(&mut chain, len + 1).is_err());
-            assert_eq!(
-                try_bytes(&chain).expect("chain bytes must allocate"),
-                &whole[..len]
+            })
+            .map_err(|_| "pool")?;
+            let first = resident::Exact::try_copy(&budget, b"abcdef")
+                .map_err(|_| "input")?
+                .into_shared();
+            let second = resident::Exact::try_copy(&budget, b"gh")
+                .map_err(|_| "target")?
+                .into_shared();
+            let blocked = resident::Exact::try_copy(&budget, b"x")
+                .map_err(|_| "blocker")?
+                .into_shared();
+            let addresses = [first.as_ptr(), second.as_ptr()];
+            let mut input = Source::EMPTY;
+            let mut target = Source::EMPTY;
+            let mut blocker = Source::EMPTY;
+            for (destination, owner) in [
+                (&mut input, first),
+                (&mut target, second),
+                (&mut blocker, blocked),
+            ] {
+                let mut incoming = Source::from(owner);
+                pool.try_append(destination, &mut incoming)
+                    .map_err(|_| "prepared node")?;
+                assert!(incoming.is_empty());
+            }
+            let available = pool.available();
+            let charges = [
+                buffer::hold::Charge::from(&input),
+                buffer::hold::Charge::from(&target),
+            ];
+            let (failed, activity) = Tracker::counts(|| pool.try_move(&mut input, &mut target, 2));
+            assert!(
+                matches!(failed, Err(segments::Error::SegmentCapacity(shortage))
+                if shortage.requested.get() == 1 && shortage.available == 0)
             );
-            let ((), hot) = Tracker::measure(|| {
-                let drain =
-                    (segments::Drain::try_new(&mut chain, amount)).expect("validated byte prefix");
-                assert_eq!(drain.as_ref().len(), len);
-                drain.commit();
-            });
-            assert_eq!(hot, [0; 4]);
+            assert_eq!(activity, [0, 0]);
+            assert!(pool.available() == available);
+            assert_eq!(budget.resident(), 9);
             assert_eq!(
-                try_bytes(&chain).expect("chain bytes must allocate"),
-                &whole[amount..len]
+                [
+                    buffer::hold::Charge::from(&input),
+                    buffer::hold::Charge::from(&target),
+                ],
+                charges
             );
-            let left = chain.count().into_raw() as usize;
-            assert_eq!(pool.available().segments + left, 3);
-            assert_eq!(pool.available().chains + usize::from(left > 1), 1);
-            let ((), hot) = Tracker::measure(|| {
-                let drain = (segments::Drain::try_new(&mut chain, len - amount))
-                    .expect("remaining byte prefix");
-                drain.commit();
-            });
-            assert_eq!(hot, [0; 4]);
-            assert!(chain.is_empty());
+            assert_eq!(input.contiguous(), Some(b"abcdef".as_slice()));
+            assert_eq!(target.contiguous(), Some(b"gh".as_slice()));
+            assert_eq!(input.front().ok_or("input front")?.as_ptr(), addresses[0]);
+            assert_eq!(target.front().ok_or("target front")?.as_ptr(), addresses[1]);
+
+            drop(blocker);
+            assert_eq!(pool.available().segments, 1);
+            let (moved, activity) = Tracker::counts(|| pool.try_move(&mut input, &mut target, 2));
+            moved.map_err(|_| "retry")?;
+            assert_eq!(activity, [0, 0]);
+            assert_eq!(budget.resident(), 8);
+            assert_eq!(input.contiguous(), Some(b"cdef".as_slice()));
+            assert_eq!(
+                input.front().ok_or("suffix")?.as_ptr(),
+                addresses[0].wrapping_add(2)
+            );
+            assert!(target.segments().eq([b"gh".as_slice(), b"ab"]));
+            assert!(
+                target
+                    .segments()
+                    .map(|s| s.as_ptr())
+                    .eq([addresses[1], addresses[0]])
+            );
+            assert_eq!(pool.usage(&input).segments, 1);
+            assert_eq!(pool.usage(&target).segments, 2);
+            assert_eq!(pool.available().chains, 0);
+            drop(target);
+            assert_eq!(budget.resident(), 6);
+            drop(input);
             assert!(pool.is_idle());
-        }
-    }
-    assert_eq!(
-        mem::size_of::<segments::Drain<'_, segments::Chain<resident::Shared<'_>>>>(),
-        16
-    );
-    assert_eq!(
-        mem::size_of::<Option<segments::Chain<resident::Shared<'_>>>>(),
-        16
-    );
+            assert_eq!(budget.resident(), 0);
+            Ok(())
+        })
+        .map_err(|_| "domain")?
 }
 
 #[test]
-fn transfers_every_boundary() {
-    let values: [&[u8]; 3] = [b"ab", b"cde", b"fghi"];
-    let whole = values.concat();
-    for same in [true, false] {
-        for present in 0..=2 {
-            for amount in 0..=whole.len() {
-                let first = (segments::Pool::try_new(segments::Plan {
-                    segments: 12,
-                    chains: 6,
-                }))
-                .expect("source pool allocation");
-                let second = (segments::Pool::try_new(segments::Plan {
-                    segments: 12,
-                    chains: 6,
-                }))
-                .expect("target pool allocation");
-                {
-                    let mut source = (first.try_chain()).expect("source chain edge");
-                    let target = if same { &first } else { &second };
-                    let mut target = (target.try_chain()).expect("target chain edge");
-                    for value in values {
-                        let owner = (storage::Shared::try_copy(value))
-                            .expect("retained payload allocation");
-                        source
-                            .try_push(resident::Shared::from(owner))
-                            .as_ref()
-                            .expect("required fixture outcome");
-                    }
-                    if !same {
-                        try_fill(&mut target, &values).expect("recyclable destination slots");
-                        target.clear();
-                    }
-                    try_fill(&mut target, &values[..present]).expect("fixture segments fit");
-                    let ranges: Vec<_> = source
-                        .segments()
-                        .chain(target.segments())
-                        .map(|owner| {
-                            let bytes = owner.as_slice();
-                            let start = bytes.as_ptr() as usize;
-                            start..start + bytes.len()
-                        })
-                        .collect();
-                    let segments::Error::Boundary(cause) = source
-                        .try_move_to(&mut target, whole.len() + 1)
-                        .expect_err("oversized prefix retains exact bounds")
-                    else {
-                        panic!("oversized prefix retains exact bounds");
-                    };
-                    let (required, room) = cause.into_parts();
-                    assert_eq!(required.get(), whole.len() + 1);
-                    assert_eq!(room, whole.len());
-                    assert_eq!(
-                        try_bytes(&source).expect("chain bytes must allocate"),
-                        whole
-                    );
-                    assert_eq!(
-                        try_bytes(&target).expect("chain bytes must allocate"),
-                        values[..present].concat()
-                    );
-                    let mut wanted = values[..present].concat();
-                    wanted.extend_from_slice(&whole[..amount]);
-                    let (result, hot) =
-                        Tracker::measure(|| source.try_move_to(&mut target, amount));
-                    result.as_ref().expect("required fixture outcome");
-                    assert_eq!(hot, [0; 4]);
-                    assert_eq!(
-                        try_bytes(&source).expect("chain bytes must allocate"),
-                        &whole[amount..]
-                    );
-                    assert_eq!(
-                        try_bytes(&target).expect("chain bytes must allocate"),
-                        wanted
-                    );
-                    assert_eq!(
-                        source.resident(),
-                        source.segments().map(|owner| owner.resident()).sum()
-                    );
-                    assert_eq!(
-                        target.resident(),
-                        target.segments().map(|owner| owner.resident()).sum()
-                    );
-                    assert!(source.segments().chain(target.segments()).all(|owner| {
-                        ranges
-                            .iter()
-                            .any(|range| range.contains(&(owner.as_slice().as_ptr() as usize)))
-                    }));
-                    let live = (source.count().into_raw() + target.count().into_raw()) as usize;
-                    assert_eq!(
-                        first.available().segments + second.available().segments + live,
-                        24
-                    );
-                }
-                assert!(first.is_idle());
-                assert!(second.is_idle());
+fn prefix_policies_release_prepared_slots() -> Result<(), &'static str> {
+    for keep in [false, true] {
+        let page = storage::Shared::try_copy(b"abcdef").map_err(|_| "page")?;
+        // SAFETY: the unchanged page owns this repr(C) Shared's first field.
+        // Its backing keeps the transparent Count live throughout both selections.
+        let count = unsafe {
+            let tag = &*ptr::from_ref(&page).cast::<Option<storage::regions::Tag>>();
+            let tag = tag.as_ref().ok_or("owned page")?;
+            &*ptr::from_ref(o3::mem::raw::Edge::count(tag)).cast::<Cell<u32>>()
+        };
+        let pool = segments::source::Pool::try_new(segments::Plan {
+            segments: 2,
+            chains: 1,
+        })
+        .map_err(|_| "pool")?;
+        let mut source = Source::EMPTY;
+        for range in [0..3, 3..6] {
+            let owner = page.try_get(range).map_err(|_| "view")?.ok_or("range")?;
+            let mut incoming = Source::from(resident::Shared::from(owner));
+            pool.try_append(&mut source, &mut incoming)
+                .map_err(|_| "prepared parts")?;
+        }
+        let refs = count.get();
+        let available = pool.available();
+        let activity = Tracker::begin();
+        {
+            let selected = source.prefix::<1>(3).map_err(|_| "charged selection")?;
+            assert_eq!(
+                selected.charge(),
+                buffer::hold::Charge::from_commit(3, 6, 1)
+            );
+            assert_eq!(count.get(), refs);
+            assert!(selected.as_ref().segments().flatten().eq(b"abcdef"));
+            assert!(pool.available() == available);
+        }
+        {
+            let selected = source.prefix::<0>(3).map_err(|_| "uncharged selection")?;
+            assert_eq!(count.get(), refs);
+            assert!(selected.as_ref().segments().flatten().eq(b"abcdef"));
+            assert!(pool.available() == available);
+        }
+        let activity = activity.finish();
+        assert_eq!([activity.allocations, activity.deallocations], [0, 0]);
+        let selected = source.prefix::<0>(3).map_err(|_| "selected prefix")?;
+        let prefix = if keep {
+            selected.try_commit::<true>()
+        } else {
+            selected.try_commit::<false>()
+        }
+        .map_err(|_| "commit")?;
+        assert_eq!(prefix.contiguous(), Some(b"abc".as_slice()));
+        assert_eq!(source.contiguous(), Some(b"def".as_slice()));
+        assert_eq!(prefix.front().ok_or("prefix")?.as_ptr(), page.as_ptr());
+        assert_eq!(
+            source.front().ok_or("suffix")?.as_ptr(),
+            page.as_ptr().wrapping_add(3)
+        );
+        assert_eq!(pool.usage(&prefix).segments, 0);
+        assert_eq!(pool.usage(&source).segments, usize::from(keep));
+        assert_eq!(pool.available().segments, 2 - usize::from(keep));
+        assert_eq!(pool.available().chains, 1);
+        assert_eq!(count.get(), refs);
+        if keep {
+            source.try_consume::<true>(1)
+        } else {
+            source.try_consume::<false>(1)
+        }
+        .map_err(|_| "consume suffix")?;
+        assert_eq!(source.contiguous(), Some(b"ef".as_slice()));
+        assert_eq!(pool.available().segments, 2 - usize::from(keep));
+        let mut released = buffer::hold::Charge::default();
+        // SAFETY: the unchanged final span is two bytes and its charge fits an empty total.
+        let resident = unsafe {
+            if keep {
+                segments::source::raw::pop_front::<true, 1>(&mut source, 2, [&mut released])
+            } else {
+                segments::source::raw::pop_front::<false, 1>(&mut source, 2, [&mut released])
             }
-        }
+        };
+        assert_eq!(resident, 6);
+        assert_eq!(released, buffer::hold::Charge::from_commit(2, 6, 1));
+        assert!(pool.is_idle());
+        drop(prefix);
+        assert_eq!(count.get(), 1);
     }
-}
-
-#[test]
-fn chain_reuses_metadata() {
-    let first = (storage::Shared::try_copy(b"first")).expect("first chain backing must allocate");
-    let first = resident::Shared::from(first);
-    let second =
-        (storage::Shared::try_copy(b"second")).expect("second chain backing must allocate");
-    let second = resident::Shared::from(second);
-    let pointers = [first.as_slice().as_ptr(), second.as_slice().as_ptr()];
-    let pool = (segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 1,
-    }))
-    .expect("the two-segment chain pool must allocate");
-    let mut chain = (pool.try_chain()).expect("chain edge must fit");
-    let ((), allocs) = Tracker::count(|| {
-        chain
-            .try_push(first)
-            .as_ref()
-            .expect("required fixture outcome");
-        chain
-            .try_push(second)
-            .as_ref()
-            .expect("required fixture outcome");
-    });
-
-    assert_eq!(allocs, 0);
-    assert!(chain.count() == segments::Count::TWO);
-    let mut owners = chain.segments();
-    let first = (owners.next()).expect("chain keeps first segment");
-    let second = (owners.next()).expect("chain keeps second segment");
-    assert_eq!(first.as_slice().as_ptr(), pointers[0]);
-    assert_eq!(second.as_slice().as_ptr(), pointers[1]);
-    assert!(owners.next().is_none());
-}
-
-#[test]
-fn scopes_preserve_owners() {
-    let first = *b"first";
-    let last = *b"last";
-    let result = segments::Pool::<resident::Shared<'_>>::try_new(segments::Plan {
-        segments: 3,
-        chains: 1,
-    });
-    let pool = result.expect("required fixture outcome");
-    let result = storage::Shared::try_copy(b"plain");
-    let plain = result.expect("required fixture outcome");
-    let pointers = [first.as_ptr(), plain.as_slice().as_ptr(), last.as_ptr()];
-    let mut source = pool.scoped();
-    source
-        .try_push(resident::Shared::from(first.as_slice()))
-        .as_ref()
-        .expect("required fixture outcome");
-    let held = (plain.try_clone()).expect("retained edge must fit");
-    source
-        .try_push(resident::Shared::from(held))
-        .as_ref()
-        .expect("required fixture outcome");
-    source
-        .try_push(resident::Shared::from(last.as_slice()))
-        .as_ref()
-        .expect("required fixture outcome");
-    let resident: usize = source.segments().map(|owner| owner.resident()).sum();
-    let expected = [first.as_slice(), last.as_slice()];
-    let mut visited = 0;
-    let (source, hot) = Tracker::measure(|| {
-        for owner in source.segments() {
-            if let Some(owner) = owner.scope() {
-                assert!(
-                    visited < expected.len(),
-                    "each borrowed slot is visited once"
-                );
-                assert_eq!(owner.as_slice(), expected[visited]);
-                visited += 1;
-            }
-        }
-        source
-    });
-    assert_eq!(hot, [0; 4]);
-    assert_eq!(visited, 2);
-    assert_eq!(source.segments().len(), 3);
-    assert_eq!(source.len(), 14);
-    assert_eq!(
-        source
-            .segments()
-            .map(|owner| owner.resident())
-            .sum::<usize>(),
-        resident
-    );
-    assert!(source.segments().map(|owner| owner.as_slice()).eq([
-        first.as_slice(),
-        b"plain",
-        last.as_slice(),
-    ]));
-    assert!(
-        source
-            .segments()
-            .zip(pointers)
-            .all(|(owner, pointer)| owner.as_slice().as_ptr() == pointer)
-    );
-}
-
-#[test]
-fn shares_cursor_contract() {
-    let pool = (segments::Pool::try_new(segments::Plan {
-        segments: 2,
-        chains: 1,
-    }))
-    .expect("the two-owner cursor pool must allocate");
-    let mut chain = (pool.try_chain()).expect("metadata edge must fit");
-    let first =
-        (storage::Shared::try_copy(b"abc")).expect("the first chain cursor owner must allocate");
-    let second =
-        (storage::Shared::try_copy(b"def")).expect("the second chain cursor owner must allocate");
-    chain
-        .try_push(first)
-        .as_ref()
-        .expect("required fixture outcome");
-    chain
-        .try_push(second)
-        .as_ref()
-        .expect("required fixture outcome");
-    let cursor = (buffer::raw::Chunks::cursor(&chain, 2)).expect("chain offset two must exist");
-    let mut ccur = cursor;
-    assert_eq!(
-        ccur.take_bytes(4)
-            .map(|chunk| chunk.bytes())
-            .collect::<Vec<_>>(),
-        [b"c".as_slice(), b"def".as_slice()]
-    );
-
-    let cap = queue::Capacity::new(Count::new(6), Count::new(2));
-    let mut queue = (queue::Fifo::try_with(cap)).expect("the two-owner cursor queue must allocate");
-    let first =
-        (storage::Shared::try_copy(b"abc")).expect("the first queue cursor owner must allocate");
-    let second =
-        (storage::Shared::try_copy(b"def")).expect("the second queue cursor owner must allocate");
-    queue
-        .try_push(first)
-        .as_ref()
-        .expect("required fixture outcome");
-    queue
-        .try_push(second)
-        .as_ref()
-        .expect("required fixture outcome");
-    let slice = (queue.get(1..5)).expect("queue slice one through five must exist");
-    let cursor = (buffer::raw::Chunks::cursor(&slice, 1)).expect("slice offset one must exist");
-    let mut qcur = cursor;
-    assert_eq!(
-        qcur.take_bytes(3)
-            .map(|chunk| chunk.bytes())
-            .collect::<Vec<_>>(),
-        [b"c".as_slice(), b"de".as_slice()]
-    );
-    let cursor = (buffer::raw::Chunks::cursor(&queue, queue.len()))
-        .expect("queue end must be a valid cursor");
-    let end = cursor;
-    assert_eq!(end.remaining(), 0);
+    let mut prepared = segments::source::ContiguousPool::try_new(segments::Plan {
+        segments: 1,
+        chains: 0,
+    })
+    .map_err(|_| "reusable pool")?
+    .into_partition();
+    prepared
+        .try_push(resident::Shared::from(b"abc".as_slice()))
+        .map_err(|_| "first data")?;
+    let activity = Tracker::begin();
+    let first = prepared.try_take(3).map_err(|_| "complete prefix")?;
+    assert!(prepared.is_empty());
+    assert_eq!(first.len(), 3);
+    drop(first);
+    prepared
+        .try_push(resident::Shared::from(b"def".as_slice()))
+        .map_err(|_| "next data")?;
+    assert_eq!(prepared.contiguous(), Some(b"def".as_slice()));
+    prepared
+        .try_consume(3)
+        .map_err(|_| "complete consumption")?;
+    assert!(prepared.is_empty());
+    let activity = activity.finish();
+    assert_eq!([activity.allocations, activity.deallocations], [0, 0]);
+    assert_eq!(Tracker::counts(|| drop(prepared)).1, [0, 1]);
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use std::pin::Pin;
+use std::{mem::MaybeUninit, pin::Pin, ptr};
 
 use crate::depot::arena::slab::{self, Vacancy, external};
 
@@ -42,9 +42,27 @@ impl<'a, T, G: external::Generation, Tag> external::Anchor<'a, T, G, Tag> {
         self.inner.index()
     }
 
-    pub fn occupy(self, value: T) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
+    pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
+        let stamp = self.inner.entry.uninit().as_mut_ptr();
+        // SAFETY: this exact reservation owns the inactive stamped payload.
+        unsafe { &mut *ptr::addr_of_mut!((*stamp).value).cast::<MaybeUninit<T>>() }
+    }
+
+    pub fn occupy(mut self, value: T) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
+        self.uninit().write(value);
+        // SAFETY: the exact reserved value was initialized above.
+        unsafe { self.assume_init() }
+    }
+
+    /// # Safety
+    /// The exact reserved value is initialized, unborrowed, and was not previously pinned.
+    pub unsafe fn assume_init(mut self) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
         let generation = self.generation;
-        let (key, value) = self.inner.occupy(external::Stamped { generation, value });
+        let stamp = self.inner.entry.uninit().as_mut_ptr();
+        // SAFETY: value is initialized by the caller; this writes the only
+        // remaining field before the same reservation is published.
+        unsafe { ptr::addr_of_mut!((*stamp).generation).write(generation) };
+        let (key, value) = unsafe { self.inner.assume_init() };
         *self.state = generation.next();
         (external::Key::new(key.index(), generation), value.pinned())
     }

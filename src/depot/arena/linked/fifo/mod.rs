@@ -58,7 +58,7 @@ impl<Tag> Fifo<Tag> {
 
     /// # Safety
     /// The index is the unchanged front of this queue in its original store.
-    pub(in crate::depot::arena::linked) unsafe fn unlink<T>(
+    pub(in crate::depot) unsafe fn unlink<T>(
         &mut self,
         store: &slots::Store<T>,
         index: slots::Index<Tag>,
@@ -118,7 +118,8 @@ pub enum Prepend {}
 #[derive(Debug)]
 pub enum Append {}
 
-/// Both retained chains are stable disjoint partitions in one exact store; the source is nonempty.
+/// The exact endpoints delimit a stable nonempty source disjoint from the destination.
+/// Its ownership transfers to that destination in the same store.
 /// The supplied previous tail is unchanged and, when present, already links to the source head.
 /// Neither chain is reentered or invalidated before endpoint publication.
 #[derive(Debug)]

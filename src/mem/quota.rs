@@ -1,6 +1,6 @@
 use std::marker;
 
-use crate::{base::cell::region, mem::lease};
+use crate::mem::lease;
 
 /// A single-threaded counter from which refundable reservations are drawn.
 #[repr(transparent)]
@@ -124,22 +124,10 @@ impl<'source, Tag, M> Shared<'source, Tag, M> {
 }
 
 impl<Tag> Shared<'_, Tag, lease::Open> {
-    /// Settles only the unused proof issued inside this reservation's scope.
-    pub fn with<C, R>(
-        self,
-        context: C,
-        run: impl for<'id> FnOnce(
-            C,
-            region::Token<region::Identity<'id>>,
-        ) -> (R, crate::mem::raw::Unused<'id>),
-    ) -> R {
-        region::Token::scope(|token| {
-            let mut reserved = self;
-            let (output, unused) = run(context, token);
-            let (amount, _) = unused.into_inner();
-            reserved.remaining.reset(amount);
-            output
-        })
+    /// # Safety
+    /// `unused` is this reservation's exact unused quota, excluding outstanding debits.
+    pub unsafe fn settle(&mut self, unused: usize) {
+        self.remaining.reset(unused);
     }
 }
 

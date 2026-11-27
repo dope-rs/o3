@@ -12,7 +12,7 @@ use o3::{
         Residency as _,
         hold::{
             self,
-            scope::{self, Input},
+            scope::{self, Deferred},
         },
         pool::{self, state},
         resident::{self, staging},
@@ -178,8 +178,7 @@ fn rejects_resident_pool() {
                 .as_ref()
                 .expect("fixture payload must fit");
             let pointer = window.as_slice().as_ptr();
-            let shared = scope::Input::new(&window, &budget)
-                .defer_all()
+            let shared = scope::Deferred::all(&window, &budget)
                 .bind(hold::Policy::share())
                 .try_into();
             let shared = (shared).expect("the received bytes must retain their accounted owner");
@@ -346,8 +345,7 @@ fn response_retains_source() {
                             source.write_slice(b"body").expect("complete response");
                             let pointer = source.as_slice().as_ptr();
                             let (retained, activity) = Tracker::measure(|| {
-                                Input::new(&source, &budget)
-                                    .defer_all()
+                                Deferred::all(&source, &budget)
                                     .bind(hold::Policy::share())
                                     .try_into()
                             });

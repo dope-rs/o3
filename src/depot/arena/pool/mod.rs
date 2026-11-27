@@ -193,6 +193,20 @@ impl<'a, T> Shared<'a, T> {
             }),
         }
     }
+
+    /// Returns the same counted edge when the initialized slot is shared.
+    pub fn try_unique(self) -> Result<Unique<'a, Resident<T>, (), Initialized>, Self> {
+        if !self.entry.get().is_unique() {
+            return Err(self);
+        }
+        let entry = self.entry.into_raw();
+        // SAFETY: this consumed edge is unique and no user code runs before retirement.
+        unsafe { entry.as_ref().retire() };
+        Ok(Unique {
+            entry: entry.cast(),
+            owner: marker::PhantomData,
+        })
+    }
 }
 
 impl<'owner, T> pool::Unique<'owner, Resident<T>> {

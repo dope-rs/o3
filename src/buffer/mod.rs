@@ -2,6 +2,7 @@ use std::{convert, num, ops};
 
 use storage::{provided, range};
 use write::consume;
+pub use write::consume::scope::{Input, Prefix};
 
 use crate::{buffer::pool::owners, mem::rc};
 
@@ -15,15 +16,8 @@ pub mod segments;
 pub mod storage;
 pub mod write;
 
-/// A range whose bounds were validated against one immutably borrowed source.
-/// The source borrow prevents mutation while the view is inspected or retained.
-/// Inspection and narrowing do not allocate, copy, or retain an owner.
-#[must_use]
-#[repr(C)]
-pub struct View<'source, S: ?Sized> {
-    source: &'source S,
-    bytes: &'source [u8],
-}
+/// A selected range retaining its immutable original source borrow.
+pub type View<'source, S> = Input<&'source S, &'source [u8]>;
 
 impl<S: ?Sized> Copy for View<'_, S> {}
 
@@ -35,40 +29,40 @@ impl<S: ?Sized> Clone for View<'_, S> {
 
 impl<'source, S: ?Sized> View<'source, S> {
     pub fn as_slice(&self) -> &'source [u8] {
-        self.bytes
+        self.proof
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.proof.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.proof.len()
     }
 
     pub fn select(&self, bytes: &[u8]) -> Option<View<'source, S>> {
-        let range: ops::Range<usize> = self.bytes.subslice_range(bytes)?.into();
+        let range: ops::Range<usize> = self.proof.subslice_range(bytes)?.into();
         // SAFETY: containment proved this exact range of the retained source;
         // reconstructing its borrow preserves the source lifetime and provenance.
         Some(Self {
             source: self.source,
-            bytes: unsafe { self.bytes.get_unchecked(range) },
+            proof: unsafe { self.proof.get_unchecked(range) },
         })
     }
 
     pub fn get(&self, range: ops::Range<usize>) -> Option<View<'source, S>> {
-        let bytes = self.bytes.get(range)?;
+        let bytes = self.proof.get(range)?;
         Some(View {
             source: self.source,
-            bytes,
+            proof: bytes,
         })
     }
 
     pub fn try_get(&self, range: ops::Range<usize>) -> Result<Self, range::Error> {
-        let bytes = self.bytes.try_get(range)?;
+        let bytes = self.proof.try_get(range)?;
         Ok(Self {
             source: self.source,
-            bytes,
+            proof: bytes,
         })
     }
 
@@ -79,7 +73,7 @@ impl<'source, S: ?Sized> View<'source, S> {
     {
         Self {
             source,
-            bytes: source.as_ref(),
+            proof: source.as_ref(),
         }
     }
 }
@@ -108,7 +102,8 @@ impl View<'_, resident::Shared<'_>> {
             resident::Kind::Slice
             | resident::Kind::Resident(_)
             | resident::Kind::Accounted(_)
-            | resident::Kind::Provided(_) => return Ok(None),
+            | resident::Kind::Provided(_)
+            | resident::Kind::Fixed(_) => return Ok(None),
         };
         // SAFETY: this view retains the exact source borrow and validated slice;
         // the selected independent edge keeps that same immutable extent live.
@@ -122,7 +117,7 @@ const _: () = assert!(size_of::<View<'static, storage::Shared>>() == 3 * size_of
 
 impl<S: ?Sized> consume::Consume for View<'_, S> {
     fn remaining(&self) -> usize {
-        self.bytes.len()
+        self.proof.len()
     }
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
         bytes::scope::Range::try_consume(self, amount)
@@ -135,18 +130,18 @@ impl<S: ?Sized> consume::Consume for View<'_, S> {
 
 impl<S: ?Sized> AsRef<[u8]> for View<'_, S> {
     fn as_ref(&self) -> &[u8] {
-        self.bytes
+        self.proof
     }
 }
 
 impl<'input, S: ?Sized> Read<'input> for View<'input, S> {
     fn as_slice(&self) -> &'input [u8] {
-        self.bytes
+        self.proof
     }
 
     fn try_split<const N: usize>(mut self) -> Result<(&'input [u8; N], Self), consume::Error> {
-        let (head, tail) = Read::try_split(self.bytes)?;
-        self.bytes = tail;
+        let (head, tail) = Read::try_split(self.proof)?;
+        self.proof = tail;
         Ok((head, self))
     }
 }
@@ -244,6 +239,8 @@ pub trait Source: Unpin {
 }
 
 pub trait Cursor: Source + AsRef<[u8]> {
+    fn select<'input>(view: View<'input, Self>) -> Self::View<'input>;
+
     /// Validates a range once and retains its original source borrow.
     fn try_get<'input>(
         &'input self,
@@ -260,6 +257,10 @@ impl Source for [u8] {
 }
 
 impl Cursor for [u8] {
+    fn select<'input>(view: View<'input, Self>) -> Self::View<'input> {
+        view.into_parts().1
+    }
+
     #[inline]
     fn try_get<'input>(
         &'input self,
@@ -284,6 +285,10 @@ impl<O: Unpin> Source for storage::Shared<O> {
     }
 }
 impl<O: Unpin> Cursor for storage::Shared<O> {
+    fn select<'input>(view: View<'input, Self>) -> Self::View<'input> {
+        view
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,
@@ -297,11 +302,13 @@ impl<O: Unpin> Complete for storage::Shared<O> {
     }
 }
 
-impl<'d> View<'_, storage::Shared<Option<provided::Account<'d>>>> {
+impl<'d, L: provided::Layout> View<'_, storage::Shared<Option<provided::Account<'d, L>>>> {
     /// Retains the proved extent using its existing registration, without admission.
-    pub fn try_retain(self) -> Result<storage::Shared<Option<provided::Account<'d>>>, rc::Error> {
+    pub fn try_retain(
+        self,
+    ) -> Result<storage::Shared<Option<provided::Account<'d, L>>>, rc::Error> {
         if self.is_empty() {
-            return Ok(storage::Shared::<Option<provided::Account<'d>>>::new());
+            return Ok(storage::Shared::<Option<provided::Account<'d, L>>>::new());
         }
         self.try_clone()
     }

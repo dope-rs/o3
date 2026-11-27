@@ -11,7 +11,7 @@ use crate::{
     buffer::{
         pool::{self, owners, state},
         resident, segments,
-        storage::{self, provided},
+        storage::provided,
     },
     mem::rc,
 };
@@ -32,12 +32,12 @@ pub(in crate::buffer) use slices::{Exclusive, Prefix, SliceExt};
 /// The `buffer::raw::Source` contract must hold. `buffer::Cursor` must expose that same range.
 /// Consumption must advance exactly the proved prefix and preserve the remaining bytes.
 pub unsafe trait Consume: AsRef<[u8]> {
-    fn consume<const MAX: u32>(prefix: Consumed<'_, '_, Self, MAX>);
+    fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>);
 }
 
 // SAFETY: admission retains this exact initialized slice exclusively.
 unsafe impl Consume for &mut [u8] {
-    fn consume<const MAX: u32>(prefix: Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>) {
         let (target, end) = prefix.into_parts();
         let bytes = mem::take(target);
         // SAFETY: the source-bound end is within this unchanged slice.
@@ -48,10 +48,10 @@ unsafe impl Consume for &mut [u8] {
 // SAFETY: the view retains its immutable byte borrow and original source;
 // consumption only selects the admitted suffix of that same borrow.
 unsafe impl<S: ?Sized> Consume for buffer::View<'_, S> {
-    fn consume<const MAX: u32>(prefix: Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>) {
         let (view, end) = prefix.into_parts();
         // SAFETY: the prefix owns the exact view and its validated bound.
-        view.bytes = unsafe { view.bytes.get_unchecked(end.count().get() as usize..) };
+        view.proof = unsafe { view.proof.get_unchecked(end.count().get() as usize..) };
     }
 }
 
@@ -85,9 +85,16 @@ pub unsafe fn utf8<O: Source>(owner: O) -> buffer::storage::Str<O> {
 }
 
 /// # Safety
+/// `owner` must expose a nonempty initialized extent retained by its Source contract.
+pub unsafe fn nonempty<O: Source>(owner: O) -> buffer::storage::NonEmpty<O> {
+    // SAFETY: the caller proves nonemptiness on this unchanged stable source.
+    unsafe { buffer::storage::NonEmpty::assume(owner) }
+}
+
+/// # Safety
 /// Preserve the owner, visible range, resident capacity, and owner lifetimes.
 /// Allocate, copy, and clone nothing; do not introduce sharing.
-pub unsafe trait Convert<T> {
+pub unsafe trait Convert<T, const BRANCH: u8 = 0> {
     fn into(self) -> T;
 }
 
@@ -98,14 +105,18 @@ unsafe impl<T> Convert<T> for T {
     }
 }
 
-/// # Safety
-/// While borrowed, the source retains its exact, nonoverflowing owner count,
-/// visible length and resident charge. Success yields all its nonempty owners
-/// in order, at least two. Failure yields at most that count. Preserve backing and borrows.
-pub unsafe trait Sequence<T: buffer::raw::Segment>: Sized {
-    type Error;
-    fn totals(&self) -> &segments::Totals;
-    fn owners(&self) -> impl Iterator<Item = Result<storage::NonEmpty<T>, Self::Error>>;
+// SAFETY: the selected variant owns this unchanged value and its complete storage.
+unsafe impl<L, R> Convert<crate::base::Either<L, R>, 1> for L {
+    fn into(self) -> crate::base::Either<L, R> {
+        crate::base::Either::Left(self)
+    }
+}
+
+// SAFETY: the selected variant owns this unchanged value and its complete storage.
+unsafe impl<L, R> Convert<crate::base::Either<L, R>, 2> for R {
+    fn into(self) -> crate::base::Either<L, R> {
+        crate::base::Either::Right(self)
+    }
 }
 
 /// Immutable scattered bytes with an exact length and borrowed cursor.
@@ -167,7 +178,7 @@ pub trait Fixed<T> {
     unsafe fn insert<'d>(
         vacant: provided::Vacant<'d, T, (), &'d Self>,
         item: T,
-    ) -> provided::Unique<'d>
+    ) -> provided::Unique<'d, ()>
     where
         Self: Sized,
     {
@@ -282,12 +293,15 @@ pub unsafe fn view<S: Source + ?Sized>(
     buffer::View {
         source,
         // SAFETY: the caller admits this subrange; Source preserves its borrow.
-        bytes: unsafe { source.as_ref().get_unchecked(range) },
+        proof: unsafe { source.as_ref().get_unchecked(range) },
     }
 }
 
 // SAFETY: the stronger cursor contract requires this stable-source contract.
 unsafe impl<T: buffer::raw::Consume> Source for T {}
+
+// SAFETY: this immutable borrow preserves the owner's visible range and contents.
+unsafe impl Source for &buffer::storage::Shared {}
 
 /// # Safety
 /// `AsMut::as_mut` returns the full Source range with its pre-call pointer and length, unchanged after the loan.
@@ -320,7 +334,7 @@ pub unsafe trait Initializer {
 
     /// # Safety
     /// `target` exclusively retains at least `self.len()` writable bytes.
-    unsafe fn initialize(&self, target: *mut mem::MaybeUninit<u8>);
+    unsafe fn initialize(self, target: *mut mem::MaybeUninit<u8>);
 }
 
 pub use store::Backing;

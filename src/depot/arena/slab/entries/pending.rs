@@ -1,4 +1,6 @@
-use std::{convert, marker, mem, num::NonZero};
+use std::{convert, mem, num::NonZero};
+
+use super::Pending;
 
 use cycle::Policy;
 
@@ -16,22 +18,6 @@ use crate::{
     mem::Lease,
 };
 
-pub struct Pending<
-    'a,
-    T,
-    const MAX: u32 = { u32::MAX },
-    M: entries::Mode = entries::Exclusive<false>,
-    const PARTITIONS: usize = 1,
-    P = (),
-    S = storage::Heap,
-> where
-    S: storage::Storage,
-{
-    pub(in crate::depot::arena::slab::entries) plane: marker::PhantomData<fn(P) -> P>,
-    pub(in crate::depot::arena::slab) core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-    pub(in crate::depot::arena::slab::entries) slot: &'a storage::Slot<T, MAX, M>,
-}
-
 impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, P, S>
     Pending<'a, T, MAX, M, PARTITIONS, P, S>
 where
@@ -42,37 +28,52 @@ where
         unsafe { self.slot.index(self.core.slots.as_ref()) }
     }
 
-    pub(in crate::depot::arena::slab) fn generation(&self) -> key::Generation<MAX> {
-        <M::Cycle as Policy>::generation(self.slot.generation.get())
-    }
-
     pub(super) fn issue(self) -> entries::Issued<'a, T, MAX, M, PARTITIONS, P, S> {
-        Lease::open(self, ())
+        // SAFETY: the unchanged reservation now owns its generation retirement.
+        unsafe { self.phase() }
     }
 
-    /// Initializes the reservation and publishes its dense position.
-    /// The reserved slot proves `pos < capacity <= u32::MAX`.
+    pub(in crate::depot) fn uninit(&mut self) -> &mut mem::MaybeUninit<T> {
+        // SAFETY: this reservation owns the inactive value storage exclusively.
+        unsafe { &mut *self.slot.value_ptr().cast::<mem::MaybeUninit<T>>() }
+    }
+
     pub(in crate::depot) fn install(
-        self,
+        mut self,
         value: T,
     ) -> entries::Busy<'a, T, MAX, M, PARTITIONS, P, S> {
+        self.uninit().write(value);
+        // SAFETY: the exact reserved value was initialized above.
+        unsafe { self.assume_init() }
+    }
+
+    /// # Safety
+    /// The exact reserved value is initialized and retains no outstanding borrow.
+    pub(in crate::depot) unsafe fn assume_init(
+        self,
+    ) -> entries::Busy<'a, T, MAX, M, PARTITIONS, P, S> {
+        let index = self.index();
+        unsafe { self.publish(index) }
+    }
+
+    /// # Safety
+    /// The exact value is initialized without loans, and index names this reservation.
+    unsafe fn publish(self, index: links::Index) -> entries::Busy<'a, T, MAX, M, PARTITIONS, P, S> {
         let hold = mem::ManuallyDrop::new(self);
-        let index = hold.index();
-        let pos = hold.core.len.get();
-        // SAFETY: this reservation exclusively owns the inactive value storage
-        // and proves that the next dense position is below capacity. Its index
-        // is initialized before publishing the longer live prefix.
+        let pos = hold.core.live.get();
+        // SAFETY: this reservation owns the initialized value and proves the
+        // next dense position is below capacity. Publish its index before
+        // extending the live prefix.
         unsafe {
-            hold.slot.write_value(value);
             hold.core
                 .slots
                 .tail()
                 .get_unchecked(pos as usize)
                 .set(mem::MaybeUninit::new(index.raw()));
         }
-        hold.core.len.set(pos + 1);
-        hold.slot.position.set(pos);
-        hold.slot.state.set(M::TAKEN);
+        hold.core.live.set(pos + 1);
+        hold.slot.metadata.position.set(pos);
+        hold.slot.metadata.state.set(M::TAKEN);
         entries::Busy {
             plane: hold.plane,
             core: hold.core,
@@ -81,57 +82,7 @@ where
     }
 
     pub(in crate::depot::arena::slab) fn reject(self) {
-        match <M::Cycle as Policy>::next::<MAX>(self.slot.generation.get()) {
-            Ok(epoch) => self.slot.generation.set(epoch),
-            Err(retired) => {
-                let hold = mem::ManuallyDrop::new(self);
-                hold.slot.state.set(slab::State::Retired(retired));
-                if let Some(count) = hold.core.slots.retired() {
-                    count.set(count.get().wrapping_add(1));
-                }
-            }
-        }
-    }
-}
-
-impl<T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, P, S> Drop
-    for Pending<'_, T, MAX, M, PARTITIONS, P, S>
-where
-    S: storage::Storage,
-{
-    fn drop(&mut self) {
-        let index = self.index().raw();
-        let head = self.core.partition(index).replace(index);
-        // SAFETY: this reservation owns the non-value union member of its exact slot.
-        unsafe {
-            self.slot.set_links(crate::depot::raw::SlabLinks {
-                next: head,
-                prev: entries::NONE,
-            });
-        }
-        self.slot.state.set(slab::State::Free);
-        if head != entries::NONE {
-            // SAFETY: this owner's previous free head remains free and in bounds.
-            unsafe {
-                self.core
-                    .slots
-                    .as_ref()
-                    .get_unchecked(head as usize)
-                    .set_prev(index);
-            }
-        }
-    }
-}
-
-impl<T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, P, S> crate::mem::Return
-    for Pending<'_, T, MAX, M, PARTITIONS, P, S>
-where
-    S: storage::Storage,
-{
-    type Item = ();
-
-    fn return_item(self, (): ()) {
-        self.reject();
+        drop(self.issue());
     }
 }
 
@@ -139,7 +90,7 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, cons
     slab::Vacant<entries::Pending<'a, T, MAX, M, PARTITIONS>, Tag, ROOT>
 {
     pub fn insert(self, value: T) -> key::Handle<Tag, MAX> {
-        let key = key::Handle::new(self.entry.index().raw(), self.entry.generation());
+        let key = key::Handle::new(self.entry.slot_index().raw(), self.entry.generation());
         self.commit(value);
         key
     }
@@ -148,11 +99,16 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, cons
         drop(self.entry.install(value));
     }
 
+    pub fn uninit(&mut self) -> &mut mem::MaybeUninit<T> {
+        self.entry.uninit()
+    }
+
     pub fn stage(
-        self,
+        mut self,
         value: T,
     ) -> slab::Staged<entries::Installed<'a, T, MAX, M, PARTITIONS>, Tag, ROOT> {
-        slab::Staged::new(self.entry.stage(value))
+        self.uninit().write(value);
+        slab::Staged::new(unsafe { self.entry.assume_init() }.own())
     }
 }
 
@@ -161,7 +117,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize> Pending<'a, T, MAX
         self,
         value: T,
     ) -> entries::Installed<'a, T, MAX, M, N> {
-        Lease::open(self.install(value), ())
+        self.install(value).own()
     }
 }
 
@@ -192,19 +148,19 @@ where
     cycle::Mode<RECYCLE>: Policy,
 {
     pub fn position(&self) -> NonZero<u32> {
-        self.entry.sink().index().position()
+        self.entry.slot_index().position()
     }
 
     pub fn key(&self) -> key::Handle<Tag, MAX> {
-        let entry = self.entry.sink();
-        key::Handle::new(entry.index().raw(), entry.generation())
+        let entry = &self.entry;
+        key::Handle::new(entry.slot_index().raw(), entry.generation())
     }
 
     pub fn occupy(
         self,
         value: T,
     ) -> slab::Borrowed<entries::Busy<'a, T, MAX, entries::Interior<RECYCLE>>, Tag> {
-        slab::Borrowed::new(self.entry.into_parts().0.install(value))
+        slab::Borrowed::new(self.entry.unissued().install(value))
     }
 }
 
@@ -241,7 +197,7 @@ where
         Tag,
         ROOT,
     > {
-        let (pending, ()) = self.entry.into_parts();
+        let pending = self.entry.unissued();
         slab::Occupied::new(pending.install(value))
     }
 }
@@ -260,6 +216,16 @@ where
     /// Returns the reserved physical index without issuing an identity.
     pub fn index(&self) -> links::Index {
         self.entry.index()
+    }
+
+    /// # Safety
+    /// This exact reservation contains a complete T without outstanding loans
+    /// or another destruction or pin obligation.
+    pub unsafe fn publish(self) -> (key::Handle<Tag, MAX>, &'a mut T) {
+        let index = self.entry.index();
+        let entry = unsafe { self.entry.publish(index) };
+        let key = key::Handle::new(index.raw(), entry.generation());
+        (key, entry.into_mut())
     }
 
     pub fn stage_with(
@@ -314,7 +280,7 @@ impl<'a, T, G: external::Generation, Tag, const N: usize, P>
 {
     pub fn retire(self) -> external::WithdrawnSlot<'a, T, G, Tag, N, P> {
         let pending = self.entry.detach();
-        pending.slot.state.set(slab::State::Reserved);
+        pending.slot.metadata.state.set(slab::State::Reserved);
         Lease::open(Slot::from_parts(pending, external::Logical), ())
     }
 }
@@ -362,7 +328,7 @@ impl<'a, T, G: external::Generation, Tag, const N: usize, P>
     >
 {
     pub fn get_mut(&mut self) -> &mut mem::MaybeUninit<T> {
-        let slot = self.entry.sink().slot;
+        let slot = self.entry.slot;
         // SAFETY: the exact inactive payload remains exclusive through this owner loan.
         unsafe {
             &mut *std::ptr::addr_of_mut!((*slot.value_ptr()).value).cast::<mem::MaybeUninit<T>>()

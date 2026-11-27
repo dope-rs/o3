@@ -8,14 +8,14 @@ use common::{
 };
 use o3::buffer::{
     Residency as _,
-    hold::scope::Input,
+    Input,
     resident::{
         self,
         staging::{self, reserve},
     },
     write::{
         Sink as _,
-        consume::{Consume as _, scope},
+        consume::Consume as _,
     },
 };
 
@@ -57,12 +57,10 @@ fn preserves_owner_policy() {
                         match path {
                             0 => source.try_consume(capacity).expect("complete prefix"),
                             1 => assert_eq!(source.consume_max(usize::MAX), capacity),
-                            _ => scope::Input::consume::<_, 8>(&mut source, |input| {
-                                let (_, end) = input
-                                    .try_prefix(0, NonZero::new(capacity).expect("nonempty source"))
-                                    .expect("complete prefix");
-                                (Some(end), ())
-                            }),
+                            _ => Input::from(&mut source)
+                                .try_prefix::<8>(0, NonZero::new(capacity).expect("nonempty source"))
+                                .expect("complete prefix")
+                                .commit(),
                         }
                         let released = !shared && capacity > 1;
                         assert!(source.is_empty());
@@ -74,7 +72,7 @@ fn preserves_owner_policy() {
                             source.try_consume(0).expect("empty prefix");
                             assert_eq!(source.consume_max(0), 0);
                             assert_eq!(source.consume_max(usize::MAX), 0);
-                            scope::Input::consume::<_, 8>(&mut source, |_| (None, ()));
+                            drop(Input::from(&mut source));
                         });
                         assert_eq!(activity, [0; 4]);
                         assert_eq!(source.resident(), capacity);
@@ -148,20 +146,17 @@ fn retains_ranges() {
                         assert_eq!(activity, [0; 4]);
                         assert!(matches!(result, Ok(ref bytes) if bytes.as_slice().is_empty()));
                         let ((), activity) = Tracker::measure(|| {
-                            Input::consume::<_, 1>(&mut source, &budget, |input| {
-                                let (prefix, end) = (input.try_prefix(0, NonZero::<usize>::MIN))
-                                    .expect("source-bound partial consumption");
-                                assert_eq!(prefix.as_slice(), b"a");
-                                (Some(end), ())
-                            });
+                            let selected = Input::from(&mut source)
+                                .try_prefix::<1>(0, NonZero::<usize>::MIN)
+                                .expect("source-bound partial consumption");
+                            assert_eq!(selected.defer(&budget).as_slice(), b"a");
+                            selected.commit();
                             assert_eq!(source.as_slice(), b"bcd");
-                            Input::consume::<_, 4>(&mut source, &budget, |input| {
-                                let (prefix, end) = (input
-                                    .try_prefix(0, NonZero::<usize>::MIN.saturating_add(2)))
+                            let selected = Input::from(&mut source)
+                                .try_prefix::<4>(0, NonZero::<usize>::MIN.saturating_add(2))
                                 .expect("source-bound consumption");
-                                assert_eq!(prefix.as_slice(), b"bcd");
-                                (Some(end), ())
-                            });
+                            assert_eq!(selected.defer(&budget).as_slice(), b"bcd");
+                            selected.commit();
                         });
                         assert_eq!(activity, [0; 4]);
                         empty(&mut source, &budget);
@@ -243,12 +238,9 @@ fn empty<'d>(source: &mut staging::Buf<'d>, budget: &resident::Budget<'d>) {
         let result = <staging::Buf<'_> as hold::raw::Retain<'_>>::try_retain(&tail, budget)
             .map(hold::Retained::into_shared);
         assert!(matches!(result, Ok(ref bytes) if bytes.is_empty() && bytes.resident() == 0));
-        scope::Input::consume::<_, 1>(source, |input| {
-            let result = input.try_prefix::<1>(0, NonZero::<usize>::MIN);
-            assert!(matches!(result, Err(scope::Error::Range(error))
-                if (error.start(), error.end(), error.len()) == (0, 1, 0)));
-            (None, ())
-        });
+        let result = Input::from(source).try_prefix::<1>(0, NonZero::<usize>::MIN);
+        assert!(matches!(result, Err(scope::Error::Range(error))
+            if (error.start(), error.end(), error.len()) == (0, 1, 0)));
     });
     assert_eq!(activity, [0; 4]);
     assert_eq!(budget.resident(), before);

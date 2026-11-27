@@ -49,10 +49,6 @@ impl<T, M> Storage<T, M> {
         self.value.as_mut()
     }
 
-    pub(crate) fn insert(&mut self, value: T) {
-        self.value = Some(value);
-    }
-
     pub fn occupied(&mut self) -> Option<mem::raw::Occupied<'_, T>> {
         self.value.as_ref()?;
         // SAFETY: this exclusive cell loan retains the initialization just checked.

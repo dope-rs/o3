@@ -50,7 +50,7 @@ impl<O> AsRef<[u8]> for Shared<O> {
 
 // SAFETY: the paired owner retains the initialized extent until consumption.
 unsafe impl<O: regions::End> buffer::raw::Consume for Shared<O> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
         buffer::raw::Store::advance(prefix);
     }
 }
@@ -121,19 +121,19 @@ where
     }
 }
 
-impl<'d> storage::Shared<provided::Owner<'d>> {
+impl<'d, L: provided::Layout> storage::Shared<provided::Owner<'d, L>> {
     /// Checks admission against this source's exact budget lifetime.
     pub fn try_account(
         &self,
         budget: &resident::Budget<'d>,
-    ) -> Result<storage::Shared<Option<provided::Account<'d>>>, account::Cause> {
+    ) -> Result<storage::Shared<Option<provided::Account<'d, L>>>, account::Cause> {
         provided::Prefix::from_view(buffer::View::new(self)).try_account(budget)
     }
     pub fn try_get(
         &self,
         range: ops::Range<usize>,
         budget: &resident::Budget<'d>,
-    ) -> Result<storage::Shared<Option<provided::Account<'d>>>, account::Error> {
+    ) -> Result<storage::Shared<Option<provided::Account<'d, L>>>, account::Error> {
         let view = buffer::View::new(self)
             .try_get(range)
             .map_err(account::Error::Range)?;

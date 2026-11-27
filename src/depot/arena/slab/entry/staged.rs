@@ -11,7 +11,7 @@ impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool,
     Slot<Installed<'_, T, MAX, M, N>, Tag, ROOT, S>
 {
     pub fn publish(self) {
-        drop(self.entry.into_parts().0);
+        drop(self.entry.publish());
     }
 }
 
@@ -19,12 +19,12 @@ impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
     Slot<Installed<'_, T, MAX, M, N>, Tag, ROOT>
 {
     pub fn key(&self) -> key::Handle<Tag, MAX> {
-        let entry = self.entry.sink();
+        let entry = &self.entry;
         key::Handle::new(entry.index(), entry.generation())
     }
 
     pub fn get_mut(&mut self) -> &mut T {
-        self.entry.parts_mut().0.value_mut()
+        self.entry.value_mut()
     }
 }
 
@@ -36,7 +36,7 @@ where
     pub fn commit(
         self,
     ) -> Slot<entries::Busy<'a, T, MAX, entries::Exclusive<RECYCLE>, N>, Tag, ROOT, S> {
-        Slot::from_parts(self.entry.into_parts().0, self.state)
+        Slot::from_parts(self.entry.publish(), self.state)
     }
 }
 
@@ -46,7 +46,7 @@ where
     cycle::Mode<RECYCLE>: Policy,
 {
     pub fn get(&self) -> &T {
-        self.entry.sink().value()
+        self.entry.value()
     }
 
     pub fn reject(self) -> T {
@@ -77,7 +77,7 @@ impl<T, G: external::Generation, Tag, M: entries::Mode, const N: usize>
     external::Staged<Installed<'_, external::Stamped<T, G>, 1, M, N>, Tag>
 {
     pub fn get_mut(&mut self) -> &mut T {
-        &mut self.entry.parts_mut().0.value_mut().value
+        &mut self.entry.value_mut().value
     }
 }
 
@@ -85,7 +85,7 @@ impl<'a, T, G: external::Generation, Tag, const PARTITIONS: usize>
     external::StagedSlot<'a, T, G, Tag, PARTITIONS>
 {
     pub fn get(&self) -> &T {
-        &self.entry.sink().value().value
+        &self.entry.value().value
     }
 
     pub fn reject(self) -> T {

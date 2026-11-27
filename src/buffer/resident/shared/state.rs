@@ -20,6 +20,7 @@ pub(in crate::buffer) enum Kind<'d> {
     Resident(crate::buffer::raw::Rc<resident::Budget<'d>>),
     Accounted(owners::Registered<'d>),
     Provided(provided::Account<'d>),
+    Fixed(provided::Account<'d, ()>),
 }
 
 impl regions::Empty for State<'_> {
@@ -44,6 +45,7 @@ unsafe impl buffer::raw::Retain for State<'_> {
             Kind::Resident(owner) => Kind::Resident(owner.try_retain()?),
             Kind::Accounted(owner) => Kind::Accounted(owner.try_retain()?),
             Kind::Provided(owner) => Kind::Provided(owner.try_retain()?),
+            Kind::Fixed(owner) => Kind::Fixed(owner.try_retain()?),
         }))
     }
 }
@@ -58,8 +60,20 @@ impl<'d> State<'d> {
             Kind::Owned(owner) => owner.root(),
             Kind::Resident(owner) => Root::Resident(owner.get()),
             Kind::Accounted(owner) => Root::Accounted(owner.get()),
-            Kind::Provided(owner) => Root::Provided(owner.charge().0),
+            Kind::Provided(owner) => Root::Provided(owner.get()),
+            Kind::Fixed(owner) => Root::Fixed(owner.get()),
         })
     }
 }
 const _: () = assert!(size_of::<State<'static>>() == 2 * size_of::<usize>());
+
+impl<'d> From<provided::Account<'d>> for Kind<'d> {
+    fn from(owner: provided::Account<'d>) -> Self {
+        Self::Provided(owner)
+    }
+}
+impl<'d> From<provided::Account<'d, ()>> for Kind<'d> {
+    fn from(owner: provided::Account<'d, ()>) -> Self {
+        Self::Fixed(owner)
+    }
+}

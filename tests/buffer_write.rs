@@ -5,7 +5,10 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::cell::Cell;
 
-use common::{alloc::system::Tracker, buffer::scatter::Source};
+use common::{
+    alloc::system::Tracker,
+    buffer::scatter::Source,
+};
 use o3::buffer::{
     pool,
     storage::{self, Owned},
@@ -178,4 +181,43 @@ fn initializes_slice_prefix() {
         .expect("empty initializer");
     assert_eq!(calls.get(), Some(2));
     assert_eq!(out.into_mut(), b"hibody");
+}
+
+#[test]
+fn publishes_initialized_tail() -> Result<(), &'static str> {
+    let mut bytes = Vec::with_capacity(8);
+    bytes.extend_from_slice(b"old");
+    let pointer = bytes.as_ptr();
+    let mut stage = match write::Staged::<_, u32>::try_new(&mut bytes, 4) {
+        Ok(stage) => stage,
+        Err(_) => return Err("stage admission"),
+    };
+    assert!(stage.spare().try_tail::<5>(0).is_err());
+    assert!(stage.spare().try_tail::<2>(3).is_err());
+    assert_eq!(stage.len(), 0);
+    for publish in [false, true] {
+        let mut spare = match stage.spare().try_tail::<2>(2) {
+            Ok(spare) => spare,
+            Err(_) => return Err("tail admission"),
+        };
+        assert!(spare.write_slice(b"long").is_err());
+        {
+            let mut child = spare.spare();
+            assert_eq!(child.write(b"ab"), 2);
+            child.commit();
+        }
+        assert_eq!(spare.as_ref(), b"ab");
+        if publish {
+            let mut spare = spare.tail(b"xy");
+            spare.as_mut_slice().make_ascii_uppercase();
+            spare.commit();
+        } else {
+            std::mem::forget(spare);
+        }
+        assert_eq!(stage.len(), if publish { 4 } else { 0 });
+    }
+    assert_eq!(stage.commit(), b"ABXY");
+    assert_eq!(bytes, b"oldABXY");
+    assert_eq!(bytes.as_ptr(), pointer);
+    Ok(())
 }

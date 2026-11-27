@@ -7,12 +7,12 @@ use crate::{
 };
 
 /// One edge retaining its concrete initialized registration and scope.
-pub type Account<'d> = raw::Owner<arena::entry::Registration<'d>>;
+pub type Account<'d, L = std::cell::Cell<u32>> = raw::Owner<arena::entry::Registration<'d, L>>;
 
 const _: () = assert!(size_of::<Account<'_>>() == size_of::<usize>());
 
-impl buffer::Residency for Option<provided::Account<'_>> {
+impl<L: arena::Layout> buffer::Residency for Option<provided::Account<'_, L>> {
     fn resident(&self) -> usize {
-        self.as_ref().map_or(0, |owner| *owner.charge().0)
+        self.as_ref().map_or(0, |owner| owner.get().resident())
     }
 }

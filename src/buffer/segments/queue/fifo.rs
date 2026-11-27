@@ -1,4 +1,4 @@
-use std::{mem, ops};
+use std::{mem, num::NonZero, ops};
 
 use segments::queue;
 
@@ -117,18 +117,58 @@ impl<T: buffer::raw::Segment> Consume for Fifo<T> {
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        segments::Drain::try_new(self, amount)?.commit();
+        Drain::try_new(self, amount)?.commit();
         Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
         let amount = max.min(self.len as usize);
-        segments::Drain {
+        Drain {
             target: self,
             amount,
         }
         .commit();
         amount
+    }
+}
+
+/// A validated prefix retaining its exclusive owner through inspection and commit.
+#[must_use]
+pub struct Drain<'a, T> {
+    pub(in crate::buffer::segments) target: &'a mut T,
+    pub(in crate::buffer::segments) amount: usize,
+}
+
+impl<'a, T: consume::Consume> Drain<'a, T> {
+    pub fn try_new(target: &'a mut T, amount: usize) -> Result<Self, consume::Error> {
+        consume::Error::check(amount, target.remaining())?;
+        Ok(Self { target, amount })
+    }
+}
+
+impl<T: buffer::raw::Segment> Drain<'_, Fifo<T>> {
+    pub fn commit(self) {
+        let queue = self.target;
+        queue.len -= self.amount as u32;
+        let mut left = NonZero::new(self.amount);
+        while let Some(amount) = left {
+            // SAFETY: Drain retains the admitted byte prefix and exclusive
+            // owner. Positive remaining bytes prove this initialized front.
+            let mut front = unsafe { crate::depot::raw::RingEdit::front_raw(&mut queue.owners) };
+            let len = front.get().len();
+            if let Some(tail) = front.get_mut().tail(amount.get()) {
+                tail.commit();
+                return;
+            }
+            left = NonZero::new(amount.get() - len.get());
+            front.discard();
+        }
+    }
+}
+
+impl<T> AsRef<T> for Drain<'_, T> {
+    fn as_ref(&self) -> &T {
+        self.target
     }
 }
 

@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, ops::ControlFlow};
 
 use node::Node;
 
@@ -10,14 +10,14 @@ use lanes::entry;
 use crate::depot::{capacity, index::Initialized, map::direct, queue::indexed::lanes};
 
 /// Key-indexed values and their exclusive FIFO membership.
-pub struct Table<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V> = ()> {
-    pub(in crate::depot) values: direct::Table<K, Node<V, N, S>>,
+pub struct Table<K: crate::depot::raw::Key, V, const N: usize> {
+    pub(in crate::depot) values: direct::Table<K, Node<V, N>>,
     pub(in crate::depot) queues: [links::Chain; N],
 }
 
 // SAFETY: the retained table admits stable hooks at every initialized index.
-unsafe impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>>
-    crate::depot::raw::Hooks for direct::Table<K, Node<V, N, S>>
+unsafe impl<K: crate::depot::raw::Key, V, const N: usize> crate::depot::raw::Hooks
+    for direct::Table<K, Node<V, N>>
 {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
         // SAFETY: this exact table retains the admitted initialized hook slot.
@@ -25,9 +25,9 @@ unsafe impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V
     }
 }
 
-impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Table<K, V, N, S> {
+impl<K: crate::depot::raw::Key, V, const N: usize> Table<K, V, N> {
     /// Bytes reserved for each exact key, value, and its lane links.
-    pub const NODE_BYTES: usize = mem::size_of::<direct::raw::Entry<K, Node<V, N, S>>>();
+    pub const NODE_BYTES: usize = mem::size_of::<direct::raw::Entry<K, Node<V, N>>>();
 
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         const { assert!(N <= u8::MAX as usize) };
@@ -50,13 +50,22 @@ impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Tabl
     }
 
     pub fn get(&self, key: K) -> Option<&V> {
-        self.values.get(key).map(|node| &*node.value)
+        self.values.get(key).map(|node| &node.value)
     }
 
     /// Returns the stored identity and value from one occupied index.
     pub fn entry_at(&self, index: usize) -> Option<(K, &V)> {
         let (key, node) = self.values.entry_at(index)?;
-        Some((key, &*node.value))
+        Some((key, &node.value))
+    }
+
+    pub fn entry_at_mut(&mut self, index: usize) -> Option<entry::Occupied<'_, K, V, N>> {
+        let (key, row) = self.values.entry_row(index)?;
+        Some(entry::Slot {
+            root: self,
+            key,
+            row,
+        })
     }
 
     pub fn key_at(&self, index: usize) -> Option<K> {
@@ -67,32 +76,54 @@ impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Tabl
         Some(self.values.get(key)?.lane.get())
     }
 
-    pub fn try_vacant(
+    pub fn try_vacant(&mut self, key: K) -> Result<entry::Vacancy<'_, K, V, N>, direct::Error<K>> {
+        match self.select(key)? {
+            ControlFlow::Continue(vacant) => Ok(vacant),
+            ControlFlow::Break(occupied) => Err(direct::Error::Occupied {
+                key,
+                stored: occupied.key(),
+            }),
+        }
+    }
+
+    pub fn vacant(&mut self, key: K) -> Option<entry::Vacancy<'_, K, V, N>> {
+        self.select(key).ok()?.continue_value()
+    }
+
+    pub fn entry(&mut self, key: K) -> Option<entry::Occupied<'_, K, V, N>> {
+        self.select(key).ok()?.break_value()
+    }
+
+    pub fn select(
         &mut self,
         key: K,
-    ) -> Result<entry::Vacancy<'_, K, V, N, S>, direct::Error<K>> {
-        let slot = self.values.try_vacant(key)?;
-        Ok(entry::Slot::new(slot, &self.queues))
+    ) -> Result<
+        ControlFlow<entry::Occupied<'_, K, V, N>, entry::Vacancy<'_, K, V, N>>,
+        direct::Error<K>,
+    > {
+        Ok(match self.values.select_row(key)? {
+            ControlFlow::Break(row) => ControlFlow::Break(entry::Slot {
+                root: self,
+                key,
+                row,
+            }),
+            ControlFlow::Continue(row) => ControlFlow::Continue(entry::Slot {
+                root: self,
+                key,
+                row,
+            }),
+        })
     }
 
-    pub fn vacant(&mut self, key: K) -> Option<entry::Vacancy<'_, K, V, N, S>> {
-        let slot = self.values.vacant(key)?;
-        Some(entry::Slot::new(slot, &self.queues))
-    }
-
-    pub fn entry(&mut self, key: K) -> Option<entry::Occupied<'_, K, V, N, S>> {
-        let Self { values, queues } = self;
-        let slot = values.entry(key)?;
-        Some(entry::Slot::new(slot, queues))
-    }
-
-    pub fn front(&mut self, lane: Index<N>) -> Option<entry::Occupied<'_, K, V, N, S>> {
-        let Self { values, queues } = self;
-        let index = lane.get(queues).front()?;
-        // SAFETY: membership in this exact queue proves its front is occupied
-        // in the paired value store.
-        let slot = unsafe { direct::raw::Entry::occupied(values, index) };
-        Some(entry::Slot::new(slot, queues))
+    pub fn front(&mut self, lane: Index<N>) -> Option<entry::Occupied<'_, K, V, N>> {
+        let index = lane.get(&self.queues).front()?;
+        // SAFETY: this root's queue retains its exact initialized front row.
+        let (key, row) = unsafe { direct::raw::Entry::occupied(&mut self.values, index) };
+        Some(entry::Slot {
+            root: self,
+            key,
+            row,
+        })
     }
 
     pub fn back(&self, lane: Index<N>) -> Option<K> {
@@ -109,30 +140,7 @@ impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Tabl
     }
 
     pub fn move_all(&mut self, source: Index<N>, target: Index<N>) -> usize {
-        if source == target {
-            return 0;
-        }
-        let source = source.get(&self.queues);
-        let Some(head) = source.first() else { return 0 };
-        // SAFETY: the source head identifies this initialized node for the entire transfer.
-        let first = unsafe { self.values.value(head) };
-        let mut node = first;
-        let mut moved = 0;
-        loop {
-            node.lane.set(Some(target));
-            moved += 1;
-            let Some(next) = node.hook.next_index() else {
-                break;
-            };
-            node = unsafe { self.values.value(next) };
-        }
-        let target = target.get(&self.queues);
-        let join = target
-            .last()
-            .map(|last| (&first.hook, last, &unsafe { self.values.value(last) }.hook));
-        // SAFETY: the distinct source and target still retain their original reciprocal endpoints.
-        unsafe { target.splice(source, head, join) };
-        moved
+        move_all(&self.values, &self.queues, source, target)
     }
 
     pub fn clear(&mut self) {
@@ -142,4 +150,36 @@ impl<K: crate::depot::raw::Key, V, const N: usize, S: lanes::raw::State<V>> Tabl
         self.queues = [const { links::Chain::new() }; N];
         self.values.clear();
     }
+}
+
+pub(super) fn move_all<K: crate::depot::raw::Key, V, const N: usize>(
+    values: &direct::Table<K, Node<V, N>>,
+    queues: &[links::Chain; N],
+    source: Index<N>,
+    target: Index<N>,
+) -> usize {
+    if source == target {
+        return 0;
+    }
+    let source = source.get(queues);
+    let Some(head) = source.first() else { return 0 };
+    // SAFETY: the source head identifies this initialized node for the entire transfer.
+    let first = unsafe { values.value(head) };
+    let mut node = first;
+    let mut moved = 0;
+    loop {
+        node.lane.set(Some(target));
+        moved += 1;
+        let Some(next) = node.hook.next_index() else {
+            break;
+        };
+        node = unsafe { values.value(next) };
+    }
+    let target = target.get(queues);
+    let join = target
+        .last()
+        .map(|last| (&first.hook, last, &unsafe { values.value(last) }.hook));
+    // SAFETY: the distinct source and target still retain their original reciprocal endpoints.
+    unsafe { target.splice(source, head, join) };
+    moved
 }

@@ -106,15 +106,25 @@ fn admission_is_atomic() {
             .borrow_mut()
             .try_reserve(depot::capacity::Count::new(3))
             .expect("cancellation refunded the first flight");
-        // SAFETY: these three items consume the complete three-slot reservation.
-        unsafe { reserved.append([10, 11, 12]) };
+        let mut reserved = mem::ManuallyDrop::new(reserved);
+        for value in [10, 11, 12] {
+            depot::arena::linked::slots::Reserve::append(
+                // SAFETY: each original item consumes one of the three admitted debits.
+                unsafe { Proof::new(&mut reserved) }, value,
+            );
+        }
         assert_eq!(first.pop_front(), Some(10));
         let reserved = second
             .borrow_mut()
             .try_reserve(depot::capacity::Count::new(2))
             .expect("released slot admits the flight");
-        // SAFETY: this unchanged input owns exactly the two admitted items.
-        unsafe { reserved.append(input) };
+        let mut reserved = mem::ManuallyDrop::new(reserved);
+        for value in input {
+            depot::arena::linked::slots::Reserve::append(
+                // SAFETY: this unchanged input consumes the two original admitted debits.
+                unsafe { Proof::new(&mut reserved) }, value,
+            );
+        }
         assert_eq!([first.pop_front(), first.pop_front()], [Some(11), Some(12)]);
         assert_eq!(
             [second.pop_front(), second.pop_front()],

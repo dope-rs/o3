@@ -61,7 +61,7 @@ impl<'writer, 'target> Writer<'writer, 'target> {
 }
 
 impl write::Init for Writer<'_, '_> {
-    fn try_init<I: buffer::raw::Initializer + ?Sized>(&mut self, source: &I) -> Result<(), Error> {
+    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Error> {
         write::try_initialize(self.spare_parts(), source)
     }
 }

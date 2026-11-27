@@ -86,14 +86,9 @@ impl<'a, S: crate::depot::raw::TagStore> Iterator for Endpoint<&'a S, Option<lin
     type Item = Live<&'a S, links::Index, links::Chain>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        use tagged::hook::Link;
-
         let index = self.key?;
         // SAFETY: the immutable lane retains this live node and its reciprocal successor.
-        let link = unsafe { self.store.hook(index) }.next.get();
-        let endpoint = Link::endpoint(self.endpoint);
-        self.key = (link != endpoint)
-            .then(|| unsafe { links::Index::new_raw(depot::raw::EndpointWord::raw(link)) });
+        self.key = unsafe { self.store.hook(index).next_in(self.endpoint) };
         // SAFETY: the admitted cursor retains this exact owner's initialized hook.
         Some(unsafe { depot::raw::Proof::new((self.store, index)) })
     }

@@ -46,22 +46,11 @@ impl<'pool, const SUFFIX: usize> Source<'pool, SUFFIX> {
     }
 
     pub fn acquire(&self) -> Option<borrowed::Slice<'pool>> {
-        let span = pool::Span::borrow(&self.pool.core)?;
-        Some(borrowed::Slice {
-            span,
-            start: self.start,
-            end: self.end,
-        })
-    }
-
-    pub fn acquire_frame(&self) -> Option<borrowed::Frame<'pool>> {
-        let mut payload = self.acquire()?;
-        payload.start = self.end - SUFFIX as u32;
-        Some(borrowed::Frame {
-            payload,
-            start: self.start,
-            end: self.end,
-        })
+        let mut span = pool::Span::borrow(&self.pool.core)?;
+        // SAFETY: this source retains the admitted range in this initialized slot.
+        let data = unsafe { span.data().add(self.start as usize) };
+        span.len = self.end - self.start;
+        Some(borrowed::Slice { span, data })
     }
 }
 

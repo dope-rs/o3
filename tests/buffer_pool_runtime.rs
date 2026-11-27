@@ -217,9 +217,8 @@ fn source_reuses_range() {
                 assert_eq!(slot.resident(), 32);
                 slot.as_mut_slice().fill(0x42);
                 assert!(source.acquire().is_none());
-                let frozen = slot.freeze();
-                assert_eq!(frozen.as_slice(), [0x42; 16]);
-                assert_eq!(frozen.as_slice().as_ptr(), pointer);
+                assert_eq!(slot.as_slice(), [0x42; 16]);
+                assert_eq!(slot.as_slice().as_ptr(), pointer);
                 assert_eq!(pool.available(), 0);
             }
             assert_eq!(pool.available(), 1);
@@ -239,6 +238,14 @@ fn rejects_exact_extent() {
         }) if actual == length && tail == suffix && capacity.get() == 32));
         assert_eq!(pool.available(), 1);
     }
+    let split = borrowed::Source::<17>::try_new(&pool, 16, 8);
+    assert!(matches!(
+        split,
+        Err(borrowed::Error::Partition {
+            suffix: 17,
+            length: 16
+        })
+    ));
 }
 
 #[test]
@@ -252,8 +259,7 @@ fn reject_keeps_payload() {
     slot.as_mut_slice().fill(0x42);
     let base = slot.as_slice().as_ptr();
     let ((), counts) = Tracker::usage(|| {
-        let rejected = slot.try_frame(&[0x41; 9], 8);
-        let (slot, error) = rejected.err().expect("assertion failed: rejected.is_err()");
+        let error = slot.try_frame(&[0x41; 9], 8).err().expect("prefix");
         assert_eq!(
             error,
             borrowed::Error::Prefix {
@@ -261,8 +267,7 @@ fn reject_keeps_payload() {
                 available: 8
             }
         );
-        let rejected = slot.try_frame(&[0x41; 8], 9);
-        let (slot, error) = rejected.err().expect("assertion failed: rejected.is_err()");
+        let error = slot.try_frame(&[0x41; 8], 9).err().expect("suffix");
         assert_eq!(
             error,
             borrowed::Error::Suffix {
@@ -270,92 +275,21 @@ fn reject_keeps_payload() {
                 available: 8
             }
         );
+        let frame = slot.try_frame(&[0x41; 8], 8).expect("frame");
+        assert_eq!(frame.len(), 32);
+        assert_eq!(frame.payload_end(), 24);
+        drop(frame);
+        assert_eq!(slot.len(), 16);
         assert_eq!(slot.as_slice().as_ptr(), base);
+        assert_eq!(slot.as_slice(), [0x42; 16]);
         assert_eq!(pool.available(), 0);
-        let frame = slot.try_frame(&[0x41; 8], 8);
-        match frame {
-            Ok(mut frame) => {
-                assert_eq!(frame.len(), 32);
-                assert_eq!(frame.payload_end(), 24);
-                assert_eq!(frame.prefix_mut(), [0x41; 8]);
-                assert_eq!(&frame.as_mut_slice()[8..24], [0x42; 16]);
-                let slot = frame.into_slice();
-                assert_eq!(slot.len(), 16);
-                assert_eq!(slot.as_slice().as_ptr(), base);
-                assert_eq!(slot.as_slice(), [0x42; 16]);
-                let frame = slot.try_frame(&[0x41; 4], 8);
-                match frame {
-                    Ok(frame) => {
-                        {
-                            let frozen = frame.freeze();
-                            assert_eq!(frozen.as_slice().len(), 28);
-                            assert_eq!(&frozen.as_slice()[..4], [0x41; 4]);
-                            assert_eq!(frozen.as_slice().as_ptr().wrapping_add(4), base);
-                        }
-                        assert_eq!(pool.available(), 1);
-                    }
-                    outcome => {
-                        assert!(outcome.is_ok(), "required fixture outcome");
-                    }
-                }
-            }
-            outcome => {
-                assert!(outcome.is_ok(), "required fixture outcome");
-            }
-        }
-    });
-    assert_eq!(counts, (0, 0));
-}
-
-#[test]
-fn empty_releases_slot() {
-    let pool = pool::Pool::<state::Initialized>::try_new(1, 32);
-    let pool = pool.expect("required fixture outcome");
-    let source = borrowed::Source::<0>::try_new(&pool, 0, 0);
-    let source = source.expect("required fixture outcome");
-    {
-        let selected = source.acquire();
-        let mut selected = selected.expect("assertion failed: selected.is_some()");
-        assert!(selected.as_mut_slice().is_empty());
-        assert_eq!(selected.resident(), 32);
-        let frozen = selected.freeze();
-        assert!(frozen.as_slice().is_empty());
+        let frame = slot.try_frame(&[0x41; 4], 8).expect("frame");
+        frame.join();
+        assert_eq!(slot.len(), 28);
+        assert_eq!(&slot.as_slice()[..4], [0x41; 4]);
+        assert_eq!(slot.as_slice().as_ptr().wrapping_add(4), base);
+        drop(slot);
         assert_eq!(pool.available(), 1);
-    }
-    assert_eq!(pool.available(), 1);
-}
-
-#[test]
-fn partition() {
-    let pool = pool::Pool::<state::Initialized>::try_new(1, 32);
-    let pool = pool.expect("required fixture outcome");
-    let split = borrowed::Source::<17>::try_new(&pool, 16, 8);
-    assert!(matches!(
-        split,
-        Err(borrowed::Error::Partition {
-            suffix: 17,
-            length: 16
-        })
-    ));
-    assert_eq!(pool.available(), 1);
-    let split = borrowed::Source::<4>::try_new(&pool, 16, 8);
-    let split = split.expect("required fixture outcome");
-    let ((), counts) = Tracker::usage(|| {
-        for _ in 0..2 {
-            {
-                let frame = split.acquire_frame();
-                let mut frame = frame.expect("assertion failed: frame.is_some()");
-                let pointer = frame.as_mut_slice().as_ptr();
-                frame.prefix_mut().copy_from_slice(&[0x41; 12]);
-                frame.payload_mut().copy_from_slice(&[0x42; 4]);
-                let joined = frame.join();
-                assert_eq!(joined.len(), 16);
-                assert_eq!(joined.as_slice().as_ptr(), pointer);
-                assert_eq!(&joined.as_slice()[..12], [0x41; 12]);
-                assert_eq!(&joined.as_slice()[12..], [0x42; 4]);
-            }
-            assert_eq!(pool.available(), 1);
-        }
     });
     assert_eq!(counts, (0, 0));
 }

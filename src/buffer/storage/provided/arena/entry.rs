@@ -20,53 +20,68 @@ use crate::{
 /// Only admitted registrations can change this arena's outstanding count.
 #[repr(transparent)]
 #[derive(Default)]
-pub(super) struct Counter(cell::Cell<u32>);
+pub(super) struct Counter(pub(super) cell::Cell<u32>);
 
 /// A live edge retains the slot and its paying budget.
 #[derive(Debug)]
 #[repr(transparent)]
-pub struct Registration<'d> {
+pub struct Registration<'d, L: Layout = cell::Cell<u32>> {
     count: raw::Count,
-    scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
+    scope: marker::PhantomData<fn(&'d L) -> &'d L>,
 }
 
 /// The hidden scope's authority to reclaim an initialized item.
 #[derive(Clone, Copy)]
-enum State {
+pub(super) enum State {
     Empty,
     ReturnOnLastAccount,
     Occupied,
 }
 
 /// An account can only exist while the slot is detached from both lists.
-#[derive(Clone, Copy)]
-pub(super) union Data<'d> {
-    pub(super) free: Option<arena::Link<'d>>,
-    pub(super) returned: arena::Link<'d>,
+pub(super) union Data<'d, L: Layout> {
+    pub(super) free: Option<arena::Link<'d, L>>,
+    pub(super) returned: arena::Link<'d, L>,
     budget: resident::Budget<'d>,
 }
 
 #[repr(C, align(8))]
-pub(in crate::buffer::storage::provided) struct Entry<'d> {
-    registration: Registration<'d>,
-    state: cell::Cell<State>,
-    pub(super) resident: cell::Cell<MaybeUninit<usize>>,
-    pub(super) data: cell::Cell<Data<'d>>,
-    pub(super) domain: &'d arena::State<'d>,
+pub(in crate::buffer::storage::provided) struct Entry<'d, L: Layout = cell::Cell<u32>> {
+    registration: Registration<'d, L>,
+    pub(super) state: cell::Cell<State>,
+    pub(super) resident: L::Slot,
+    pub(super) data: cell::Cell<MaybeUninit<Data<'d, L>>>,
+    pub(super) domain: &'d arena::root::Domain<'d, L>,
 }
 
-impl<'d> provided::Account<'d> {
-    pub(in crate::buffer) fn charge(&self) -> (&usize, resident::Budget<'d>) {
-        // SAFETY: this live edge points at the first field of the complete entry.
-        // The debit keeps its capacity initialized and the budget arm active.
+impl<'d, L: Layout> provided::Account<'d, L> {
+    pub(in crate::buffer) fn payer(&self) -> resident::Budget<'d> {
+        // SAFETY: this live edge retains the initialized budget arm.
         unsafe {
-            let entry = self.as_ptr().cast::<Entry<'d>>().as_ref();
-            (entry.capacity(), entry.data.get().budget)
+            self.as_ptr()
+                .cast::<Entry<'d, L>>()
+                .as_ref()
+                .data
+                .get()
+                .assume_init()
+                .budget
         }
     }
 }
 
-impl<'d> provided::Prefix<'_, 'd, &[u8]> {
+impl<L: Layout> Registration<'_, L> {
+    pub(in crate::buffer) fn resident(&self) -> usize {
+        // SAFETY: a borrowed live registration retains its original admitted entry.
+        unsafe {
+            ptr::NonNull::from(self)
+                .cast::<Entry<'_, L>>()
+                .as_ref()
+                .capacity() as usize
+        }
+    }
+}
+
+impl<'d, L: Layout> provided::Prefix<'_, 'd, &[u8], L> {
     #[inline]
     pub(in crate::buffer) fn try_account_with<A, T>(
         &self,
@@ -75,7 +90,7 @@ impl<'d> provided::Prefix<'_, 'd, &[u8]> {
     ) -> Result<ops::ControlFlow<A::Declined, T>, account::Cause>
     where
         A: resident::Admission,
-        T: From<storage::Shared<Option<provided::Account<'d>>>>,
+        T: From<storage::Shared<Option<provided::Account<'d, L>>>>,
     {
         if self.bytes.is_empty() {
             return Ok(ops::ControlFlow::Continue(storage::Shared::new().into()));
@@ -83,11 +98,11 @@ impl<'d> provided::Prefix<'_, 'd, &[u8]> {
         let pointer = self.owner.entry;
         // SAFETY: the owner retains this scope's stable slot. Occupied
         // registrations remain shared; admission invokes no user callbacks.
-        let entry: &'d Entry<'d> = unsafe { pointer.as_ref() };
+        let entry: &'d Entry<'d, L> = unsafe { pointer.as_ref() };
         let registration = &entry.registration;
         if !registration.is_empty() {
             // SAFETY: the live account keeps this slot detached with its original paying budget.
-            let paying = unsafe { entry.data.get().budget };
+            let paying = unsafe { entry.data.get().assume_init().budget };
             if !ptr::eq(paying.core(), budget.core()) {
                 return Err(account::Cause::Foreign);
             }
@@ -106,7 +121,7 @@ impl<'d> provided::Prefix<'_, 'd, &[u8]> {
             }
             // SAFETY: the admitted projection fits this slot's initialized ceiling,
             // and the nonempty prefix retains at least one byte of that projection.
-            let resident = unsafe { NonZero::new_unchecked(*entry.capacity() as u32) };
+            let resident = unsafe { NonZero::new_unchecked(entry.capacity()) };
             if let ops::ControlFlow::Break(declined) =
                 admission.check(budget, resident.get() as usize)
             {
@@ -116,7 +131,7 @@ impl<'d> provided::Prefix<'_, 'd, &[u8]> {
                 .try_acquire(resident)
                 .map_err(account::Cause::Budget)?;
             domain.accounted.0.set(count + 1);
-            entry.data.set(Data { budget });
+            entry.data.set(MaybeUninit::new(Data { budget }));
             // SAFETY: the detached slot owns the debit and its count is still empty.
             unsafe { registration.activate() };
         }
@@ -128,11 +143,11 @@ impl<'d> provided::Prefix<'_, 'd, &[u8]> {
     }
 }
 
-impl<'d> Entry<'d> {
+impl<'d, L: Layout> Entry<'d, L> {
     pub(super) fn new(
-        domain: &'d arena::State<'d>,
-        resident: MaybeUninit<usize>,
-        free: Option<arena::Link<'d>>,
+        domain: &'d arena::root::Domain<'d, L>,
+        resident: L::Slot,
+        data: MaybeUninit<Data<'d, L>>,
     ) -> Self {
         Self {
             registration: Registration {
@@ -140,29 +155,45 @@ impl<'d> Entry<'d> {
                 scope: marker::PhantomData,
             },
             state: cell::Cell::new(State::Empty),
-            resident: cell::Cell::new(resident),
-            data: cell::Cell::new(Data { free }),
+            resident,
+            data: cell::Cell::new(data),
             domain,
         }
     }
 
     /// # Safety
     /// Admission initialized this u32 ceiling and the slot cannot be reused during the borrow.
-    pub(in crate::buffer::storage::provided) unsafe fn capacity(&self) -> &usize {
-        unsafe { (&*self.resident.as_ptr()).assume_init_ref() }
+    pub(in crate::buffer::storage::provided) unsafe fn capacity(&self) -> u32 {
+        unsafe { L::resident(&self.resident, &self.domain.resident) }
     }
 
     /// # Safety
+    /// The borrowed domain is this entry's original owning domain.
     /// The registration is initialized and all its issued access has ended.
     /// Consume it once before returning the slot or initializing another charge.
-    unsafe fn refund(&self) {
+    unsafe fn refund(&self, domain: &arena::root::Domain<'d, L>) {
         // SAFETY: the registration still holds its budget and the same ceiling it debited.
-        unsafe { self.data.get().budget.release(*self.capacity()) };
+        unsafe {
+            self.data
+                .get()
+                .assume_init()
+                .budget
+                .release(L::resident(&self.resident, &domain.resident) as usize)
+        };
+    }
+
+    /// # Safety
+    /// The native terminal ended every projection and account in this generation.
+    pub(super) unsafe fn refund_ended(&self) {
+        if !matches!(self.state.get(), State::Empty) && !self.registration.is_empty() {
+            // SAFETY: the terminal owns all remaining charged edges, including forgotten ones.
+            unsafe { self.refund(self.domain) };
+        }
     }
 
     /// # Safety
     /// The owner must retain the sole live external edge, consumed exactly once here.
-    pub(super) unsafe fn release(owner: &mut provided::Owner<'d>) {
+    pub(super) unsafe fn release(owner: &mut provided::Owner<'d, L>) {
         // SAFETY: the owner retains the sole external edge to the live slot.
         let entry = unsafe { owner.entry.as_ref() };
         if entry.registration.is_empty() {
@@ -174,7 +205,7 @@ impl<'d> Entry<'d> {
 
     /// # Safety
     /// The hidden scope has ended every issued access to the complete slot.
-    pub(super) unsafe fn revoke<T, L>(
+    pub(super) unsafe fn revoke<T>(
         slot: &'d arena::Slot<'d, T, L>,
     ) -> Option<slot::Occupied<'d, T>> {
         let entry = &slot.entry;
@@ -185,7 +216,7 @@ impl<'d> Entry<'d> {
                     // SAFETY: the ended scope owns even forgotten account edges.
                     // No issued access or count operation survives reclamation;
                     // the next generation initializes this slot before reuse.
-                    unsafe { entry.refund() };
+                    unsafe { entry.refund(entry.domain) };
                 }
                 // SAFETY: this ended generation owns the initialized item until its release.
                 Some(unsafe { slot.occupied() })
@@ -194,7 +225,7 @@ impl<'d> Entry<'d> {
     }
 }
 
-impl<T, L> arena::Slot<'_, T, L> {
+impl<T, L: Layout> arena::Slot<'_, T, L> {
     /// # Safety
     /// The caller detached this returned slot and exclusively owns its initialized item.
     pub(super) unsafe fn take_returned(&self) -> T {
@@ -205,8 +236,8 @@ impl<T, L> arena::Slot<'_, T, L> {
     }
 }
 
-impl<'d> arena::Ready<'d> {
-    pub(super) fn publish(self, view: Projection<'d, '_>) -> provided::Unique<'d> {
+impl<'d, L: Layout> arena::Ready<'d, L> {
+    pub(super) fn publish(self, view: Projection<'d, '_>) -> provided::Unique<'d, L> {
         // SAFETY: publication consumes the detached initialized slot for this projection.
         unsafe { self.entry.as_ref() }.state.set(State::Occupied);
         provided::Unique::new(view, provided::Owner { entry: self.entry })
@@ -214,7 +245,7 @@ impl<'d> arena::Ready<'d> {
 }
 
 // SAFETY: every account edge retains this exact slot and embedded count.
-unsafe impl raw::Edge for Registration<'_> {
+unsafe impl<L: Layout> raw::Edge for Registration<'_, L> {
     fn count(&self) -> &raw::Count {
         &self.count
     }
@@ -222,16 +253,16 @@ unsafe impl raw::Edge for Registration<'_> {
 
 // SAFETY: account edges retain the initialized debit; its finalizer owns both
 // refunds before returning the slot, without callbacks or premature reuse.
-unsafe impl<'d> raw::Target for Registration<'d> {
+unsafe impl<'d, L: Layout> raw::Target for Registration<'d, L> {
     unsafe fn destroy(pointer: ptr::NonNull<Self>) {
         // Activation issued the first field's address from the complete repr(C) slot.
-        let pointer = pointer.cast::<Entry<'d>>();
+        let pointer = pointer.cast::<Entry<'d, L>>();
         // SAFETY: the last counted edge ended and set this registration's count to zero.
         let entry = unsafe { pointer.as_ref() };
         let domain = entry.domain;
         domain.accounted.0.set(domain.accounted.0.get() - 1);
         // SAFETY: this last live edge owns the registration's remaining debit.
-        unsafe { entry.refund() };
+        unsafe { entry.refund(domain) };
         if matches!(entry.state.get(), State::ReturnOnLastAccount) {
             domain.finish(arena::Ready { entry: pointer });
         }
@@ -240,5 +271,50 @@ unsafe impl<'d> raw::Target for Registration<'d> {
 
 const _: () = {
     assert!(size_of::<Entry<'_>>() == 4 * size_of::<usize>());
+    assert!(size_of::<Entry<'_, ()>>() == 3 * size_of::<usize>());
     assert!(align_of::<Entry<'_>>() == 8);
 };
+
+/// Static storage layout for a provided registration.
+pub trait Layout: capacity::Sealed + std::fmt::Debug + Unpin + 'static {
+    type Slot;
+    type Shared;
+    fn empty() -> Self::Slot;
+    /// # Safety
+    /// This slot holds its admitted live projection.
+    unsafe fn resident(slot: &Self::Slot, shared: &Self::Shared) -> u32;
+}
+
+mod capacity {
+    pub trait Sealed {}
+    impl Sealed for () {}
+    impl Sealed for std::cell::Cell<u32> {}
+}
+
+impl Layout for () {
+    type Slot = ();
+    type Shared = NonZero<u32>;
+    fn empty() {}
+    unsafe fn resident(_: &(), shared: &Self::Shared) -> u32 {
+        shared.get()
+    }
+}
+
+impl Layout for cell::Cell<u32> {
+    type Slot = cell::Cell<MaybeUninit<u32>>;
+    type Shared = ();
+    fn empty() -> Self::Slot {
+        cell::Cell::new(MaybeUninit::uninit())
+    }
+    unsafe fn resident(slot: &Self::Slot, _: &()) -> u32 {
+        // SAFETY: publication initialized this exact slot's admitted capacity.
+        unsafe { slot.get().assume_init() }
+    }
+}
+
+impl<L: Layout> Clone for Data<'_, L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<L: Layout> Copy for Data<'_, L> {}

@@ -4,14 +4,22 @@ use crate::buffer::hold;
 
 /// Selects the exact stored representation of retained-owner evidence.
 pub trait Mode {
-    type Projection: Copy + Default;
+    const ENABLED: bool;
+    type Projection: Copy + Default + From<hold::Charge>;
 }
 
 /// Erases retained-owner evidence and its storage from a monomorphization.
 #[derive(Clone, Copy, Default)]
 pub struct Off;
 
+impl From<hold::Charge> for Off {
+    fn from(_: hold::Charge) -> Self {
+        Self
+    }
+}
+
 impl Mode for Off {
+    const ENABLED: bool = false;
     type Projection = Self;
 }
 
@@ -19,6 +27,7 @@ impl Mode for Off {
 pub enum On {}
 
 impl Mode for On {
+    const ENABLED: bool = true;
     type Projection = hold::Charge;
 }
 

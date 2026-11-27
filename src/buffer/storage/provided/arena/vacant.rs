@@ -8,21 +8,22 @@ use crate::{
     buffer::storage::{provided, provided::arena},
 };
 
-pub struct Vacant<'d, T, L = cell::Cell<u32>, C: Copy = ()> {
+pub struct Vacant<'d, T, L: arena::Layout = cell::Cell<u32>, C: Copy = ()> {
     pub(super) slot: &'d Slot<'d, T, L>,
     pub(super) context: C,
 }
 
-impl<T, L, C: Copy> Drop for Vacant<'_, T, L, C> {
+impl<T, L: arena::Layout, C: Copy> Drop for Vacant<'_, T, L, C> {
     fn drop(&mut self) {
-        self.slot.entry.domain.push_free(arena::Empty {
+        // SAFETY: this typed vacancy originates in the owning item arena.
+        unsafe { arena::State::from_domain(self.slot.entry.domain) }.push_free(arena::Empty {
             entry: ptr::NonNull::from(self.slot).cast(),
         });
     }
 }
 
-impl<'d, T, L, C: Copy> Vacant<'d, T, L, C> {
-    fn ready(self) -> arena::Ready<'d> {
+impl<'d, T, L: arena::Layout, C: Copy> Vacant<'d, T, L, C> {
+    fn ready(self) -> arena::Ready<'d, L> {
         let slot = mem::ManuallyDrop::new(self).slot;
         arena::Ready {
             entry: ptr::NonNull::from(slot).cast(),
@@ -33,7 +34,7 @@ impl<'d, T, L, C: Copy> Vacant<'d, T, L, C> {
         self,
         item: T,
         project: impl FnOnce(&'d mut T) -> buffer::raw::Projection<'d, 'id>,
-    ) -> provided::Unique<'d> {
+    ) -> provided::Unique<'d, L> {
         // SAFETY: the detached vacancy exclusively owns this final item address for 'd.
         let item = unsafe { (*self.slot.item.get()).write(item) };
         self.ready().publish(project(item))
@@ -93,12 +94,12 @@ impl<'d, T, C> Vacant<'d, T, (), &'d C> {
 
     /// # Safety
     /// Own this context's completed item with its initialized prefix and exact fixed layout.
-    pub(in crate::buffer) unsafe fn insert_fixed(self, item: T) -> provided::Unique<'d>
+    pub(in crate::buffer) unsafe fn insert_fixed(self, item: T) -> provided::Unique<'d, ()>
     where
         C: buffer::raw::Fixed<T>,
     {
         // SAFETY: the fixed arena initialized every slot with its admitted resident ceiling.
-        let resident = unsafe { *self.slot.entry.capacity() as u32 };
+        let resident = unsafe { self.slot.entry.capacity() };
         let context = self.context;
         buffer::raw::Limit::scope(resident, |limit| {
             // SAFETY: the native admission and this vacancy retain the same context and layout.
@@ -108,7 +109,7 @@ impl<'d, T, C> Vacant<'d, T, (), &'d C> {
 }
 
 const _: () = {
-    assert!(mem::offset_of!(Slot<'_, u8, ()>, item) == size_of::<arena::Entry<'_>>());
+    assert!(mem::offset_of!(Slot<'_, u8, ()>, item) == size_of::<arena::Entry<'_, ()>>());
     assert!(mem::offset_of!(Slot<'_, u64, cell::Cell<u32>>, item) == size_of::<arena::Entry<'_>>());
     assert!(size_of::<Vacant<'static, ()>>() == size_of::<usize>());
     assert!(size_of::<Vacant<'static, (), (), &'static ()>>() == 2 * size_of::<usize>());
