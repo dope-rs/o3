@@ -1,13 +1,12 @@
 use pool::{borrowed, state};
 
-use crate::buffer::{self, pool, pool::owners, storage};
+use crate::buffer::{self, pool, pool::owners};
 
 /// An exclusive initialized range retaining its original pool and slot.
 pub struct Slice<'pool> {
     pub(in crate::buffer::pool::borrowed) span:
         pool::Span<owners::Plain, pool::Borrowed<'pool>, state::Initialized>,
-    pub(in crate::buffer::pool::borrowed) start: u32,
-    pub(in crate::buffer::pool::borrowed) end: u32,
+    pub(in crate::buffer::pool::borrowed) data: *mut u8,
 }
 
 impl buffer::Residency for Slice<'_> {
@@ -22,61 +21,47 @@ impl<'pool> Slice<'pool> {
     }
 
     pub fn len(&self) -> usize {
-        (self.end - self.start) as usize
+        self.span.len as usize
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: this exclusive initialized span owns the checked visible range.
-        unsafe { buffer::raw::range(self.span.data(), self.start as usize, self.len()) }
+        // SAFETY: this exclusive initialized span retains this exact visible range.
+        unsafe { buffer::raw::range(self.data, 0, self.len()) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: no other writable capability survives this slot's acquisition.
-        unsafe { buffer::raw::range_mut(self.span.data(), self.start as usize, self.len()) }
+        // SAFETY: this original slot has no conflicting writable capability.
+        unsafe { buffer::raw::range_mut(self.data, 0, self.len()) }
     }
 
     pub fn try_frame(
-        self,
+        &mut self,
         prefix: &[u8],
         suffix: usize,
-    ) -> Result<borrowed::Frame<'pool>, (Self, borrowed::Error)> {
-        let spare = self.start;
-        if prefix.len() > spare as usize {
-            return Err((
-                self,
-                borrowed::Error::Prefix {
-                    requested: prefix.len(),
-                    available: spare,
-                },
-            ));
+    ) -> Result<borrowed::Frame<'_, 'pool>, borrowed::Error> {
+        let start = (self.data.addr() - self.span.data().addr()) as u32;
+        if prefix.len() > start as usize {
+            return Err(borrowed::Error::Prefix {
+                requested: prefix.len(),
+                available: start,
+            });
         }
-        let spare = self.span.capacity().get() - self.end;
+        let spare = self.span.capacity().get() - start - self.span.len;
         if suffix > spare as usize {
-            return Err((
-                self,
-                borrowed::Error::Suffix {
-                    requested: suffix,
-                    available: spare,
-                },
-            ));
+            return Err(borrowed::Error::Suffix {
+                requested: suffix,
+                available: spare,
+            });
         }
-        let start = self.start - prefix.len() as u32;
-        // SAFETY: the first admission proves this exact source fits the exclusive slot.
+        // SAFETY: both admissions retain the exact prefix and tail in this slot.
         unsafe {
-            buffer::raw::SliceExt::copy_to(prefix, self.span.data().add(start as usize));
+            buffer::raw::SliceExt::copy_to(prefix, self.data.sub(prefix.len()));
         }
         Ok(borrowed::Frame {
-            start,
-            end: self.end + suffix as u32,
             payload: self,
+            prefix: prefix.len() as u32,
+            suffix: suffix as u32,
         })
-    }
-
-    pub fn freeze(self) -> storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>> {
-        let len = self.len();
-        // SAFETY: this source retains its selected range in the fully initialized slot,
-        // independently of the span's published prefix length.
-        unsafe { pool::raw::into_shared(self.span, self.start as usize, len) }
     }
 }
 

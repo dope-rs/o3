@@ -1,83 +1,10 @@
-use std::{mem, num, ops};
+use std::ops;
 
-use scope::{Brand, End};
-use storage::range;
-
-use crate::{
-    buffer,
-    buffer::{Read as _, hold, resident, storage, write::consume, write::consume::scope},
+use crate::buffer::{
+    self, Read as _, hold, resident, storage,
+    storage::range,
+    write::consume,
 };
-
-/// A source scope paired with its exact resident-accounting authority.
-pub struct Input<'input, 'd, R: buffer::Source, B = ()> {
-    source: scope::Input<'input, R, B>,
-    budget: &'input resident::Budget<'d>,
-}
-
-impl<'input, 'd, R: buffer::Source, B> Input<'input, 'd, R, B> {
-    /// Borrows this scope's original source and accounting authority.
-    pub const fn as_parts(&self) -> (&'input R, &'input resident::Budget<'d>) {
-        (self.source.source(), self.budget)
-    }
-}
-
-impl<'input, 'd, R: buffer::Source> Input<'input, 'd, R> {
-    pub fn consume<T, const MAX: u32>(
-        source: &mut R,
-        budget: &resident::Budget<'d>,
-        run: impl for<'id, 'a> FnOnce(Input<'a, 'd, R, Brand<'id>>) -> (Option<End<'id, MAX>>, T),
-    ) -> T
-    where
-        R: buffer::Cursor + buffer::raw::Consume,
-    {
-        scope::Input::consume(source, |source| run(Input { source, budget }))
-    }
-
-    pub const fn new(source: &'input R, budget: &'input resident::Budget<'d>) -> Self {
-        Self {
-            source: scope::Input::new(source),
-            budget,
-        }
-    }
-
-    pub fn scope<T>(self, run: impl for<'id> FnOnce(Input<'input, 'd, R, Brand<'id>>) -> T) -> T {
-        let Self { source, budget } = self;
-        source.scope(|source| run(Input { source, budget }))
-    }
-}
-
-impl<'id, 'input, 'd, R: buffer::Cursor> Input<'input, 'd, R, Brand<'id>> {
-    pub fn try_prefix<const MAX: u32>(
-        &self,
-        start: usize,
-        count: num::NonZero<usize>,
-    ) -> Result<(Deferred<'input, 'd, R>, End<'id, MAX>), scope::Error> {
-        let (plan, end) = self.source.try_prefix(start, count)?;
-        Ok((Deferred::new(plan, self.budget), end))
-    }
-}
-
-impl<'input, 'd, R: buffer::Cursor, B> Input<'input, 'd, R, B> {
-    pub fn try_plan(
-        &self,
-        range: ops::Range<usize>,
-    ) -> Result<Deferred<'input, 'd, R>, range::Error> {
-        Ok(Deferred::new(
-            self.source.source().try_get(range)?,
-            self.budget,
-        ))
-    }
-
-    pub fn as_slice(&self) -> &'input [u8] {
-        self.source.as_slice()
-    }
-}
-
-impl<'input, 'd, R: buffer::Complete, B> Input<'input, 'd, R, B> {
-    pub fn defer_all(&self) -> Deferred<'input, 'd, R> {
-        Deferred::new(self.source.source().view(), self.budget)
-    }
-}
 
 #[must_use]
 pub struct Deferred<'input, 'd, R: buffer::Source + 'input, P = ()> {
@@ -108,7 +35,7 @@ impl<'input, 'd, R: buffer::Source + 'input, P> Deferred<'input, 'd, R, P> {
 }
 
 impl<'input, 'd, R: buffer::Source + 'input> Deferred<'input, 'd, R> {
-    fn new(view: R::View<'input>, budget: &'input resident::Budget<'d>) -> Self {
+    pub(in crate::buffer) fn new(view: R::View<'input>, budget: &'input resident::Budget<'d>) -> Self {
         Self {
             view,
             budget,
@@ -131,6 +58,22 @@ impl<'input, 'd, R: buffer::Source + 'input> Deferred<'input, 'd, R> {
             budget: self.budget,
             choice,
         }
+    }
+}
+
+impl<'input, 'd, R: buffer::Cursor + 'input> Deferred<'input, 'd, R> {
+    pub fn try_plan(
+        source: &'input R,
+        budget: &'input resident::Budget<'d>,
+        range: ops::Range<usize>,
+    ) -> Result<Self, range::Error> {
+        Ok(Self::new(source.try_get(range)?, budget))
+    }
+}
+
+impl<'input, 'd, R: buffer::Complete + 'input> Deferred<'input, 'd, R> {
+    pub fn all(source: &'input R, budget: &'input resident::Budget<'d>) -> Self {
+        Self::new(source.view(), budget)
     }
 }
 
@@ -175,9 +118,8 @@ impl<'input, 'd, R: hold::raw::Retain<'d> + 'input> Bound<'input, 'd, R> {
 }
 
 const _: () = {
-    let word = mem::size_of::<usize>();
-    assert!(mem::size_of::<Deferred<'static, 'static, storage::Shared>>() == 4 * word);
-    assert!(mem::size_of::<Input<'static, 'static, storage::Shared, Brand<'static>>>() == 2 * word);
+    let word = size_of::<usize>();
+    assert!(size_of::<Deferred<'static, 'static, storage::Shared>>() == 4 * word);
     assert!(size_of::<Bound<'static, 'static, storage::Shared>>() == 5 * word);
     assert!(size_of::<Option<Bound<'static, 'static, storage::Shared>>>() == 5 * word);
     assert!(size_of::<Result<resident::Shared<'static>, hold::Error>>() == 5 * word);

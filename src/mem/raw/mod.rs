@@ -75,7 +75,7 @@ pub(crate) unsafe fn occupy<T, M>(storage: &mut slot::Storage<T, M>) -> Occupied
 
 /// # Safety
 /// This exact cell is vacant and exclusively borrowed until initialization.
-pub(crate) unsafe fn vacancy<T, M>(storage: &mut slot::Storage<T, M>) -> Vacant<'_, T> {
+pub unsafe fn vacancy<T, M>(storage: &mut slot::Storage<T, M>) -> Vacant<'_, T> {
     Vacant {
         source: &mut storage.value,
         bound: ThreadBound::NEW,
@@ -323,31 +323,6 @@ unsafe impl Word for usize {
         self.saturating_sub(other)
     }
 }
-
-use crate::base::cell::region;
-
-/// Exact unused quota branded by the operation which measured it.
-#[must_use = "an unused proof must settle its matching reservation"]
-#[repr(transparent)]
-pub struct Unused<'id> {
-    amount: usize,
-    token: region::Token<region::Identity<'id>>,
-}
-
-impl<'id> Unused<'id> {
-    /// Seals an exact unused amount under its operation identity.
-    /// # Safety
-    /// `amount` must be the exact unused quota of `token`'s reservation.
-    pub const unsafe fn new(amount: usize, token: region::Token<region::Identity<'id>>) -> Self {
-        Self { amount, token }
-    }
-
-    pub(in crate::mem) fn into_inner(self) -> (usize, region::Token<region::Identity<'id>>) {
-        (self.amount, self.token)
-    }
-}
-
-const _: () = assert!(size_of::<Unused<'static>>() == size_of::<usize>());
 
 /// Supported local reference-count integers and their nonzero representations.
 pub trait Counter: Word {

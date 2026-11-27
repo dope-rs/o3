@@ -120,9 +120,10 @@ impl<
     C: crate::depot::raw::Count,
 > Slot<'a, T, Tag, MAX, H, N, C, phase::Detached>
 {
-    pub(super) fn read(self) -> T {
-        let (value, spare) = self.into_spare();
-        spare.cancel();
+    pub(in crate::depot::queue) fn read(self) -> T {
+        // SAFETY: this detached owner transfers its initialized value exactly once.
+        let value = unsafe { (&*self.value()).assume_init_read() };
+        self.forget();
         value
     }
     pub(in crate::depot::queue) fn into_spare(
@@ -133,8 +134,11 @@ impl<
         self.state_mut().len -= 1;
         (value, self.into_phase(phase::Vacant))
     }
-    pub(in crate::depot::queue) fn discard(mut self) {
+    pub(in crate::depot::queue) fn discard(self) {
         unsafe { (&mut *self.value()).assume_init_drop() };
+        self.forget();
+    }
+    pub(in crate::depot::queue) fn forget(mut self) {
         self.state_mut().len -= 1;
         self.release::<true>();
     }
@@ -153,7 +157,12 @@ impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
     }
     pub fn push_back(self) {
         // SAFETY: this occupied slot retains its reciprocal membership.
-        unsafe { self.core.chain.rotate(&self.core.block, self.index, false) };
+        let hook = unsafe { crate::depot::raw::Hooks::hook_raw(&self.core.block, self.index) };
+        unsafe {
+            self.core
+                .chain
+                .rotate(&self.core.block, self.index, hook, false)
+        };
     }
     pub fn remove(self) -> T {
         self.detach().read()
@@ -163,6 +172,15 @@ impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
 impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
     Slot<'a, T, Tag, MAX, tagged::Hook, N, C>
 {
+    pub(in crate::depot::queue) fn detach(
+        self,
+    ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C, phase::Detached> {
+        unsafe { tagged::Linked::new(self.into_phase(phase::Metadata)) }
+            .unlink()
+            .into_inner()
+            .into_phase(phase::Detached)
+    }
+
     /// Appends this initialized slot to the destination without retiring its key.
     pub fn move_back(self, lane: Index<N>) {
         // SAFETY: the occupied slot retains this owner's exact live membership.
@@ -178,19 +196,11 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         T,
         Vacant<'a, T, Tag, MAX, tagged::Hook, N, C, phase::Restore<N>>,
     ) {
-        let detached = unsafe { tagged::Linked::new(self.into_phase(phase::Metadata)) }
-            .unlink()
-            .into_inner()
-            .into_phase(phase::Detached);
-        let (value, slot) = detached.into_spare();
+        let (value, slot) = self.detach().into_spare();
         (value, slot.into_phase(phase::Restore(lane)))
     }
     pub fn remove(self) -> T {
-        unsafe { tagged::Linked::new(self.into_phase(phase::Metadata)) }
-            .unlink()
-            .into_inner()
-            .into_phase(phase::Detached)
-            .read()
+        self.detach().read()
     }
 }
 

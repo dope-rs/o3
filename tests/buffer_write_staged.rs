@@ -11,9 +11,9 @@ use o3::{
 #[test]
 fn rejects_reservation() {
     let mut bytes = b"old".to_vec();
-    assert!(Staged::<usize>::try_reserve(&mut bytes, usize::MAX).is_err());
+    assert!(Staged::<_, usize>::try_reserve(&mut bytes, usize::MAX).is_err());
     assert!(matches!(
-        Staged::<usize>::try_grow(&mut bytes, usize::MAX),
+        Staged::<_, usize>::try_grow(&mut bytes, usize::MAX),
         Err(o3::alloc::Error::Overflow)
     ));
     assert_eq!(bytes, b"old");
@@ -82,7 +82,7 @@ fn stages_available_suffix() {
 #[test]
 fn grows_exactly() {
     let mut bytes = b"old".to_vec();
-    let mut staged = Staged::<u32>::try_grow(&mut bytes, 2).expect("exact suffix");
+    let mut staged = Staged::<_, u32>::try_grow(&mut bytes, 2).expect("exact suffix");
     staged.write_slice(b"xy").expect("admitted bytes");
     staged.commit();
     assert_eq!(bytes, b"oldxy");
@@ -96,7 +96,7 @@ fn retains_backing() {
     let pointer = bytes.as_ptr();
     let capacity = bytes.capacity();
     let suffix = {
-        let mut staged = Staged::<u32>::try_new(&mut bytes, 5).expect("reserved suffix");
+        let mut staged = Staged::<_, u32>::try_new(&mut bytes, 5).expect("reserved suffix");
         assert!(staged.is_empty());
         assert_eq!(staged.capacity(), 5);
         staged.write_byte(b'a').expect("first byte");
@@ -123,10 +123,10 @@ fn retains_backing() {
 fn retains_capacity() {
     let mut bytes = Vec::try_new(7).expect("reserved backing");
     bytes.extend_from_slice(b"abc");
-    assert!(matches!(Staged::<u32>::try_new(&mut bytes, 5), Err(error)
+    assert!(matches!(Staged::<_, u32>::try_new(&mut bytes, 5), Err(error)
         if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(4), 4)));
     assert_eq!(bytes, b"abc");
-    let mut staged = Staged::<u32>::try_new(&mut bytes, 3).expect("logical limit");
+    let mut staged = Staged::<_, u32>::try_new(&mut bytes, 3).expect("logical limit");
     staged.write_slice(b"d").expect("first byte");
     assert!(
         matches!(staged.write_slices([b"x".as_slice(), b"yz".as_slice()]), Err(error)
@@ -142,7 +142,7 @@ fn retains_capacity() {
 fn empty_stage() {
     let mut bytes = Vec::new();
     let pointer = bytes.as_ptr();
-    let mut staged = Staged::<u32>::try_new(&mut bytes, 0).expect("empty stage");
+    let mut staged = Staged::<_, u32>::try_new(&mut bytes, 0).expect("empty stage");
     staged.write_slice(b"").expect("empty write");
     staged.write_slices([]).expect("empty batch");
     staged
@@ -161,7 +161,7 @@ fn empty_stage() {
     assert!(bytes.is_empty());
     assert_eq!(bytes.capacity(), 0);
     assert!(
-        matches!(Staged::<u32>::try_new(&mut bytes, u32::MAX), Err(error)
+        matches!(Staged::<_, u32>::try_new(&mut bytes, u32::MAX), Err(error)
         if error.into_parts() == (NonZero::new(u32::MAX as usize).expect("positive limit"), 0))
     );
 }
@@ -171,11 +171,11 @@ fn unpublished_stages() {
     let mut bytes = Vec::try_new(8).expect("reserved backing");
     bytes.extend_from_slice(b"old");
     {
-        let mut staged = Staged::<u32>::try_new(&mut bytes, 5).expect("reserved suffix");
+        let mut staged = Staged::<_, u32>::try_new(&mut bytes, 5).expect("reserved suffix");
         staged.write_slice(b"lost").expect("staged bytes");
     }
     assert_eq!(bytes, b"old");
-    let mut staged = Staged::<u32>::try_new(&mut bytes, 5).expect("reused suffix");
+    let mut staged = Staged::<_, u32>::try_new(&mut bytes, 5).expect("reused suffix");
     staged.write_slice(b"new").expect("replacement bytes");
     assert_eq!(staged.commit(), b"new");
     assert_eq!(bytes, b"oldnew");
@@ -184,7 +184,7 @@ fn unpublished_stages() {
 #[test]
 fn discards_spare() {
     let mut bytes = Vec::try_new(8).expect("reserved backing");
-    let mut staged = Staged::<u32>::try_new(&mut bytes, 8).expect("reserved suffix");
+    let mut staged = Staged::<_, u32>::try_new(&mut bytes, 8).expect("reserved suffix");
     staged.write_slice(b"ab").expect("first fragment");
     {
         let mut spare = staged.spare();
@@ -207,14 +207,14 @@ fn stages_native_extent() {
     let mut bytes = Vec::try_new(8).expect("reserved backing");
     bytes.extend_from_slice(b"old");
     let error =
-        Staged::<usize>::try_new(&mut bytes, usize::MAX).expect_err("native limit exceeds backing");
+        Staged::<_, usize>::try_new(&mut bytes, usize::MAX).expect_err("native limit exceeds backing");
     assert_eq!(error.into_parts(), (NonZero::<usize>::MAX, 5));
     {
-        let mut staged = Staged::<usize>::try_new(&mut bytes, 5).expect("native suffix");
+        let mut staged = Staged::<_, usize>::try_new(&mut bytes, 5).expect("native suffix");
         staged.write_slice(b"lost").expect("unpublished bytes");
     }
     assert_eq!(bytes, b"old");
-    let mut staged = Staged::<usize>::try_new(&mut bytes, 5).expect("reused suffix");
+    let mut staged = Staged::<_, usize>::try_new(&mut bytes, 5).expect("reused suffix");
     assert!(
         staged
             .write_slices([b"abc".as_slice(), b"def".as_slice()])
@@ -231,7 +231,7 @@ fn stages_native_extent() {
 #[test]
 fn rejects_short_stage() {
     let mut bytes = b"old".to_vec();
-    let mut staged = Staged::<usize>::try_reserve(&mut bytes, 3).expect("suffix");
+    let mut staged = Staged::<_, usize>::try_reserve(&mut bytes, 3).expect("suffix");
     staged.write_slice(b"ab").expect("partial suffix");
     assert!(matches!(staged.try_complete(), Err(error)
         if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(2), 2)));
@@ -241,7 +241,7 @@ fn rejects_short_stage() {
 #[test]
 fn rejects_oversized_stage() {
     let mut bytes = b"old".to_vec();
-    let mut staged = Staged::<usize>::try_reserve(&mut bytes, 3).expect("suffix");
+    let mut staged = Staged::<_, usize>::try_reserve(&mut bytes, 3).expect("suffix");
     staged.write_byte(b'a').expect("first byte");
     assert!(matches!(staged.write_slice(b"bcd"), Err(error)
         if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(2), 2)));
@@ -278,57 +278,6 @@ fn edits_appended_suffix() {
     suffix.rollback();
     assert_eq!(bytes, b"prefixTAILkept");
     assert_eq!(bytes.as_ptr(), pointer);
-}
-
-#[test]
-fn commits_reserved_tail() {
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(b"prefix");
-    let pointer = bytes.as_ptr();
-    let mut tail = write::Append::new(&mut bytes)
-        .try_tail::<2, 2>([b"bo", b"dy"], 2, b'.')
-        .expect("reserved tail");
-    assert_eq!(tail.as_ref(), b"body..");
-    tail.as_mut()[0] = b'B';
-    let bytes = tail.commit(b"ok").into_mut();
-    assert_eq!(bytes, b"Body..ok");
-    assert_eq!(bytes.as_ptr(), pointer.wrapping_add(6));
-}
-
-#[test]
-fn rejects_tail_overflow() {
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(b"prefix");
-    let pointer = bytes.as_ptr();
-    let mut append = write::Append::new(&mut bytes);
-    append.write_slice(b"body").expect("body");
-    let rejected = append
-        .try_tail::<2, 0>([], usize::MAX, 0)
-        .expect_err("overflow");
-    let (append, error) = rejected.into_parts();
-    assert_eq!(error, o3::alloc::Error::Overflow);
-    assert_eq!(append.start(), 6);
-    assert_eq!(append.as_ref(), b"body");
-    append.rollback();
-    assert_eq!(bytes, b"prefix");
-    assert_eq!(bytes.as_ptr(), pointer);
-}
-
-#[test]
-fn discards_unwritten_tail() {
-    let mut bytes = b"prefix".to_vec();
-    {
-        let tail = write::Append::new(&mut bytes)
-            .try_tail::<16, 1>([b"body"], 0, 0)
-            .expect("reserved tail");
-        assert_eq!(tail.as_ref(), b"body");
-    }
-    assert_eq!(bytes, b"prefixbody");
-    write::Append::new(&mut bytes)
-        .try_tail::<16, 1>([b"discard"], 0, 0)
-        .expect("reserved tail")
-        .rollback();
-    assert_eq!(bytes, b"prefixbody");
 }
 
 #[test]

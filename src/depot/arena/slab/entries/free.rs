@@ -55,7 +55,7 @@ where
             return Self::find(core, range, Some(excluded));
         };
         let core: &'a entries::Core<T, MAX, M, PARTITIONS, S> = core;
-        for head in core.free.iter().take(groups.end).skip(groups.start) {
+        for head in core.heads.iter().take(groups.end).skip(groups.start) {
             let mut index = head.get();
             if index == entries::NONE {
                 continue;
@@ -97,7 +97,7 @@ where
                 let index = (start + offset) as u32;
                 // SAFETY: this initialized owner slice and state retain the
                 // free member at this index under the exclusive core loan.
-                (excluded != Some(index) && slot.state.get() == slab::State::Free)
+                (excluded != Some(index) && slot.metadata.state.get() == slab::State::Free)
                     .then(|| unsafe { Self::new(core, slot, index) })
             })
     }
@@ -118,7 +118,7 @@ where
             // SAFETY: the same free membership retains its reciprocal successor.
             unsafe { view.get_unchecked(next as usize).set_prev(prev) };
         }
-        self.slot.state.set(slab::State::Reserved);
+        self.slot.metadata.state.set(slab::State::Reserved);
         entries::Pending {
             plane: marker::PhantomData,
             core: self.core,

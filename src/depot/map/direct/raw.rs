@@ -1,9 +1,8 @@
-use std::{marker, mem};
+use std::{marker, mem, ptr};
 
 use crate::depot::{
     index::{Identity, Stored},
     map::direct,
-    queue::links,
 };
 
 /// One direct-address slot whose key records whether its value is initialized.
@@ -39,10 +38,10 @@ impl<K: crate::depot::raw::Key, V> Entry<K, V> {
     pub(in crate::depot) unsafe fn occupied(
         table: &mut direct::Table<K, V>,
         index: usize,
-    ) -> direct::Occupied<'_, K, V> {
-        let index = unsafe { links::Index::new_usize(index) };
-        direct::Occupied::from_live(unsafe { crate::depot::raw::Proof::new(((table, ()), index)) })
-            .0
+    ) -> (K, ptr::NonNull<Self>) {
+        let row = unsafe { table.block.get_unchecked_mut(index) };
+        let key = unsafe { row.live() }.0;
+        (key, ptr::NonNull::from(row))
     }
 }
 

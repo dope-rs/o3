@@ -1,9 +1,16 @@
+pub mod common;
+
+use common::alloc::system::Tracker;
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker;
+
 use std::pin::Pin;
 
 use o3::{
     base::cell::region,
     buffer::{
-        hold,
+        Residency as _, hold,
         raw::{Chunks as _, Scatter as _},
         resident,
         segments::{self, queue},
@@ -38,7 +45,7 @@ fn projects_suffixes() {
     let mut queue = queue::Fifo::try_with(queue::Capacity::new(Count::new(9), Count::new(3)))
         .expect("source queue");
     let retain = hold::Retention::<resident::Shared<'_>>::default();
-    let pool = segments::Pool::try_new(segments::Plan {
+    let pool = segments::source::Pool::try_new(segments::Plan {
         segments: 3,
         chains: 1,
     })
@@ -67,7 +74,7 @@ fn projects_suffixes() {
                 .expect("reuse wrapped slot");
         }
         let suffix = queue.get(4..9).expect("middle-owner suffix");
-        let short = segments::Pool::try_new(segments::Plan {
+        let short = segments::source::Pool::try_new(segments::Plan {
             segments: 1,
             chains: 0,
         })
@@ -97,11 +104,7 @@ fn projects_suffixes() {
                 .try_bound(&pool, &retain, hold::Policy::share())
                 .expect("metadata and source remain reusable");
             assert_eq!(held.count().into_raw(), count);
-            assert!(
-                held.segments()
-                    .flat_map(|part| part.as_slice())
-                    .eq(&bytes[range])
-            );
+            assert!(held.segments().flatten().eq(&bytes[range]));
         }
     }
 }
@@ -116,7 +119,7 @@ fn projects_mixed_owners() {
         .expect("source queue");
     queue.try_push(first).as_ref().expect("first owner");
     queue.try_push(large).as_ref().expect("large owner");
-    let pool = segments::Pool::try_new(segments::Plan {
+    let pool = segments::source::Pool::try_new(segments::Plan {
         segments: 2,
         chains: 1,
     })
@@ -137,14 +140,8 @@ fn projects_mixed_owners() {
     assert_eq!(held.resident(), 4);
     {
         let mut owners = held.segments();
-        assert_eq!(
-            owners.next().expect("shared owner").as_slice().as_ptr(),
-            first_at
-        );
-        assert_ne!(
-            owners.next().expect("copied owner").as_slice().as_ptr(),
-            large_at
-        );
+        assert_eq!(owners.next().expect("shared owner").as_ptr(), first_at);
+        assert_ne!(owners.next().expect("copied owner").as_ptr(), large_at);
     }
     drop(held);
     assert!(pool.is_idle());
@@ -170,15 +167,17 @@ fn restores_projection() {
         ] {
             queue.try_push(owner).as_ref().expect("source owner");
         }
-        let pool = segments::Pool::try_new(segments::Plan {
+        let pool = segments::source::Pool::try_new(segments::Plan {
             segments: 5,
             chains: 1,
         })
         .expect("projected metadata");
-        let mut sibling = pool.scoped();
-        sibling
-            .try_push(resident::Shared::from(b"x".as_slice()))
-            .expect("independent chain");
+        let mut sibling = segments::Source::EMPTY;
+        pool.try_append(
+            &mut sibling,
+            &mut segments::Source::from(resident::Shared::from(b"x".as_slice())),
+        )
+        .expect("independent source");
         let available = pool.available();
         let slice = queue.get(0..14).expect("one unread owner after failure");
         let error = slice
@@ -357,4 +356,88 @@ fn advances_cursor() {
         .expect("required fixture outcome")
         .copy(&mut []);
     assert!(cursor.seek(5).is_err());
+}
+
+#[test]
+fn commits_bounded_prefix() -> Result<(), &'static str> {
+    for amount in 0..=9 {
+        let cap = queue::Capacity::new(Count::new(9), Count::new(3));
+        let mut source = queue::Fifo::try_with(cap).map_err(|_| "queue")?;
+        for bytes in [b"ab".as_slice(), b"cde", b"fghi"] {
+            source
+                .try_push(Shared::try_copy(bytes).map_err(|_| "owner")?)
+                .map_err(|_| "slot")?;
+        }
+        let rejected = queue::Drain::try_new(&mut source, 10)
+            .err()
+            .ok_or("bounds")?;
+        assert_eq!(
+            rejected.into_parts(),
+            (std::num::NonZero::<usize>::MIN.saturating_add(9), 9)
+        );
+        drop(queue::Drain::try_new(&mut source, amount).map_err(|_| "admission")?);
+        assert_eq!(source.len(), 9);
+        let drain = queue::Drain::try_new(&mut source, amount).map_err(|_| "retry")?;
+        let ((), activity) = Tracker::measure(|| drain.commit());
+        assert_eq!([activity[0], activity[1]], [0, 0]);
+        assert_eq!(
+            activity[2],
+            [2, 5, 9].into_iter().filter(|&end| end <= amount).count()
+        );
+        assert!(
+            source
+                .prefix(usize::MAX)
+                .fragments()
+                .flatten()
+                .eq(&b"abcdefghi"[amount..])
+        );
+        let result = queue::Array::<_, 1>::try_new(&source.cursor(), usize::MAX);
+        assert!(
+            matches!(result, Err(queue::Bounds { offset: usize::MAX, amount: 1, floor: 0, ceiling }) if ceiling == 9 - amount)
+        );
+        source
+            .try_consume(9 - amount)
+            .map_err(|_| "remaining prefix")?;
+        source
+            .try_push(Shared::try_copy(b"next").map_err(|_| "next")?)
+            .map_err(|_| "reused slot")?;
+        let mut bytes = [0; 4];
+        queue::Array::try_new(&source.cursor(), 0)
+            .map_err(|_| "reused range")?
+            .copy(&mut bytes);
+        assert_eq!(bytes, *b"next");
+    }
+    Ok(())
+}
+
+#[test]
+fn queue_releases_only_its_edges() -> Result<(), &'static str> {
+    let capacity = queue::Capacity::new(Count::new(8), Count::new(2));
+    let mut fifo = queue::Fifo::try_with(capacity).map_err(|_| "queue")?;
+    let first = Shared::try_copy(b"abc").map_err(|_| "first")?;
+    let second = Shared::try_copy(b"def").map_err(|_| "second")?;
+    let third = Shared::try_copy(b"gh").map_err(|_| "third")?;
+    let measure = Tracker::begin();
+    fifo.try_push(first.try_clone().map_err(|_| "first alias")?)
+        .map_err(|_| "first slot")?;
+    fifo.try_push(second.try_clone().map_err(|_| "second alias")?)
+        .map_err(|_| "second slot")?;
+    fifo.try_consume(4).map_err(|_| "prefix")?;
+    fifo.try_push(third.try_clone().map_err(|_| "third alias")?)
+        .map_err(|_| "reused slot")?;
+    let mut output = [0; 4];
+    queue::Array::try_new(&fifo.cursor(), 0)
+        .map_err(|_| "range")?
+        .copy(&mut output);
+    assert_eq!(output, *b"efgh");
+    assert_eq!(fifo.segments(), 2);
+    let activity = measure.finish();
+    assert_eq!(activity.allocations, 0);
+    assert_eq!(activity.deallocations, 0);
+    assert_eq!(Tracker::counts(|| drop(fifo)).1, [0, 1]);
+    assert_eq!(
+        (first.as_slice(), second.as_slice(), third.as_slice()),
+        (b"abc".as_slice(), b"def".as_slice(), b"gh".as_slice())
+    );
+    Ok(())
 }

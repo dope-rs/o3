@@ -223,7 +223,8 @@ fn validates_compact_ranges() {
     assert_eq!(set.len(), 5);
     assert!(set.count() == segments::Count::TWO);
     assert!(matches!(
-        ranges::Set::<_, u16>::try_new(source, &[(1, 10)], 9),
+        ranges::Set::<_, u16>::try_new(source, &[(1, 10)], 9)
+            .map_err(|rejected| rejected.into_parts().1),
         Err(ranges::Error::Bounds {
             index: 0,
             start: 1,

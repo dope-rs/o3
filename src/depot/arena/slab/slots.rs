@@ -74,7 +74,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
             .iter()
             .enumerate()
             .filter_map(move |(index, slot)| {
-                match slot.state.get() {
+                match slot.metadata.state.get() {
                     slab::State::Occupied => {
                         Some(slab::Entry::Occupied(slab::Occupied::new(entries::Busy {
                             core,
@@ -145,7 +145,8 @@ impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
         let slots = source.core.slots.as_ref();
         // SAFETY: the retained bound selects this eager owner's initialized extent.
         let slot = unsafe { slots.get_unchecked(key.index() as usize) };
-        slot.state.get() == slab::State::Occupied && slot.generation.get() == key.generation()
+        slot.metadata.state.get() == slab::State::Occupied
+            && slot.metadata.generation.get() == key.generation()
     }
 }
 

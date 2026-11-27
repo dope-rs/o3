@@ -1,9 +1,9 @@
 //! Owner-preserving storage for resources returned by an external subsystem.
 //! Fixed and exact capacity owners over one private intrusive state machine.
 
-use std::{borrow::Borrow, mem, num::NonZero, ops};
+use std::{cell, mem, num::NonZero, ops};
 
-pub use arena::{Arena, account::Account, owner::Owner, root::Root, vacant::Vacant};
+pub use arena::{Arena, Layout, account::Account, owner::Owner, root::Root, vacant::Vacant};
 
 use crate::{
     buffer,
@@ -16,7 +16,9 @@ use crate::{
 
 pub mod account;
 mod arena;
+pub(in crate::buffer) use arena::entry::Registration;
 pub mod fixed;
+pub use arena::native;
 pub mod view;
 
 /// Mutable provided storage preserving its owner through splitting and freezing.
@@ -44,15 +46,15 @@ pub struct Slice<B, O> {
 }
 
 /// Exclusive mutable projection into one provided item.
-pub type Unique<'d> = Slice<&'d mut [u8], Owner<'d>>;
+pub type Unique<'d, L = cell::Cell<u32>> = Slice<&'d mut [u8], Owner<'d, L>>;
 
 /// A removed prefix borrowing its original unique owner.
-pub type Prefix<'a, 'd, B = &'a mut [u8]> = Slice<B, &'a Owner<'d>>;
+pub type Prefix<'a, 'd, B = &'a mut [u8], L = cell::Cell<u32>> = Slice<B, &'a Owner<'d, L>>;
 
-impl<'d> Unique<'d> {
+impl<'d, L: provided::Layout> Unique<'d, L> {
     pub(in crate::buffer::storage::provided) const fn new(
         view: buffer::raw::Projection<'d, '_>,
-        owner: provided::Owner<'d>,
+        owner: provided::Owner<'d, L>,
     ) -> Self {
         Self {
             bytes: view.into_inner(),
@@ -71,14 +73,14 @@ impl<'d> Unique<'d> {
     pub fn try_take(
         &mut self,
         amount: NonZero<usize>,
-    ) -> Result<provided::Prefix<'_, 'd>, consume::Error> {
+    ) -> Result<provided::Prefix<'_, 'd, &'_ mut [u8], L>, consume::Error> {
         Prefix::take_from(&mut self.bytes, &self.owner, amount)
     }
 
     pub fn chunks_mut<'a>(
         &'a mut self,
         size: NonZero<usize>,
-    ) -> impl Iterator<Item = Prefix<'a, 'd>> {
+    ) -> impl Iterator<Item = Prefix<'a, 'd, &'a mut [u8], L>> {
         let owner = &self.owner;
         buffer::bytes::ChunksMut::new(mem::take(&mut self.bytes), size)
             .map(move |bytes| Prefix { bytes, owner })
@@ -88,8 +90,8 @@ impl<'d> Unique<'d> {
         self,
         budget: &resident::Budget<'d>,
     ) -> Result<
-        storage::Shared<Option<provided::Account<'d>>>,
-        crate::mem::Rejected<provided::Unique<'d>, account::Cause>,
+        storage::Shared<Option<provided::Account<'d, L>>>,
+        crate::mem::Rejected<provided::Unique<'d, L>, account::Cause>,
     > {
         match (provided::Prefix {
             bytes: self.as_slice(),
@@ -102,18 +104,19 @@ impl<'d> Unique<'d> {
         }
     }
 
-    pub fn into_shared(self) -> storage::Shared<provided::Owner<'d>> {
+    pub fn into_shared(self) -> storage::Shared<provided::Owner<'d, L>> {
         // SAFETY: Unique transfers the initialized slice with the external edge that retains it.
         unsafe { storage::Shared::assume(self.bytes, self.owner) }
     }
 }
 
 // SAFETY: Unique retains the exact exclusive slice and its provided owner.
-unsafe impl buffer::raw::Consume for Unique<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+unsafe impl<L: provided::Layout> buffer::raw::Consume for Unique<'_, L> {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+        let (source, proof) = prefix.into_parts();
         // SAFETY: projection retains this owner's unchanged exclusive byte extent.
         <&mut [u8] as buffer::raw::Consume>::consume(unsafe {
-            prefix.map(|source| &mut source.bytes)
+            buffer::raw::Consumed::from_parts(&mut source.bytes, proof)
         });
     }
 }
@@ -121,8 +124,9 @@ unsafe impl buffer::raw::Consume for Unique<'_> {
 // SAFETY: narrowing this disjoint slice keeps its owned or borrowed slot edge, even when empty.
 unsafe impl<O> buffer::raw::Store for Slice<&mut [u8], O> {
     fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
+        let (source, proof) = slice.into_parts();
         // SAFETY: the selection belongs to these bytes and the owner stays in place.
-        let slice = unsafe { slice.map(|source| &mut source.bytes) };
+        let slice = unsafe { buffer::raw::Slice::from_parts(&mut source.bytes, proof) };
         <&mut [u8] as buffer::raw::Store>::project(slice);
     }
 }
@@ -139,7 +143,7 @@ impl<O> AsMut<[u8]> for Slice<&mut [u8], O> {
     }
 }
 
-impl ops::Deref for Unique<'_> {
+impl<L: provided::Layout> ops::Deref for Unique<'_, L> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -147,13 +151,13 @@ impl ops::Deref for Unique<'_> {
     }
 }
 
-impl<'d, B, O: Borrow<Owner<'d>>> buffer::Residency for Slice<B, O> {
+impl<B, O: buffer::Residency> buffer::Residency for Slice<B, O> {
     fn resident(&self) -> usize {
-        self.owner.borrow().resident()
+        self.owner.resident()
     }
 }
 
-impl Consume for Unique<'_> {
+impl<L: provided::Layout> Consume for Unique<'_, L> {
     fn remaining(&self) -> usize {
         self.bytes.len()
     }
@@ -184,10 +188,10 @@ const _: () = {
     );
 };
 
-impl<'a, 'd> Prefix<'a, 'd> {
+impl<'a, 'd, L: provided::Layout> Prefix<'a, 'd, &'a mut [u8], L> {
     fn take_from<'bytes: 'a>(
         bytes: &mut &'bytes mut [u8],
-        owner: &'a Owner<'d>,
+        owner: &'a Owner<'d, L>,
         amount: NonZero<usize>,
     ) -> Result<Self, consume::Error> {
         let bytes = buffer::raw::Selection::try_new(bytes, amount.get())?.take();
@@ -195,11 +199,11 @@ impl<'a, 'd> Prefix<'a, 'd> {
     }
 }
 
-impl<'a, 'd> Mutable<'d> for Prefix<'a, 'd> {
-    type Account = storage::Shared<Option<provided::Account<'d>>>;
-    type Frozen = Prefix<'a, 'd, &'a [u8]>;
+impl<'a, 'd, L: provided::Layout> Mutable<'d> for Prefix<'a, 'd, &'a mut [u8], L> {
+    type Account = storage::Shared<Option<provided::Account<'d, L>>>;
+    type Frozen = Prefix<'a, 'd, &'a [u8], L>;
     type Prefix<'b>
-        = Prefix<'a, 'd>
+        = Prefix<'a, 'd, &'a mut [u8], L>
     where
         Self: 'b;
 
@@ -208,27 +212,31 @@ impl<'a, 'd> Mutable<'d> for Prefix<'a, 'd> {
     }
 }
 
-impl<'a, 'd> From<Prefix<'a, 'd>> for Prefix<'a, 'd, &'a [u8]> {
-    fn from(prefix: Prefix<'a, 'd>) -> Self {
+impl<'a, 'd, L: provided::Layout> From<Prefix<'a, 'd, &'a mut [u8], L>>
+    for Prefix<'a, 'd, &'a [u8], L>
+{
+    fn from(prefix: Prefix<'a, 'd, &'a mut [u8], L>) -> Self {
         let Prefix { bytes, owner } = prefix;
         Self { bytes, owner }
     }
 }
 
-impl<'a, 'd> Frozen<'d> for Prefix<'a, 'd, &'a [u8]> {
-    type Account = storage::Shared<Option<provided::Account<'d>>>;
+impl<'a, 'd, L: provided::Layout> Frozen<'d> for Prefix<'a, 'd, &'a [u8], L> {
+    type Account = storage::Shared<Option<provided::Account<'d, L>>>;
 
     fn try_account(
         &self,
         budget: &resident::Budget<'d>,
-    ) -> Result<storage::Shared<Option<provided::Account<'d>>>, account::Cause> {
+    ) -> Result<storage::Shared<Option<provided::Account<'d, L>>>, account::Cause> {
         let ops::ControlFlow::Continue(owner) = self.try_account_with(*budget, ())?;
         Ok(owner)
     }
 }
 
-impl<'a, 'd> Prefix<'a, 'd, &'a [u8]> {
-    pub(in crate::buffer) fn from_view(view: buffer::View<'a, storage::Shared<Owner<'d>>>) -> Self {
+impl<'a, 'd, L: provided::Layout> Prefix<'a, 'd, &'a [u8], L> {
+    pub(in crate::buffer) fn from_view(
+        view: buffer::View<'a, storage::Shared<Owner<'d, L>>>,
+    ) -> Self {
         Self {
             bytes: view.as_slice(),
             owner: view.source.owner(),

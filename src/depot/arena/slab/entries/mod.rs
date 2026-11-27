@@ -1,10 +1,27 @@
 use std::{array, cell, convert, marker, ops};
 
-pub use busy::Busy;
 use cycle::Policy;
+pub use entry::Entry;
 pub(in crate::depot::arena::slab) use free::Free;
 pub(in crate::depot) use occupied::Occupied;
-pub use pending::Pending;
+pub type Busy<
+    'a,
+    T,
+    const MAX: u32 = { u32::MAX },
+    M = Exclusive<false>,
+    const N: usize = 1,
+    P = (),
+    S = storage::Heap,
+> = Entry<'a, T, MAX, M, N, P, S, true, false>;
+pub type Pending<
+    'a,
+    T,
+    const MAX: u32 = { u32::MAX },
+    M = Exclusive<false>,
+    const N: usize = 1,
+    P = (),
+    S = storage::Heap,
+> = Entry<'a, T, MAX, M, N, P, S, false, false>;
 pub(super) type Issued<
     'a,
     T,
@@ -13,9 +30,9 @@ pub(super) type Issued<
     const N: usize = 1,
     P = (),
     S = storage::Heap,
-> = crate::mem::Lease<Pending<'a, T, MAX, M, N, P, S>, crate::mem::lease::Open>;
+> = Entry<'a, T, MAX, M, N, P, S, false, true>;
 pub(super) type Installed<'a, T, const MAX: u32, M, const N: usize> =
-    crate::mem::Lease<Busy<'a, T, MAX, M, N>, crate::mem::lease::Open>;
+    Entry<'a, T, MAX, M, N, (), storage::Heap, true, true>;
 
 use crate::{
     alloc,
@@ -34,6 +51,7 @@ use crate::{
 };
 
 mod busy;
+mod entry;
 mod free;
 mod occupied;
 mod pending;
@@ -49,9 +67,9 @@ pub(in crate::depot) struct Core<
 > where
     S: storage::Storage,
 {
-    pub(in crate::depot) slots: <S as storage::Storage>::Plane<T, MAX, M>,
-    free: [cell::Cell<u32>; PARTITIONS],
-    len: cell::Cell<u32>,
+    pub(in crate::depot) slots: S::Plane<T, MAX, M>,
+    heads: [cell::Cell<u32>; PARTITIONS],
+    live: cell::Cell<u32>,
     _thread: ThreadBound,
 }
 
@@ -91,7 +109,7 @@ where
         let boundary = count.div_ceil(PARTITIONS);
         Self {
             slots,
-            free: array::from_fn(|group| {
+            heads: array::from_fn(|group| {
                 let index = if group == 0 { 0 } else { boundary };
                 cell::Cell::new(if S::LAZY || index >= count {
                     NONE
@@ -99,21 +117,21 @@ where
                     index as u32
                 })
             }),
-            len: cell::Cell::new(0),
+            live: cell::Cell::new(0),
             _thread: ThreadBound::NEW,
         }
     }
 
     pub(in crate::depot) fn partition(&self, index: u32) -> &cell::Cell<u32> {
         if PARTITIONS == 1 || (index as usize) < self.slots.capacity().div_ceil(2) {
-            &self.free[0]
+            &self.heads[0]
         } else {
-            &self.free[1]
+            &self.heads[1]
         }
     }
 
     pub(in crate::depot) fn len(&self) -> capacity::Count {
-        capacity::Count::new(self.len.get())
+        capacity::Count::new(self.live.get())
     }
 
     pub(in crate::depot::arena::slab) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
@@ -210,8 +228,8 @@ where
             return;
         }
 
-        // SAFETY: the consumed core owns this initialized dense prefix and its
-        // values, including forgotten interior guards. No slot is reused here.
+        // SAFETY: the consumed core owns this initialized dense prefix,
+        // including values whose interior borrow was deliberately forgotten.
         let dense = unsafe { self.slots.tail().get_unchecked(..self.len().get()) };
         for index in dense {
             let slot = unsafe {
@@ -252,11 +270,11 @@ where
     S: storage::Storage,
 {
     pub(in crate::depot) fn free(&'a self) -> Option<Pending<'a, T, MAX, M, PARTITIONS, (), S>> {
-        if let Some(pending) = self.head_at(&self.free[0]) {
+        if let Some(pending) = self.head_at(&self.heads[0]) {
             return Some(pending);
         }
         if PARTITIONS == 2
-            && let Some(pending) = self.head_at(&self.free[1])
+            && let Some(pending) = self.head_at(&self.heads[1])
         {
             return Some(pending);
         }
@@ -265,7 +283,7 @@ where
         }
         let epoch = <M::Cycle as Policy>::stored(const { key::Generation::<MAX>::MIN });
         let slot = crate::depot::raw::SlabSlot::free(epoch, NONE, NONE);
-        slot.state.set(slab::State::Reserved);
+        slot.metadata.state.set(slab::State::Reserved);
         let slot = self.slots.push(slot)?;
         Some(Pending {
             plane: marker::PhantomData,
@@ -296,7 +314,7 @@ where
             };
         }
         head.set(next);
-        slot.state.set(slab::State::Reserved);
+        slot.metadata.state.set(slab::State::Reserved);
         Some(Pending {
             plane: marker::PhantomData,
             core: self,
@@ -315,10 +333,10 @@ where
         if PARTITIONS == 2 {
             let split = cap.div_ceil(2);
             if range == (0..split) {
-                return self.head_at(&self.free[0]);
+                return self.head_at(&self.heads[0]);
             }
             if range == (split..cap) {
-                return self.head_at(&self.free[1]);
+                return self.head_at(&self.heads[1]);
             }
         }
         Free::find(self, range, None).map(Free::take)
@@ -341,7 +359,7 @@ where
         let (owner, index) = live.into_inner();
         // SAFETY: the consumed proof retains this exact initialized backing slot.
         let slot = unsafe { owner.slots.as_ref().get_unchecked(index as usize) };
-        if slot.state.get() != slab::State::Free {
+        if slot.metadata.state.get() != slab::State::Free {
             return None;
         }
         // SAFETY: this first lookup proved the physical slot's free membership.
@@ -355,7 +373,7 @@ where
         let (core, index) = live.into_inner();
         // SAFETY: the consumed proof retains this exact allocated backing slot.
         let slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
-        match slot.state.get() {
+        match slot.metadata.state.get() {
             slab::State::Occupied => Ok(Occupied { core, slot }),
             slab::State::Free => Err(lookup::Error::Free { index }),
             slab::State::Reserved => Err(lookup::Error::Reserved { index }),
@@ -371,7 +389,7 @@ where
 {
     pub(in crate::depot) fn is_full(&'a self) -> bool {
         self.slots.built() as usize >= self.slots.capacity()
-            && self.free.iter().all(|head| head.get() == NONE)
+            && self.heads.iter().all(|head| head.get() == NONE)
     }
 }
 

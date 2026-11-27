@@ -1,6 +1,6 @@
 use std::{cell::Cell, collections, num::NonZero, pin::Pin};
 
-pub use fixed::Fixed;
+pub use fixed::{Fixed, Native};
 pub use input::Input;
 use o3::{
     alloc,
@@ -95,6 +95,8 @@ pub enum Error {
     SlotEmpty,
     Projection(view::LengthError),
     Bounded(bounded::Overflow),
+    NativeIndex(provided::native::Index),
+    Account(provided::account::Cause),
     Scope {
         stats: Activity,
         resident: usize,

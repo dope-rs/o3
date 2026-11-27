@@ -1,4 +1,4 @@
-use std::{num, ptr};
+use std::{num, ops, ptr};
 
 use crate::buffer::{resident, storage};
 
@@ -32,6 +32,25 @@ impl<'d> View<'_, 'd> {
         self.root.same_registration(other.root)
             && self.start <= other.start
             && other.end() <= self.end()
+    }
+
+    pub(in crate::buffer) fn range(&self, other: &View<'_, '_>) -> Option<ops::Range<usize>> {
+        if !self.contains(other) {
+            return None;
+        }
+        let start = other.start.as_ptr() as usize - self.start.as_ptr() as usize;
+        Some(start..start + other.len())
+    }
+
+    /// # Safety
+    /// These nonempty coordinates were admitted against this unchanged visible origin.
+    pub(in crate::buffer) unsafe fn project(&self, start: u32, end: u32) -> Self {
+        Self {
+            root: self.root,
+            // SAFETY: the admitted range starts within this retained allocation.
+            start: unsafe { self.start.add(start as usize) },
+            len: num::NonZero::<usize>::MIN.saturating_add((end - start - 1) as usize),
+        }
     }
 
     fn end(&self) -> *const u8 {

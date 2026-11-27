@@ -111,21 +111,6 @@ impl<'storage, 'id, T, M, const PLANES: usize, P: Ord, C: alloc::raw::Extent>
     ) -> resident::Scope<'storage, 'id, T, M, PLANES, Active<'storage, P, C>, EXCLUDED> {
         resident::Scope { source: self }
     }
-
-    pub fn install<const EXCLUDED: usize>(
-        self,
-        key: ActiveKey<'id>,
-        value: T,
-    ) -> (
-        resident::Scope<'storage, 'id, T, M, PLANES, Active<'storage, P, C>, EXCLUDED>,
-        resident::Key<'id>,
-    ) {
-        // SAFETY: this active key retains the exact row; no resident phase exists yet.
-        unsafe { self.core.entries.get_unchecked_mut(key.index()) }
-            .value
-            .insert(value);
-        (self.resident(), resident::Key(key))
-    }
 }
 
 impl<

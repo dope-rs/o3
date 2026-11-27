@@ -140,6 +140,13 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
     }
 
     /// # Safety
+    /// The amount is a strict prefix of this unchanged nonempty owner.
+    pub(in crate::buffer) unsafe fn consume_prefix(&mut self, amount: NonZero<usize>) {
+        let extent = unsafe { self.0.extent() };
+        *extent = unsafe { extent.restrict(amount.get()..extent.len()) };
+    }
+
+    /// # Safety
     /// The amount is strictly below this owner's length and the edge was retained from its backing.
     pub(in crate::buffer) unsafe fn split_retained(
         &mut self,
@@ -159,9 +166,17 @@ impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<resident::Shared<'d>> {
     }
 }
 
-impl NonEmpty<resident::Shared<'_>> {
+impl<'d> NonEmpty<resident::Shared<'d>> {
     pub fn try_owned(self) -> Result<NonEmpty<storage::Shared>, Self> {
         self.0.try_owned().map(NonEmpty).map_err(Self)
+    }
+
+    pub fn prepare_owned(&mut self) -> Option<&resident::Shared<'d>> {
+        self.0.prepare_owned()
+    }
+
+    pub(in crate::buffer) fn try_detach(self) -> Result<NonEmpty<storage::Shared>, Self> {
+        self.0.try_detach().map(NonEmpty).map_err(Self)
     }
 }
 
@@ -174,7 +189,7 @@ impl<'a, T: buffer::raw::Segment> NonEmpty<buffer::View<'a, T>> {
         }
         Some(Self(buffer::View {
             source,
-            bytes: &bytes[start..end],
+            proof: &bytes[start..end],
         }))
     }
 

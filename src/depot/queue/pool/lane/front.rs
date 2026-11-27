@@ -65,6 +65,17 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
     pub fn pop(self) -> T {
         self.take().0
     }
+
+    /// Removes this front without reading or destroying its payload.
+    pub fn forget(self) -> pool::Lane<'a, T, S, TRACK> {
+        // SAFETY: Front retains the unchanged head and its exact accounting policy.
+        unsafe { self.lane.slot.queue.unlink(self.lane.store, self.index) };
+        // SAFETY: the payload is deliberately forgotten; the slot retains its exact refund.
+        drop(unsafe {
+            slots::Vacant::detached(slots::Borrow::<_, TRACK>(self.lane.store), self.index)
+        });
+        self.lane
+    }
 }
 
 impl<'a, T, S> Front<'a, T, S> {

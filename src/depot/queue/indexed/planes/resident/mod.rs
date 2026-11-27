@@ -11,7 +11,7 @@ use crate::{
     mem::{self, slot},
 };
 
-/// An initialized value admitted by the exact frozen owner.
+/// An initialized value admitted by the exact scoped owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct Key<'id>(pub(in crate::depot::queue::indexed::planes) bound::ActiveKey<'id>);
@@ -22,10 +22,101 @@ impl<'id> Key<'id> {
     }
 }
 
-/// Freezes value occupancy and metadata while lending payloads and queue hooks.
+/// Keeps installed values alive while lending payloads and queue hooks.
 pub struct Scope<'storage, 'id, T, M, const PLANES: usize, A, const EXCLUDED: usize> {
     pub(in crate::depot::queue::indexed::planes) source:
         bound::Scope<'storage, 'id, slot::Storage<T, M>, PLANES, A>,
+}
+
+/// One vacant row retaining its original scope and queue admission.
+pub struct Vacant<
+    'loan,
+    'storage,
+    'id,
+    T,
+    M,
+    const N: usize,
+    A,
+    const E: usize,
+    const FRONT: bool = false,
+> {
+    source: &'loan mut Scope<'storage, 'id, T, M, N, A, E>,
+    key: bound::ActiveKey<'id>,
+}
+
+pub type Available<'loan, 'storage, 'id, T, M, const N: usize, A, const E: usize> =
+    Vacant<'loan, 'storage, 'id, T, M, N, A, E, true>;
+
+impl<T, M, const N: usize, A, const E: usize, const FRONT: bool>
+    Vacant<'_, '_, '_, T, M, N, A, E, FRONT>
+{
+    pub fn position(&self) -> NonZero<u32> {
+        self.key.position()
+    }
+}
+
+impl<'loan, 'storage, 'id, T, M, const N: usize, P: Ord, C: alloc::raw::Extent, const E: usize>
+    Available<'loan, 'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>
+{
+    pub fn root(&self) -> &Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E> {
+        self.source
+    }
+
+    pub fn pop(self) -> Vacant<'loan, 'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E> {
+        planes::Entry::<_, N, phase::Front<E>>::new(
+            self.source.source.core,
+            self.key.0.into_inner(),
+        )
+        .pop();
+        Vacant {
+            source: self.source,
+            key: self.key,
+        }
+    }
+}
+
+impl<'storage, 'id, T, M, const N: usize, P: Ord, C: alloc::raw::Extent, const E: usize>
+    Vacant<'_, 'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>
+{
+    pub fn metadata(&self) -> &M {
+        self.source.source.get(self.key).metadata()
+    }
+
+    pub fn metadata_mut(&mut self) -> &mut M {
+        // SAFETY: this vacant row retains its exact owner and exclusive loan.
+        unsafe {
+            self.source
+                .source
+                .core
+                .entries
+                .get_unchecked_mut(self.key.index())
+        }
+        .value
+        .metadata_mut()
+    }
+
+    pub fn insert(self, value: T) -> Key<'id> {
+        // SAFETY: the private FREE admission and pop retain this same None cell.
+        // Only metadata access is exposed before this consuming initialization.
+        let storage = &mut unsafe {
+            self.source
+                .source
+                .core
+                .entries
+                .get_unchecked_mut(self.key.index())
+        }
+        .value;
+        unsafe { mem::raw::vacancy(storage) }.insert(value);
+        Key(self.key)
+    }
+
+    pub fn recycle(self) {
+        planes::Entry::<_, N, phase::Vacant<E>>::new(
+            self.source.source.core,
+            self.key.0.into_inner(),
+        )
+        .link_back();
+    }
 }
 
 impl<'storage, 'id, T, M, const PLANES: usize, P: Ord, C: alloc::raw::Extent, const EXCLUDED: usize>
@@ -49,7 +140,7 @@ impl<'storage, 'id, T, M, const PLANES: usize, P: Ord, C: alloc::raw::Extent, co
     }
 
     pub fn get(&self, key: Key<'id>) -> &T {
-        // SAFETY: this exact scope admitted Some and exposes no lifecycle mutation.
+        // SAFETY: this exact scope admitted Some and cannot replace or retire that row.
         unsafe { mem::raw::project(self.source.get(key.0)) }
     }
 

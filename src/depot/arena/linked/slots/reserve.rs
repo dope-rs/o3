@@ -14,6 +14,10 @@ pub struct Reserve<T, H: linked::Source<T>, Tag = ()> {
 }
 
 impl<T, H: linked::Source<T>, Tag> Reserve<T, H, Tag> {
+    pub(crate) fn remaining(&self) -> capacity::Count {
+        capacity::Count::new(self.remaining)
+    }
+
     pub(crate) fn try_new(
         owner: H,
         count: capacity::Count,
@@ -58,15 +62,13 @@ impl<'a, T, Tag> Reserve<T, &'a slots::Store<T>, Tag> {
 }
 
 impl<T, Tag> Reserve<T, slots::Bound<'_, T, Tag>, Tag> {
-    /// # Safety
-    /// The source yields exactly this reservation's complete admitted item count.
-    pub unsafe fn append(self, source: impl IntoIterator<Item = T>) {
-        let mut reserve = mem::ManuallyDrop::new(self);
-        let owner = &mut reserve.owner;
-        for value in source {
-            // SAFETY: each exact item consumes one debit in this bound queue's store.
-            unsafe { slots::Live::claim(owner.store, value).append_to(owner.state) };
-        }
+    pub fn append(
+        proof: depot::raw::Proof<&mut mem::ManuallyDrop<Self>, linked::Available>,
+        value: T,
+    ) {
+        let owner = &mut proof.into_inner().owner;
+        // SAFETY: this unchanged source item consumes the exact bound queue debit.
+        unsafe { slots::Live::claim(owner.store, value).append_to(owner.state) };
     }
 }
 

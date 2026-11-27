@@ -2,8 +2,6 @@
 
 use std::{cell, marker, mem, num::NonZero, ptr};
 
-pub(crate) use input::Input;
-
 use crate::{
     alloc,
     base::num::bounded,
@@ -12,8 +10,6 @@ use crate::{
         capacity,
     },
 };
-
-mod input;
 
 /// Access to one exact linked-slot region without owning its allocation.
 #[derive(Debug)]
@@ -55,16 +51,8 @@ impl<T> Store<T> {
     }
 
     /// # Safety
-    /// Only this live prefix was written in the new store. FULL proves it fills the capacity.
-    pub(crate) unsafe fn publish_prefix<const FULL: bool>(&self, count: u32) {
-        self.initialized.set(count);
-        self.available
-            .set(if FULL { 0 } else { self.capacity.get() - count });
-    }
-
-    /// # Safety
     /// `index` is below this region's initialized prefix.
-    pub(super) unsafe fn slot(&self, index: u32) -> &slots::Node<T> {
+    pub(crate) unsafe fn slot(&self, index: u32) -> &slots::Node<T> {
         unsafe { (&*self.slots.as_ptr().add(index as usize)).assume_init_ref() }
     }
 
@@ -147,7 +135,7 @@ impl<T> Store<T> {
     /// # Safety
     /// `index` belongs to the calling topology in this region.
     pub(crate) unsafe fn next<Tag>(&self, index: slots::Index<Tag>) -> slots::Index<Tag> {
-        slots::Index::new(unsafe { self.slot(index.raw()) }.next.get())
+        unsafe { self.slot(index.raw()) }.next()
     }
 
     /// Replaces one live slot's successor.
@@ -168,7 +156,7 @@ impl<T> Store<T> {
     /// # Safety
     /// `index` is live; reference aliases must derive from its exact owner.
     pub(crate) unsafe fn value_ptr<Tag>(&self, index: slots::Index<Tag>) -> *mut T {
-        unsafe { self.slot(index.raw()) }.value.get().cast()
+        unsafe { self.slot(index.raw()) }.value_ptr()
     }
 
     /// Binds the sole detached live slot ownership to this store.
@@ -206,9 +194,10 @@ impl<T, Tag> slots::Reserve<T, &Store<T>, Tag> {
     /// # Safety
     /// `links` owns a complete nonempty chain of exactly the reserved length in
     /// a distinct source store. No other owner can access these nodes during the move.
+    /// Conversion returns normally without observing or changing either store.
     pub(crate) unsafe fn move_from(
         self,
-        source: &Store<T>,
+        source: &Store<impl Into<T>>,
         links: fifo::ends::Exclusive<slots::Index<Tag>>,
     ) -> fifo::ends::Exclusive<slots::Index<Tag>> {
         let mut output = fifo::ends::Exclusive::empty();
@@ -223,9 +212,10 @@ impl<T, Tag> slots::Reserve<T, &Store<T>, Tag> {
     /// The caller owns the inclusive nonempty source run in a distinct store and retains
     /// its suffix independently. The reservation covers exactly the run. The
     /// following partition belongs to the destination and has a tail when NONEMPTY.
+    /// Conversion returns normally without observing or changing either store.
     pub(crate) unsafe fn move_through<const NONEMPTY: bool>(
         self,
-        source: &Store<T>,
+        source: &Store<impl Into<T>>,
         head: slots::Index<Tag>,
         stop: slots::Index<Tag>,
         following: &mut fifo::ends::Exclusive<slots::Index<Tag>>,
@@ -258,17 +248,18 @@ impl<T> Store<T> {
     /// The distinct source owns this inclusive run of exactly `count` live slots. The target
     /// has admitted the run and its successor. In a private build `fresh` is its next unwritten
     /// slot and the caller publishes the prefix. Otherwise the reservation has debited the store.
+    /// Conversion returns normally without observing or changing either store.
     #[inline]
     pub(crate) unsafe fn move_run<const PRIVATE: bool, Tag>(
         &self,
-        source: &Self,
+        source: &Store<impl Into<T>>,
         (head, stop): (slots::Index<Tag>, slots::Index<Tag>),
         after: u32,
         count: u32,
         fresh: u32,
     ) -> (slots::Index<Tag>, slots::Index<Tag>) {
         let end = Self::END;
-        let input = source.slots.as_ptr().cast::<Node<T>>();
+        let input = source.slots.as_ptr();
         let output = self.slots.as_ptr().cast::<Node<T>>();
         let mut free = if PRIVATE { end } else { self.free.get() };
         let first = if free == end { fresh } else { free };
@@ -279,9 +270,9 @@ impl<T> Store<T> {
             if free != end {
                 loop {
                     // SAFETY: these distinct live and free partitions own the two slots.
-                    let (from, to) =
-                        unsafe { (&*input.add(read as usize), &*output.add(free as usize)) };
-                    unsafe { from.value.get().copy_to_nonoverlapping(to.value.get(), 1) };
+                    let from = unsafe { (&*input.add(read as usize)).assume_init_ref() };
+                    let to = unsafe { &*output.add(free as usize) };
+                    unsafe { to.value_ptr().write(from.value_ptr().read().into()) };
                     let next = to.next.get();
                     if read == stop {
                         if next != after {
@@ -303,12 +294,12 @@ impl<T> Store<T> {
             loop {
                 // SAFETY: each remaining source slot owns one value and the reservation
                 // covers the same number of uninitialized destination slots.
-                let from = unsafe { &*input.add(read as usize) };
+                let from = unsafe { (&*input.add(read as usize)).assume_init_ref() };
                 let next = index + 1;
                 unsafe {
                     Node::write(
                         output.add(index as usize),
-                        (*from.value.get()).assume_init_read(),
+                        from.value_ptr().read().into(),
                         if read == stop { after } else { next },
                     )
                 };
@@ -344,6 +335,14 @@ pub(crate) struct Node<T> {
 }
 
 impl<T> Node<T> {
+    pub(crate) fn value_ptr(&self) -> *mut T {
+        self.value.get().cast()
+    }
+
+    pub(crate) fn next<Tag>(&self) -> slots::Index<Tag> {
+        slots::Index::new(self.next.get())
+    }
+
     /// # Safety
     /// The caller exclusively initializes this unpublished slot. Its value and link
     /// must both be initialized before extending the live prefix.

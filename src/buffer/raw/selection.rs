@@ -4,36 +4,21 @@ use crate::{
     buffer,
     buffer::{bytes::scope, storage::range, write::consume},
 };
-/// A validated prefix tied to the exclusive owner and the input operation.
-pub type Consumed<'a, 'id, S, const MAX: u32> = Selection<'a, S, consume::scope::End<'id, MAX>>;
+/// A validated prefix tied to its exclusive original source.
+pub type Consumed<'a, S, const MAX: u32> = buffer::Input<&'a mut S, consume::scope::Prefix<MAX>>;
 /// One exclusive target paired with its original owner's selected range.
 pub type Slice<'a, 'id, S> = Selection<'a, S, scope::Range<'id>>;
 
-pub struct Selection<'a, S: ?Sized, P = usize> {
-    source: &'a mut S,
-    proof: P,
-}
+pub(in crate::buffer) type Selection<'a, S, P = usize> = buffer::Input<&'a mut S, P>;
 
-impl<'a, S: ?Sized, P> Selection<'a, S, P> {
+impl<S, P> buffer::Input<S, P> {
     /// # Safety
-    /// The source must retain the original owner and unchanged bytes for which the proof was issued.
-    pub unsafe fn from_parts(source: &'a mut S, proof: P) -> Self {
+    /// The source retains the original owner and unchanged bytes for this proof.
+    pub unsafe fn from_parts(source: S, proof: P) -> Self {
         Self { source, proof }
     }
 
-    /// # Safety
-    /// The projection must preserve the original owner and its exact visible bytes.
-    pub unsafe fn map<T: ?Sized>(
-        self,
-        project: impl FnOnce(&'a mut S) -> &'a mut T,
-    ) -> Selection<'a, T, P> {
-        Selection {
-            source: project(self.source),
-            proof: self.proof,
-        }
-    }
-
-    pub fn into_parts(self) -> (&'a mut S, P) {
+    pub fn into_parts(self) -> (S, P) {
         (self.source, self.proof)
     }
 }
@@ -44,8 +29,8 @@ impl<S> Selection<'_, S> {
     }
 }
 
-impl<'a, S, const MAX: u32> From<Consumed<'a, '_, S, MAX>> for Selection<'a, S> {
-    fn from(prefix: Consumed<'a, '_, S, MAX>) -> Self {
+impl<'a, S, const MAX: u32> From<Consumed<'a, S, MAX>> for Selection<'a, S> {
+    fn from(prefix: Consumed<'a, S, MAX>) -> Self {
         let (source, end) = prefix.into_parts();
         Self {
             source,

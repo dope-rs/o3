@@ -19,7 +19,7 @@ impl<'a, H, T, N: alloc::raw::TailExtent> View<'a, H, T, N> {
 
     /// # Safety
     /// The pointer retains this exact initialized header-and-tail allocation for `'a`.
-    pub(in crate::alloc) unsafe fn from_raw(pointer: ptr::NonNull<u8>) -> Self {
+    pub(crate) unsafe fn from_raw(pointer: ptr::NonNull<u8>) -> Self {
         Self {
             pointer: pointer.cast(),
             borrow: marker::PhantomData,
@@ -53,7 +53,7 @@ impl<'a, H, T, N: alloc::raw::TailExtent> View<'a, H, T, N> {
         unsafe { slice::from_raw_parts(self.data().as_ptr(), len.len()) }
     }
 
-    pub(in crate::alloc::tail) fn len_proof(&self) -> tail::Plan<H, T, N> {
+    pub(crate) fn len_proof(&self) -> tail::Plan<H, T, N> {
         // SAFETY: construction ties this initialized immutable prefix to `'a`.
         unsafe { self.pointer.as_ref().len }
     }

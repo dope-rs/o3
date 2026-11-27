@@ -12,15 +12,6 @@ pub enum Error {
 }
 
 impl Error {
-    pub(in crate::buffer::segments) fn count(
-        current: segments::Count,
-        added: segments::Count,
-    ) -> Result<segments::Count, Self> {
-        current
-            .checked_add(added)
-            .ok_or(Self::Count(assembly::Overflow { current, added }))
-    }
-
     pub(in crate::buffer::segments) fn logical(
         current: usize,
         added: usize,

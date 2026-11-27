@@ -46,11 +46,11 @@ impl<'a> TryFrom<&'a mut [MaybeUninit<u8>]> for Value<&'a mut [MaybeUninit<u8>]>
     }
 }
 
-impl<'d> Value<provided::Unique<'d>> {
+impl<'d, L: provided::Layout> Value<provided::Unique<'d, L>> {
     pub fn try_take(
         &mut self,
         amount: NonZero<usize>,
-    ) -> Result<Value<provided::Prefix<'_, 'd>>, consume::Error> {
+    ) -> Result<Value<provided::Prefix<'_, 'd, &'_ mut [u8], L>>, consume::Error> {
         Ok(Value(self.0.try_take(amount)?))
     }
 }
@@ -61,8 +61,10 @@ impl<T: buffer::raw::Mutable> AsMut<[u8]> for Value<T> {
     }
 }
 
-impl<'d> From<Value<provided::Unique<'d>>> for Value<storage::Shared<provided::Owner<'d>>> {
-    fn from(bytes: Value<provided::Unique<'d>>) -> Self {
+impl<'d, L: provided::Layout> From<Value<provided::Unique<'d, L>>>
+    for Value<storage::Shared<provided::Owner<'d, L>>>
+{
+    fn from(bytes: Value<provided::Unique<'d, L>>) -> Self {
         Value(bytes.0.into_shared())
     }
 }
@@ -107,20 +109,22 @@ impl<T: buffer::Residency> buffer::Residency for Value<T> {
     }
 }
 
-impl<'d> provided::Frozen<'d> for Value<storage::Shared<provided::Owner<'d>>> {
-    type Account = Value<storage::Shared<Option<provided::Account<'d>>>>;
+impl<'d, L: provided::Layout> provided::Frozen<'d>
+    for Value<storage::Shared<provided::Owner<'d, L>>>
+{
+    type Account = Value<storage::Shared<Option<provided::Account<'d, L>>>>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
     }
 }
 
-impl<'d> Value<storage::Shared<provided::Owner<'d>>> {
+impl<'d, L: provided::Layout> Value<storage::Shared<provided::Owner<'d, L>>> {
     pub fn try_get(
         &self,
         range: ops::Range<usize>,
         budget: &resident::Budget<'d>,
-    ) -> Result<Value<storage::Shared<Option<provided::Account<'d>>>>, account::Error> {
+    ) -> Result<Value<storage::Shared<Option<provided::Account<'d, L>>>>, account::Error> {
         Ok(Value(self.0.try_get(range, budget)?))
     }
 }
@@ -153,13 +157,13 @@ impl<T: buffer::raw::Store + buffer::raw::Source> consume::Consume for Value<T> 
     }
 }
 
-impl Default for Value<storage::Shared<Option<provided::Account<'_>>>> {
+impl<L: provided::Layout> Default for Value<storage::Shared<Option<provided::Account<'_, L>>>> {
     fn default() -> Self {
-        Value(storage::Shared::<Option<provided::Account<'_>>>::new())
+        Value(storage::Shared::<Option<provided::Account<'_, L>>>::new())
     }
 }
 
-impl<'d> Value<storage::Shared<Option<provided::Account<'d>>>> {
+impl<'d, L: provided::Layout> Value<storage::Shared<Option<provided::Account<'d, L>>>> {
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Value(self.0.try_clone()?))
     }
@@ -208,12 +212,16 @@ impl<O: Unpin> buffer::Source for Value<storage::Shared<O>> {
 }
 
 // SAFETY: The bounded view delegates its exact immutable range to the provided owner.
-unsafe impl<'d> hold::raw::Retain<'d> for Value<storage::Shared<provided::Owner<'d>>> {
+unsafe impl<'d, L: provided::Layout> hold::raw::Retain<'d>
+    for Value<storage::Shared<provided::Owner<'d, L>>>
+where
+    resident::Kind<'d>: From<provided::Account<'d, L>>,
+{
     fn resident<'a>(plan: &Self::View<'a>) -> usize
     where
         Self: 'a,
     {
-        <storage::Shared<provided::Owner<'d>> as hold::raw::Retain<'d>>::resident(&plan.0)
+        <storage::Shared<provided::Owner<'d, L>> as hold::raw::Retain<'d>>::resident(&plan.0)
     }
 
     #[inline]
@@ -235,7 +243,9 @@ unsafe impl<'d> hold::raw::Retain<'d> for Value<storage::Shared<provided::Owner<
     where
         Self: 'a,
     {
-        <storage::Shared<provided::Owner<'d>> as hold::raw::Retain<'d>>::try_retain(&plan.0, budget)
+        <storage::Shared<provided::Owner<'d, L>> as hold::raw::Retain<'d>>::try_retain(
+            &plan.0, budget,
+        )
     }
 
     fn try_retain_with<'a>(
@@ -246,17 +256,19 @@ unsafe impl<'d> hold::raw::Retain<'d> for Value<storage::Shared<provided::Owner<
     where
         Self: 'a,
     {
-        <storage::Shared<provided::Owner<'d>> as hold::raw::Retain<'d>>::try_retain_with(
+        <storage::Shared<provided::Owner<'d, L>> as hold::raw::Retain<'d>>::try_retain_with(
             &plan.0, budget, limit,
         )
     }
 }
 
-impl<'a, 'd> provided::Mutable<'d> for Value<provided::Prefix<'a, 'd>> {
-    type Account = Value<storage::Shared<Option<provided::Account<'d>>>>;
-    type Frozen = Value<provided::Prefix<'a, 'd, &'a [u8]>>;
+impl<'a, 'd, L: provided::Layout> provided::Mutable<'d>
+    for Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>
+{
+    type Account = Value<storage::Shared<Option<provided::Account<'d, L>>>>;
+    type Frozen = Value<provided::Prefix<'a, 'd, &'a [u8], L>>;
     type Prefix<'b>
-        = Value<provided::Prefix<'a, 'd>>
+        = Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>
     where
         Self: 'b;
 
@@ -265,13 +277,15 @@ impl<'a, 'd> provided::Mutable<'d> for Value<provided::Prefix<'a, 'd>> {
     }
 }
 
-impl<'a, 'd> provided::Frozen<'d> for Value<provided::Prefix<'a, 'd, &'a [u8]>> {
-    type Account = Value<storage::Shared<Option<provided::Account<'d>>>>;
+impl<'a, 'd, L: provided::Layout> provided::Frozen<'d>
+    for Value<provided::Prefix<'a, 'd, &'a [u8], L>>
+{
+    type Account = Value<storage::Shared<Option<provided::Account<'d, L>>>>;
 
     fn try_account(
         &self,
         budget: &resident::Budget<'d>,
-    ) -> Result<bounded::Value<storage::Shared<Option<provided::Account<'d>>>>, account::Cause>
+    ) -> Result<bounded::Value<storage::Shared<Option<provided::Account<'d, L>>>>, account::Cause>
     {
         Ok(bounded::Value(self.0.try_account(budget)?))
     }
@@ -291,8 +305,10 @@ const _: () = {
     );
 };
 
-impl<'a, 'd> From<Value<provided::Prefix<'a, 'd>>> for Value<provided::Prefix<'a, 'd, &'a [u8]>> {
-    fn from(prefix: Value<provided::Prefix<'a, 'd>>) -> Self {
+impl<'a, 'd, L: provided::Layout> From<Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>>
+    for Value<provided::Prefix<'a, 'd, &'a [u8], L>>
+{
+    fn from(prefix: Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>) -> Self {
         Value(prefix.0.into())
     }
 }
@@ -311,10 +327,12 @@ impl<S: ?Sized> Clone for Value<buffer::View<'_, S>> {
     }
 }
 
-impl<'d> Value<buffer::View<'_, storage::Shared<Option<provided::Account<'d>>>>> {
+impl<'d, L: provided::Layout>
+    Value<buffer::View<'_, storage::Shared<Option<provided::Account<'d, L>>>>>
+{
     pub fn try_retain(
         self,
-    ) -> Result<bounded::Value<storage::Shared<Option<provided::Account<'d>>>>, rc::Error> {
+    ) -> Result<bounded::Value<storage::Shared<Option<provided::Account<'d, L>>>>, rc::Error> {
         Ok(bounded::Value(self.0.try_retain()?))
     }
 }
@@ -330,7 +348,7 @@ const _: () = {
     );
 };
 
-impl<'d> buffer::Source for Value<provided::Unique<'d>> {
+impl<'d, L: provided::Layout> buffer::Source for Value<provided::Unique<'d, L>> {
     type View<'input>
         = Value<&'input [u8]>
     where
@@ -340,7 +358,11 @@ impl<'d> buffer::Source for Value<provided::Unique<'d>> {
     }
 }
 
-impl<'d> buffer::Cursor for Value<provided::Unique<'d>> {
+impl<'d, L: provided::Layout> buffer::Cursor for Value<provided::Unique<'d, L>> {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        Value(view.into_parts().1)
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,
@@ -348,13 +370,21 @@ impl<'d> buffer::Cursor for Value<provided::Unique<'d>> {
         Ok(Value(buffer::Cursor::try_get(self.0.as_ref(), range)?))
     }
 }
-impl<'d> buffer::Complete for Value<provided::Unique<'d>> {
+impl<'d, L: provided::Layout> buffer::Complete for Value<provided::Unique<'d, L>> {
     fn view(&self) -> Self::View<'_> {
         Value(self.0.as_ref())
     }
 }
 
 impl<O: Unpin> buffer::Cursor for Value<storage::Shared<O>> {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        let (source, bytes) = view.into_parts();
+        Value(buffer::View {
+            source: &source.0,
+            proof: bytes,
+        })
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,
@@ -370,9 +400,10 @@ impl<O: Unpin> buffer::Complete for Value<storage::Shared<O>> {
 
 // SAFETY: consuming an exact prefix cannot enlarge the admitted range.
 unsafe impl<T: buffer::raw::Consume> buffer::raw::Consume for Value<T> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+        let (source, proof) = prefix.into_parts();
         // SAFETY: the transparent bound retains its exact inner owner's byte extent.
-        T::consume(unsafe { prefix.map(|source| &mut source.0) });
+        T::consume(unsafe { buffer::raw::Consumed::from_parts(&mut source.0, proof) });
     }
 }
 

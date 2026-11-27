@@ -7,135 +7,110 @@ use std::{cell::Cell, num::NonZero};
 
 use common::{
     alloc::system::{Activity, Tracker},
-    buffer::{Counted, domain::Capacity, try_item},
+    buffer::{Counted, domain::Capacity},
 };
 use o3::buffer::{
     self, Residency as _,
-    hold::{self, Charge, Overflow, ranges},
+    hold::{self, Charge, Overflow},
     segments, storage,
     write::consume::scope,
 };
 
 #[test]
 fn validates_at_source() {
-    use hold::scope::Input;
-    let source = Counted {
+    use hold::scope::Deferred;
+    let mut source = Counted {
         bytes: *b"abc",
         reads: Cell::new(Some(0)),
     };
     Capacity(0)
         .try_scope(|budget| {
-            let input = Input::new(&source, &budget);
-            let result = input.try_plan(0..4);
+            let result = Deferred::try_plan(&source, &budget, 0..4);
             let error = result.err().expect("the observed range exceeds the source");
             assert_eq!((error.start(), error.end(), error.len()), (0, 4, 3));
             assert_eq!(source.reads.get(), Some(1));
-            let plan = (input.try_plan(0..3)).expect("the complete source must be admitted");
+            let plan = Deferred::try_plan(&source, &budget, 0..3)
+                .expect("the complete source must be admitted");
             assert_eq!(source.reads.get(), Some(2));
             assert_eq!(plan.as_slice(), b"abc");
             assert_eq!(plan.as_slice().as_ptr(), source.bytes.as_ptr());
-            assert_eq!(source.reads.get(), Some(2));
             let (split, activity) = Tracker::activity(|| plan.try_split::<2>());
             assert!(activity == Activity::default());
-            let (head, tail) = (split).expect("the two-byte header fits");
+            let (head, tail) = split.expect("the two-byte header fits");
             assert_eq!(head, b"ab");
             assert_eq!(head.as_ptr(), source.bytes.as_ptr());
             assert_eq!(tail.as_slice(), b"c");
-            let result = tail.try_split::<2>();
-            let cause = result
-                .err()
+            let cause = tail.try_split::<2>().err()
                 .expect("the one-byte remainder cannot contain two bytes");
-            assert_eq!(
-                cause.into_parts(),
-                (NonZero::<usize>::MIN.saturating_add(1), 1)
-            );
-            assert_eq!(
-                head, b"ab",
-                "the original borrow outlives the consumed plan"
-            );
+            assert_eq!(cause.into_parts(), (NonZero::<usize>::MIN.saturating_add(1), 1));
+            assert_eq!(head, b"ab");
             assert_eq!(source.reads.get(), Some(2));
-            input.scope(|input| {
-                let count = NonZero::<usize>::MIN.saturating_add(2);
-                assert!(matches!(
-                    input.try_prefix::<2>(usize::MAX, count),
-                    Err(scope::Error::Maximum { count: observed, maximum: 2 }) if observed == count
-                ));
-                let error = input
-                    .try_prefix::<3>(4, count)
-                    .err()
-                    .expect("the payload range is reversed");
-                assert!(matches!(error, scope::Error::Range(error)
-                    if (error.start(), error.end(), error.len()) == (4, 3, 3)));
-                assert_eq!(source.reads.get(), Some(3));
-                let (payload, end) = input.try_prefix::<3>(1, count).expect("payload fits");
+            let count = NonZero::<usize>::MIN.saturating_add(2);
+            assert!(matches!(
+                buffer::Input::from(&mut source).try_prefix::<2>(usize::MAX, count),
+                Err(scope::Error::Maximum { count: observed, maximum: 2 }) if observed == count
+            ));
+            let error = buffer::Input::from(&mut source).try_prefix::<3>(4, count)
+                .err().expect("the payload range is reversed");
+            assert!(matches!(error, scope::Error::Range(error)
+                if (error.start(), error.end(), error.len()) == (4, 3, 3)));
+            assert_eq!(source.reads.get(), Some(3));
+            let pointer = source.bytes.as_ptr();
+            {
+                let selected = buffer::Input::from(&mut source)
+                    .try_prefix::<3>(1, count).expect("payload fits");
+                let payload = selected.defer(&budget);
                 assert_eq!(payload.as_slice(), b"bc");
-                assert_eq!(
-                    payload.as_slice().as_ptr(),
-                    source.bytes.as_ptr().wrapping_add(1)
-                );
-                assert_eq!(end.count().get(), 3);
-            });
-            assert_eq!(source.reads.get(), Some(4));
+                assert_eq!(payload.as_slice().as_ptr(), pointer.wrapping_add(1));
+            }
+            assert_eq!(source.reads.get(), Some(5));
+            assert_eq!(source.bytes, *b"abc");
         })
         .expect("resident test domain must admit its budget");
 }
 
 #[test]
 fn prefix_borrows_source() {
-    let source = (storage::Shared::try_copy(b"abcdef")).expect("source allocation");
-    let (prefix, activity) = Tracker::activity(|| {
-        scope::Input::new(&source).scope(|input| {
-            let count = NonZero::<usize>::MIN.saturating_add(2);
-            input
-                .try_prefix::<{ u32::MAX }>(0, count)
-                .map(|(prefix, end)| {
-                    assert_eq!(end.count().get() as usize, count.get());
-                    prefix
-                })
-        })
+    let mut source = storage::Shared::try_copy(b"abcdef").expect("source allocation");
+    let pointer = source.as_ptr();
+    let (selected, activity) = Tracker::activity(|| {
+        buffer::Input::from(&mut source)
+            .try_prefix::<{ u32::MAX }>(0, NonZero::<usize>::MIN.saturating_add(2))
     });
     assert!(activity == Activity::default());
-    let prefix = (prefix).expect("the prefix fits its source");
-    assert_eq!(prefix.as_slice(), b"abc");
-    assert_eq!(prefix.as_slice().as_ptr(), source.as_ptr());
+    {
+        let selected = selected.expect("the prefix fits its source");
+        assert_eq!(selected.view().as_slice(), b"abc");
+        assert_eq!(selected.view().as_slice().as_ptr(), pointer);
+    }
     assert_eq!(source.as_slice(), b"abcdef");
 }
 
 #[test]
 fn consume_own_prefix() {
-    let mut source = (storage::Shared::try_copy(b"abcdef")).expect("source allocation");
+    let mut source = storage::Shared::try_copy(b"abcdef").expect("source allocation");
     let start = source.as_ptr();
     let (result, activity) = Tracker::activity(|| {
-        scope::Input::consume(&mut source, |input| {
-            match input.try_prefix::<6>(1, NonZero::<usize>::MIN.saturating_add(2)) {
-                Ok((prefix, end)) => {
-                    assert_eq!(prefix.as_slice(), b"bc");
-                    (Some(end), Ok(()))
-                }
-                Err(error) => (None, Err(error)),
-            }
-        })
+        let selected = buffer::Input::from(&mut source)
+            .try_prefix::<6>(1, NonZero::<usize>::MIN.saturating_add(2))?;
+        assert_eq!(selected.view().as_slice(), b"bc");
+        selected.commit();
+        Ok::<_, scope::Error>(())
     });
     result.as_ref().expect("required fixture outcome");
     assert!(activity == Activity::default());
     assert_eq!(source.as_slice(), b"def");
     assert_eq!(source.as_ptr(), start.wrapping_add(3));
 
-    scope::Input::consume::<_, 6>(&mut source, |input| {
-        let admitted = input.try_prefix::<6>(0, NonZero::<usize>::MIN);
+    {
+        let admitted = buffer::Input::from(&mut source).try_prefix::<6>(0, NonZero::<usize>::MIN);
         admitted.as_ref().expect("required fixture outcome");
-        (None, ())
-    });
+    }
     assert_eq!(source.as_slice(), b"def");
-
-    let rejected = scope::Input::consume::<_, 6>(&mut source, |input| {
-        match input.try_prefix::<6>(0, NonZero::<usize>::MIN.saturating_add(3)) {
-            Err(error) => (None, Some(error)),
-            Ok(_) => (None, None),
-        }
-    });
+    let rejected = buffer::Input::from(&mut source)
+        .try_prefix::<6>(0, NonZero::<usize>::MIN.saturating_add(3)).err();
     assert!(matches!(rejected, Some(scope::Error::Range(error))
-            if (error.start(), error.end(), error.len()) == (0, 4, 3)));
+        if (error.start(), error.end(), error.len()) == (0, 4, 3)));
     assert_eq!(source.as_slice(), b"def");
 }
 
@@ -197,19 +172,19 @@ fn reports_overflow() {
 }
 
 #[test]
-fn projects_retained() {
-    let owned = try_item(b"owned").expect("the retained chain fixture must allocate");
+fn projects_retained() -> Result<(), &'static str> {
+    use o3::buffer::resident;
+
+    let owned = storage::Shared::try_copy(b"owned").map_err(|_| "owner")?;
     let resident = owned.resident();
-    let retained = storage::NonEmpty::from(owned.try_clone().expect("retained alias"));
-    let borrowed = storage::NonEmpty::from(b"borrowed");
-    let owned = storage::NonEmpty::from(owned);
-    let mut chain = segments::Shape::One(owned);
+    let retained = resident::Shared::from(owned.try_clone().map_err(|_| "alias")?);
+    let mut chain = segments::Source::from(resident::Shared::from(owned));
     chain
-        .try_append(segments::Shape::One(borrowed))
-        .expect("segment transition accepted");
+        .try_append(segments::Source::from(resident::Shared::from(b"borrowed".as_slice())))
+        .map_err(|_| "borrowed part")?;
     chain
-        .try_append(segments::Shape::One(retained))
-        .expect("retained owner appended");
+        .try_append(segments::Source::from(retained))
+        .map_err(|_| "retained part")?;
     assert_eq!(
         Charge::from(&chain),
         Charge::from_commit(10, resident * 2, 2)
@@ -219,48 +194,10 @@ fn projects_retained() {
         (b"borrowed".as_slice(), Charge::from_commit(5, resident, 1)),
         (b"owned".as_slice(), Charge::default()),
     ] {
-        let owner = chain.pop_front().expect("retained owner");
-        assert_eq!(owner.as_ref(), bytes);
+        assert_eq!(chain.front(), Some(bytes));
+        chain.pop_front::<false>();
         assert_eq!(Charge::from(&chain), remaining);
     }
-    assert!(chain.pop_front().is_none());
-}
-
-#[test]
-fn retains_after_plans() {
-    let (direct, iterated) = {
-        let source = storage::Shared::try_copy(b"_ab__cde_").expect("source allocation");
-        let ((direct, iterated, slice), activity) = Tracker::measure(|| {
-            let spans = [(1u32, 3), (5, 8)];
-            // SAFETY: these fixed nonempty ranges select the unchanged source
-            // at its original origin, and their exact total is five bytes.
-            let plan = unsafe { ranges::Set::from_parts(&source, &spans, 5) };
-            let direct = plan.get(1).expect("second range");
-            let iterated = plan.iter().next().expect("first range");
-            let span = [(1, 3)];
-            let single = ranges::Set::<_>::try_new(&source, &span, 2).expect("contiguous range");
-            (direct, iterated, single.contiguous().expect("one range"))
-        });
-        assert_eq!(activity, [0; 4]);
-        assert_eq!(direct.as_slice(), b"cde");
-        assert_eq!(iterated.as_slice(), b"ab");
-        assert_eq!(slice, b"ab");
-        assert_eq!(direct.as_slice().as_ptr(), source.as_slice()[5..].as_ptr());
-        assert_eq!(
-            iterated.as_slice().as_ptr(),
-            source.as_slice()[1..].as_ptr()
-        );
-        assert_eq!(slice.as_ptr(), source.as_slice()[1..].as_ptr());
-
-        let ((direct, iterated), activity) = Tracker::measure(|| {
-            (
-                direct.try_retain().expect("selected owner"),
-                iterated.try_retain().expect("iterated owner"),
-            )
-        });
-        assert_eq!(activity, [0; 4]);
-        (direct, iterated)
-    };
-    assert_eq!(direct.as_slice(), b"cde");
-    assert_eq!(iterated.as_slice(), b"ab");
+    assert!(chain.is_empty());
+    Ok(())
 }

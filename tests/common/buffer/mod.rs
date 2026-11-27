@@ -1,22 +1,19 @@
-use std::{cell::Cell, collections, marker, ops};
+use std::{cell::Cell, marker, ops};
 
 use o3::{
     buffer::{
         self,
         bytes::scope,
-        raw::Chunks as _,
         resident::{
             self,
             staging::{self, reserve},
         },
-        segments,
         storage::{self, range},
         write::{
             Sink as _,
             consume::{self, Consume},
         },
     },
-    mem::{self, rc},
 };
 
 pub mod domain;
@@ -97,82 +94,6 @@ impl Consume for Redirect {
     }
 }
 
-pub fn try_bytes<T: buffer::raw::Segment>(
-    chain: &segments::Chain<T>,
-) -> Result<Vec<u8>, collections::TryReserveError> {
-    use o3::buffer::raw::Scatter as _;
-
-    let mut output = Vec::new();
-    output.try_reserve_exact(chain.len())?;
-    for chunk in chain.chunks().take_bytes(usize::MAX) {
-        output.extend_from_slice(chunk.bytes());
-    }
-    Ok(output)
-}
-
-#[derive(Debug)]
-pub enum Error {
-    Allocation(storage::AllocError),
-    Empty(storage::Shared),
-    References(rc::Error),
-    Insert(mem::Rejected<storage::NonEmpty<storage::Shared>, segments::Error>),
-    Shape(segments::Shape<storage::Shared>),
-}
-
-pub fn try_item(bytes: &[u8]) -> Result<storage::NonEmpty<storage::Shared>, Error> {
-    let owner = storage::Shared::try_copy(bytes).map_err(Error::Allocation)?;
-    storage::NonEmpty::try_new(owner).map_err(|empty| Error::Empty(empty.into_parts().0))
-}
-
-pub struct FailingSequence(pub [u8; 3]);
-
-// SAFETY: allocation failure or the terminal error follows at most three one-byte owners.
-unsafe impl buffer::raw::Sequence<storage::Shared> for FailingSequence {
-    type Error = Error;
-
-    fn totals(&self) -> &segments::Totals {
-        &const {
-            segments::Totals {
-                count: std::num::NonZero::new(3).unwrap(),
-                len: 3,
-                resident: 3,
-            }
-        }
-    }
-
-    fn owners(&self) -> impl Iterator<Item = Result<storage::NonEmpty<storage::Shared>, Error>> {
-        self.0
-            .into_iter()
-            .map(|byte| try_item(&[byte]))
-            .chain(std::iter::once_with(|| {
-                Err(Error::Empty(storage::Shared::new()))
-            }))
-    }
-}
-
-pub fn try_many(
-    pool: &segments::Pool<storage::Shared>,
-) -> Result<segments::Many<storage::Shared>, Error> {
-    let mut chain = pool.try_chain().map_err(Error::References)?;
-    for bytes in [b"first".as_slice(), b"second"] {
-        chain.try_insert(try_item(bytes)?).map_err(Error::Insert)?;
-    }
-    match chain.into_shape() {
-        segments::Shape::Many(many) => Ok(many),
-        shape => Err(Error::Shape(shape)),
-    }
-}
-
-pub fn try_fill<'a>(
-    chain: &mut segments::Chain<resident::Shared<'a>>,
-    values: &[&'a [u8]],
-) -> Result<(), mem::Rejected<storage::NonEmpty<resident::Shared<'a>>, segments::Error>> {
-    for value in values {
-        chain.try_push(resident::Shared::from(*value))?;
-    }
-    Ok(())
-}
-
 pub struct Counted {
     pub bytes: [u8; 3],
     pub reads: Cell<Option<usize>>,
@@ -189,7 +110,14 @@ impl buffer::Source for Counted {
     }
 }
 
+// SAFETY: the counter does not alter the original initialized bytes or their extent.
+unsafe impl buffer::raw::Source for Counted {}
+
 impl buffer::Cursor for Counted {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        view.into_parts().1
+    }
+
     fn try_get<'input>(
         &'input self,
         range: ops::Range<usize>,

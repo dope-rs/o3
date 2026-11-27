@@ -26,6 +26,83 @@ use o3::buffer::{
 };
 
 #[test]
+fn native_bid_retains_registration() -> Result<(), common::buffer::provided::Error> {
+    use common::buffer::provided::{Error, Native};
+    use o3::{base::cell::region, mem::slot};
+    use std::{cell::UnsafeCell, mem::MaybeUninit};
+
+    let mut arena = provided::native::Arena::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
+        .map_err(Error::Allocation)?
+        .initialize(Native([
+            UnsafeCell::new(*b"abcd"),
+            UnsafeCell::new(*b"wxyz"),
+        ]));
+    let mut domain = resident::Domain::new();
+    let mut state = (&mut arena, &mut domain);
+    let result = region::Token::scope_pinned(Pin::new(&mut state), |token, state| {
+        let (arena, domain) = state.get_mut();
+        let budget = domain.try_budget(8, token.proof()).map_err(Error::Budget)?;
+        // SAFETY: this test owns both cells and all native tokens in this generation.
+        let root = unsafe { arena.enter(2) };
+        assert!(matches!(unsafe { root.select(2) }, Err(error) if error.index == 2));
+        let mut first = MaybeUninit::uninit();
+        let mut second = MaybeUninit::uninit();
+        // SAFETY: the same native owner transfers each distinct BID exactly once.
+        let pending = unsafe { root.select(0) }.map_err(Error::NativeIndex)?;
+        let pending = match unsafe { pending.publish(0, 5, slot::Vacant::new(&mut first)) } {
+            Err((pending, error)) => {
+                assert_eq!((error.projected(), error.resident()), (5, 4));
+                pending
+            }
+            Ok(_) => return Err(Error::SlotEmpty),
+        };
+        assert!(!root.is_full());
+        assert!(!root.has_returned());
+        // SAFETY: retry retains the same original packet BID and initialized prefix.
+        let first = unsafe { pending.publish(0, 3, slot::Vacant::new(&mut first)) }
+            .map_err(|(_, error)| Error::Projection(error))?;
+        let first = first.into_inner().into_shared();
+        let held = first.try_account(&budget).map_err(Error::Account)?;
+        let shared = resident::Shared::from(held);
+        assert_eq!(shared.as_slice(), b"abc");
+        assert_eq!(budget.resident(), 4);
+        // SAFETY: the second completion transfers the other original cell.
+        let pending = unsafe { root.select(1) }.map_err(Error::NativeIndex)?;
+        let second = unsafe { pending.publish(1, 4, slot::Vacant::new(&mut second)) }
+            .map_err(|(_, error)| Error::Projection(error))?;
+        let second = second.into_inner().into_shared();
+        let second_held =
+            resident::Shared::from(second.try_account(&budget).map_err(Error::Account)?);
+        assert_eq!(budget.resident(), 8);
+        if let (Some(first), Some(second)) = (shared.backing(), second_held.backing()) {
+            assert!(!first.contains(&second));
+            assert!(!second.contains(&first));
+        } else {
+            return Err(Error::SlotEmpty);
+        }
+        assert!(root.is_full());
+        drop(first);
+        drop(second);
+        assert!(!root.has_returned());
+        drop(second_held);
+        assert_eq!(root.pop_returned(), Some(1));
+        assert!(!root.is_full());
+        assert_eq!(budget.resident(), 4);
+        drop(shared);
+        assert_eq!(budget.resident(), 0);
+        assert_eq!(root.pop_returned(), Some(0));
+        assert_eq!(root.pop_returned(), None);
+        // SAFETY: this cell was returned and is exclusively issued again.
+        let pending = unsafe { root.select(1) }.map_err(Error::NativeIndex)?;
+        assert_eq!(pending.into_index(), 1);
+        Ok(())
+    });
+    // SAFETY: the generative call ended every native token, loan and account.
+    unsafe { arena.refund_ended() };
+    result
+}
+
+#[test]
 fn prefixes_preserve_owner() {
     use buffer::raw::Freeze as _;
 
@@ -190,8 +267,7 @@ fn keeps_foreign_charge() {
                         (&second, 0, false),
                         (&second, 1, true),
                     ] {
-                        let alias = scope::Input::new(&owner, budget)
-                            .defer_all()
+                        let alias = scope::Deferred::all(&owner, budget)
                             .bind(hold::Policy::share())
                             .try_retain_with(limit)
                             .expect("existing edge");
@@ -201,8 +277,7 @@ fn keeps_foreign_charge() {
                         );
                         assert_eq!((first.resident(), second.resident()), (1, 0));
                     }
-                    let input = scope::Input::new(&source, &second);
-                    let bound = input.defer_all().bind(hold::Policy::share());
+                    let bound = scope::Deferred::all(&source, &second).bind(hold::Policy::share());
                     {
                         let _charge = second.try_charge(1).expect("foreign budget charge");
                         std::assert_matches!(
@@ -247,8 +322,7 @@ fn optional_retention_reuses_registration() {
         let source = bounded::Value::try_new(unique.into_shared())
             .map_err(|rejected| rejected.into_parts().1)
             .expect("bounded registration");
-        let bound = scope::Input::new(std::hint::black_box(&source), &budget)
-            .defer_all()
+        let bound = scope::Deferred::all(std::hint::black_box(&source), &budget)
             .bind(hold::Policy::share());
         let limit = std::hint::black_box(7);
         assert!(bound.try_retain_with(limit - 1).expect("cap").is_none());
@@ -292,9 +366,7 @@ fn optional_retention_caps_shared_backing() {
         .try_scope(|budget| {
             let source = storage::Shared::try_copy(b"payload").expect("source backing");
             let _charge = budget.try_charge(1).expect("other backing");
-            let bound = scope::Input::new(&source, &budget)
-                .defer_all()
-                .bind(hold::Policy::share());
+            let bound = scope::Deferred::all(&source, &budget).bind(hold::Policy::share());
             assert!(bound.try_retain_with(7).expect("full ceiling").is_none());
             let held = bound
                 .try_retain_with(8)
@@ -304,8 +376,7 @@ fn optional_retention_caps_shared_backing() {
             assert_eq!(budget.resident(), 1);
             let compact = bound.defer().bind(hold::Policy::compact());
             assert!(compact.try_retain_with(8).expect("compact").is_none());
-            let empty = scope::Input::new(&source, &budget)
-                .try_plan(0..0)
+            let empty = scope::Deferred::try_plan(&source, &budget, 0..0)
                 .expect("empty range")
                 .bind(hold::Policy::share());
             assert!(empty.try_retain_with(8).expect("empty").is_none());
@@ -404,8 +475,7 @@ fn copies_bounded_retention() {
         let source = bounded::Value::try_new(unique.into_shared())
             .map_err(|rejected| rejected.into_parts().1)
             .expect("bounded registration");
-        let bound = scope::Input::new(&source, &budget)
-            .defer_all()
+        let bound = scope::Deferred::all(&source, &budget)
             .bind(std::hint::black_box(hold::Policy::compact()));
         let held = bound.try_retain().expect("bounded copy");
         assert_eq!(held.as_slice(), source.as_ref());

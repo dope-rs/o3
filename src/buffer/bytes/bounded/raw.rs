@@ -36,7 +36,7 @@ impl<S: ?Sized> Input<buffer::View<'_, S>> {
     /// `range` must be contained in this view's unchanged initialized extent.
     pub unsafe fn select(mut self, range: ops::Range<usize>) -> Self {
         // SAFETY: the caller proves this subrange of the retained source borrow.
-        self.0.bytes = unsafe { self.0.bytes.get_unchecked(range) };
+        self.0.proof = unsafe { self.0.proof.get_unchecked(range) };
         self
     }
 }

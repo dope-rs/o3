@@ -57,7 +57,10 @@ pub unsafe trait Retain<'d>: buffer::Source {
 }
 
 // SAFETY: The immutable provided view retains its exact range and original registration.
-unsafe impl<'d> Retain<'d> for storage::Shared<provided::Owner<'d>> {
+unsafe impl<'d, L: provided::Layout> Retain<'d> for storage::Shared<provided::Owner<'d, L>>
+where
+    resident::Kind<'d>: From<provided::Account<'d, L>>,
+{
     fn resident<'a>(plan: &Self::View<'a>) -> usize
     where
         Self: 'a,

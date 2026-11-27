@@ -86,7 +86,7 @@ fn spare_preserves_views() {
             .get_mut()
             .try_budget(4, token.proof())
             .expect("budget");
-        let pool = segments::Pool::try_new(segments::Plan {
+        let pool = segments::source::ContiguousPool::try_new(segments::Plan {
             segments: 2,
             chains: 1,
         })

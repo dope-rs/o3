@@ -1,6 +1,7 @@
-use std::{marker, mem, num};
-
 use cycle::Policy;
+use std::mem;
+
+use super::Busy;
 
 use crate::depot::{
     arena::slab::{
@@ -11,88 +12,6 @@ use crate::depot::{
     index::Initialized,
     queue::links,
 };
-
-pub struct Busy<
-    'a,
-    T,
-    const MAX: u32 = { u32::MAX },
-    M: entries::Mode = entries::Exclusive<false>,
-    const PARTITIONS: usize = 1,
-    P = (),
-    S = storage::Heap,
-> where
-    S: storage::Storage,
-{
-    pub(in crate::depot) plane: marker::PhantomData<fn(P) -> P>,
-    pub(in crate::depot) core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-    pub(in crate::depot) slot: &'a storage::Slot<T, MAX, M>,
-}
-
-impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, P, S>
-    Busy<'a, T, MAX, M, PARTITIONS, P, S>
-where
-    S: storage::Storage,
-{
-    pub(in crate::depot) fn index(&self) -> u32 {
-        self.slot_index().raw()
-    }
-
-    pub(in crate::depot) fn slot_index(&self) -> links::Index {
-        // SAFETY: both constructors retain a slot borrowed from this core's allocation.
-        unsafe { self.slot.index(self.core.slots.as_ref()) }
-    }
-
-    pub(in crate::depot) fn generation(&self) -> key::Generation<MAX> {
-        <M::Cycle as Policy>::generation(self.slot.generation.get())
-    }
-
-    pub(in crate::depot) fn value(&self) -> &T {
-        unsafe { self.slot.value() }
-    }
-
-    pub(in crate::depot) fn value_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.slot.value_ptr() }
-    }
-
-    pub(in crate::depot::arena::slab) fn detach(
-        self,
-    ) -> entries::Pending<'a, T, MAX, M, PARTITIONS, P, S> {
-        let busy = mem::ManuallyDrop::new(self);
-        let pos = busy.slot.position.get();
-        // SAFETY: Busy retains an initialized member of this exact dense prefix.
-        let len = unsafe { num::NonZero::<u32>::new_unchecked(busy.core.len.get()) };
-        let tail = len.get() - 1;
-        let view = &busy.core.slots;
-        if pos != tail {
-            // SAFETY: distinct positions retain distinct live slots in this initialized
-            // prefix. The removed suffix is unread until insertion overwrites it.
-            unsafe {
-                let last = view.tail().get_unchecked(tail as usize).get().assume_init();
-                view.tail()
-                    .get_unchecked(pos as usize)
-                    .set(mem::MaybeUninit::new(last));
-                view.as_ref().get_unchecked(last as usize).position.set(pos);
-            }
-        }
-        busy.core.len.set(tail);
-        entries::Pending {
-            plane: busy.plane,
-            core: busy.core,
-            slot: busy.slot,
-        }
-    }
-
-    pub(in crate::depot) fn remove(self) -> T {
-        let value = unsafe { self.slot.take_value() };
-        self.detach().reject();
-        value
-    }
-
-    pub(in crate::depot) fn discard(self) {
-        unsafe { self.slot.drop_value() };
-        self.detach().reject();
-    }
-}
 
 impl<'a, T, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, P, S>
     Busy<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, P, S>
@@ -110,7 +29,7 @@ where
         // Its loan passes to Pending; Exclusive's Drop does not access the slot.
         let value = unsafe { self.slot.take_value() };
         let pending = self.detach();
-        pending.slot.state.set(slab::State::Reserved);
+        pending.slot.metadata.state.set(slab::State::Reserved);
         (pending.issue(), value)
     }
 
@@ -122,7 +41,7 @@ where
         // reborrow of the root guard's exclusive loan through the returned reference.
         let slot = unsafe { slots.get_unchecked(live.key().get()) };
         (
-            <cycle::Mode<RECYCLE> as Policy>::generation(slot.generation.get()),
+            <cycle::Mode<RECYCLE> as Policy>::generation(slot.metadata.generation.get()),
             unsafe { slot.value() },
         )
     }
@@ -136,21 +55,10 @@ where
     pub(in crate::depot) fn replace(&mut self, next: key::Generation<MAX>, value: T) -> T {
         let prior = mem::replace(self.value_mut(), value);
         self.slot
+            .metadata
             .generation
             .set(<cycle::Mode<RECYCLE> as Policy>::stored(next));
         prior
-    }
-}
-
-impl<T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, P, S> Drop
-    for Busy<'_, T, MAX, M, PARTITIONS, P, S>
-where
-    S: storage::Storage,
-{
-    fn drop(&mut self) {
-        if M::REENTRANT {
-            self.slot.state.set(slab::State::Occupied);
-        }
     }
 }
 

@@ -1,111 +1,106 @@
-use std::{marker, mem, num};
+use std::{num::NonZero, ops};
 
 pub use error::Error;
 
-use crate::{buffer, buffer::storage};
+use crate::buffer::{self, hold, resident};
 
 mod error;
 
-pub struct Brand<'id>(marker::PhantomData<fn(&'id mut ()) -> &'id mut ()>);
-
-pub struct End<'id, const MAX: u32> {
-    count: num::NonZero<u32>,
-    brand: marker::PhantomData<Brand<'id>>,
+/// One source and the proof admitted against that source.
+#[must_use]
+#[repr(C)]
+#[derive(Debug)]
+pub struct Input<S, P = ()> {
+    pub(in crate::buffer) source: S,
+    pub(in crate::buffer) proof: P,
 }
 
-impl<const MAX: u32> End<'_, MAX> {
-    pub const fn count(&self) -> num::NonZero<u32> {
-        self.count
+#[derive(Debug)]
+pub struct Prefix<const MAX: u32> {
+    start: u32,
+    end: NonZero<u32>,
+}
+
+impl<const MAX: u32> Prefix<MAX> {
+    pub const fn count(&self) -> NonZero<u32> {
+        self.end
     }
 }
 
-/// One source borrow; issuing range and consumption proofs needs no budget.
-#[repr(transparent)]
-pub struct Input<'input, R: buffer::Source, B = ()> {
-    source: &'input R,
-    brand: marker::PhantomData<B>,
+impl<'a, R> From<&'a mut R> for Input<&'a mut R> {
+    fn from(source: &'a mut R) -> Self {
+        Self { source, proof: () }
+    }
 }
 
-impl<'input, R: buffer::Source> Input<'input, R> {
-    /// Parses and consumes within one exclusive source borrow and fresh brand.
-    #[inline(always)]
-    pub fn consume<T, const MAX: u32>(
-        source: &mut R,
-        run: impl for<'id, 'a> FnOnce(Input<'a, R, Brand<'id>>) -> (Option<End<'id, MAX>>, T),
-    ) -> T
-    where
-        R: buffer::Cursor + buffer::raw::Consume,
-    {
-        let (end, value) = run(Input {
-            source,
-            brand: marker::PhantomData,
-        });
-        if let Some(end) = end {
-            // SAFETY: only this input could issue the returned end, before the exclusive borrow resumes.
-            R::consume(unsafe { buffer::raw::Consumed::from_parts(source, end) });
+impl<R: buffer::Cursor, P> Input<&mut R, P> {
+    pub fn as_slice(&self) -> &[u8] {
+        self.source.as_ref()
+    }
+
+    pub fn try_plan<'s, 'd>(
+        &'s self,
+        budget: &'s resident::Budget<'d>,
+        range: ops::Range<usize>,
+    ) -> Result<hold::scope::Deferred<'s, 'd, R>, buffer::storage::range::Error> {
+        hold::scope::Deferred::try_plan(&*self.source, budget, range)
+    }
+}
+
+impl<'a, R: buffer::Cursor + buffer::raw::Source> Input<&'a mut R> {
+    pub fn try_prefix<const MAX: u32>(
+        self,
+        start: usize,
+        count: NonZero<usize>,
+    ) -> Result<Input<&'a mut R, Prefix<MAX>>, Error> {
+        if count.get() > MAX as usize {
+            return Err(Error::Maximum { count, maximum: MAX });
         }
-        value
-    }
-
-    pub const fn new(source: &'input R) -> Self {
-        Self {
-            source,
-            brand: marker::PhantomData,
+        let bounds = start..count.get();
+        let len = self.source.as_ref().len();
+        if !buffer::is_within(&bounds, len) {
+            return Err(Error::Range(buffer::storage::range::Error::new(bounds, len)));
         }
-    }
-
-    /// Binds every end position to this exact input.
-    pub fn scope<T>(self, run: impl for<'id> FnOnce(Input<'input, R, Brand<'id>>) -> T) -> T {
-        run(Input {
+        Ok(Input {
             source: self.source,
-            brand: marker::PhantomData,
+            proof: Prefix {
+                start: start as u32,
+                end: NonZero::<u32>::MIN.saturating_add(count.get() as u32 - 1),
+            },
         })
     }
 }
 
-impl<'input, R: buffer::Source, B> Input<'input, R, B> {
-    pub(in crate::buffer) const fn source(&self) -> &'input R {
-        self.source
+impl<R: buffer::Cursor + buffer::raw::Source, const MAX: u32> Input<&mut R, Prefix<MAX>> {
+    pub fn left(&self) -> usize {
+        self.source.as_ref().len() - self.proof.end.get() as usize
+    }
+
+    pub fn view(&self) -> R::View<'_> {
+        let bounds = ops::Range {
+            start: self.proof.start as usize,
+            end: self.proof.end.get() as usize,
+        };
+        // SAFETY: the input retains the original stable source and its admitted range.
+        R::select(unsafe { buffer::raw::view(&*self.source, bounds) })
+    }
+
+    pub fn defer<'s, 'd>(
+        &'s self,
+        budget: &'s resident::Budget<'d>,
+    ) -> hold::scope::Deferred<'s, 'd, R> {
+        hold::scope::Deferred::new(self.view(), budget)
     }
 }
 
-impl<'input, R: buffer::Cursor, B> Input<'input, R, B> {
-    pub fn as_slice(&self) -> &'input [u8] {
-        self.source.as_ref()
-    }
-}
-
-impl<'id, 'input, R: buffer::Cursor> Input<'input, R, Brand<'id>> {
-    pub fn try_prefix<const MAX: u32>(
-        &self,
-        start: usize,
-        count: num::NonZero<usize>,
-    ) -> Result<(R::View<'input>, End<'id, MAX>), Error> {
-        if count.get() > MAX as usize {
-            return Err(Error::Maximum {
-                count,
-                maximum: MAX,
-            });
-        }
-        let plan = self
-            .source
-            .try_get(start..count.get())
-            .map_err(Error::Range)?;
-        Ok((
-            plan,
-            End {
-                count: num::NonZero::<u32>::MIN.saturating_add(count.get() as u32 - 1),
-                brand: marker::PhantomData,
-            },
-        ))
+impl<R: buffer::raw::Consume, const MAX: u32> Input<&mut R, Prefix<MAX>> {
+    pub fn commit(self) {
+        R::consume(self);
     }
 }
 
 const _: () = {
-    assert!(
-        mem::size_of::<Input<'static, storage::Shared, Brand<'static>>>()
-            == mem::size_of::<usize>()
-    );
-    assert!(mem::size_of::<End<'static, { u32::MAX }>>() == 4);
-    assert!(mem::size_of::<Option<End<'static, { u32::MAX }>>>() == 4);
+    assert!(size_of::<Input<&'static mut buffer::storage::Shared>>() == size_of::<usize>());
+    assert!(size_of::<Prefix<{ u32::MAX }>>() == 8);
+    assert!(size_of::<Option<Prefix<{ u32::MAX }>>>() == 8);
 };

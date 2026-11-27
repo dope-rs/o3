@@ -398,37 +398,49 @@ fn scoped_resident_reuses() {
     .expect("physical rows")
     .try_into()
     .expect("reset rows");
-    let records = groups::Index::<u64, Limit<4>, u64, 2, 4>::reserve(Limit::fixed::<1>())
+    let records = groups::Index::<u64, Limit<4>, u64, 2, 4>::reserve(Limit::fixed::<2>())
         .expect("smaller active prefix");
     set.try_replace::<0>(records, storage)
         .expect("retained physical rows")();
-    assert_eq!((set.len(), set.limit().get(), set.len_in::<0>()), (3, 1, 1));
+    assert_eq!((set.len(), set.limit().get(), set.len_in::<0>()), (3, 2, 2));
     bound::Scope::with(&mut set, |root| {
         let (entries, _) = root.split();
-        let key = entries.resolve(0).expect("active row");
-        let _ = entries.install::<0>(
-            key,
-            Owner {
+        let mut resident = entries.resident::<0>();
+        // Every FREE row is seeded None and only cleared rows return to it.
+        let available = unsafe { resident.available() }.expect("free active row");
+        let at = available.position();
+        drop(available);
+        let available = unsafe { resident.available() }.expect("unchanged front");
+        assert_eq!(available.position(), at);
+        let mut vacant = available.pop();
+        *vacant.metadata_mut() += 1;
+        vacant.recycle();
+        let key = unsafe { resident.available() }
+            .expect("recycled row")
+            .pop()
+            .insert(Owner {
                 drops: Counted(&drops),
                 value: 5,
-            },
-        );
+            });
+        assert_eq!(*resident.metadata(key), 1);
     });
     let ((), activity) = Tracker::measure(|| {
-        for (value, count) in [(7, 2), (9, 3)] {
+        for (value, count) in [(7, 1), (9, 2)] {
             bound::Scope::with(&mut set, |root| {
-                let (mut entries, mut side) = root.split();
-                assert!(entries.resolve(1).is_none());
-                let (key, front) = entries.front_entry::<0>().expect("free active row");
-                let at = key.position();
-                front.pop();
-                let (mut resident, key) = entries.install::<0>(
-                    key,
-                    Owner {
-                        drops: Counted(&drops),
-                        value,
-                    },
-                );
+                let (entries, mut side) = root.split();
+                let mut resident = entries.resident::<0>();
+                assert!(resident.resolve(2).is_none());
+                let retained = resident
+                    .admit(resident.resolve(1).expect("retained row"))
+                    .expect("retained value");
+                let available = unsafe { resident.available() }.expect("free active row");
+                assert_eq!(available.root().get(retained).value, 5);
+                let at = available.position();
+                let key = available.pop().insert(Owner {
+                    drops: Counted(&drops),
+                    value,
+                });
+                assert_eq!(resident.get(retained).value, 5);
                 assert_eq!(drops.get(), Some(count - 1));
                 let pointer = ptr::from_ref(resident.get(key));
                 resident.get_mut(key).value += 1;
@@ -439,7 +451,7 @@ fn scoped_resident_reuses() {
                 assert!(entry.is_linked::<1>());
                 entry.unlink::<1>();
                 assert_eq!(key.active().position(), at);
-                assert_eq!(*resident.metadata(key), 0);
+                assert_eq!(*resident.metadata(key), 1);
                 assert!(side.bucket(0).next().is_none());
                 side.group(key.active())
                     .clear()
@@ -452,7 +464,7 @@ fn scoped_resident_reuses() {
                 let mut entry = terminal.clear();
                 assert_eq!(drops.get(), Some(count));
                 assert!(entry.get().is_none());
-                assert_eq!(*entry.metadata(), 0);
+                assert_eq!(*entry.metadata(), 1);
                 entry.plane::<0>().link_back();
             });
         }

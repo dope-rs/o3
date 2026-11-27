@@ -144,6 +144,15 @@ unsafe impl TailExtent for NonZero<u32> {
     }
 }
 
+// SAFETY: the retained count yields every u16 index once in order.
+unsafe impl TailExtent for NonZero<u16> {
+    type Index = u16;
+
+    fn indices(self) -> impl Iterator<Item = Self::Index> {
+        0..self.get()
+    }
+}
+
 /// An immutable zero-based storage offset.
 ///
 /// # Safety
@@ -156,6 +165,12 @@ pub unsafe trait TailIndex: Copy {
 unsafe impl TailIndex for usize {
     fn get(self) -> usize {
         self
+    }
+}
+
+unsafe impl TailIndex for u16 {
+    fn get(self) -> usize {
+        usize::from(self)
     }
 }
 

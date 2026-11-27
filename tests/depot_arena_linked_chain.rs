@@ -17,7 +17,7 @@ use o3::{
     alloc::tail,
     depot::{
         self,
-        arena::linked::{Batch as _, chain, fifo, head, slots},
+        arena::linked::{chain, fifo, head, slots},
         capacity,
     },
 };

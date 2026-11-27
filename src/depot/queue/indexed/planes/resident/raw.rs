@@ -2,56 +2,56 @@ use crate::{
     alloc,
     depot::{
         self, capacity,
+        index::Initialized,
         queue::{
             indexed::planes::{bound, resident},
             links,
         },
     },
-    mem::{self, slot},
 };
 
-// SAFETY: the retained proof names an initialized row in this owner's active
-// prefix. Consuming the owner prevents lifecycle changes until the scope ends.
-unsafe impl<'storage, 'id, T, M, const N: usize, P: Ord, C: alloc::raw::Extent, const E: usize>
-    depot::raw::Project<
-        links::Index,
-        resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>,
-    > for bound::Scope<'storage, 'id, slot::Storage<T, M>, N, bound::Active<'storage, P, C>>
+impl<'storage, 'id, T, M, const N: usize, P: Ord, C: alloc::raw::Extent, const E: usize>
+    resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>
 {
-    type Output = (
-        resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>,
-        resident::Key<'id>,
-    );
-
-    unsafe fn project(self, index: links::Index) -> Self::Output {
+    /// # Safety
+    /// Every row linked in E is active and vacant. The owner seeds only None rows
+    /// and returns rows to E only after their value and old keys are retired.
+    pub unsafe fn available(
+        &mut self,
+    ) -> Option<resident::Available<'_, 'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>>
+    {
+        const { assert!(E < N) };
+        let index = self.source.core.queues[E].first()?;
+        // SAFETY: the caller's private FREE invariant retains this active row.
         let key = bound::ActiveKey(capacity::Key::new(unsafe { depot::raw::Proof::new(index) }));
-        (self.resident(), resident::Key(key))
+        Some(resident::Available { source: self, key })
     }
 }
 
-// SAFETY: the source's shared loan freezes the active prefix and occupancy.
-unsafe impl<
-    'loan,
-    'storage,
-    'id,
-    T,
-    M,
-    const N: usize,
-    P: Ord,
-    C: alloc::raw::Extent,
-    const E: usize,
->
-    depot::raw::Project<
-        links::Index,
-        resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>,
-    >
-    for &'loan bound::Scope<'storage, 'id, slot::Storage<T, M>, N, bound::Active<'storage, P, C>>
-{
-    type Output = &'loan T;
-
-    unsafe fn project(self, index: links::Index) -> Self::Output {
-        let key = bound::ActiveKey(capacity::Key::new(unsafe { depot::raw::Proof::new(index) }));
-        unsafe { mem::raw::project(self.get(key)) }
+impl<'id> resident::Key<'id> {
+    pub fn from_live<
+        'loan,
+        'storage,
+        T,
+        M,
+        const N: usize,
+        P: Ord,
+        C: alloc::raw::Extent,
+        const E: usize,
+    >(
+        source: depot::raw::Proof<
+            (
+                &'loan resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>,
+                links::Index,
+            ),
+            Initialized<resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>>,
+        >,
+    ) -> Self {
+        let (_, index) = source.into_inner();
+        // SAFETY: the retained proof names an initialized row in this exact branded owner.
+        Self(bound::ActiveKey(capacity::Key::new(unsafe {
+            depot::raw::Proof::new(index)
+        })))
     }
 }
 
@@ -75,11 +75,8 @@ unsafe impl<
     type Output = &'loan T;
 
     unsafe fn project(self, index: links::Index) -> Self::Output {
-        unsafe {
-            depot::raw::Project::<
-                links::Index,
-                resident::Scope<'storage, 'id, T, M, N, bound::Active<'storage, P, C>, E>,
-            >::project(&self.source, index)
-        }
+        // SAFETY: Project retains this same initialized row and its original owner.
+        let key = resident::Key::from_live(unsafe { depot::raw::Proof::new((self, index)) });
+        self.get(key)
     }
 }

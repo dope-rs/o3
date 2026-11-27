@@ -8,15 +8,14 @@ use crate::{
 };
 
 /// Views over one completely validated compact range sequence.
-pub struct Iter<'plan, 'source, 'ranges, S: ?Sized, N = u32> {
-    plan: &'plan ranges::Set<'source, 'ranges, S, N>,
+pub struct Iter<'plan, 'ranges, S, N = u32> {
+    plan: &'plan ranges::Set<'ranges, S, N>,
     remaining: segments::Count,
 }
 
-impl<'plan, 'source, 'ranges, S: buffer::raw::Source + ?Sized, N: buffer::raw::Length>
-    Iter<'plan, 'source, 'ranges, S, N>
+impl<'plan, 'ranges, S: buffer::raw::Source, N: buffer::raw::Length> Iter<'plan, 'ranges, S, N>
 {
-    pub(super) const fn new(plan: &'plan ranges::Set<'source, 'ranges, S, N>) -> Self {
+    pub(super) const fn new(plan: &'plan ranges::Set<'ranges, S, N>) -> Self {
         Self {
             plan,
             remaining: plan.count(),
@@ -24,10 +23,10 @@ impl<'plan, 'source, 'ranges, S: buffer::raw::Source + ?Sized, N: buffer::raw::L
     }
 }
 
-impl<'source, S: buffer::raw::Source + ?Sized, N: buffer::raw::Length> Iterator
-    for Iter<'_, 'source, '_, S, N>
+impl<'plan, S: buffer::raw::Source, N: buffer::raw::Length> Iterator
+    for Iter<'plan, '_, S, N>
 {
-    type Item = buffer::View<'source, S>;
+    type Item = buffer::View<'plan, S>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let left = NonZero::new(self.remaining.into_raw())?.get();
@@ -48,13 +47,7 @@ impl<'source, S: buffer::raw::Source + ?Sized, N: buffer::raw::Length> Iterator
     }
 }
 
-impl<S: buffer::raw::Source + ?Sized, N: buffer::raw::Length> ExactSizeIterator
-    for Iter<'_, '_, '_, S, N>
-{
-}
-impl<S: buffer::raw::Source + ?Sized, N: buffer::raw::Length> FusedIterator
-    for Iter<'_, '_, '_, S, N>
-{
-}
+impl<S: buffer::raw::Source, N: buffer::raw::Length> ExactSizeIterator for Iter<'_, '_, S, N> {}
+impl<S: buffer::raw::Source, N: buffer::raw::Length> FusedIterator for Iter<'_, '_, S, N> {}
 
-const _: () = assert!(size_of::<Iter<'static, 'static, 'static, [u8]>>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Iter<'static, 'static, &'static [u8]>>() == 2 * size_of::<usize>());

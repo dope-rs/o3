@@ -1,6 +1,6 @@
 use std::{marker, ptr};
 
-use crate::depot::{capacity, map::direct};
+use crate::depot::map::direct;
 
 /// A direct-address slot validated vacant for one exact key.
 #[must_use = "a vacant entry does nothing unless inserted"]
@@ -30,13 +30,10 @@ impl<'a, K: crate::depot::raw::Key, V, P> Vacant<'a, K, V, P> {
     /// # Safety
     /// This vacancy's exact value is initialized and has no other owner or loan.
     pub unsafe fn assume_init(self) -> direct::Occupied<'a, K, V> {
-        // SAFETY: only the occupied key and length publish the initialized value.
-        unsafe {
-            let entry = self.table.block.as_mut_ptr().add(self.key.index());
-            ptr::addr_of_mut!((*entry).key).write(self.key.into_raw());
-        }
-        let len = self.table.block.state_mut();
-        *len = capacity::Count::new((len.get() + 1) as u32);
+        // SAFETY: this original vacancy retains the fully initialized row.
+        let row =
+            ptr::NonNull::from(unsafe { self.table.block.get_unchecked_mut(self.key.index()) });
+        unsafe { self.table.publish(row, self.key) };
         direct::Occupied {
             table: self.table,
             key: self.key,

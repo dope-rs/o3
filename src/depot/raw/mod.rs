@@ -20,7 +20,7 @@ pub unsafe trait Project<K, P = ()> {
 }
 
 use crate::depot::{
-    arena::linked::{head, slots},
+    arena::linked::head,
     capacity,
     index::{Initialized, Stored, bitmap, set},
     queue::{indexed::keyed, links::Index, pool::Lane, ring, tagged},
@@ -95,6 +95,7 @@ pub unsafe trait Word: Copy + Eq {
 pub(in crate::depot) use hooks::{EndpointHook, EndpointWord, Neighbor};
 mod arena;
 pub use arena::Arena;
+pub(in crate::depot) use arena::RawSlot;
 mod words;
 pub use words::Words;
 mod hooks;
@@ -356,17 +357,6 @@ pub unsafe trait Compact: Copy {
     /// # Safety
     /// `raw <= Self::MAX` and belongs to this index domain.
     unsafe fn from_raw(raw: u32) -> Self;
-}
-
-/// # Safety
-/// Nodes retain the exact topology owner; count bounds peak claims, including recycled slots.
-pub unsafe trait LinkedBatch<'a, T: 'a, Tag: 'a>: Sized {
-    type Output;
-    type Error;
-    fn nodes(&self) -> &'a Arena<T, Tag>;
-    fn count(&self) -> capacity::Count;
-    fn reject(self, error: capacity::Shortage) -> Self::Error;
-    fn run(self, reserve: &mut slots::Reserve<T, &'a slots::Store<T>, Tag>) -> Self::Output;
 }
 
 /// An owned insertion carrying its original lane and unary slot entitlement.
