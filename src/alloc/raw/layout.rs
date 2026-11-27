@@ -125,7 +125,7 @@ impl<T> Layout<T> {
         Ok(())
     }
 
-    pub(crate) fn reserve(capacity: usize, required: usize) -> usize {
+    pub fn reserve(capacity: usize, required: usize) -> usize {
         if required <= capacity {
             return capacity;
         }

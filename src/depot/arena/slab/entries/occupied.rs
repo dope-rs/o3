@@ -74,7 +74,7 @@ where
         index: u32,
     ) -> Option<Self> {
         let slot = core.slots.get(index)?;
-        if slot.state.get() != slab::State::Occupied {
+        if slot.metadata.state.get() != slab::State::Occupied {
             return None;
         }
         Some(Self { core, slot })
@@ -91,7 +91,7 @@ where
 
     pub(in crate::depot) fn take(self) -> entries::Busy<'a, T, MAX, M, PARTITIONS, (), S> {
         if M::REENTRANT {
-            self.slot.state.set(M::TAKEN);
+            self.slot.metadata.state.set(M::TAKEN);
         }
         entries::Busy {
             plane: marker::PhantomData,
@@ -119,8 +119,9 @@ where
                 },
             ));
         };
-        let actual = <M::Cycle as Policy>::generation(slot.generation.get());
-        slot.state
+        let actual = <M::Cycle as Policy>::generation(slot.metadata.generation.get());
+        slot.metadata
+            .state
             .get()
             .classify(actual, key.generation())
             .map_err(|seen| key::Error::new(key, seen))?;
@@ -128,7 +129,7 @@ where
     }
 
     pub(in crate::depot) fn generation(&self) -> key::Generation<MAX> {
-        <M::Cycle as Policy>::generation(self.slot.generation.get())
+        <M::Cycle as Policy>::generation(self.slot.metadata.generation.get())
     }
 }
 
@@ -140,8 +141,9 @@ impl<'a, T, const MAX: u32> Occupied<'a, T, MAX, entries::Exclusive<false>, 1> {
         let slots = core.slots.as_ref();
         // SAFETY: the retained bound selects this eager owner's initialized extent.
         let slot = unsafe { slots.get_unchecked(key.index() as usize) };
-        let actual = slot.generation.get();
-        slot.state
+        let actual = slot.metadata.generation.get();
+        slot.metadata
+            .state
             .get()
             .classify(actual, key.generation())
             .map_err(|seen| (key, seen))?;

@@ -279,9 +279,7 @@ const _: () = {
     assert!(
         size_of::<
             Option<
-                slab::Staged<
-                    crate::mem::Lease<entries::Busy<'static, u64>, crate::mem::lease::Open>,
-                >,
+                slab::Staged<entries::Installed<'static, u64, { u32::MAX }, entries::Exclusive, 1>>,
             >,
         >() == 2 * size_of::<usize>()
     );

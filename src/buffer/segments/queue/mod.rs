@@ -5,7 +5,7 @@ use std::{mem, num::NonZero};
 pub use bounds::Bounds;
 pub use cursor::Cursor;
 pub use error::Error;
-pub use fifo::Fifo;
+pub use fifo::{Drain, Fifo};
 pub use slice::Slice;
 
 use crate::{
@@ -18,7 +18,6 @@ mod bounds;
 mod cursor;
 mod error;
 mod slice;
-pub(in crate::buffer::segments) use slice::Projected;
 
 mod fifo;
 

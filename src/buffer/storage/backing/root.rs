@@ -1,6 +1,10 @@
 use std::ptr;
 
-use crate::buffer::{pool::owners, resident, storage::regions};
+use crate::buffer::{
+    pool::owners,
+    resident,
+    storage::{provided, regions},
+};
 
 /// The exact backing registration borrowed from a live owner.
 #[derive(Clone, Copy)]
@@ -10,7 +14,8 @@ pub(in crate::buffer) enum Root<'a, 'd> {
     Pool(&'a owners::Slot),
     Resident(&'a crate::buffer::raw::Header<resident::Budget<'d>>),
     Accounted(&'a owners::Account<'d>),
-    Provided(&'a usize),
+    Provided(&'a provided::Registration<'d>),
+    Fixed(&'a provided::Registration<'d, ()>),
 }
 
 impl<'a, 'd> Root<'a, 'd> {
@@ -28,6 +33,7 @@ impl<'a, 'd> Root<'a, 'd> {
             Self::Resident(owner) => ptr::from_ref(owner).cast(),
             Self::Accounted(owner) => ptr::from_ref(owner).cast(),
             Self::Provided(owner) => ptr::from_ref(owner).cast(),
+            Self::Fixed(owner) => ptr::from_ref(owner).cast(),
         }
     }
 
@@ -43,7 +49,8 @@ impl<'a, 'd> Root<'a, 'd> {
             }
             Self::Resident(owner) => owner.capacity().get() as usize,
             Self::Accounted(owner) => owner.bytes(),
-            Self::Provided(capacity) => *capacity,
+            Self::Provided(owner) => owner.resident(),
+            Self::Fixed(owner) => owner.resident(),
         }
     }
 }

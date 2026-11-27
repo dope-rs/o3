@@ -44,11 +44,6 @@ impl<L: crate::depot::raw::Link> State<L> {
         state.tail = tail;
     }
 
-    unsafe fn append(ends: &cell::Cell<Self>, source: &mut Self, previous: Option<L::Item>) {
-        Self::set_back(ends, source.head, source.tail, previous.is_none());
-        *source = Self::EMPTY;
-    }
-
     fn set_front(ends: &cell::Cell<Self>, head: L, tail: L, empty: bool) {
         // SAFETY: no callback or Link method runs during these Copy field writes.
         let state = unsafe { &mut *ends.as_ptr() };
@@ -218,12 +213,10 @@ impl<L: crate::depot::raw::Link> Cell<L> {
         unsafe { State::push_back(&owner.0, index, previous) };
     }
 
-    /// Appends the proved disjoint source chain and empties its original owner.
-    pub fn append(
-        proof: depot::raw::Proof<(&Self, &mut Exclusive<L>, Option<L::Item>), fifo::Join>,
-    ) {
-        let (owner, source, previous) = proof.into_inner();
-        unsafe { State::append(&owner.0, &mut source.0, previous) };
+    /// Appends the proved disjoint nonempty source by its original endpoints.
+    pub fn append(proof: depot::raw::Proof<(&Self, L, L, Option<L::Item>), fifo::Join>) {
+        let (owner, head, tail, previous) = proof.into_inner();
+        State::set_back(&owner.0, head, tail, previous.is_none());
     }
 }
 
@@ -300,29 +293,6 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
     ) {
         unsafe { store.set_next(index, self.0.head) };
         self.0.head = index;
-    }
-
-    /// # Safety
-    /// This nonempty chain has one available tracked slot. The disjoint input
-    /// is transferred here and must subsequently be overwritten or forgotten.
-    pub(crate) unsafe fn move_one<const FRONT: bool, T>(
-        &mut self,
-        store: &slots::Store<T>,
-        value: &mut T,
-    ) {
-        store.debit(depot::capacity::Count::new(1));
-        let next = if FRONT {
-            self.0.head
-        } else {
-            slots::Index::NONE
-        };
-        let (index, slot) = unsafe { store.claim(Some(next)) };
-        unsafe { std::ptr::copy_nonoverlapping(value, slot.cast(), 1) };
-        if FRONT {
-            self.0.head = index;
-        } else {
-            unsafe { self.append_chain(store, Self::from_ends(index, index)) };
-        }
     }
 
     /// # Safety

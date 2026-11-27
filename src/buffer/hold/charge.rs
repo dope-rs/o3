@@ -1,7 +1,4 @@
-use crate::{
-    buffer,
-    buffer::{hold::Overflow, segments},
-};
+use crate::buffer::hold::Overflow;
 
 /// Logical ranges, resident admission bytes, and disposable runtime owners.
 /// Split owners may each charge their complete backing: `resident_bytes` is an
@@ -47,13 +44,6 @@ impl Charge {
         }
     }
 
-    pub(in crate::buffer) fn count_member<T: buffer::raw::Segment>(&mut self, owner: &T) {
-        if buffer::Residency::resident(owner) != 0 {
-            self.logical_bytes += owner.as_ref().len();
-            self.owners += 1;
-        }
-    }
-
     /// Combines two charges without erasing the first overflowing component.
     pub const fn try_add(self, other: Self) -> Result<Self, Overflow> {
         let (logical, overflow) = self.logical_bytes.overflowing_add(other.logical_bytes);
@@ -78,32 +68,6 @@ impl Charge {
             });
         }
         Ok(Self::from_commit(logical, resident, owners))
-    }
-}
-
-/// Borrowed topology and Segment's shared-range contract retain this subset
-/// within the chain's admitted length and cardinality.
-impl<T: buffer::raw::Segment> From<&segments::Chain<T>> for Charge {
-    #[inline(always)]
-    fn from(chain: &segments::Chain<T>) -> Self {
-        let mut charge = Self::default();
-        for owner in chain.segments() {
-            charge.count_member(owner);
-        }
-        charge.resident_bytes = buffer::Residency::resident(chain);
-        charge
-    }
-}
-
-impl<T: buffer::raw::Segment> From<&segments::Shape<T>> for Charge {
-    fn from(shape: &segments::Shape<T>) -> Self {
-        match shape {
-            segments::Shape::Empty => Self::default(),
-            segments::Shape::One(owner) => {
-                Self::from_owner(owner.len().get(), buffer::Residency::resident(owner))
-            }
-            segments::Shape::Many(owners) => Self::from(owners.as_chain()),
-        }
     }
 }
 

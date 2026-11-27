@@ -52,43 +52,31 @@ impl<'a, 'b, T, const N: usize> Script<'a, 'b, T, N> {
             peak,
         })
     }
-}
 
-unsafe impl<'a, T: 'a, const N: usize> depot::raw::LinkedBatch<'a, T, ()> for Script<'a, '_, T, N> {
-    type Output = Result<(), Error>;
-    type Error = (Self, capacity::Shortage);
-
-    fn nodes(&self) -> &'a depot::raw::Arena<T> {
-        self.nodes
-    }
-
-    fn count(&self) -> capacity::Count {
-        self.peak
-    }
-
-    fn reject(self, error: capacity::Shortage) -> Self::Error {
-        (self, error)
-    }
-
-    fn run(self, reserve: &mut slots::Reserve<T, &'a slots::Store<T>>) -> Self::Output {
+    pub fn try_apply(self) -> Result<Result<(), Error>, (Self, capacity::Shortage)> {
+        let mut reserve = match self.nodes.try_reserve(self.peak) {
+            Ok(reserve) => reserve,
+            Err(error) => return Err((self, error)),
+        };
         for (index, step) in self.steps.into_iter().enumerate() {
             match step {
                 Operation::Push(value) => unsafe {
                     let mut cursor = self.nodes.cursor(self.head);
-                    let claim = slots::Reserve::claim(depot::raw::Proof::new(&mut *reserve), value);
+                    let claim = slots::Reserve::claim(depot::raw::Proof::new(&mut reserve), value);
                     slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
                 },
                 Operation::Pop => {
-                    let entry = unsafe { self.nodes.front_entry(self.head) }
-                        .ok_or(Error::Empty { index })?;
+                    let Some(entry) = (unsafe { self.nodes.front_entry(self.head) }) else {
+                        return Ok(Err(Error::Empty { index }));
+                    };
                     let (_, slot) = entry.take();
                     slots::Reserve::recycle(unsafe {
-                        depot::raw::Proof::new((&mut *reserve, slot))
+                        depot::raw::Proof::new((&mut reserve, slot))
                     });
                 }
             }
         }
-        Ok(())
+        Ok(Ok(()))
     }
 }
 

@@ -7,6 +7,7 @@ use crate::{
             linked,
             linked::{fifo, head, slots},
         },
+        capacity,
         index::Initialized,
         queue::pool::fifo::Fifo,
         raw::Proof,
@@ -98,6 +99,13 @@ impl<T, Tag> Arena<T, Tag> {
         self.inner.available()
     }
 
+    pub fn try_reserve(
+        &self,
+        count: capacity::Count,
+    ) -> Result<slots::Reserve<T, &slots::Store<T>, Tag>, capacity::Shortage> {
+        slots::Reserve::try_new(&self.inner, count)
+    }
+
     pub fn vacant(&self) -> Option<slots::Vacant<T, &'_ slots::Store<T>, Tag>> {
         self.inner.vacant()
     }
@@ -167,6 +175,9 @@ pub(in crate::depot) use queues::{QueueBlock, QueueSlot};
 
 mod slabs;
 pub(in crate::depot) use slabs::{SlabCapacity, SlabLinks, SlabSlot};
+
+mod root;
+pub(in crate::depot) use root::RawSlot;
 
 mod indexed;
 pub(in crate::depot) use indexed::{IndexedBlock, IndexedHook, IndexedMeta, IndexedState};

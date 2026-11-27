@@ -9,7 +9,7 @@ pub use index::Index;
 pub use reserve::Reserve;
 pub use slot::{Live, Vacant};
 pub use store::Store;
-pub(crate) use store::{Capacity, Input, Node};
+pub(crate) use store::{Capacity, Node};
 
 use crate::depot::arena::{
     linked,

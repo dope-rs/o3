@@ -13,7 +13,7 @@ use o3::buffer::{
     Residency as _,
     hold::{
         self,
-        scope::{self, Input},
+        scope::{self, Deferred},
     },
     resident::{self, staging},
     storage,
@@ -35,11 +35,10 @@ fn materializes_policy_choices() {
             let want = snap.as_slice().as_ptr().wrapping_add(1);
 
             let sample = Tracker::begin();
-            let input = scope::Input::new(&snap, budget);
-            let result = input.try_plan(7..9);
+            let result = scope::Deferred::try_plan(&snap, budget, 7..9);
             let error = result.err().expect("range exceeds source");
             assert_eq!((error.start(), error.end(), error.len()), (7, 9, 7));
-            let plan = (input.try_plan(1..6)).expect("the snapshot range must be in bounds");
+            let plan = (scope::Deferred::try_plan(&snap, budget, 1..6)).expect("the snapshot range must be in bounds");
             let bound = plan.bind(hold::Policy::new(1, 2));
             assert_eq!(bound.ceiling(), 8);
             let bytes = bound.as_slice();
@@ -52,8 +51,7 @@ fn materializes_policy_choices() {
             assert_eq!(shared.resident(), 8);
 
             let (copied, alloc) = Tracker::measure(|| {
-                let bound = scope::Input::new(&snap, budget)
-                    .defer_all()
+                let bound = scope::Deferred::all(&snap, budget)
                     .bind(hold::Policy::compact());
                 assert_eq!(bound.ceiling(), 7);
                 bound.try_into()
@@ -183,7 +181,7 @@ fn cursor_charges_budget() {
             let bytes = (storage::Shared::try_from(&mut source))
                 .expect("vector sharing must allocate metadata");
             let source = bytes.as_slice().as_ptr().wrapping_add(2);
-            let plan = (Input::new(&bytes, &budget).try_plan(2..6))
+            let plan = (Deferred::try_plan(&bytes, &budget, 2..6))
                 .expect("the bytes range must be in bounds");
 
             let act = {
@@ -210,7 +208,7 @@ fn returns_inputs() {
             let budget = &budget;
             let source = (storage::Shared::try_copy(b"one-four"))
                 .expect("the rejection source must allocate");
-            let input = scope::Input::new(&source, budget).defer_all();
+            let input = scope::Deferred::all(&source, budget);
 
             let bound = input.bind(hold::Policy::compact());
             let error = bound
@@ -253,7 +251,7 @@ fn retries_staging() {
                 let denied = {
                     let blocker = (resident::Exact::try_copy(budget, &[b'r'; 16]))
                         .expect("the remaining sixteen bytes must allocate");
-                    let plan = (scope::Input::new(&window, budget).try_plan(2..6))
+                    let plan = (scope::Deferred::try_plan(&window, budget, 2..6))
                         .expect("the four-byte range must fit");
                     let sample = Tracker::begin();
                     bound = plan.bind(hold::Policy::share());

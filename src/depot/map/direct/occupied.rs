@@ -1,4 +1,4 @@
-use std::marker;
+use std::{marker, ptr};
 
 use crate::depot::{map::direct, queue::links, raw::Live};
 
@@ -14,9 +14,8 @@ impl<'a, K: crate::depot::raw::Key, V> Occupied<'a, K, V> {
         live: Live<(&'a mut direct::Table<K, V>, C), links::Index, P>,
     ) -> (Occupied<'a, K, V, P>, C) {
         let ((table, context), index) = live.into_inner();
-        let slot = unsafe { table.block.get_unchecked(index.get()) };
         // SAFETY: the consumed live proof retains this initialized slot's exact key.
-        let (key, _) = unsafe { slot.live() };
+        let (key, _) = unsafe { direct::raw::Entry::occupied(table, index.get()) };
         (
             Occupied {
                 table,
@@ -35,10 +34,6 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
 
     pub fn key(&self) -> K {
         self.key
-    }
-
-    pub(in crate::depot) fn index(&self) -> usize {
-        self.key.index()
     }
 
     pub fn table(&self) -> &direct::Table<K, V> {
@@ -69,11 +64,16 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
         self.take().1
     }
 
+    fn vacate(&mut self) -> ptr::NonNull<V> {
+        // SAFETY: this owner retains the exact initialized row in its original table.
+        let row =
+            ptr::NonNull::from(unsafe { self.table.block.get_unchecked_mut(self.key.index()) });
+        unsafe { self.table.vacate(row) }
+    }
+
     /// Disarms value destruction while retaining the exact vacant table loan.
-    pub fn into_uninit(self) -> direct::Vacant<'a, K, V, P> {
-        // SAFETY: this exact occupied key was admitted within its u32-sized table.
-        let index = unsafe { links::Index::new_usize(self.index()) };
-        unsafe { self.table.vacate(index) };
+    pub fn into_uninit(mut self) -> direct::Vacant<'a, K, V, P> {
+        self.vacate();
         direct::Vacant {
             table: self.table,
             key: self.key,
@@ -81,19 +81,9 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
         }
     }
 
-    pub fn take(self) -> (direct::Vacant<'a, K, V, P>, V) {
-        // SAFETY: this exact occupied key was admitted within its u32-sized table.
-        let index = unsafe { links::Index::new_usize(self.index()) };
-        unsafe { self.take_at(index) }
-    }
-
-    /// # Safety
-    /// `index` is this occupied entry's previously resolved exact table position.
-    pub(in crate::depot) unsafe fn take_at(
-        self,
-        index: links::Index,
-    ) -> (direct::Vacant<'a, K, V, P>, V) {
-        let value = unsafe { self.table.vacate(index).as_ptr().read() };
+    pub fn take(mut self) -> (direct::Vacant<'a, K, V, P>, V) {
+        // SAFETY: vacating transfers this original value's sole destruction right.
+        let value = unsafe { self.vacate().as_ptr().read() };
         (
             direct::Vacant {
                 table: self.table,
@@ -104,15 +94,8 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
         )
     }
 
-    pub fn discard(self) {
-        // SAFETY: this exact occupied key was admitted within its u32-sized table.
-        let index = unsafe { links::Index::new_usize(self.index()) };
-        unsafe { self.discard_at(index) };
-    }
-
-    /// # Safety
-    /// `index` is this occupied entry's previously resolved exact table position.
-    pub(in crate::depot) unsafe fn discard_at(self, index: links::Index) {
-        unsafe { self.table.vacate(index).as_ptr().drop_in_place() };
+    pub fn discard(mut self) {
+        // SAFETY: the table no longer owns this exact resident value.
+        unsafe { self.vacate().as_ptr().drop_in_place() };
     }
 }

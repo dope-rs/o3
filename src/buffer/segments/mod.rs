@@ -5,28 +5,6 @@
 use std::{mem, num::NonZero};
 
 use assembly::total;
-pub use chain::{
-    Chain,
-    edit::drain::Drain,
-    front::Front,
-    many::{
-        Many,
-        flatten::{self, Flatten},
-    },
-    pooled::{Members, Pooled},
-    view::{cursor::Cursor, iter::Iter},
-};
-use handles::Key;
-pub use handles::{
-    handle::Handle,
-    header::Header,
-    pool::{Pool, exact::Exact},
-};
-pub use shape::{
-    Shape,
-    nonempty::Nonempty,
-    owners::Owners,
-};
 
 use crate::{buffer::write::consume, depot::capacity, mem::rc};
 
@@ -34,7 +12,8 @@ pub mod assembly;
 pub mod queue;
 
 pub mod scatter;
-mod shape;
+pub mod source;
+pub use source::{Normalize, Source};
 
 /// A fixed metadata pool cannot admit the requested transition.
 #[repr(usize)]
@@ -75,25 +54,15 @@ pub struct Plan {
     pub chains: usize,
 }
 
-/// Cardinality, visible bytes and resident bytes of a nonempty segment sequence.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct Totals {
-    pub count: NonZero<u32>,
-    pub len: usize,
-    pub resident: usize,
-}
-
 const _: () = {
     assert!(mem::size_of::<Error>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Plan>() == 2 * mem::size_of::<usize>());
 };
 
-mod chain;
-mod handles;
+mod key;
 
 /// Exact segment cardinality in the metadata index domain.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
 pub struct Count(u32);
 
@@ -169,8 +138,6 @@ impl Count {
 const _: () = {
     assert!(mem::size_of::<Count>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Plural>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Chain<(), Pool<()>>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Chain<(), &'static Header<()>>>() == 2 * mem::size_of::<usize>());
 };
 
 mod tail;

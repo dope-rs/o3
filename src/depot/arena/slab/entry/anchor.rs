@@ -43,15 +43,24 @@ where
 
     /// Installs the first value and returns its identity.
     pub fn insert(self, value: T) -> key::Handle<Tag, MAX> {
-        let key = self.key();
-        drop(self.entry.install(value));
-        key
+        self.occupy(value).0
     }
 
     /// Installs the first value and projects it at its final address.
-    pub fn occupy(self, value: T) -> (key::Handle<Tag, MAX>, pin::Pin<&'a mut T>) {
+    pub fn occupy(mut self, value: T) -> (key::Handle<Tag, MAX>, pin::Pin<&'a mut T>) {
+        self.entry.uninit().write(value);
+        // SAFETY: the exact reserved value was initialized above.
+        unsafe { self.assume_init() }
+    }
+
+    /// # Safety
+    /// The exact reserved value is initialized, unborrowed, and was not previously pinned.
+    pub(in crate::depot) unsafe fn assume_init(
+        self,
+    ) -> (key::Handle<Tag, MAX>, pin::Pin<&'a mut T>) {
         let key = self.key();
-        let busy = self.entry.install(value);
+        // SAFETY: this consumes the same initialized reservation.
+        let busy = unsafe { self.entry.assume_init() };
         // SAFETY: the installed value stays at this slot address for the pinned
         // owner's full returned loan; the exclusive slot exposes no move-out API.
         (key, unsafe { pin::Pin::new_unchecked(busy.into_mut()) })

@@ -25,7 +25,7 @@ impl<'a, T: buffer::raw::Segment> Tail<'a, T> {
         let bytes = unsafe { self.source.as_ref().get_unchecked(..self.amount) };
         buffer::View {
             source: self.source,
-            bytes,
+            proof: bytes,
         }
     }
 

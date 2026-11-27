@@ -105,7 +105,12 @@ pub struct Guard<'a, T, const N: usize, const REVERSE: bool = false, P = ()> {
     entries: &'a mut [mem::MaybeUninit<T>; N],
     /// Initialized prefix length, advanced only by an admitted vacancy.
     len: usize,
-    phase: marker::PhantomData<P>,
+    phase: P,
+}
+
+pub struct Row<'loan, 'a, 'source, T, V, const N: usize, const REVERSE: bool> {
+    source: &'source V,
+    guard: &'loan mut Guard<'a, T, N, REVERSE, slice::Iter<'source, V>>,
 }
 
 /// Marks a guard with an initialized prefix and an exact next uninitialized position.
@@ -133,31 +138,20 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE> {
         Self {
             entries,
             len: 0,
-            phase: marker::PhantomData,
+            phase: (),
         }
     }
 
-    /// Maps an admitted source into at most one value per initialized position.
-    /// On failure, the caller retains the initialized prefix for rollback.
-    pub fn try_map<'source, U, V, E>(
+    /// Retains one destination vacancy per admitted source position.
+    pub fn from_source<'source, U, V>(
         entries: &'a mut [mem::MaybeUninit<U>; N],
         source: &'source Prefix<'_, '_, V, N>,
-        mut map: impl FnMut(&'source V) -> Result<Option<T>, E>,
-    ) -> Result<Self, (Self, E)> {
-        let guard = Self {
+    ) -> Guard<'a, T, N, REVERSE, slice::Iter<'source, V>> {
+        Guard {
             entries: crate::mem::raw::cast_uninit(entries),
             len: 0,
-            phase: marker::PhantomData,
-        };
-        source.as_slice().iter().try_fold(guard, |guard, value| {
-            match map(value) {
-                // Each preceding source position inserted at most one value,
-                // so this source position proves a vacancy below N.
-                Ok(Some(value)) => Ok(guard.phase::<Vacant>().insert(value)),
-                Ok(None) => Ok(guard),
-                Err(error) => Err((guard, error)),
-            }
-        })
+            phase: source.as_slice().iter(),
+        }
     }
 
     /// Completes the array or transfers initialization to its next position.
@@ -165,9 +159,34 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE> {
         self,
     ) -> ops::ControlFlow<Guard<'a, T, N, REVERSE, Full>, Guard<'a, T, N, REVERSE, Vacant>> {
         if self.len < N {
-            return ops::ControlFlow::Continue(self.phase());
+            return ops::ControlFlow::Continue(self.phase(Vacant));
         }
-        ops::ControlFlow::Break(self.phase())
+        ops::ControlFlow::Break(self.phase(Full))
+    }
+}
+
+impl<'a, 'source, T, V, const N: usize, const REVERSE: bool>
+    Guard<'a, T, N, REVERSE, slice::Iter<'source, V>>
+{
+    pub fn next_source(&mut self) -> Option<Row<'_, 'a, 'source, T, V, N, REVERSE>> {
+        let source = self.phase.next()?;
+        Some(Row { source, guard: self })
+    }
+
+    pub fn finish(self) -> Guard<'a, T, N, REVERSE> {
+        self.phase(())
+    }
+}
+
+impl<'source, T, V, const N: usize, const REVERSE: bool>
+    Row<'_, '_, 'source, T, V, N, REVERSE>
+{
+    pub fn source(&self) -> &'source V {
+        self.source
+    }
+
+    pub fn insert(self, value: T) {
+        self.guard.write(value);
     }
 }
 
@@ -216,10 +235,8 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE, Vacant
 
     /// Initializes this position once and returns the extended prefix.
     pub fn insert(mut self, value: T) -> Guard<'a, T, N, REVERSE> {
-        // SAFETY: the owned vacancy proves len < N, so insertion cannot overflow.
-        unsafe { self.entries.get_unchecked_mut(self.len).write(value) };
-        self.len += 1;
-        self.phase()
+        self.write(value);
+        self.phase(())
     }
 }
 
@@ -250,15 +267,23 @@ impl<'a, T, const N: usize, const REVERSE: bool, P> Guard<'a, T, N, REVERSE, P> 
         let this = mem::ManuallyDrop::new(self);
         // SAFETY: consuming this guard transfers its exclusive initialized prefix once.
         let entries = unsafe { ptr::read(&this.entries) };
+        // SAFETY: this consumed guard transfers or releases each field exactly once.
+        drop(unsafe { ptr::read(&this.phase) });
         (entries, this.len)
     }
 
-    fn phase<Q>(self) -> Guard<'a, T, N, REVERSE, Q> {
+    fn write(&mut self, value: T) {
+        // SAFETY: the private caller retains one exact vacancy in this guard.
+        unsafe { self.entries.get_unchecked_mut(self.len).write(value) };
+        self.len += 1;
+    }
+
+    fn phase<Q>(self, phase: Q) -> Guard<'a, T, N, REVERSE, Q> {
         let (entries, len) = self.into_parts();
         Guard {
             entries,
             len,
-            phase: marker::PhantomData,
+            phase,
         }
     }
 }

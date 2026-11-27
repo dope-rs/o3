@@ -166,14 +166,14 @@ impl<C: crate::depot::raw::ChainCount> Chain<C> {
     }
 
     /// # Safety
-    /// The index belongs to this reciprocal chain and `front` may be true only at its head.
+    /// This hook is linked at `index` in this chain; `front` may be true only at its head.
     pub(in crate::depot) unsafe fn rotate<H: raw::Hooks + ?Sized>(
         &self,
         hooks: &H,
         index: links::Index,
+        hook: &links::Hook,
         front: bool,
     ) {
-        let hook = unsafe { hooks.hook_raw(index) };
         let Some(next) = hook.next_index() else {
             return;
         };
@@ -212,19 +212,6 @@ impl Chain {
         self.tail.set(source.tail.get());
         source.head.set(links::Index::END);
         source.tail.set(links::Index::END);
-    }
-
-    /// # Safety
-    /// The occupied slot and both of its original neighbors still bound the withdrawn gap.
-    pub(in crate::depot) unsafe fn restore<H: raw::Hooks + ?Sized>(
-        &self,
-        hooks: &H,
-        index: links::Index,
-    ) {
-        let hook = unsafe { hooks.hook_raw(index) };
-        let (left, right) = unsafe { self.neighbors(hooks, hook.prev_index(), hook.next_index()) };
-        left.set(index.raw());
-        right.set(index.raw());
     }
 }
 

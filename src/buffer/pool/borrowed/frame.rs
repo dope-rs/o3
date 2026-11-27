@@ -1,59 +1,26 @@
-use crate::buffer::{
-    pool,
-    pool::{borrowed, owners},
-    raw, storage,
-};
+use crate::buffer::pool::borrowed;
 
-/// An initialized frame retaining its payload range for exact rejection.
-pub struct Frame<'pool> {
-    pub(in crate::buffer::pool::borrowed) payload: borrowed::Slice<'pool>,
-    pub(in crate::buffer::pool::borrowed) start: u32,
-    pub(in crate::buffer::pool::borrowed) end: u32,
+/// One admitted framing change borrowing its original exclusive slot.
+pub struct Frame<'frame, 'pool> {
+    pub(in crate::buffer::pool::borrowed) payload: &'frame mut borrowed::Slice<'pool>,
+    pub(in crate::buffer::pool::borrowed) prefix: u32,
+    pub(in crate::buffer::pool::borrowed) suffix: u32,
 }
 
-impl<'pool> Frame<'pool> {
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
+impl Frame<'_, '_> {
     pub fn len(&self) -> usize {
-        (self.end - self.start) as usize
-    }
-
-    pub fn prefix_mut(&mut self) -> &mut [u8] {
-        let len = (self.payload.start - self.start) as usize;
-        // SAFETY: construction proves this prefix inside the exclusive initialized slot.
-        unsafe { raw::range_mut(self.payload.span.data(), self.start as usize, len) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        let len = self.len();
-        // SAFETY: construction retains both frame bounds with the exact exclusive slot.
-        unsafe { raw::range_mut(self.payload.span.data(), self.start as usize, len) }
+        self.payload.len() + self.prefix as usize + self.suffix as usize
     }
 
     pub fn payload_end(&self) -> usize {
-        (self.payload.end - self.start) as usize
+        self.prefix as usize + self.payload.len()
     }
 
-    pub fn payload_mut(&mut self) -> &mut [u8] {
-        self.payload.as_mut_slice()
-    }
-
-    pub fn into_slice(self) -> borrowed::Slice<'pool> {
-        self.payload
-    }
-
-    pub fn join(self) -> borrowed::Slice<'pool> {
-        let mut payload = self.payload;
-        payload.start = self.start;
-        payload.end = self.end;
-        payload
-    }
-
-    pub fn freeze(self) -> storage::Shared<owners::Edge<owners::Plain, pool::Borrowed<'pool>>> {
-        self.join().freeze()
+    pub fn join(self) {
+        // SAFETY: try_frame admitted this prefix before the same live payload.
+        self.payload.data = unsafe { self.payload.data.sub(self.prefix as usize) };
+        self.payload.span.len += self.prefix + self.suffix;
     }
 }
 
-const _: () = assert!(size_of::<Frame<'static>>() == 4 * size_of::<usize>());
+const _: () = assert!(size_of::<Frame<'static, 'static>>() == 2 * size_of::<usize>());

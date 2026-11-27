@@ -240,8 +240,7 @@ fn keeps_both_charges() {
         buf.write_slice(b"abcdefghijkl").expect("accounted append");
         let ptr = buf.as_slice().as_ptr();
         {
-            let kept = (scope::Input::new(&buf, &target)
-                .defer_all()
+            let kept = (scope::Deferred::all(&buf, &target)
                 .bind(hold::Policy::new(1, 1))
                 .try_into())
             .expect("staged bytes must fit the target budget");

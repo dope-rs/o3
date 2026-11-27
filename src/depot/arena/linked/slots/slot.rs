@@ -22,7 +22,7 @@ impl<T, H: linked::Source<T>, Tag, const LIVE: bool> Slot<T, H, Tag, LIVE> {
     /// # Safety
     /// The owner holds this exact unlinked slot and its return credit. Its payload is
     /// initialized exactly when LIVE, with no outstanding loans.
-    pub(in crate::depot) unsafe fn detached(owner: H, index: slots::Index<Tag>) -> Self {
+    pub(crate) unsafe fn detached(owner: H, index: slots::Index<Tag>) -> Self {
         Self {
             owner,
             index,
@@ -132,6 +132,21 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
     pub(in crate::depot) unsafe fn append_to(self, queue: &mut fifo::Fifo<Tag>) {
         let (owner, index) = unsafe { self.into_raw_parts() };
         unsafe { queue.link::<_, false>(owner.store(), index) };
+    }
+}
+
+impl<T, M: Copy, Tag, const TRACK: bool> Live<(T, M), slots::Borrow<'_, (T, M), TRACK>, Tag> {
+    /// Moves the payload to its final storage and returns this slot.
+    pub fn take_into(self, place: &mut mem::MaybeUninit<T>) {
+        let (slots::Borrow(store), index) = unsafe { self.into_raw_parts() };
+        let node = unsafe { store.slot(index.raw()) };
+        // SAFETY: this detached pair owns T; Copy metadata needs no destruction.
+        unsafe {
+            place
+                .as_mut_ptr()
+                .write(ptr::addr_of!((*node.value_ptr()).0).read());
+        }
+        store.recycle(index.raw(), node, TRACK);
     }
 }
 

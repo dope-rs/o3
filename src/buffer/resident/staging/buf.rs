@@ -322,7 +322,7 @@ impl Buf<'_> {
 
 // SAFETY: Buf retains the source and cursor validated by this exclusive branded prefix.
 unsafe impl buffer::raw::Consume for Buf<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, '_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
         Self::advance(buffer::raw::Selection::from(prefix));
     }
 }
@@ -339,6 +339,10 @@ impl<'d> buffer::Source for Buf<'d> {
 }
 
 impl buffer::Cursor for Buf<'_> {
+    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
+        view
+    }
+
     fn try_get<'a>(&'a self, range: ops::Range<usize>) -> Result<Self::View<'a>, range::Error> {
         self.view().try_get(range)
     }

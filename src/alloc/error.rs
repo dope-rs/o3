@@ -24,5 +24,11 @@ impl From<Overflow> for Error {
     }
 }
 
+impl From<std::convert::Infallible> for Error {
+    fn from(value: std::convert::Infallible) -> Self {
+        match value {}
+    }
+}
+
 const _: () = assert!(mem::size_of::<Error>() == 1);
 const _: () = assert!(mem::size_of::<Result<(), Error>>() == 1);

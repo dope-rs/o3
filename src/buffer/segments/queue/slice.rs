@@ -1,14 +1,12 @@
-use std::{mem, num::NonZero, ops};
+use std::{mem, ops};
 
 use crate::{
     buffer,
     buffer::{
-        Residency as _, hold, is_within, segments,
-        segments::{assembly::total, queue},
+        hold, is_within, segments,
+        segments::queue,
         storage,
     },
-    depot,
-    depot::capacity,
 };
 
 /// A validated logical byte range tied to its immutable queue owner.
@@ -77,14 +75,14 @@ impl<'a, T> Slice<'a, T> {
     /// Retains each projected owner within `policy`, copying through `retain`
     /// when its complete allocation would exceed that owner's bound.
     /// Failure releases every copied owner and reserved metadata slot.
-    pub fn try_bound(
+    pub fn try_bound<'d>(
         &self,
-        pool: &segments::Pool<T>,
+        pool: &segments::source::Pool<'d>,
         retain: &hold::Retention<T>,
         policy: hold::Policy,
-    ) -> Result<segments::Chain<T>, queue::RetainError>
+    ) -> Result<segments::Source<'d>, queue::RetainError>
     where
-        T: buffer::raw::Segment,
+        T: buffer::raw::Segment + buffer::raw::Convert<buffer::resident::Shared<'d>>,
     {
         let (count, logical) = if self.end == self.queue.len {
             let first = if self.start == 0 {
@@ -100,18 +98,13 @@ impl<'a, T> Slice<'a, T> {
         } else {
             (segments::Count::new(self.views(0, 0).count() as u32), 0)
         };
-        pool.try_build(&Projected {
-            source: self,
-            count,
-            logical,
-            retain,
-            policy,
-        })
+        let first = if logical == 0 { 0 } else { self.queue.segments() as u32 - count.into_raw() };
+        pool.try_build(self, count, first, logical, retain, policy)
     }
 
     /// Emits at most one view per original owner, retaining the same immutable
     /// queue whose segment capacity bounds the complete traversal to u32.
-    pub(in crate::buffer::segments::queue) fn views(
+    pub(in crate::buffer::segments) fn views(
         &self,
         first: u32,
         logical: u32,
@@ -143,126 +136,3 @@ impl<'a, T> Slice<'a, T> {
 }
 
 const _: () = assert!(mem::size_of::<Slice<'static, u64>>() == 2 * mem::size_of::<u64>());
-
-pub(in crate::buffer::segments) struct Projected<'source, T: buffer::raw::Segment> {
-    source: &'source queue::Slice<'source, T>,
-    count: segments::Count,
-    logical: u32,
-    retain: &'source hold::Retention<T>,
-    policy: hold::Policy,
-}
-
-struct Views<'plan, 'source, T: buffer::raw::Segment, I> {
-    inner: I,
-    remaining: capacity::Count,
-    plan: &'plan Projected<'source, T>,
-    resident: usize,
-}
-
-// SAFETY: projection preserves one output or failure for each unchanged source owner.
-unsafe impl<T: buffer::raw::Segment> depot::raw::Input<storage::NonEmpty<T>> for &Projected<'_, T> {
-    type Item = Result<storage::NonEmpty<T>, queue::RetainError>;
-    type Error = queue::RetainError;
-    type Context = ();
-    type Output = (usize, usize);
-
-    fn count(&self) -> capacity::Count {
-        capacity::Count::new(self.count.into_raw())
-    }
-
-    fn reject(self, error: capacity::Shortage) -> Self::Error {
-        segments::Error::SegmentCapacity(error).into()
-    }
-}
-
-// SAFETY: this traversal retains the exact source, copy authority, and measured count.
-unsafe impl<T: buffer::raw::Segment> depot::raw::Start<storage::NonEmpty<T>> for &Projected<'_, T> {
-    /// Zero starts at owner zero; a positive origin retains the measured
-    /// suffix's first owner through count and the unchanged queue borrow.
-    fn start(
-        self,
-    ) -> (
-        impl depot::raw::Exact<Item = Self::Item, Output = Self::Output>,
-        (),
-    ) {
-        let first = if self.logical == 0 {
-            0
-        } else {
-            self.source.queue.segments() as u32 - self.count.into_raw()
-        };
-        (
-            Views {
-                inner: self.source.views(first, self.logical),
-                remaining: capacity::Count::new(self.count.into_raw()),
-                plan: self,
-                resident: 0,
-            },
-            (),
-        )
-    }
-}
-
-impl<'source, T: buffer::raw::Segment, I> Views<'_, 'source, T, I> {
-    fn project(
-        &mut self,
-        view: storage::NonEmpty<buffer::View<'source, T>>,
-    ) -> Result<storage::NonEmpty<T>, queue::RetainError> {
-        let logical = view.len();
-        let owner = if self
-            .plan
-            .policy
-            .allows_share(logical, || view.get_ref().source.resident())
-        {
-            view.try_retain().map_err(segments::Error::Retain)?
-        } else {
-            // SAFETY: this nonempty view is contained in the queue's
-            // u32-bounded logical range and supplies exactly these bytes.
-            let source = unsafe {
-                buffer::raw::Slices::new(
-                    NonZero::new_unchecked(logical.get() as u32),
-                    [view.get_ref().as_slice()],
-                )
-            };
-            self.plan
-                .retain
-                .try_item(source)
-                .map_err(queue::RetainError::Copy)?
-        };
-        self.resident = total::Error::resident(self.resident, owner.resident())
-            .map_err(segments::Error::from)?;
-        Ok(owner)
-    }
-}
-
-impl<'source, T: buffer::raw::Segment, I> Iterator for Views<'_, 'source, T, I>
-where
-    I: Iterator<Item = storage::NonEmpty<buffer::View<'source, T>>>,
-{
-    type Item = Result<storage::NonEmpty<T>, queue::RetainError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let view = self.inner.next()?;
-        self.remaining = capacity::Count::new(self.remaining.raw().wrapping_sub(1));
-        Some(self.project(view))
-    }
-}
-
-// SAFETY: constructors pair the measured immutable slice with its unchanged
-// iterator. Every emitted item, including an error, consumes one reservation.
-unsafe impl<'source, T: buffer::raw::Segment, I> depot::raw::Exact for Views<'_, 'source, T, I>
-where
-    I: Iterator<Item = storage::NonEmpty<buffer::View<'source, T>>>,
-{
-    type Output = (usize, usize);
-
-    fn remaining(&self) -> capacity::Count {
-        self.remaining
-    }
-
-    unsafe fn finish(self) -> Self::Output {
-        (self.plan.source.len(), self.resident)
-    }
-}
-
-const _: () =
-    assert!(mem::size_of::<Projected<'static, storage::Shared>>() == 5 * mem::size_of::<usize>());

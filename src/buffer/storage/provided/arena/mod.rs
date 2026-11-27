@@ -5,17 +5,19 @@ pub(in crate::buffer::storage::provided) mod owner;
 pub(in crate::buffer::storage::provided) mod root;
 pub(in crate::buffer::storage::provided) mod vacant;
 
-mod entry;
+pub(in crate::buffer) mod entry;
+pub mod native;
 mod nodes;
 
 use std::{cell, marker, mem, num, pin, ptr, slice};
 
 pub(in crate::buffer::storage::provided) use entry::Entry;
+pub use entry::Layout;
 pub(in crate::buffer::storage::provided) use nodes::{Empty, Ready};
 use root::Root;
 pub(in crate::buffer::storage::provided) use root::State;
 
-type Link<'d> = ptr::NonNull<Entry<'d>>;
+type Link<'d, L> = ptr::NonNull<Entry<'d, L>>;
 
 use crate::{
     alloc,
@@ -27,21 +29,22 @@ use crate::{
 
 /// Inactive allocation; no item or charge exists outside its private scope.
 #[repr(transparent)]
-pub struct Arena<T, C = (), L = cell::Cell<u32>> {
-    entries: tail::Block<Header<C>, mem::MaybeUninit<Slot<'static, T, L>>, num::NonZero<u32>>,
+pub struct Arena<T, C = (), L: Layout = cell::Cell<u32>> {
+    entries: tail::Block<Header<C, L>, mem::MaybeUninit<Slot<'static, T, L>>, num::NonZero<u32>>,
 }
 
 #[repr(C)]
-struct Header<C, S = mem::MaybeUninit<State<'static>>> {
+struct Header<C, L: Layout, S = mem::MaybeUninit<State<'static, L>>> {
     state: S,
     context: C,
+    layout: marker::PhantomData<L>,
 }
 
-pub(in crate::buffer::storage::provided) struct Scope<'d, T, L> {
+pub(in crate::buffer::storage::provided) struct Scope<'d, T, L: Layout> {
     slots: slice::Iter<'d, arena::Slot<'d, T, L>>,
 }
 
-impl<T, C, L> Arena<T, C, L> {
+impl<T, C, L: Layout> Arena<T, C, L> {
     /// Allocates the exact arena before its context is constructed.
     pub fn try_allocate(
         entries: num::NonZero<u32>,
@@ -51,12 +54,13 @@ impl<T, C, L> Arena<T, C, L> {
     }
 
     fn initialize(
-        memory: tail::Uninit<Header<C>, Slot<'static, T, L>, num::NonZero<u32>>,
+        memory: tail::Uninit<Header<C, L>, Slot<'static, T, L>, num::NonZero<u32>>,
         context: C,
     ) -> Self {
         let header = Header {
             state: mem::MaybeUninit::uninit(),
             context,
+            layout: marker::PhantomData,
         };
         Self {
             entries: memory.init(header),
@@ -76,7 +80,7 @@ impl<T, C, L> Arena<T, C, L> {
     fn scope_in<S, R>(
         &mut self,
         state: pin::Pin<&mut S>,
-        resident: mem::MaybeUninit<usize>,
+        resident: L::Shared,
         run: impl for<'d> FnOnce(
             region::Token<region::Identity<'d>>,
             Root<'d, T, C, L>,
@@ -105,7 +109,7 @@ impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
         terminal: &mut O::Terminal,
         op: O,
     ) -> O::Output {
-        let resident = mem::MaybeUninit::new(self.context().resident().get() as usize);
+        let resident = self.context().resident();
         let mut input = (self, state, terminal);
         brand::scope_pinned(pin::Pin::new(&mut input), |token, regions, input| {
             let (arena, state, terminal) = input.get_mut();
@@ -123,7 +127,7 @@ impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
     }
 }
 
-impl<'d, T, L> Scope<'d, T, L> {
+impl<'d, T, L: Layout> Scope<'d, T, L> {
     fn finish(self, mut release: impl FnMut(slot::Occupied<'d, T>)) {
         for slot in self.slots {
             // SAFETY: the callback ended all issued access; budgets and the
@@ -136,7 +140,7 @@ impl<'d, T, L> Scope<'d, T, L> {
 }
 
 const _: () = {
-    assert!(!mem::needs_drop::<State<'_>>());
+    assert!(!mem::needs_drop::<State<'_, ()>>());
     assert!(size_of::<Arena<(), (), ()>>() == size_of::<usize>());
     assert!(size_of::<Root<'_, (), (), ()>>() == size_of::<usize>());
 };
@@ -147,8 +151,7 @@ impl<T, C> Arena<T, C> {
     pub(in crate::buffer) unsafe fn enter_scope(&mut self) -> (Root<'_, T, C>, impl FnOnce() + '_) {
         // SAFETY: the caller retains this inactive arena and executes the
         // returned terminal after all issued access ends, before releasing it.
-        let (root, scope) =
-            unsafe { self.enter(self.capacity().get(), mem::MaybeUninit::uninit()) };
+        let (root, scope) = unsafe { self.enter(self.capacity().get(), ()) };
         (root, move || scope.finish(drop))
     }
 
@@ -161,7 +164,7 @@ impl<T, C> Arena<T, C> {
             pin::Pin<&'d mut S>,
         ) -> R,
     ) -> R {
-        self.scope_in(state, mem::MaybeUninit::uninit(), run)
+        self.scope_in(state, (), run)
     }
 }
 impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
@@ -174,27 +177,24 @@ impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
             pin::Pin<&'d mut S>,
         ) -> R,
     ) -> R {
-        let resident = mem::MaybeUninit::new(self.context().resident().get() as usize);
+        let resident = self.context().resident();
         self.scope_in(state, resident, run)
     }
 }
 
 #[repr(C, align(8))]
-pub(in crate::buffer::storage::provided) struct Slot<'d, T, L> {
-    entry: arena::Entry<'d>,
-    layout: marker::PhantomData<L>,
+pub(in crate::buffer::storage::provided) struct Slot<'d, T, L: Layout> {
+    entry: arena::Entry<'d, L>,
     item: cell::UnsafeCell<mem::MaybeUninit<T>>,
 }
 
 impl<T> Slot<'_, T, cell::Cell<u32>> {
     pub(in crate::buffer::storage::provided) fn set_resident(&self, resident: u32) {
-        self.entry
-            .resident
-            .set(mem::MaybeUninit::new(resident as usize));
+        self.entry.resident.set(mem::MaybeUninit::new(resident));
     }
 }
 
-impl<T, L> Slot<'_, T, L> {
+impl<T, L: Layout> Slot<'_, T, L> {
     /// # Safety
     /// The caller exclusively owns the initialized item after all projections end.
     unsafe fn occupied(&self) -> slot::Occupied<'_, T> {

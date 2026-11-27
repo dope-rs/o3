@@ -23,6 +23,12 @@ unsafe impl Extent for NonZero<u32> {
     }
 }
 
+unsafe impl Extent for NonZero<u16> {
+    fn len(&self) -> usize {
+        usize::from(self.get())
+    }
+}
+
 unsafe impl Extent for NonZero<usize> {
     fn len(&self) -> usize {
         self.get()

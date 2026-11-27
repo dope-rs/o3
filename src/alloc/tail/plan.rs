@@ -64,7 +64,7 @@ impl<H, T, N: alloc::raw::TailExtent> Plan<H, T, N> {
         self.value.len()
     }
 
-    pub(in crate::alloc::tail) const fn extent(self) -> N {
+    pub(crate) const fn extent(self) -> N {
         self.value
     }
 }

@@ -1,4 +1,4 @@
-use std::{mem, num};
+use std::{mem, num, slice};
 
 use crate::{buffer, buffer::bytes::window::Capacity};
 
@@ -23,6 +23,16 @@ impl<P: crate::buffer::raw::Policy, const MAX_CAPACITY: usize> State<P, MAX_CAPA
 
     pub(in crate::buffer) fn as_slice(&self) -> &[u8] {
         buffer::raw::Prefix::as_slice(self)
+    }
+
+    pub(in crate::buffer) fn spare(&mut self) -> buffer::write::Spare<'_> {
+        let pointer = self.buf.data().cast_mut().cast::<mem::MaybeUninit<u8>>();
+        let start = self.head as usize;
+        let len = (self.cap.get() - self.head) as usize;
+        // SAFETY: head excludes every published range and this loan owns the unpublished suffix.
+        let spare = unsafe { slice::from_raw_parts_mut(pointer.add(start), len) };
+        // SAFETY: the same allocation owns the suffix and its unchanged initialization word.
+        unsafe { buffer::write::Spare::from_parts(spare, &mut self.head) }
     }
 }
 
