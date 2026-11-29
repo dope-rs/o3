@@ -60,4 +60,10 @@ impl From<spans::Gap> for Error {
     }
 }
 
+impl From<std::convert::Infallible> for Error {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
 const _: () = assert!(size_of::<Error>() == 2 * size_of::<usize>());

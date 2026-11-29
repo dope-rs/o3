@@ -85,6 +85,16 @@ impl<'a, T, Tag> entry::Live<'a, T, Tag, Occupied> {
         let value = unsafe { core.value(index) };
         (key, value)
     }
+    /// Projects storage without borrowing the whole value.
+    /// Raw accesses must stay within this owner loan and preserve existing field loans.
+    pub fn project_raw(
+        live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<runtime::Indexed>>,
+    ) -> *mut T {
+        let (owner, index) = live.into_inner();
+        // SAFETY: the original indexed proof bounds this row in the retained value plane.
+        unsafe { owner.core.values.as_ptr().add(index.get()).cast::<T>() }
+    }
+
     #[inline]
     pub fn remove(self) -> T {
         self.unindex().remove()
@@ -186,6 +196,10 @@ const _: () = {
 };
 
 impl<'a, T, Tag, P> Live<'a, T, Tag, P> {
+    pub fn slot_index(&self) -> links::Index {
+        self.index.into()
+    }
+
     pub fn key(&self) -> key::Handle<runtime::Domain<Tag>> {
         unsafe { self.core.key_for(self.index) }
     }

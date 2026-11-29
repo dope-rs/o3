@@ -14,7 +14,8 @@ const _: () = {
     assert!(
         mem::size_of::<
             crate::depot::heap::raw::Hole<
-                &'static mut crate::depot::map::priority::Core<u32, u32, u32>,
+                'static,
+                crate::depot::map::priority::Core<u32, u32, u32>,
             >,
         >() == 3 * word
     );

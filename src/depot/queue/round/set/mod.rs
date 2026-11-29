@@ -222,7 +222,7 @@ impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Ready, MAX> {
         // SAFETY: this live member proves that its exact order remains nonempty.
         let first = unsafe { ring.first_live() };
         // SAFETY: the exclusive resident retains this member and its current front.
-        unsafe { ring.move_back::<_, false>(self.order, self.index, first) };
+        unsafe { ring.move_back::<0, _, false>(self.order, self.index, first) };
         self
     }
 }

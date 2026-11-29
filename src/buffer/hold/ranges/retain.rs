@@ -21,9 +21,9 @@ pub(super) unsafe fn collect<'d, N: buffer::raw::Length>(
     ranges: &[(N, N)],
     count: segments::Count,
     len: usize,
-) -> Result<segments::Source<'d>, Error> {
+) -> Result<Option<segments::Data<'d>>, Error> {
     let Some(count) = NonZero::new(count.into_raw()) else {
-        return Ok(segments::Source::EMPTY);
+        return Ok(None);
     };
     if count.get() == 1 {
         // SAFETY: the admitted count selects this sole nonempty range.
@@ -39,17 +39,17 @@ pub(super) unsafe fn collect<'d, N: buffer::raw::Length>(
             Err(error) => return Err(Error::Retain(error)),
         };
         // SAFETY: range admission proved this retained extent is nonempty.
-        return Ok(unsafe { storage::NonEmpty::assume(owner) }.into());
+        return Ok(Some(unsafe { storage::NonEmpty::assume(owner) }.into()));
     }
-    let allocation = segments::Source::allocate_ranges(count).map_err(Error::Metadata)?;
+    let allocation = segments::Data::allocate_ranges(count).map_err(Error::Metadata)?;
     let owner = match source.try_clone() {
         Ok(owner) => owner.into(),
         Err(error) => return Err(Error::Retain(error)),
     };
     // SAFETY: the exact allocation and retained view preserve every admitted range.
-    Ok(unsafe {
-        segments::Source::from_allocated_ranges(allocation, owner, ranges, count, len)
-    })
+    Ok(Some(unsafe {
+        segments::Data::from_allocated_ranges(allocation, owner, ranges, count, len)
+    }))
 }
 
 const _: () = assert!(size_of::<Error>() <= 2 * size_of::<usize>());

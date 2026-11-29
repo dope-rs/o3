@@ -8,10 +8,7 @@ use std::{cell::Cell, num::NonZero, ptr};
 use common::{
     Counted,
     alloc::system::Tracker,
-    depot::arena::linked::{
-        Tag,
-        reserve::{Operation, Script},
-    },
+    depot::arena::linked::Tag,
 };
 use o3::{
     alloc::tail,
@@ -25,30 +22,32 @@ use o3::{
 #[test]
 fn reuses_one_admission() {
     let drops = Cell::new(Some(0));
-    let nodes = (depot::raw::Arena::try_new(1)).expect("one node");
+    let nodes = depot::raw::Arena::<Counted<_>>::try_new(1).expect("one node");
     let mut head = head::List::new();
-    let (result, counts) = Tracker::measure(|| {
-        let script = unsafe {
-            Script::try_new(
-                &nodes,
-                &mut head,
-                [
-                    Operation::Push(Counted(&drops)),
-                    Operation::Pop,
-                    Operation::Push(Counted(&drops)),
-                    Operation::Pop,
-                    Operation::Push(Counted(&drops)),
-                    Operation::Pop,
-                ],
-            )
+    let ((), counts) = Tracker::measure(|| {
+        let mut reserve = nodes
+            .try_reserve(capacity::Count::new(1))
+            .expect("one admitted slot");
+        for _ in 0..3 {
+            // SAFETY: this reservation and empty list belong to the same node arena.
+            unsafe {
+                let mut cursor = nodes.cursor(&mut head);
+                let claim = slots::Reserve::claim(
+                    depot::raw::Proof::new(&mut reserve),
+                    Counted(&drops),
+                );
+                slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
+            }
+            // SAFETY: the preceding insertion owns this exact list's only node.
+            let (_, slot) = unsafe { nodes.front_entry(&mut head) }
+                .expect("inserted node")
+                .take();
+            // SAFETY: taking that node returns the same reservation's vacant slot.
+            slots::Reserve::recycle(unsafe {
+                depot::raw::Proof::new((&mut reserve, slot))
+            });
         }
-        .expect("fixture script must be valid");
-        script.try_apply()
     });
-    assert!(
-        matches!(result, Ok(Ok(()))),
-        "script fits one node and topology"
-    );
     assert_eq!(counts, [0; 4]);
     assert_eq!(drops.get(), Some(3));
     assert_eq!(nodes.available(), 1);
@@ -56,7 +55,7 @@ fn reuses_one_admission() {
 
 #[test]
 fn recycles_full_store() {
-    let nodes = (depot::raw::Arena::try_new(1)).expect("one node");
+    let nodes = depot::raw::Arena::<i32>::try_new(1).expect("one node");
     let mut head = head::List::new();
     let slot = (nodes.vacant()).expect("initial vacancy");
     unsafe {
@@ -64,48 +63,42 @@ fn recycles_full_store() {
         slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
     }
     assert_eq!(nodes.available(), 0);
-    let script =
-        unsafe { Script::try_new(&nodes, &mut head, [Operation::Pop, Operation::Push(23)]) }
-            .expect("fixture script must be valid");
-    assert!(
-        matches!(script.try_apply(), Ok(Ok(()))),
-        "recycled node and topology"
-    );
+    {
+        let mut reserve = nodes
+            .try_reserve(capacity::Count::EMPTY)
+            .expect("no additional slot");
+        // SAFETY: the initial insertion owns this exact list's only node.
+        let (_, slot) = unsafe { nodes.front_entry(&mut head) }
+            .expect("initial node")
+            .take();
+        // SAFETY: both the reservation and detached slot belong to this arena.
+        unsafe {
+            slots::Reserve::recycle(depot::raw::Proof::new((&mut reserve, slot)));
+            let claim = slots::Reserve::claim(depot::raw::Proof::new(&mut reserve), 23);
+            let mut cursor = nodes.cursor(&mut head);
+            slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
+        }
+    }
     assert_eq!(nodes.available(), 0);
     assert_eq!(unsafe { nodes.pop_front(&mut head) }, Some(23));
     assert_eq!(nodes.available(), 1);
 }
 
 #[test]
-fn shortage_keeps_inputs() {
-    let drops = Cell::new(Some(0));
-    let nodes = (depot::raw::Arena::try_new(1)).expect("one node");
-    let mut head = head::List::new();
-    {
-        let script = unsafe {
-            Script::try_new(
-                &nodes,
-                &mut head,
-                [
-                    Operation::Push(Counted(&drops)),
-                    Operation::Push(Counted(&drops)),
-                ],
-            )
+fn shortage_preserves_capacity() {
+    let nodes = depot::raw::Arena::<()>::try_new(1).expect("one node");
+    let error = nodes
+        .try_reserve(capacity::Count::new(2))
+        .err()
+        .expect("two simultaneous nodes");
+    assert_eq!(
+        error,
+        capacity::Shortage {
+            requested: NonZero::<usize>::MIN.saturating_add(1),
+            available: 1,
         }
-        .expect("fixture script must be valid");
-        let (script, error) = script.try_apply().expect_err("two simultaneous nodes");
-        assert_eq!(
-            error,
-            capacity::Shortage {
-                requested: NonZero::<usize>::MIN.saturating_add(1),
-                available: 1,
-            }
-        );
-        assert_eq!(drops.get(), Some(0));
-        assert_eq!(nodes.available(), 1);
-        assert!(unsafe { nodes.iter(script.head()) }.next().is_none());
-    }
-    assert_eq!(drops.get(), Some(2));
+    );
+    assert_eq!(nodes.available(), 1);
 }
 
 #[test]

@@ -183,7 +183,7 @@ mod indexed;
 pub(in crate::depot) use indexed::{IndexedBlock, IndexedHook, IndexedMeta, IndexedState};
 
 mod staged;
-pub(in crate::depot) use staged::{StagedNode, StagedPhase, StagedState};
+pub use staged::{StagedNode, StagedPhase};
 
 mod ends;
 pub use ends::EndsPop;

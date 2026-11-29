@@ -59,11 +59,8 @@ impl<'source, S: ?Sized> View<'source, S> {
     }
 
     pub fn try_get(&self, range: ops::Range<usize>) -> Result<Self, range::Error> {
-        let bytes = self.proof.try_get(range)?;
-        Ok(Self {
-            source: self.source,
-            proof: bytes,
-        })
+        self.get(range.clone())
+            .ok_or_else(|| range::Error::new(range, self.len()))
     }
 
     /// Borrows the complete initialized source without retaining or copying it.
@@ -78,9 +75,9 @@ impl<'source, S: ?Sized> View<'source, S> {
     }
 }
 
-impl<S: Residency + ?Sized> View<'_, S> {
+impl<S: Residency + ?Sized> Residency for View<'_, S> {
     /// Backing capacity kept live by retaining this selection; zero when empty.
-    pub fn resident(&self) -> usize {
+    fn resident(&self) -> usize {
         if self.is_empty() {
             0
         } else {
@@ -134,13 +131,14 @@ impl<S: ?Sized> AsRef<[u8]> for View<'_, S> {
     }
 }
 
-impl<'input, S: ?Sized> Read<'input> for View<'input, S> {
-    fn as_slice(&self) -> &'input [u8] {
-        self.proof
-    }
-
-    fn try_split<const N: usize>(mut self) -> Result<(&'input [u8; N], Self), consume::Error> {
-        let (head, tail) = Read::try_split(self.proof)?;
+impl<'input, S: ?Sized> View<'input, S> {
+    pub fn try_split<const N: usize>(mut self) -> Result<(&'input [u8; N], Self), consume::Error> {
+        let (head, tail) = self.proof.split_first_chunk::<N>().ok_or_else(|| {
+            consume::Error::new(
+                num::NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1)),
+                self.proof.len(),
+            )
+        })?;
         self.proof = tail;
         Ok((head, self))
     }
@@ -182,10 +180,22 @@ impl<const CAP: usize, L> Residency for storage::inline::Bytes<CAP, L> {
     }
 }
 
+impl Residency for [u8] {
+    fn resident(&self) -> usize {
+        0
+    }
+}
+
 impl Residency for &[u8] {
     /// A borrowed slice retains no complete backing allocation of its own.
     fn resident(&self) -> usize {
         0
+    }
+}
+
+impl Residency for convert::Infallible {
+    fn resident(&self) -> usize {
+        match *self {}
     }
 }
 
@@ -195,109 +205,8 @@ fn is_within(range: &ops::Range<usize>, len: usize) -> bool {
     range.start <= range.end && range.end <= len
 }
 
-/// One validated byte range retaining its original source borrow.
-pub trait Read<'input>: Sized {
-    fn as_slice(&self) -> &'input [u8];
-    fn try_split<const N: usize>(self) -> Result<(&'input [u8; N], Self), consume::Error>;
-}
-
-impl<'input> Read<'input> for convert::Infallible {
-    fn as_slice(&self) -> &'input [u8] {
-        match *self {}
-    }
-
-    fn try_split<const N: usize>(self) -> Result<(&'input [u8; N], Self), consume::Error> {
-        match self {}
-    }
-}
-
-impl<'input> Read<'input> for &'input [u8] {
-    fn as_slice(&self) -> &'input [u8] {
-        self
-    }
-
-    fn try_split<const N: usize>(self) -> Result<(&'input [u8; N], Self), consume::Error> {
-        self.split_first_chunk::<N>().ok_or_else(|| {
-            consume::Error::new(
-                num::NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1)),
-                self.len(),
-            )
-        })
-    }
-}
-
-pub trait Source: Unpin {
-    type View<'input>: Read<'input>
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize;
-
-    fn is_empty(&self) -> bool {
-        self.remaining() == 0
-    }
-}
-
-pub trait Cursor: Source + AsRef<[u8]> {
-    fn select<'input>(view: View<'input, Self>) -> Self::View<'input>;
-
-    /// Validates a range once and retains its original source borrow.
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error>;
-}
-
-impl Source for [u8] {
-    type View<'input> = &'input [u8];
-
-    fn remaining(&self) -> usize {
-        self.len()
-    }
-}
-
-impl Cursor for [u8] {
-    fn select<'input>(view: View<'input, Self>) -> Self::View<'input> {
-        view.into_parts().1
-    }
-
-    #[inline]
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.get(range.clone())
-            .ok_or_else(|| range::Error::new(range, self.len()))
-    }
-}
-
-pub trait Complete: Cursor {
-    fn view(&self) -> Self::View<'_>;
-}
-
-impl<O: Unpin> Source for storage::Shared<O> {
-    type View<'input>
-        = View<'input, Self>
-    where
-        Self: 'input;
-    fn remaining(&self) -> usize {
-        self.len()
-    }
-}
-impl<O: Unpin> Cursor for storage::Shared<O> {
-    fn select<'input>(view: View<'input, Self>) -> Self::View<'input> {
-        view
-    }
-
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.view().try_get(range)
-    }
-}
-impl<O: Unpin> Complete for storage::Shared<O> {
-    fn view(&self) -> Self::View<'_> {
+impl<O> storage::Shared<O> {
+    pub fn view(&self) -> View<'_, Self> {
         View::new(self)
     }
 }

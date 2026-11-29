@@ -1,20 +1,26 @@
 //! Fixed-capacity indexed FIFO lanes.
 
-use crate::depot::{self, index::Initialized, queue::links};
+use std::{cell::UnsafeCell, mem};
 
-pub use fifo::{Fifo, position::Position, value::Value};
+use crate::depot::queue::{links, tagged};
+
 pub use table::{Table, node::Node};
 
 pub mod entry;
 pub mod runtime;
 
-mod fifo;
 mod table;
 
-/// Abandoned initialized insertions are unlinked and their value is dropped.
-pub type Rollback<'a, T, const N: usize, C> = crate::mem::Lease<
-    depot::raw::LaneUndo<
-        depot::raw::Proof<(&'a mut Fifo<T, N, C>, links::Index), Initialized<links::Chain>>,
-    >,
-    crate::mem::lease::Open,
->;
+pub struct Value<T> {
+    pub hook: tagged::Hook,
+    pub value: UnsafeCell<mem::MaybeUninit<T>>,
+}
+
+impl<T> Value<T> {
+    pub fn vacant(index: links::Index) -> Self {
+        Self {
+            hook: tagged::Hook::new(index),
+            value: UnsafeCell::new(mem::MaybeUninit::uninit()),
+        }
+    }
+}

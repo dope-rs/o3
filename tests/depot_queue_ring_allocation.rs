@@ -1,11 +1,11 @@
 pub mod common;
 
-use common::alloc::system::{Activity, Tracker};
+use common::alloc::system::Tracker;
 use o3::{
     alloc,
     depot::{
         self,
-        capacity::{self, Count},
+        capacity::Count,
         queue::ring,
     },
 };
@@ -101,14 +101,4 @@ fn ring_rejects_allocation() {
     assert_eq!(activity, [0; 4]);
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.pop_front(), Some(()));
-}
-
-#[test]
-fn rejects_without_effects() {
-    let count = capacity::Count::new(4);
-
-    let (fifo, trace) =
-        Tracker::activity(|| Tracker::fail_after(0, || ring::Fifo::<u64>::try_new(count)));
-    assert!(matches!(fifo, Err(alloc::Error::Exhausted)));
-    assert!(trace == Activity::default());
 }

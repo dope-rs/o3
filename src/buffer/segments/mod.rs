@@ -1,7 +1,3 @@
-//! Fixed metadata chains for independently retained byte owners.
-//! Detached chains own their pool core; scoped chains borrow it. Neither form
-//! copies payload bytes.
-
 use std::{mem, num::NonZero};
 
 use assembly::total;
@@ -13,7 +9,7 @@ pub mod queue;
 
 pub mod scatter;
 pub mod source;
-pub use source::{Normalize, Source};
+pub use source::{Data, Normalize};
 
 /// A fixed metadata pool cannot admit the requested transition.
 #[repr(usize)]
@@ -23,8 +19,6 @@ pub enum Error {
     SegmentCapacity(capacity::Shortage),
     /// No multi-chain descriptor is available.
     ChainCapacity(capacity::Shortage),
-    /// The handles do not belong to the same pool.
-    DifferentPool,
     /// Segment cardinality exceeded the metadata index domain.
     Count(assembly::Overflow<Count>),
     /// Logical byte length exceeded the address domain.

@@ -76,7 +76,14 @@ pub struct Front<'a, V, const LANES: usize, const OWNED: bool = false> {
 impl<V, const LANES: usize, const OWNED: bool> Front<'_, V, LANES, OWNED> {
     fn value(&self) -> *mut mem::MaybeUninit<Entry<V>> {
         // SAFETY: both phases retain this initialized slot under the original exclusive ledger loan.
-        unsafe { self.ledger.entries.block.values().as_ptr().add(self.entry.index().get()) }
+        unsafe {
+            self.ledger
+                .entries
+                .block
+                .values()
+                .as_ptr()
+                .add(self.entry.index().get())
+        }
     }
 
     pub fn get(&self) -> &V {
@@ -188,6 +195,30 @@ struct Entry<V> {
     owner: map::Node<map::Tag>,
     value: V,
     owner_next: Option<map::Node<EntryTag>>,
+}
+
+impl<V> Entry<V> {
+    fn take<'a, const LANES: usize>(
+        slot: slab::Slot<
+            'a,
+            Self,
+            EntryTag,
+            { u32::MAX },
+            tagged::Hook,
+            LANES,
+            capacity::Count<LANES>,
+            phase::Detached,
+        >,
+    ) -> crate::mem::slot::Occupied<'a, V> {
+        // SAFETY: the detached slot retains this exact initialized payload field.
+        let value = unsafe { ptr::addr_of_mut!((*slot.value().cast::<Self>()).value) };
+        slot.forget();
+        // SAFETY: metadata has retired, and the original exclusive slot loan
+        // prevents reuse until this final payload's owner is consumed.
+        unsafe {
+            crate::mem::slot::Vacant::new(&mut *value.cast::<mem::MaybeUninit<V>>()).assume_init()
+        }
+    }
 }
 
 /// An extracted value's slot and detached owner affiliation, retained together.
@@ -343,29 +374,12 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
     pub fn pop_front(&mut self, lane: Index<LANES>) -> Option<(u64, V)> {
         self.bind_front(lane).map(Front::pop)
     }
-
-    pub fn drain_owner(
-        &mut self,
-        owner: u64,
-        lane: Index<LANES>,
-        mut release: impl FnMut(V),
-    ) -> usize {
-        let Some(mut drain) = drain::Drain::new(self, owner, lane) else {
-            return 0;
-        };
-        let mut count = 0;
-        while let Some(item) = drain.next_entry() {
-            release(item.remove());
-            count += 1;
-        }
-        count
-    }
 }
 
 impl<V> Ledger<V, 1> {
-    pub fn clear(&mut self, mut release: impl FnMut(V)) {
+    pub fn clear(&mut self, mut release: impl for<'a> FnMut(crate::mem::slot::Occupied<'a, V>)) {
         while let Some(((), entry)) = self.entries.select([(Index::at::<0>(), ())]) {
-            release(entry.remove().value);
+            release(Entry::take(entry.detach()));
         }
         self.map.clear();
         self.lane_lengths = [0];

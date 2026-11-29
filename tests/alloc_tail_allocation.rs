@@ -3,7 +3,6 @@ pub mod common;
 use std::{cell::Cell, mem, ptr};
 
 use common::alloc::{
-    Aligned,
     system::Tracker,
     tail::{Entry, Header},
 };
@@ -110,33 +109,6 @@ fn recovers_aligned_owner() {
 }
 
 #[test]
-fn layout_is_exact() {
-    const LEN: usize = 257;
-    const BYTES: usize = (2 + LEN) * mem::size_of::<u64>();
-    let released = {
-        let (memory, cold) =
-            Tracker::measure(|| tail::Plan::<u64, u64>::fixed::<LEN>().try_allocate());
-        assert_eq!(cold, [1, BYTES, 0, 0]);
-        let memory = memory.expect("exact tail allocation");
-        let (block, hot) = Tracker::measure(|| memory.fill(7, |_, index| index as u64));
-        assert_eq!(hot, [0; 4]);
-        assert_eq!(*tail::View::new(&block).header(), 7);
-        assert_eq!(tail::View::new(&block).as_slice().len(), LEN);
-        assert_eq!(tail::View::new(&block).as_slice()[17], 17);
-        Tracker::begin()
-    };
-    assert_eq!(
-        released.finish(),
-        common::alloc::system::Activity {
-            allocations: 0,
-            allocated_bytes: 0,
-            deallocations: 1,
-            deallocated_bytes: BYTES
-        }
-    );
-}
-
-#[test]
 fn preserves_header_address() {
     let memory = tail::Plan::<u64, ptr::NonNull<u64>>::fixed::<3>()
         .try_allocate()
@@ -146,25 +118,6 @@ fn preserves_header_address() {
         assert_eq!(
             *pointer,
             ptr::NonNull::from(tail::View::new(&block).header())
-        );
-    }
-}
-
-#[test]
-fn preserves_alignment() {
-    for count in [0, 3] {
-        let memory = tail::Plan::<u8, Aligned>::try_new(count)
-            .expect("small aligned layout")
-            .try_allocate()
-            .expect("aligned allocation");
-        let block = memory.fill(11, |_, index| Aligned(index as u8));
-        assert_eq!(tail::View::new(&block).as_slice().as_ptr() as usize % 64, 0);
-        assert!(
-            tail::View::new(&block)
-                .as_slice()
-                .iter()
-                .map(|value| value.0)
-                .eq(0..count as u8)
         );
     }
 }

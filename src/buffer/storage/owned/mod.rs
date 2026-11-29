@@ -1,4 +1,4 @@
-use crate::buffer;
+use crate::{buffer, mem::credit};
 pub(in crate::buffer::storage) mod bytes;
 use std::num;
 
@@ -7,7 +7,7 @@ use storage::alloc;
 use crate::buffer::{
     bytes::bounded,
     resident, storage,
-    write::{self, SpareExt as _, consume, spans},
+    write::{self, SpareExt as _, consume},
 };
 
 pub(super) mod exact;
@@ -29,9 +29,15 @@ impl Owned {
         let Some(capacity) = num::NonZero::<u32>::new(capacity) else {
             return Ok(Self::new());
         };
+        Self::try_with_nonzero(capacity)
+    }
+
+    pub(in crate::buffer) fn try_with_nonzero(
+        capacity: num::NonZero<u32>,
+    ) -> Result<Self, storage::AllocError> {
         let heap = crate::buffer::raw::Heap::try_new((), capacity)
             .map_err(alloc::Error::into_alloc)
-            .map_err(AllocError::Exhausted)?;
+            .map_err(storage::AllocError::Exhausted)?;
         Ok(Self::from_heap(Some(heap)))
     }
 
@@ -49,20 +55,6 @@ impl Owned {
         .map_err(alloc::Error::into_alloc)
     }
 
-    pub fn try_build<E>(
-        capacity: usize,
-        build: impl FnOnce(&mut spans::Writer<'_, '_>) -> Result<(), E>,
-    ) -> Result<Self, storage::BuildError<E>> {
-        use storage::BuildError;
-        let mut value = Self::try_with(capacity)?;
-        let mut spare = value.spare();
-        let mut writer = spare.bounded();
-        build(&mut writer).map_err(BuildError::Build)?;
-        writer.commit();
-        value.len = spare.len() as u32;
-        Ok(value)
-    }
-
     pub fn try_filled(len: usize, byte: u8) -> Result<Self, storage::AllocError> {
         let mut value = Self::try_with(len)?;
         let mut spare = value.spare();
@@ -72,9 +64,17 @@ impl Owned {
     }
 }
 
-impl<P: crate::buffer::raw::Policy> Owned<P> {
-    pub fn try_extend(&mut self, src: &[u8]) -> Result<(), consume::Error> {
-        write::try_append(buffer::raw::Exclusive::spare_parts(self), [src])
+impl<P: crate::buffer::raw::Policy> write::Sink for Owned<P> {
+    type Error = consume::Error;
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
+        write::try_append(buffer::raw::Exclusive::spare_parts(self), slices)
+    }
+}
+
+impl<P: crate::buffer::raw::Policy> write::Init for Owned<P> {
+    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
+        write::try_initialize(buffer::raw::Exclusive::spare_parts(self), source)
     }
 }
 
@@ -140,27 +140,32 @@ const _: () = assert!(size_of::<Owned<()>>() == 2 * size_of::<usize>());
 
 /// Unique bytes charged to one resident domain.
 impl<'d> storage::Owned<resident::Budget<'d>> {
-    pub fn try_copy(
+    pub fn try_copy<T: From<Self>>(
         source: &impl bounded::Source,
         budget: &resident::Budget<'d>,
-    ) -> Result<Self, resident::copy::Error> {
-        let Some(source) = buffer::raw::Slices::from_source(source) else {
-            return Ok(Self::EMPTY);
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<(), resident::copy::Error> {
+        let owner = match buffer::raw::Slices::from_source(source) {
+            Some(source) => source.try_init(*budget)?.into_owned(),
+            None => Self::EMPTY,
         };
-        Ok(source.try_init(*budget)?.into_owned())
+        place.write(T::from(owner));
+        Ok(())
     }
 
     #[inline]
-    pub fn try_from_slice(
+    pub fn try_from_slice<T: From<Self>>(
         budget: &resident::Budget<'d>,
         bytes: &[u8],
-    ) -> Result<Self, resident::AllocError> {
-        let Some(source) =
-            buffer::raw::Slices::try_new([bytes]).map_err(resident::AllocError::Capacity)?
-        else {
-            return Ok(Self::EMPTY);
-        };
-        Ok(source.try_init(*budget)?.into_owned())
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<(), resident::AllocError> {
+        let owner =
+            match buffer::raw::Slices::try_new([bytes]).map_err(resident::AllocError::Capacity)? {
+                Some(source) => source.try_init(*budget)?.into_owned(),
+                None => Self::EMPTY,
+            };
+        place.write(T::from(owner));
+        Ok(())
     }
 
     /// Allocates against an existing debit without acquiring resident capacity again.
@@ -177,9 +182,9 @@ impl<'d> storage::Owned<resident::Budget<'d>> {
     pub fn try_allocate(
         budget: &resident::Budget<'d>,
         capacity: usize,
-    ) -> Result<Self, resident::AllocError> {
+    ) -> Result<Self, storage::AllocError<credit::Error>> {
         consume::Error::check(capacity, u32::MAX as usize)
-            .map_err(resident::AllocError::Capacity)?;
+            .map_err(storage::AllocError::Capacity)?;
         let capacity = capacity as u32;
         let storage = num::NonZero::<u32>::new(capacity)
             .map(|capacity| crate::buffer::raw::Heap::try_new(*budget, capacity))
@@ -193,8 +198,8 @@ impl<'d> storage::Owned<resident::Budget<'d>> {
         &mut self,
         seed: &resident::Budget<'d>,
         target: usize,
-    ) -> Result<(), resident::AllocError> {
-        consume::Error::check(target, u32::MAX as usize).map_err(resident::AllocError::Capacity)?;
+    ) -> Result<(), storage::AllocError<credit::Error>> {
+        consume::Error::check(target, u32::MAX as usize).map_err(storage::AllocError::Capacity)?;
         let Some(target) = num::NonZero::new(target as u32) else {
             return Ok(());
         };
@@ -223,3 +228,6 @@ impl<P: crate::buffer::raw::Policy> Default for Owned<P> {
 
 // SAFETY: shared access cannot change the unique allocation or initialized range.
 unsafe impl<P: crate::buffer::raw::Policy> buffer::raw::Source for Owned<P> {}
+
+// SAFETY: shared access through this exclusive loan preserves the original backing and prefix.
+unsafe impl<P: crate::buffer::raw::Policy> buffer::raw::Source for &mut Owned<P> {}

@@ -99,9 +99,14 @@ fn models_root_changes() {
                     .filter(|entry| entry.0 == owner)
                     .map(|entry| entry.1);
                 let (removed, counts) = Tracker::measure(|| {
-                    ledger.drain_owner(owner, lane, |value| {
-                        assert_eq!(Some(value), expected.next())
-                    })
+                    let mut removed = 0;
+                    if let Some(mut drain) = drain::Drain::new(&mut ledger, owner, lane) {
+                        while let Some(item) = drain.next_entry() {
+                            assert_eq!(Some(item.remove().into_inner()), expected.next());
+                            removed += 1;
+                        }
+                    }
+                    removed
                 });
                 assert_eq!(expected.next(), None);
                 model[index].retain(|entry| entry.0 != owner);
@@ -156,7 +161,10 @@ fn retains_partial_drain() {
             .next_entry()
             .expect("the owner's first record must resolve");
         assert_eq!(*item.get(), 10);
-        assert_eq!(item.remove(), 10);
+        let pointer = std::ptr::from_ref(item.get());
+        let value = item.remove();
+        assert_eq!(std::ptr::from_ref(&*value), pointer);
+        assert_eq!(value.into_inner(), 10);
         let item = drain
             .next_entry()
             .expect("the successor must retain its owner");
@@ -166,7 +174,11 @@ fn retains_partial_drain() {
     assert_eq!(ledger.available(), 1);
     assert!(ledger.get(7, Index::at::<0>()) == Some(&11));
     assert!(ledger.get(7, Index::at::<1>()) == Some(&99));
-    assert!(ledger.drain_owner(7, Index::at::<0>(), |value| assert_eq!(value, 11)) == 1);
+    {
+        let mut drain = drain::Drain::new(&mut ledger, 7, Index::at::<0>()).expect("owner lane");
+        assert_eq!(drain.next_entry().expect("entry").remove().into_inner(), 11);
+        assert!(drain.next_entry().is_none());
+    }
     assert!(ledger.pop_front(Index::at::<0>()) == Some((8, 20)));
     assert!(ledger.pop_front(Index::at::<1>()) == Some((7, 99)));
     assert_eq!(ledger.available(), 4);

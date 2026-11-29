@@ -1,15 +1,14 @@
 pub mod common;
 
-use std::{hint, num, pin};
+use std::{hint, num};
 
 use common::alloc::system::{Activity, Tracker};
 use o3::{
     alloc,
     buffer::{
-        self,
+        self, Residency as _,
         bytes::window::Snapshot,
-        resident, segments,
-        storage::{self, provided},
+        storage,
         write::{Sink as _, consume::Consume},
     },
 };
@@ -73,97 +72,6 @@ fn freeze_retains_extent() {
         before
     );
     assert!(window.freeze().is_empty());
-}
-
-#[test]
-fn spare_preserves_views() {
-    let mut arena =
-        provided::Arena::<[u8; 2]>::try_allocate(num::NonZero::<u32>::MIN.saturating_add(1))
-            .expect("provided arena")(());
-    let mut domain = resident::Domain::new();
-    arena.scope(pin::Pin::new(&mut domain), |token, arena, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(4, token.proof())
-            .expect("budget");
-        let pool = segments::source::ContiguousPool::try_new(segments::Plan {
-            segments: 2,
-            chains: 1,
-        })
-        .expect("segment pool");
-        let mut source = pool.scoped();
-        for bytes in [*b"cd", *b"ef"] {
-            let owner = arena
-                .vacant()
-                .expect("vacant")
-                .try_insert(bytes, 2, |bytes| bytes.as_mut_slice())
-                .expect("source")
-                .try_account(&budget)
-                .expect("account");
-            source
-                .try_push(resident::Shared::from(owner))
-                .expect("segment");
-        }
-        let mut window =
-            Snapshot::<8>::try_with(num::NonZero::new(6).expect("capacity")).expect("window");
-        let hot = Tracker::begin();
-        let mut empty = Snapshot::<8>::new();
-        let before = (empty.as_ref().as_ptr(), empty.spare().remaining());
-        empty.write_slices([]).expect("empty batch");
-        empty.write_slices([&[][..]; 2]).expect("empty slices");
-        assert_eq!((empty.as_ref().as_ptr(), empty.spare().remaining()), before);
-        let error = empty.spare().write_slice(b"x").expect_err("no allocation");
-        assert_eq!(error.into_parts(), (num::NonZero::<usize>::MIN, 0));
-        empty.spare().commit();
-        assert!(empty.freeze().is_empty());
-        {
-            let mut spare = window.spare();
-            spare.write_slice(b"ab").expect("prefix");
-            spare.commit();
-        }
-        let prefix = window.try_snapshot().expect("retain").expect("prefix");
-        window.clear();
-        {
-            let mut spare = window.spare();
-            spare.write_slice(b"x").expect("uncommitted suffix");
-            let error = source
-                .try_drain(&mut spare)
-                .expect_err("complete chain exceeds suffix");
-            assert_eq!(
-                error.into_parts(),
-                (num::NonZero::new(4).expect("length"), 3)
-            );
-            assert_eq!(spare.len(), 1);
-            assert_eq!(
-                (source.len(), source.count().into_raw(), budget.resident()),
-                (4, 2, 4)
-            );
-            assert!(!arena.has_returned());
-        }
-        assert!(window.is_empty());
-        {
-            let mut spare = window.spare();
-            source.try_drain(&mut spare).expect("complete chain");
-            spare.commit();
-        }
-        assert!(source.is_empty());
-        assert_eq!(budget.resident(), 0);
-        assert_eq!(arena.pop_returned(), Some(*b"cd"));
-        assert_eq!(arena.pop_returned(), Some(*b"ef"));
-        assert_eq!(arena.pop_returned(), None);
-        {
-            let mut spare = window.spare();
-            source.try_drain(&mut spare).expect("empty chain");
-            assert_eq!(spare.len(), 0);
-            spare.commit();
-        }
-        assert_eq!(window.spare().remaining(), 0);
-        let suffix = window.freeze();
-        assert_eq!(prefix.as_ref(), b"ab");
-        assert_eq!(suffix.as_ref(), b"cdef");
-        assert_eq!(suffix.as_ptr(), prefix.as_ptr().wrapping_add(2));
-        assert_eq!(hot.finish(), Activity::default());
-    });
 }
 
 #[test]

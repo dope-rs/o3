@@ -1,51 +1,104 @@
 pub mod common;
 
-use std::cell::Cell;
-
-use common::{
-    Counted,
-    depot::heap::split::{Priority, Split},
+use common::depot::model::Lcg;
+use o3::depot::{
+    capacity::Count,
+    heap::{self, Capacity, raw},
+    queue::links::Index,
+    raw::Word,
 };
-use o3::depot::heap::{hole, hole::raw::Source as _};
 
 #[test]
-fn preserves_split_storage() {
-    let drops = Cell::new(Some(0));
-    let mut heap = Split::default();
+fn preserves_split_storage() -> Result<(), heap::Error> {
+    let mut heap =
+        Capacity::<(Index, u32), u32, u32>::try_new(Count::new(7))?.allocate_repeat(73)?;
+    assert_eq!(heap.values(), &[73; 7]);
+    let resident = std::ptr::from_ref(&heap.values()[6]);
     for (slot, value) in [10, 30, 20, 40, 50, 25, 21].into_iter().enumerate() {
-        let priority = Priority {
-            value,
-            drops: Counted(&drops),
-        };
-        // SAFETY: each identity is absent and the fixed allocation has spare capacity.
-        unsafe { (&mut heap).vacancy((slot, priority)) }.store();
+        // SAFETY: each distinct slot is below this admitted seven-slot extent.
+        let index = unsafe { Index::from_offset(slot) };
+        unsafe { raw::append(&mut heap, (index, value)) };
     }
-    let writes = heap.writes.expect("write count");
+    // SAFETY: slot six remains live in this same root through every replacement.
+    let index = unsafe { Index::from_offset(6) };
+    *unsafe { heap.resident_mut(index) } = 99;
     for value in [22, 22, 5, 21] {
-        let position = heap.positions[6].expect("occupied");
-        let priority = Priority {
-            value,
-            drops: Counted(&drops),
-        };
-        // SAFETY: the reverse map proves this exact owner's position and unchanged identity.
-        unsafe {
-            hole::raw::Source::update((&mut heap).entry(position, (6, priority)));
+        let position = unsafe { heap.heap_position(index) } as usize;
+        unsafe { raw::replace::<true, _>(&mut heap, position, (index, value)) };
+    }
+    let position = heap.tail()[3] as usize;
+    assert_eq!(unsafe { raw::remove(&mut heap, position) }.1, 40);
+    assert_eq!(heap.tail()[6], 1);
+    for value in [10, 20, 21, 25, 30, 50] {
+        assert_eq!(unsafe { raw::remove(&mut heap, 0) }.1, value);
+    }
+    assert!(heap.tail().iter().all(|position| *position == u32::MAX));
+    let lane = unsafe { heap.resident(index) };
+    assert_eq!((std::ptr::from_ref(lane), *lane), (resident, 99));
+    Ok(())
+}
+
+#[test]
+fn matches_heap_model() -> Result<(), heap::Error> {
+    let mut heap =
+        Capacity::<(Index, u32), u32, (), Count, true>::try_new(Count::new(64))?.allocate()?;
+    for (slot, priority) in [(7, 9), (5, 3), (2, 3), (0, 3), (6, 1)] {
+        // SAFETY: these distinct slots fit this root and each is absent.
+        let index = unsafe { Index::from_offset(slot) };
+        unsafe { raw::append(&mut heap, (index, priority)) };
+    }
+    for expected in [(6, 1), (0, 3), (2, 3), (5, 3), (7, 9)] {
+        let (index, priority) = unsafe { raw::remove(&mut heap, 0) };
+        assert_eq!((index.get(), priority), expected);
+    }
+
+    let mut model = [None; 64];
+    let mut rng = Lcg::<1>::new(1u64);
+    let steps = if cfg!(miri) { 500 } else { 10_000 };
+    for _ in 0..steps {
+        let state = rng.advance();
+        let slot = (state as usize >> 16) & 63;
+        let priority = (state >> 32) as u32;
+        match state & 3 {
+            0 | 1 => {
+                if model[slot].is_none() {
+                    // SAFETY: the model and reverse plane retain this absent bounded slot.
+                    let index = unsafe { Index::from_offset(slot) };
+                    unsafe { raw::append(&mut heap, (index, priority)) };
+                    model[slot] = Some(priority);
+                }
+            }
+            2 => {
+                if let Some(priority) = model[slot].take() {
+                    let position = heap.tail()[slot] as usize;
+                    let (index, actual) = unsafe { raw::remove(&mut heap, position) };
+                    assert_eq!((index.get(), actual), (slot, priority));
+                }
+            }
+            _ => {
+                let expected = model
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, priority)| priority.map(|priority| (priority, index)))
+                    .min();
+                // SAFETY: the model retains this same initialized heap prefix.
+                let actual =
+                    unsafe { heap.heap_first() }.map(|(index, priority)| (*priority, index.get()));
+                assert_eq!(actual, expected);
+            }
         }
-        if value == 22 {
-            assert_eq!(heap.writes, Some(writes));
+        assert_eq!(heap.state as usize, model.iter().flatten().count());
+        for (slot, expected) in model.iter().enumerate() {
+            let position = heap.tail()[slot];
+            if let Some(expected) = expected {
+                assert!(position < heap.state);
+                // SAFETY: this live reverse position is inside the initialized prefix.
+                let (index, actual) = unsafe { heap.as_ref()[position as usize].assume_init_ref() };
+                assert_eq!((index.get(), actual), (slot, expected));
+            } else {
+                assert_eq!(position, u32::MAX);
+            }
         }
     }
-    let position = heap.positions[3].expect("occupied");
-    unsafe { (&mut heap).entry(position, ()) }.clear();
-    assert_eq!(heap.positions[6], Some(1));
-    for expected in [10, 20, 21, 25, 30, 50] {
-        assert_ne!(heap.len, 0);
-        assert_eq!(
-            unsafe { heap.priorities[0].assume_init_ref() }.value,
-            expected
-        );
-        unsafe { (&mut heap).entry(0, ()) }.clear();
-    }
-    assert_eq!(heap.positions, [None; 7]);
-    assert_eq!(drops.get(), Some(11));
+    Ok(())
 }

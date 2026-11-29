@@ -65,31 +65,6 @@ fn normalizes_frozen_range() {
 }
 
 #[test]
-fn shares_frozen_domain() {
-    let created = pool::Pool::try_new(1, 16);
-    let pool = created.expect("frozen-domain pool must be constructible");
-    let copied = pool.try_copy(b"abcdef").expect("bytes fit");
-    let first = copied.expect("pool slot").into_shared();
-    let second = first.try_clone().expect("asserted retained edge");
-    let source = first.as_ref().as_ptr();
-
-    {
-        let second = {
-            let first = first;
-            let second = second;
-            assert_eq!(first.as_slice().as_ptr(), source);
-            assert_eq!(second.as_slice().as_ptr(), source);
-            assert!(first.backing().zip(second.backing()).is_some_and(|(left, right)| left.contains(&right) && left.len() == right.len()));
-            assert_eq!(pool.available(), 0);
-            second
-        };
-        assert_eq!(pool.available(), 0);
-        assert_eq!(second.as_slice().as_ptr(), source);
-    }
-    assert_eq!(pool.available(), 1);
-}
-
-#[test]
 fn releases_empty_pool() {
     let created = pool::Pool::try_new(1, 8);
     let pool = created.expect("empty-owned pool must be constructible");

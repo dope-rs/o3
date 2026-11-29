@@ -106,7 +106,7 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
             // retains its exact front; ACTIVE additionally proves this lane is first.
             unsafe {
                 self.active
-                    .move_back::<_, ACTIVE>(self.lanes, self.index, first)
+                    .move_back::<0, _, ACTIVE>(self.lanes, self.index, first)
             };
         }
         vacant

@@ -149,7 +149,7 @@ impl<T, E: alloc::raw::Extent, S> Drop for Block<T, E, S> {
 impl<T, E: alloc::raw::Extent, S> array::Block<mem::MaybeUninit<T>, E, S> {
     /// # Safety
     /// Every element is initialized and this owner retains its exact drop obligation.
-    pub(crate) unsafe fn assume_init(self) -> array::Block<T, E, S> {
+    pub unsafe fn assume_init(self) -> array::Block<T, E, S> {
         let block = mem::ManuallyDrop::new(self);
         array::Block {
             extent: block.extent,

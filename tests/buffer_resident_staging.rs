@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{num::NonZero, pin::Pin};
+use std::{mem::MaybeUninit, num::NonZero, pin::Pin};
 
 use common::{
     alloc::system::{Activity, Tracker},
@@ -8,11 +8,8 @@ use common::{
 };
 use o3::base::cell::region;
 use o3::buffer::{
-    Residency as _,
-    hold::{
-        self,
-        scope::{self, Deferred},
-    },
+    Residency as _, View,
+    hold::{self, raw::Retain as _},
     resident::{
         self,
         staging::{self, reserve},
@@ -49,12 +46,12 @@ fn accounted_geometry() {
                         bytes = (32 + 3 * 16 + 24 + 2 * 32 + 3 * 17_usize).next_multiple_of(8);
                         assert_eq!(build.allocated_bytes, bytes + 32);
                         assert_eq!(budget.resident(), 51);
-                        let (held, hot) = Tracker::activity(|| {
-                            scope::Deferred::all(&window, &budget)
-                                .bind(hold::Policy::share())
-                                .try_into()
+                        let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+                        let (result, hot) = Tracker::activity(|| {
+                            staging::Buf::try_retain(View::new(&window), &budget, &mut held)
                         });
-                        retained = (held).expect("the account must retain its original slot");
+                        result.expect("the account must retain its original slot");
+                        retained = unsafe { held.assume_init() };
                         assert!(hot == Activity::default());
                         assert_eq!(retained.as_slice().as_ptr(), window.as_slice().as_ptr());
                         assert_eq!(budget.resident(), 68);
@@ -100,50 +97,60 @@ fn optional_retention_preserves_staging_accounts() {
         let pool = staging::Pool::try_account(&storage, layout).expect("staging pool");
         let mut source = staging::Buf::try_from(&pool).expect("staging owner");
         source.write_slice(b"abcd").expect("first backing");
-        let bound = Deferred::all(&source, &retained)
-            .bind(hold::Policy::share());
-        assert!(bound.try_retain_with(3).expect("fresh cap").is_none());
+        let view = View::new(&source);
+        let mut first = MaybeUninit::<resident::Shared<'_>>::uninit();
+        assert!(!staging::Buf::try_retain_with(view, &retained, 3, &mut first).expect("fresh cap"));
         {
             let _charge = retained.try_charge(5).expect("competing charge");
             assert!(matches!(
-                bound.try_retain_with(9),
+                staging::Buf::try_retain_with(view, &retained, 9, &mut first),
                 Err(hold::Error::Resident(resident::AllocError::Budget(error)))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(3), 3)
             ));
             assert_eq!(retained.resident(), 5);
         }
-        let (first, hot) = Tracker::activity(|| {
-            bound
-                .try_retain_with(4)
-                .expect("fresh account")
-                .expect("admitted")
+        let ((), hot) = Tracker::activity(|| {
+            assert!(
+                staging::Buf::try_retain_with(view, &retained, 4, &mut first)
+                    .expect("fresh account"),
+                "admitted"
+            );
         });
+        let first = unsafe { first.assume_init() };
         assert!(hot == Activity::default());
-        let (reuse, hot) = Tracker::activity(|| {
-            bound
-                .try_retain_with(4)
-                .expect("same account")
-                .expect("reused")
+        let mut reuse = MaybeUninit::<resident::Shared<'_>>::uninit();
+        let ((), hot) = Tracker::activity(|| {
+            assert!(
+                staging::Buf::try_retain_with(view, &retained, 4, &mut reuse)
+                    .expect("same account"),
+                "reused"
+            );
         });
+        let reuse = unsafe { reuse.assume_init() };
         assert!(hot == Activity::default());
         assert_eq!(retained.resident(), 4);
         assert_eq!(reuse.as_slice().as_ptr(), source.as_slice().as_ptr());
-        assert!(bound.try_retain_with(3).expect("occupied cap").is_none());
-        let foreign_bound = Deferred::all(&source, &foreign)
-            .bind(hold::Policy::share());
-        let (declined, hot) = Tracker::activity(|| foreign_bound.try_retain_with(4));
-        assert!(declined.expect("foreign account").is_none());
+        let mut unused = MaybeUninit::<resident::Shared<'_>>::uninit();
+        assert!(
+            !staging::Buf::try_retain_with(view, &retained, 3, &mut unused).expect("occupied cap")
+        );
+        let (declined, hot) =
+            Tracker::activity(|| staging::Buf::try_retain_with(view, &foreign, 4, &mut unused));
+        assert!(!declined.expect("foreign account"));
         assert!(hot == Activity::default());
         drop(reuse);
         source.try_consume(4).expect("first frame consumed");
         source.write_slice(b"efgh").expect("second backing");
-        let bound = Deferred::all(&source, &retained)
-            .bind(hold::Policy::share());
-        let (declined, hot) = Tracker::activity(|| bound.try_retain_with(8));
-        assert!(declined.expect("full account table").is_none());
+        let view = View::new(&source);
+        let (declined, hot) =
+            Tracker::activity(|| staging::Buf::try_retain_with(view, &retained, 8, &mut unused));
+        assert!(!declined.expect("full account table"));
         assert!(hot == Activity::default());
-        let (copy, allocations) = Tracker::counts(|| bound.try_retain());
-        let copy = copy.expect("mandatory copy fallback");
+        let mut copy = MaybeUninit::<resident::Shared<'_>>::uninit();
+        let (result, allocations) =
+            Tracker::counts(|| staging::Buf::try_retain(view, &retained, &mut copy));
+        result.expect("mandatory copy fallback");
+        let copy = unsafe { copy.assume_init() };
         assert_eq!(allocations, [1, 0]);
         assert_eq!(copy.as_slice(), b"efgh");
         assert_ne!(copy.as_slice().as_ptr(), source.as_slice().as_ptr());
@@ -151,8 +158,11 @@ fn optional_retention_preserves_staging_accounts() {
         drop(copy);
         drop(first);
         assert_eq!(retained.resident(), 0);
-        let (last, hot) = Tracker::activity(|| bound.try_retain_with(4));
-        let last = last.expect("released account").expect("readmitted");
+        let mut last = MaybeUninit::<resident::Shared<'_>>::uninit();
+        let (result, hot) =
+            Tracker::activity(|| staging::Buf::try_retain_with(view, &retained, 4, &mut last));
+        assert!(result.expect("released account"), "readmitted");
+        let last = unsafe { last.assume_init() };
         assert!(hot == Activity::default());
         assert_eq!(last.as_slice().as_ptr(), source.as_slice().as_ptr());
         drop(last);
@@ -236,14 +246,14 @@ fn preserves_accounted_growth_owners() {
             source.write_slice(b"abcdefg").expect("initialized prefix");
             source.try_consume(2).expect("consumed prefix");
             let pointer = source.as_slice().as_ptr();
-            let held = Deferred::all(&source, &retained)
-                .bind(hold::Policy::share())
-                .try_into()
+            let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+            staging::Buf::try_retain(View::new(&source), &retained, &mut held)
                 .expect("retained suffix");
-            let copy = Deferred::all(&source, &copied)
-                .bind(hold::Policy::share())
-                .try_into()
+            let held = unsafe { held.assume_init() };
+            let mut copy = MaybeUninit::<resident::Shared<'_>>::uninit();
+            staging::Buf::try_retain(View::new(&source), &copied, &mut copy)
                 .expect("foreign budget copy");
+            let copy = unsafe { copy.assume_init() };
             assert_eq!(copy.as_slice(), b"cdefg");
             assert_ne!(copy.as_slice().as_ptr(), pointer);
             assert_eq!(copied.resident(), 5);
@@ -286,10 +296,10 @@ fn preserves_accounted_growth_owners() {
             } else {
                 b"cdefg"
             };
-            let held = Deferred::all(&source, &retained)
-                .bind(hold::Policy::share())
-                .try_into()
+            let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+            staging::Buf::try_retain(View::new(&source), &retained, &mut held)
                 .expect("relocated account");
+            let held = unsafe { held.assume_init() };
             drop(source);
             drop(pool);
             assert_eq!(held.as_slice(), expected);
@@ -319,10 +329,9 @@ fn releases_empty_staging_before_retained_budget_retry() {
         let mut source = staging::Buf::try_from(&pool).expect("staging owner");
         source.try_reserve(12).expect("initial backing");
         source.write_slice(b"abcd").expect("initialized prefix");
-        let held = Deferred::all(&source, &retained)
-            .bind(hold::Policy::share())
-            .try_into()
-            .expect("retained input");
+        let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+        staging::Buf::try_retain(View::new(&source), &retained, &mut held).expect("retained input");
+        let held = unsafe { held.assume_init() };
         source.try_consume(4).expect("complete input");
         assert!(matches!(
             source.try_reserve(16),
@@ -484,11 +493,10 @@ fn growth_retries() {
                 let mut buf = fixture.try_buf(&budget).expect("local staging fixture");
                 {
                     let held = if shared {
-                        let retained = Deferred::all(&buf, &budget)
-                            .bind(hold::Policy::share())
-                            .try_into();
-                        let held = (retained).expect("local backing retention");
-                        Some(held)
+                        let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+                        staging::Buf::try_retain(View::new(&buf), &budget, &mut held)
+                            .expect("local backing retention");
+                        Some(unsafe { held.assume_init() })
                     } else {
                         None
                     };
@@ -554,12 +562,14 @@ fn grows_shifted_local() {
             assert_eq!((allocations, resizes), ([1, 1], 0));
             assert_eq!((buf.resident(), budget.resident()), (8, 9));
             assert_eq!(buf.as_slice(), b"bcdefghi");
-            let retained = Deferred::try_plan(&buf, &budget, 1..4)
-                .expect("staged range")
-                .bind(hold::Policy::share())
-                .try_retain_with(budget.resident())
-                .expect("local account")
-                .expect("already charged");
+            let view = View::new(&buf).try_get(1..4).expect("staged range");
+            let mut retained = MaybeUninit::<resident::Shared<'_>>::uninit();
+            assert!(
+                staging::Buf::try_retain_with(view, &budget, budget.resident(), &mut retained)
+                    .expect("local account"),
+                "already charged"
+            );
+            let retained = unsafe { retained.assume_init() };
             assert_eq!(retained.as_slice().as_ptr(), buf.as_slice()[1..].as_ptr());
             drop(buf);
             assert_eq!(retained.as_slice(), b"cde");
@@ -579,11 +589,10 @@ fn growth_preserves_failure() {
                 .try_scope(|budget| {
                     let mut buf = fixture.try_buf(&budget).expect("local staging fixture");
                     let held = if shared {
-                        let retained = Deferred::all(&buf, &budget)
-                            .bind(hold::Policy::share())
-                            .try_into();
-                        let held = (retained).expect("local backing retention");
-                        Some(held)
+                        let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+                        staging::Buf::try_retain(View::new(&buf), &budget, &mut held)
+                            .expect("local backing retention");
+                        Some(unsafe { held.assume_init() })
                     } else {
                         None
                     };
@@ -680,10 +689,10 @@ fn preserves_vectored_tail() {
                 occupied
                     .write_slice(b"x")
                     .expect("occupy warm rotation slot");
-                let held = Deferred::all(&source, &budget)
-                    .bind(hold::Policy::share())
-                    .try_into()
+                let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+                staging::Buf::try_retain(View::new(&source), &budget, &mut held)
                     .expect("shared backing");
+                let held = unsafe { held.assume_init() };
                 source.try_consume(1).expect("consumed prefix");
                 let pointer = source.as_slice().as_ptr();
                 assert!(matches!(

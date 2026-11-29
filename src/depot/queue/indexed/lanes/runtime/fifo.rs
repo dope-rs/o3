@@ -50,40 +50,22 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Fifo<T
         })
     }
 
-    pub fn bucket(&self, hash: u64) -> tagged::Endpoint<&Self> {
-        // SAFETY: the mask is below this retained owner's guaranteed nonzero lane count.
-        unsafe { tagged::Endpoint::new(self, self.endpoint(hash)) }
-    }
-
-    pub fn bucket_mut(&mut self, hash: u64) -> tagged::Endpoint<&mut Self> {
-        let endpoint = self.endpoint(hash);
-        // SAFETY: the endpoint was derived from this same immutable lane count.
-        unsafe { tagged::Endpoint::new(self, endpoint) }
-    }
-
-    fn endpoint(&self, hash: u64) -> NonZero<u32> {
+    pub fn endpoint(&self, hash: u64) -> NonZero<u32> {
         const { assert!(L::MIN != 0) };
         let lane = hash as u32 & (self.lanes().count().raw() - 1);
         // SAFETY: a lane index is below the nonzero u32 count, hence below u32::MAX.
         unsafe { NonZero::new_unchecked(u32::MAX - lane) }
     }
 
-    pub fn take(&mut self, index: usize, expected: T) -> Option<T>
-    where
-        T: Eq,
-    {
-        let entry = tagged::Linked::at(self, index)?;
-        if entry.get() != &expected {
-            return None;
-        }
-        Some(entry.remove())
+    pub fn nodes(&self) -> &[lanes::Value<T>] {
+        self.block.as_ref()
     }
 
     pub(in crate::depot::queue::indexed::lanes::runtime) const fn lanes(&self) -> L {
         self.block.extent().shape().lanes()
     }
 
-    pub(in crate::depot) fn capacity(&self) -> C {
+    pub fn capacity(&self) -> C {
         self.block.extent().shape().capacity()
     }
 }

@@ -19,13 +19,13 @@ pub struct Block<
 }
 
 /// An unpublished allocation whose planes can only be borrowed uninitialized.
-pub(super) struct Uninit<E: alloc::raw::Shape> {
+pub struct Uninit<E: alloc::raw::Shape> {
     memory: ptr::NonNull<u8>,
     extent: E,
 }
 
 impl<E: alloc::raw::Shape> Uninit<E> {
-    pub(super) fn try_new(extent: E) -> Result<Self, alloc::Exhausted> {
+    pub fn try_new(extent: E) -> Result<Self, alloc::Exhausted> {
         let plan = extent.layout();
         Ok(Self {
             memory: alloc::raw::LayoutExt::try_allocate(plan)?,
@@ -33,7 +33,7 @@ impl<E: alloc::raw::Shape> Uninit<E> {
         })
     }
 
-    pub(super) fn planes_mut(&mut self) -> Arrays<'_, E::Root, E::Tail, E::Extra, E::Last> {
+    pub fn planes_mut(&mut self) -> Arrays<'_, E::Root, E::Tail, E::Extra, E::Last> {
         let len = self.extent.len();
         // SAFETY: Shape binds all four aligned, disjoint planes to this exact
         // unpublished allocation; the exclusive owner borrow covers them all.
@@ -56,7 +56,7 @@ impl<E: alloc::raw::Shape> Uninit<E> {
     /// # Safety
     /// Root has R's exact layout and initialization, Tail is initialized, and
     /// extra retains the auxiliary planes' locations and initialization states.
-    pub(super) unsafe fn finish<S, X, R>(self, state: S, extra: X) -> Block<E, S, X, R> {
+    pub unsafe fn finish<S, X, R>(self, state: S, extra: X) -> Block<E, S, X, R> {
         // SAFETY: the retained Shape proves the exact tail offset.
         let tail = unsafe { self.memory.add(self.extent.offset()) }.cast();
         Block {
@@ -66,15 +66,6 @@ impl<E: alloc::raw::Shape> Uninit<E> {
             state,
             extra,
         }
-    }
-}
-
-impl<E: alloc::raw::Shape<Tail: Copy>, S> Block<E, S> {
-    pub(crate) fn try_new(extent: E, state: S, value: E::Tail) -> Result<Self, alloc::Exhausted> {
-        let mut memory = Uninit::try_new(extent)?;
-        memory.planes_mut().1.fill(mem::MaybeUninit::new(value));
-        // SAFETY: fill initialized the entire tail; root remains MaybeUninit.
-        Ok(unsafe { memory.finish(state, ()) })
     }
 }
 
@@ -140,31 +131,6 @@ impl<E: alloc::raw::Shape<Last = ()>, S> Block<E, S, alloc::raw::Initialized, E:
         let extra = unsafe { self.as_ptr().byte_add(self.extent.extra()).cast() };
         // SAFETY: the initialized plane has the exact root length and owner borrow.
         unsafe { slice::from_raw_parts(extra, self.extent.len()) }
-    }
-}
-
-impl<E: alloc::raw::Shape, S> Block<E, S> {
-    pub(crate) fn enumerate(
-        self,
-        init: impl Fn(usize) -> E::Extra,
-    ) -> Block<E, S, ptr::NonNull<E::Extra>> {
-        const { assert!(!mem::needs_drop::<E::Extra>()) };
-        // SAFETY: Shape proves the aligned, disjoint third plane. This owned
-        // Block has not published that plane before this initialization.
-        let extra = unsafe { self.root.cast::<u8>().add(self.extent.extra()) }
-            .cast::<mem::MaybeUninit<E::Extra>>();
-        let entries = unsafe { slice::from_raw_parts_mut(extra.as_ptr(), self.extent.len()) };
-        alloc::raw::init(entries, init);
-        let this = mem::ManuallyDrop::new(self);
-        Block {
-            root: this.root,
-            tail: this.tail,
-            // SAFETY: ManuallyDrop transfers every owned field exactly once;
-            // the completed initialization admits the typed third-plane view.
-            extent: unsafe { ptr::read(&this.extent) },
-            state: unsafe { ptr::read(&this.state) },
-            extra: extra.cast(),
-        }
     }
 }
 
@@ -257,14 +223,14 @@ impl<E: alloc::raw::Shape, S, X, R> AsMut<[R]> for Block<E, S, X, R> {
 }
 
 impl<E: alloc::raw::Shape, S> Block<E, S, ptr::NonNull<E::Extra>, mem::MaybeUninit<E::Root>> {
-    pub(crate) fn values(&self) -> &[E::Extra] {
-        // SAFETY: the `NonNull<E::Extra>` state is produced only by `enumerate`,
-        // which initialized exactly `len` Extra values at this aligned disjoint
-        // plane address; the shared borrow keeps both plane and owner live.
+    pub fn values(&self) -> &[E::Extra] {
+        // SAFETY: the `Uninit::finish` contract retains this initialized
+        // `len`-element Extra plane at its admitted address; the borrow
+        // keeps the plane and owner live.
         unsafe { slice::from_raw_parts(self.extra.as_ptr(), self.extent.len()) }
     }
 
-    pub(crate) fn values_mut(&mut self) -> &mut [E::Extra] {
+    pub fn values_mut(&mut self) -> &mut [E::Extra] {
         // SAFETY: the `NonNull<E::Extra>` state proves the same initialized
         // `len`-element plane as `values`; the exclusive borrow additionally
         // excludes every other access to it.

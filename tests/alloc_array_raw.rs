@@ -294,11 +294,17 @@ fn plan_limits() {
 }
 
 #[test]
-fn wrapped_migration() {
+fn wrapped_migration() -> Result<(), alloc::Error> {
     use alloc::array::Block;
 
     let released = {
-        let mut owner = Wrapped::try_new().expect("wrapped allocation");
+        let mut owner = Wrapped {
+            block: Block::try_new(5, (3, 0))?,
+        };
+        for (index, value) in [(3, 10), (4, 20), (0, 30), (1, 40)] {
+            owner.block[index].write(alloc::BoxExt::try_new(value)?);
+            owner.block.state_mut().1 += 1;
+        }
         let spare = Block::try_new(8, ()).expect("replacement allocation");
         let (state, trace) = Tracker::activity(|| {
             // SAFETY: the two runs transfer all four initialized values from
@@ -314,10 +320,17 @@ fn wrapped_migration() {
         assert_eq!(trace.allocations, 0);
         assert_eq!(trace.deallocations, 1);
         assert_eq!(owner.block.len(), 8);
-        assert_eq!(owner.values(), [10, 20, 30, 40]);
+        let (head, _) = *owner.block.state();
+        let values: [u64; 4] = std::array::from_fn(|index| {
+            let slot = &owner.block[(head + index) % owner.block.len()];
+            // SAFETY: the owner retains this initialized logical prefix.
+            **unsafe { slot.assume_init_ref() }
+        });
+        assert_eq!(values, [10, 20, 30, 40]);
         Tracker::begin()
     };
     let trace = released.finish();
     assert_eq!(trace.allocations, 0);
     assert_eq!(trace.deallocations, 5);
+    Ok(())
 }

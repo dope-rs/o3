@@ -43,6 +43,49 @@ impl<T> NonEmpty<T> {
     }
 }
 
+impl NonEmpty<storage::Owned> {
+    pub fn freeze(self) -> NonEmpty<storage::Shared> {
+        let owner = std::mem::ManuallyDrop::new(self.0);
+        // SAFETY: this positive initialized prefix proves its original heap is
+        // present; no exposed NonEmpty mutation can clear or replace that owner.
+        let heap = unsafe { std::ptr::read(crate::mem::raw::initialized(&owner.allocation)) };
+        // SAFETY: consuming the same owner transfers this complete nonempty
+        // initialized prefix once; ManuallyDrop prevents its former heap drop.
+        let shared = unsafe { heap.into_shared().into_range(0, owner.len) }.into();
+        NonEmpty(shared)
+    }
+}
+
+impl NonEmpty<buffer::pool::Span> {
+    pub fn try_append<const N: usize>(
+        mut value: buffer::pool::Span,
+        source: &[u8; N],
+    ) -> Result<Self, consume::Error> {
+        const { assert!(N != 0) };
+        value.try_append(source)?.commit();
+        Ok(Self(value))
+    }
+
+    pub fn spare(&mut self) -> buffer::write::Spare<'_> {
+        buffer::write::SpareExt::spare(&mut self.0)
+    }
+
+    pub fn freeze(self) -> NonEmpty<storage::Shared> {
+        // SAFETY: the initial positive append and every exposed mutation retain
+        // this same initialized prefix without clearing or replacing its span.
+        let len = unsafe { NonZero::new_unchecked(self.0.len()) };
+        // SAFETY: consuming the original span transfers its exact initialized
+        // nonempty prefix and slot edge without leaving any live mutable loan.
+        NonEmpty(unsafe { buffer::pool::raw::into_nonempty(self.0, 0, len) }.into())
+    }
+}
+
+impl ops::DerefMut for NonEmpty<buffer::pool::Span> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut_slice()
+    }
+}
+
 impl NonEmpty<Vec<u8>> {
     /// Appending the first byte establishes the proof on this exact allocation.
     pub fn try_push(mut value: Vec<u8>, byte: u8) -> Result<Self, Rejected<Vec<u8>, alloc::Error>> {
@@ -123,6 +166,38 @@ unsafe impl<T> buffer::raw::Convert<T> for NonEmpty<T> {
     }
 }
 
+impl<'d> From<NonEmpty<&'d [u8]>> for NonEmpty<resident::Shared<'d>> {
+    fn from(source: NonEmpty<&'d [u8]>) -> Self {
+        Self(resident::Shared::from(source.0))
+    }
+}
+
+impl From<storage::regions::Init> for NonEmpty<storage::Shared> {
+    fn from(source: storage::regions::Init) -> Self {
+        Self(source.into_buf().into())
+    }
+}
+
+impl NonEmpty<&[u8]> {
+    pub fn try_copy(self) -> Result<NonEmpty<storage::Shared>, storage::AllocError> {
+        let len = self.len();
+        let capacity = NonZero::<u32>::try_from(len).map_err(|_| {
+            storage::AllocError::Capacity(consume::Error::new(len, u32::MAX as usize))
+        })?;
+        // SAFETY: this admitted positive slice retains exactly capacity initialized bytes.
+        let init = unsafe { storage::regions::try_init(capacity, self.0, ()) }?;
+        Ok(NonEmpty::from(init))
+    }
+}
+
+impl TryFrom<NonEmpty<Vec<u8>>> for NonEmpty<storage::Shared> {
+    type Error = alloc::Exhausted;
+
+    fn try_from(mut source: NonEmpty<Vec<u8>>) -> Result<Self, Self::Error> {
+        storage::regions::Header::try_allocated(&mut source.0).map(Self)
+    }
+}
+
 impl<'d, const N: usize> From<&'d [u8; N]> for NonEmpty<resident::Shared<'d>> {
     fn from(bytes: &'d [u8; N]) -> Self {
         const { assert!(N != 0) };
@@ -166,6 +241,12 @@ impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<resident::Shared<'d>> {
     }
 }
 
+impl<'d> From<NonEmpty<&mut resident::Shared<'d>>> for NonEmpty<resident::Shared<'d>> {
+    fn from(source: NonEmpty<&mut resident::Shared<'d>>) -> Self {
+        Self(std::mem::take(source.0))
+    }
+}
+
 impl<'d> NonEmpty<resident::Shared<'d>> {
     pub fn try_owned(self) -> Result<NonEmpty<storage::Shared>, Self> {
         self.0.try_owned().map(NonEmpty).map_err(Self)
@@ -173,10 +254,6 @@ impl<'d> NonEmpty<resident::Shared<'d>> {
 
     pub fn prepare_owned(&mut self) -> Option<&resident::Shared<'d>> {
         self.0.prepare_owned()
-    }
-
-    pub(in crate::buffer) fn try_detach(self) -> Result<NonEmpty<storage::Shared>, Self> {
-        self.0.try_detach().map(NonEmpty).map_err(Self)
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::{
     buffer,
-    buffer::{storage, storage::regions, write::spans},
+    buffer::{storage, storage::regions, write::consume},
 };
 
 /// Lifetime-independent one-word exact allocation owner.
@@ -14,21 +14,6 @@ impl Exact {
     #[must_use]
     pub const fn new() -> Self {
         Self { inner: None }
-    }
-
-    pub fn try_build<E>(
-        capacity: usize,
-        build: impl FnOnce(&mut spans::Writer<'_, '_>) -> Result<(), E>,
-    ) -> Result<Self, storage::BuildError<E>> {
-        let owned = storage::Owned::try_build(capacity, build)?;
-        spans::Gap::check(capacity as u32, owned.len)
-            .map_err(|error| storage::BuildError::Length(error.into()))?;
-        Ok(Self {
-            // SAFETY: try_build preserves admitted capacity; Gap proves full initialization.
-            inner: owned
-                .allocation
-                .map(|heap| unsafe { regions::Init::new(heap) }),
-        })
     }
 
     pub fn try_copy(bytes: &[u8]) -> Result<Self, storage::AllocError> {
@@ -51,6 +36,20 @@ impl Exact {
 
     pub fn as_slice(&self) -> &[u8] {
         self.inner.as_ref().map_or(&[], regions::Init::as_slice)
+    }
+}
+
+impl TryFrom<storage::Owned> for Exact {
+    type Error = consume::Error;
+
+    fn try_from(owned: storage::Owned) -> Result<Self, Self::Error> {
+        consume::Error::check(owned.capacity(), owned.len())?;
+        Ok(Self {
+            // SAFETY: this same owner's initialized length fills its complete capacity.
+            inner: owned
+                .allocation
+                .map(|heap| unsafe { regions::Init::new(heap) }),
+        })
     }
 }
 

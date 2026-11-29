@@ -1,504 +1,62 @@
 pub mod common;
 
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker;
+use std::{cell::Cell, mem::MaybeUninit};
 
-use std::{cell::Cell, collections::VecDeque, mem, rc::Rc};
-
-use common::{
-    Counted,
-    alloc::system::Tracker,
+use common::Counted;
+use o3::{
+    alloc,
     depot::{
-        index::{Zero, capacity::Single},
-        model::Random,
-        queue::indexed::Model,
+        capacity::Count,
+        raw::{StagedNode, StagedPhase},
     },
 };
-use o3::depot::{
-    self,
-    capacity::{self, Count},
-    queue::indexed::fifo::{
-        self,
-        staged::{self, Entry, State},
-    },
-};
-
-#[test]
-fn keeps_key_and_order() {
-    let mut table = staged::Table::<u64, String, (String, u64)>::try_new(3).expect("table");
-    for (index, key, value) in [(2, 22, "second"), (0, 10, "first")] {
-        table
-            .vacant(index)
-            .expect("vacant")
-            .insert(key, value.into());
-    }
-    let mut front = table.front().expect("first queued");
-    assert_eq!((front.index(), *front.key()), (2, 22));
-    let value = mem::take(front.as_mut());
-    assert!(front.set_parked((value, 7)).is_empty());
-    let (key, (value, tag)) = table.parked(2).expect("first parked");
-    assert_eq!((*key, value.as_str(), *tag), (22, "second", 7));
-
-    let next = table.front().expect("second queued");
-    assert_eq!(next.index(), 0);
-    let (parked, value) = next.park((String::new(), 6));
-    assert_eq!(value, "first");
-    let (vacant, fields) = parked.remove();
-    assert_eq!(fields, (10, (String::new(), 6)));
-    let reused = vacant.push_back(11, String::from("reused"));
-    assert_eq!(
-        (reused.index(), reused.take()),
-        (0, (11, String::from("reused")))
-    );
-
-    let Entry::Parked(last) = table.entry(2).expect("represented") else {
-        panic!("first slot must still be parked");
-    };
-    assert_eq!(last.take(), (22, (String::from("second"), 7)));
-    assert!(table.is_empty());
-}
-
-#[test]
-fn reuse_matches_model() {
-    const CAPACITY: usize = 31;
-    const STEPS: usize = 100_000;
-
-    let result = staged::Table::<u64, u64, u64>::try_new(CAPACITY);
-    let mut table = result.expect("the 31-slot reuse model must allocate");
-    let mut order = VecDeque::new();
-    let mut slots = [None; CAPACITY];
-    let mut rng = Random::<u64, 7, 9, 8>::try_new(0xd1b5_4a32_d192_ed03_u64).expect("shifts");
-
-    for epoch in 1..=STEPS as u64 {
-        let random = rng.advance();
-        let raw = (random % CAPACITY as u64) as u32;
-        let index = raw as usize;
-
-        match (random >> 16) % 5 {
-            0 if slots[index].is_none() => {
-                let value = epoch << 8 | u64::from(raw);
-                let entry = table
-                    .vacant(raw)
-                    .expect("the model proves this fixture index vacant");
-                entry.insert(epoch, value);
-                slots[index] = Some(Model {
-                    parked: false,
-                    key: epoch,
-                    value,
-                });
-                order.push_back(raw);
-            }
-            1 if slots[index].is_some_and(|model| !model.parked) => {
-                let model = slots[index].expect("queued model guard");
-                let Entry::Queued(entry) = table.entry(raw).expect("fixture slot must exist")
-                else {
-                    panic!("the model proves this fixture index queued");
-                };
-                assert_eq!(*entry.key(), model.key);
-                let queued = entry.set_parked(!model.value);
-                assert_eq!(queued, model.value);
-                slots[index] = Some(Model {
-                    parked: true,
-                    key: model.key,
-                    value: !model.value,
-                });
-                let pos = (order.iter().position(|slot| *slot == raw))
-                    .expect("queued slot in order model");
-                order.remove(pos);
-            }
-            2 if slots[index].is_some_and(|model| model.parked) => {
-                let model = slots[index].take().expect("parked model guard");
-                let Entry::Parked(entry) = table.entry(raw).expect("fixture slot must exist")
-                else {
-                    panic!("the model proves this fixture index parked");
-                };
-                let gone = entry.take();
-                assert_eq!(gone, (model.key, model.value));
-            }
-            3 if slots[index].is_some_and(|model| !model.parked) => {
-                let model = slots[index].take().expect("queued model guard");
-                let Entry::Queued(entry) = table.entry(raw).expect("fixture slot must exist")
-                else {
-                    panic!("the model proves this removable fixture index queued");
-                };
-                let gone = entry.take();
-                assert_eq!(gone, (model.key, model.value));
-                let pos = (order.iter().position(|slot| *slot == raw))
-                    .expect("removed queued slot in order model");
-                order.remove(pos);
-            }
-            4 if slots[index].is_some_and(|model| model.parked) => {
-                let model = slots[index].expect("parked model guard");
-                let Entry::Parked(entry) = table.entry(raw).expect("fixture slot must exist")
-                else {
-                    panic!("the model proves this fixture index parked");
-                };
-                let (entry, parked) = entry.resume(!model.value);
-                assert_eq!(
-                    (*entry.key(), *entry.as_ref(), parked),
-                    (model.key, !model.value, model.value)
-                );
-                slots[index] = Some(Model {
-                    parked: false,
-                    key: model.key,
-                    value: !model.value,
-                });
-                order.push_back(raw);
-            }
-            _ => {}
-        }
-
-        assert_eq!(
-            table.front().map(|entry| entry.index()),
-            order.front().copied()
-        );
-        assert_eq!(table.len(), slots.iter().flatten().count());
-        for (index, want) in slots.iter().enumerate() {
-            let raw = index as u32;
-            let actual = table.get(raw).expect("every model index is in bounds");
-            let actual = match actual {
-                State::Vacant => None,
-                State::Queued { key } => Some((false, *key)),
-                State::Parked { key } => Some((true, *key)),
-            };
-            assert_eq!(actual, want.map(|model| (model.parked, model.key)));
-        }
-    }
-}
 
 #[test]
 fn drops_live_once() {
-    let drops = Rc::new(Cell::new(Some(0)));
-    {
-        let result = staged::Table::<
-            Counted<Rc<Cell<Option<usize>>>>,
-            Option<Counted<Rc<Cell<Option<usize>>>>>,
-            Counted<Rc<Cell<Option<usize>>>>,
-        >::try_new(3);
-        let mut table = result.expect("the three-slot drop table must allocate");
-        for index in 0..3 {
-            let entry = table
-                .vacant(index)
-                .expect("each drop fixture index must initially be vacant");
-            entry.insert(Counted(Rc::clone(&drops)), Some(Counted(Rc::clone(&drops))));
-        }
-        let Entry::Queued(mut entry) = table.entry(1).expect("fixture slot must exist") else {
-            panic!("the second drop fixture index must be queued");
-        };
-        let value = entry
-            .as_mut()
-            .take()
-            .expect("the second queued fixture payload must be present");
-        let queued = entry.set_parked(value);
-        assert!(queued.is_none());
-        let Entry::Queued(entry) = table.entry(0).expect("fixture slot must exist") else {
-            panic!("the first drop fixture index must be queued");
-        };
-        {
-            let gone = entry.take();
-            assert!(gone.1.is_some());
-        }
-        assert_eq!(drops.get(), Some(2));
+    let queued = Cell::new(Some(0));
+    let parked = Cell::new(Some(0));
+    let mut storage = StagedNode::init(alloc::array::Block::try_new(Count::new(1), ()).unwrap());
+    let node: &mut StagedNode<u64, Counted<_>, Counted<_>> = &mut storage[0];
+    assert!(matches!(node.phase.get(), StagedPhase::Vacant));
+    unsafe {
+        node.key_ptr().write(7);
+        node.queued_ptr().write(Counted(&queued));
     }
-    assert_eq!(drops.get(), Some(6));
+    node.phase.set(StagedPhase::Queued);
+    let address = node.parked_ptr();
+
+    let old = unsafe { node.replace_parked(Counted(&parked)) };
+    assert!(matches!(node.phase.get(), StagedPhase::Parked));
+    assert_eq!(unsafe { *node.key_ptr() }, 7);
+    assert_eq!(node.parked_ptr(), address);
+    assert_eq!((queued.get(), parked.get()), (Some(0), Some(0)));
+    drop(old);
+    let old = unsafe { node.replace_queued(Counted(&queued)) };
+    assert!(matches!(node.phase.get(), StagedPhase::Queued));
+    assert_eq!((queued.get(), parked.get()), (Some(1), Some(0)));
+    drop(old);
+
+    std::mem::forget(unsafe { node.replace_parked(Counted(&parked)) });
+    assert!(matches!(node.phase.get(), StagedPhase::Parked));
+    unsafe { node.drop_parked() };
+    assert_eq!((queued.get(), parked.get()), (Some(1), Some(2)));
 }
 
 #[test]
-fn clears_then_reuses() {
-    for capacity in [3, 8] {
-        let drops = Cell::new(Some(0));
-        {
-            let mut table = (staged::Table::<
-                Counted<&Cell<Option<usize>>>,
-                Counted<&Cell<Option<usize>>>,
-                Counted<&Cell<Option<usize>>>,
-            >::try_new(capacity))
-            .expect("the sparse cleanup fixture must allocate");
-            for index in [0, 2] {
-                let entry = table
-                    .vacant(index)
-                    .expect("the initial sparse slot must be vacant");
-                entry.insert(Counted(&drops), Counted(&drops));
-            }
-            let Entry::Queued(entry) = table.entry(2).expect("fixture slot must exist") else {
-                panic!("the second sparse slot must be queued");
-            };
-            {
-                let previous = entry.set_parked(Counted(&drops));
-                assert_eq!(previous.0.get(), Some(0));
-            }
-            assert_eq!(drops.get(), Some(1));
-
-            table.clear();
-            assert_eq!(drops.get(), Some(5));
-            assert!(table.is_empty());
-            assert!(table.front().is_none());
-            for index in 0..capacity as u32 {
-                assert!(matches!(table.get(index), Some(State::Vacant)));
-            }
-            table.clear();
-            assert_eq!(drops.get(), Some(5));
-
-            let entry = table.vacant(1).expect("a cleared table must admit reuse");
-            entry.insert(Counted(&drops), Counted(&drops));
-        }
-        assert_eq!(drops.get(), Some(7));
+fn keeps_copy_value_across_phase_change() {
+    let mut storage = MaybeUninit::uninit();
+    let node = StagedNode::<u64, u64, u64>::write(&mut storage, 0);
+    unsafe {
+        node.key_ptr().write(9);
+        node.queued_ptr().write(13);
     }
-}
-
-#[test]
-fn allocations_are_exact() {
-    const CAPACITY: usize = 257;
-    const SLOT_BYTES: usize = staged::Table::<u64, u64, [u64; 5]>::SLOT_BYTES;
-
-    let count = capacity::Count::new(CAPACITY as u32);
-    let (result, alloc) =
-        Tracker::measure(|| staged::Table::<u64, u64, [u64; 5]>::try_count(count));
-    let mut table = result.expect("the 257-slot allocation table must allocate");
-    assert!((table.capacity()) == (count));
-    assert_eq!(alloc, [1, CAPACITY * SLOT_BYTES, 0, 0]);
-
-    let ((), alloc) = Tracker::measure(|| {
-        for index in 0..CAPACITY as u32 {
-            let entry = table
-                .vacant(index)
-                .expect("each allocation fixture index must initially be vacant");
-            entry.insert(u64::from(index) + 1, u64::from(index));
-        }
-        for index in 0..CAPACITY as u32 {
-            let Entry::Queued(entry) = table.entry(index).expect("fixture slot must exist") else {
-                panic!("each inserted allocation fixture index must be queued");
-            };
-            let value = *entry.as_ref();
-            let queued = entry.set_parked([value; 5]);
-            assert_eq!(queued, value);
-        }
-        for index in 0..CAPACITY as u32 {
-            let Entry::Parked(entry) = table.entry(index).expect("fixture slot must exist") else {
-                panic!("each transitioned allocation fixture index must be parked");
-            };
-            let (key, value) = entry.take();
-            assert_eq!((key, value), (u64::from(index) + 1, [u64::from(index); 5]));
-        }
-    });
-    assert_eq!(alloc, [0, 0, 0, 0]);
-
-    let ((), alloc) = Tracker::measure(move || assert!(table.is_empty()));
-    assert_eq!(alloc, [0, 0, 1, CAPACITY * SLOT_BYTES]);
-}
-
-#[test]
-fn keeps_singleton_domain() {
-    assert!(matches!(
-        fifo::List::<u8, Zero>::try_new(2),
-        Err(o3::alloc::Error::Overflow)
-    ));
-    for queue in [
-        fifo::List::<u8, Zero>::try_count(Single),
-        fifo::List::try_new(1),
-    ] {
-        let mut queue = queue.expect("singleton domain");
-        queue.vacant_entry(Zero).expect("vacant slot").push_back(7);
-        assert_eq!(queue.pop_front(), Some(7));
-        assert!(queue.is_empty());
-    }
-    let ((), allocs) = Tracker::measure(|| {
-        let empty = staged::Table::<(), (), (), Zero>::try_new(0).expect("empty domain");
-        assert!(empty.is_empty());
-        for capacity in [2, usize::MAX] {
-            assert!(matches!(
-                staged::Table::<(), (), (), Zero>::try_new(capacity),
-                Err(o3::alloc::Error::Overflow)
-            ));
-        }
-    });
-    assert_eq!(allocs, [0; 4]);
-}
-
-#[test]
-fn keeps_fifo_order() {
-    let mut queue =
-        (fifo::List::<&str>::try_new(4)).expect("the four-slot indexed FIFO must allocate");
-    let one = (queue.vacant_entry(1)).expect("index one must be vacant");
-    one.push_back("one");
-    assert!(queue.vacant_entry(1).is_none());
-    assert!(queue.vacant_entry(4).is_none());
-
-    let zero = (queue.vacant_entry(0)).expect("index zero must be vacant");
-    zero.push_back("zero");
-    assert_eq!(queue.capacity(), 4);
-    assert_eq!(queue.pop_front(), Some("one"));
-    assert_eq!(queue.pop_front(), Some("zero"));
-    assert!(queue.is_empty());
-
-    let first = (queue.vacant_entry(0)).expect("index zero must be vacant again");
-    first.push_back("first");
-    let second = (queue.vacant_entry(1)).expect("index one must be vacant again");
-    second.push_back("second");
-    let fifo::Entry::Occupied(entry) = queue.entry(0).expect("index zero must remain occupied")
-    else {
-        panic!("index zero must remain occupied");
-    };
-    assert_eq!(entry.remove().1, "first");
-    assert_eq!(queue.pop_front(), Some("second"));
-}
-
-#[test]
-fn moves_replace_to_back() {
-    let mut queue =
-        (fifo::List::<&str>::try_new(2)).expect("the two-slot indexed FIFO must allocate");
-    let old = (queue.vacant_entry(0)).expect("index zero must be vacant");
-    old.push_back("old");
-    let other = (queue.vacant_entry(1)).expect("index one must be vacant");
-    other.push_back("other");
-
-    let fifo::Entry::Occupied(entry) = queue.entry(0).expect("index zero must be occupied") else {
-        panic!("index zero must be occupied");
-    };
-    assert_eq!(entry.get(), &"old");
-    let (vacant, old) = entry.remove();
-    assert_eq!(old, "old");
-    vacant.push_back("new");
-
-    assert_eq!(queue.pop_front(), Some("other"));
-    assert_eq!(queue.pop_front(), Some("new"));
-    assert!(queue.entry(2).is_none());
-}
-
-#[test]
-fn drops_remaining_fifo_values_in_order() {
-    let order = Cell::new(Some(0));
-    let mut queue = fifo::List::<common::Order<'_>>::try_new(4).expect("queue");
-    for (index, digit) in [(3, 1), (2, 2), (0, 3)] {
-        queue
-            .vacant_entry(index)
-            .expect("vacant slot")
-            .push_back(common::Order(&order, digit));
-    }
-    let first = queue.pop_front().expect("first value");
-    drop(queue);
-    assert_eq!(order.get(), Some(23));
-    drop(first);
-    assert_eq!(order.get(), Some(231));
-}
-
-#[test]
-fn indexed_allocates_once() {
-    let (created, alloc) = Tracker::measure(|| fifo::List::<[usize; 2]>::try_count(Count::new(4)));
-    assert_eq!(alloc, [1, 96, 0, 0]);
-    let mut queue = (created).expect("the measured four-slot indexed queue must allocate once");
-
-    let ((), hot) = Tracker::measure(|| {
-        let slot = (queue.vacant_entry(2)).expect("index two must be vacant");
-        slot.push_back([1, 0]);
-        let slot = (queue.vacant_entry(0)).expect("index zero must be vacant");
-        slot.push_back([2, 0]);
-        assert_eq!(queue.pop_front(), Some([1, 0]));
-        let Some(fifo::Entry::Occupied(entry)) = queue.entry(0) else {
-            panic!("index zero must remain occupied");
-        };
-        let removed = entry.remove();
-        assert_eq!(removed.1, [2, 0]);
-    });
-    assert_eq!(hot, [0; 4]);
-
-    let ((), drops) = Tracker::measure(|| {
-        let released = queue;
-        assert!(released.is_empty());
-    });
-    assert_eq!(drops, [0, 0, 1, 96]);
-}
-
-#[test]
-fn retains_owner() {
-    let created = staged::Table::<u32, u32, u32>::try_new(2);
-    let owner = created.expect("fixture table must allocate");
-    assert!(staged::Member::get(&owner, 2).is_none());
-
-    let first = staged::Member::get(&owner, 1).expect("the first member must exist");
-    let queued = staged::Member::get(&owner, 1).expect("the queued member must exist");
-    let parked = staged::Member::get(&owner, 1).expect("the parked member must exist");
-    assert!(!first.has_queued());
-    let staged::Entry::Vacant(first) =
-        staged::Entry::from_source(unsafe { depot::raw::Proof::new(first) })
-    else {
-        panic!("the retained position starts vacant");
-    };
-    first.insert(7, 11);
-
-    assert!(queued.has_queued());
-    assert!(
-        staged::Member::get(&owner, 0)
-            .expect("other vacant member")
-            .has_queued()
-    );
-    let staged::Entry::Queued(mut queued) =
-        staged::Entry::from_source(unsafe { depot::raw::Proof::new(queued) })
-    else {
-        panic!("the existing membership observes the inserted value");
-    };
-    assert_eq!((*queued.key(), *queued.as_ref()), (7, 11));
-    *queued.as_mut() = 13;
-    assert_eq!(queued.set_parked(17), 13);
-
-    assert!(!parked.has_queued());
-    let staged::Entry::Parked(parked) =
-        staged::Entry::from_source(unsafe { depot::raw::Proof::new(parked) })
-    else {
-        panic!("the existing membership observes the parked value");
-    };
-    assert_eq!(parked.take(), (7, 17));
-    assert!(owner.is_empty());
-}
-
-#[test]
-fn retains_parked_deadline() {
-    use o3::depot::{capacity, heap::indexed};
-
-    for capacity in [1, 7, 64, 257] {
-        let count = capacity::Count::new(capacity);
-        let mut table = staged::Table::<u64, (), u64>::try_count(count).expect("table");
-        let mut heap = (indexed::Min::<u32>::try_new(count))
-            .expect("heap storage must fit its declared domain");
-
-        let ((), counts) = Tracker::measure(|| {
-            for epoch in 0..16 {
-                for index in 0..capacity {
-                    let staged::Entry::Vacant(entry) = table.entry(index).expect("bounded slot")
-                    else {
-                        panic!("reusable slot");
-                    };
-                    entry.insert(u64::from(index) + epoch * u64::from(capacity), ());
-                }
-                while let Some(queued) = table.front() {
-                    let position = queued.position();
-                    let source: depot::raw::Proof<_, depot::index::Initialized<indexed::Empty>> =
-                        unsafe { depot::raw::Proof::new(((&mut heap, queued), position)) };
-                    let (deadline, queued) = source.entry();
-                    let key = *queued.key();
-                    let (parked, ()) = queued.park(!key);
-                    assert_eq!(*parked.key(), key);
-                    assert_eq!(
-                        *deadline.insert(capacity - position.get()).priority(),
-                        capacity - position.get()
-                    );
-                }
-                for index in (0..capacity).rev() {
-                    let deadline = heap.first_entry().expect("earliest deadline");
-                    assert_eq!(deadline.index(), index as usize);
-                    let position = deadline.position();
-                    let (parked, deadline) =
-                        staged::Slot::<_, _, _, staged::Parked, _>::from_source(unsafe {
-                            depot::raw::Proof::new(((&mut table, deadline), position))
-                        });
-                    let key = u64::from(index) + epoch * u64::from(capacity);
-                    assert_eq!(parked.take(), (key, !key));
-                    deadline.retire();
-                }
-                assert!(table.is_empty());
-                assert!(heap.is_empty());
-            }
-        });
-        assert_eq!(counts, [0, 0, 0, 0]);
-    }
+    node.phase.set(StagedPhase::Queued);
+    let retained = unsafe { node.queued_ptr().read() };
+    unsafe { node.set_parked(17) };
+    assert!(matches!(node.phase.get(), StagedPhase::Parked));
+    assert_eq!(unsafe { *node.parked_ptr() }, 17);
+    assert_eq!(unsafe { node.replace_queued(retained) }, 17);
+    assert!(matches!(node.phase.get(), StagedPhase::Queued));
+    assert_eq!(unsafe { *node.queued_ptr() }, retained);
+    assert_eq!(unsafe { *node.key_ptr() }, 9);
 }

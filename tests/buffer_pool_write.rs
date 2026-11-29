@@ -1,5 +1,7 @@
 pub mod common;
 
+use std::mem::MaybeUninit;
+
 use common::alloc::system::{Activity, Tracker};
 use o3::buffer::{
     self, bytes, pool,
@@ -279,7 +281,7 @@ fn fills_in_place() {
 
 #[test]
 fn retains_beyond_pool() {
-    use o3::buffer::{Cursor as _, hold::raw::Retain, storage};
+    use o3::buffer::{View, hold::raw::Retain};
 
     common::buffer::domain::Capacity(0)
         .try_scope(|budget| {
@@ -289,11 +291,12 @@ fn retains_beyond_pool() {
                 let mut cursor = pool.view().expect("slot");
                 cursor.write_slice(b"payload").expect("payload fits");
                 let source = cursor.freeze();
-                let plan = source.try_get(1..6).expect("range");
+                let plan = View::new(&source).try_get(1..6).expect("range");
                 let pointer = plan.as_slice().as_ptr();
                 scope = Tracker::begin();
-                let retained = <storage::Shared<_> as Retain<'_>>::try_retain(&plan, &budget)
-                    .expect("independent edge");
+                let mut retained = MaybeUninit::<buffer::hold::Retained<'_>>::uninit();
+                Retain::try_retain(plan, &budget, &mut retained).expect("independent edge");
+                let retained = unsafe { retained.assume_init() };
                 assert_eq!(retained.as_slice().as_ptr(), pointer);
                 retained
             };

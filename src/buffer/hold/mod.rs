@@ -14,14 +14,36 @@ pub mod evidence;
 pub mod limits;
 pub mod ranges;
 pub mod raw;
-pub mod scope;
 
-/// Exact retention operation selected by a policy.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Choice {
-    Empty,
-    Copy,
-    Share,
+pub(in crate::buffer) trait Selection {
+    const RESIDENT: bool;
+
+    fn copy(logical: usize) -> Self;
+    fn share(logical: usize, resident: usize) -> Self;
+}
+
+impl Selection for bool {
+    const RESIDENT: bool = false;
+
+    fn copy(_: usize) -> Self {
+        false
+    }
+
+    fn share(_: usize, _: usize) -> Self {
+        true
+    }
+}
+
+impl Selection for (bool, usize) {
+    const RESIDENT: bool = true;
+
+    fn copy(logical: usize) -> Self {
+        (false, logical)
+    }
+
+    fn share(logical: usize, resident: usize) -> Self {
+        (true, logical.max(resident))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,28 +66,50 @@ impl Policy {
         Self::new(0, usize::MAX)
     }
 
-    pub fn choose(self, logical: usize, resident: impl FnOnce() -> usize) -> Choice {
-        let Some(logical) = NonZero::new(logical) else {
-            return Choice::Empty;
-        };
-        if self.allows_share(logical, resident) {
-            Choice::Share
-        } else {
-            Choice::Copy
+    pub fn choose(self, logical: usize, resident: &(impl buffer::Residency + ?Sized)) -> bool {
+        match NonZero::new(logical) {
+            Some(logical) => self.select(logical, resident),
+            None => false,
         }
     }
 
-    pub(in crate::buffer) fn allows_share(
+    pub fn choose_nonzero(
         self,
         logical: NonZero<usize>,
-        resident: impl FnOnce() -> usize,
+        resident: &(impl buffer::Residency + ?Sized),
     ) -> bool {
+        self.select(logical, resident)
+    }
+
+    /// Selects retention and its resident ceiling for a nonempty input.
+    pub fn choose_with_ceiling(
+        self,
+        logical: NonZero<usize>,
+        resident: &(impl buffer::Residency + ?Sized),
+    ) -> (bool, usize) {
+        self.select(logical, resident)
+    }
+
+    pub(in crate::buffer) fn select<S: Selection>(
+        self,
+        logical: NonZero<usize>,
+        resident: &(impl buffer::Residency + ?Sized),
+    ) -> S {
         let logical = logical.get();
         if logical < self.min || self.factor == 0 {
-            return false;
+            return S::copy(logical);
         }
         let limit = logical.saturating_mul(self.factor);
-        limit == usize::MAX || resident() <= limit
+        if limit == usize::MAX {
+            let resident = if S::RESIDENT { resident.resident() } else { 0 };
+            return S::share(logical, resident);
+        }
+        let resident = resident.resident();
+        if resident <= limit {
+            S::share(logical, resident)
+        } else {
+            S::copy(logical)
+        }
     }
 
     pub const fn try_limit(self, logical: usize) -> Result<limits::Bound, limits::Error> {
@@ -82,7 +126,6 @@ impl Policy {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Choice>() == 1);
 const _: () = assert!(core::mem::size_of::<Policy>() == 2 * core::mem::size_of::<usize>());
 
 /// Exact component and operands that overflowed while combining charges.

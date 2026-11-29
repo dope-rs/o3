@@ -58,20 +58,3 @@ unsafe impl<
         unsafe { self.block.pair(index) }.1
     }
 }
-
-// SAFETY: this private phase retains initialized payload and metadata under the exclusive allocation borrow.
-unsafe impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
-    crate::depot::raw::TagEntry
-    for slab::Slot<'_, T, Tag, MAX, tagged::Hook, N, C, phase::Metadata>
-{
-    type Store = slab::Slab<T, Tag, MAX, tagged::Hook, N, C>;
-    fn store(&self) -> &Self::Store {
-        self.core
-    }
-    fn index(&self) -> links::Index {
-        self.index
-    }
-    fn hook(&self) -> &tagged::Hook {
-        &unsafe { self.core.block.metadata.add(self.index.get()).as_ref() }.hook
-    }
-}

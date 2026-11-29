@@ -1,4 +1,5 @@
-use storage::{backing, provided};
+use std::ptr;
+use storage::provided;
 
 use crate::{
     buffer,
@@ -30,7 +31,14 @@ impl regions::Empty for State<'_> {
 impl buffer::Residency for State<'_> {
     #[inline]
     fn resident(&self) -> usize {
-        self.root().map_or(0, backing::Root::bytes)
+        match &self.0 {
+            Kind::Slice | Kind::Static => 0,
+            Kind::Owned(owner) => owner.bytes(),
+            Kind::Resident(owner) => owner.capacity().get() as usize,
+            Kind::Accounted(owner) => owner.get().bytes(),
+            Kind::Provided(owner) => owner.get().resident(),
+            Kind::Fixed(owner) => owner.get().resident(),
+        }
     }
 }
 
@@ -52,16 +60,14 @@ unsafe impl buffer::raw::Retain for State<'_> {
 
 impl<'d> State<'d> {
     #[inline]
-    pub(in crate::buffer) fn root(&self) -> Option<backing::Root<'_, 'd>> {
-        use backing::Root;
-
+    pub(in crate::buffer) fn registration(&self) -> Option<ptr::NonNull<()>> {
         Some(match &self.0 {
             Kind::Slice | Kind::Static => return None,
-            Kind::Owned(owner) => owner.root(),
-            Kind::Resident(owner) => Root::Resident(owner.get()),
-            Kind::Accounted(owner) => Root::Accounted(owner.get()),
-            Kind::Provided(owner) => Root::Provided(owner.get()),
-            Kind::Fixed(owner) => Root::Fixed(owner.get()),
+            Kind::Owned(owner) => owner.untag(),
+            Kind::Resident(owner) => owner.as_ptr().cast(),
+            Kind::Accounted(owner) => owner.as_ptr().cast(),
+            Kind::Provided(owner) => owner.as_ptr().cast(),
+            Kind::Fixed(owner) => owner.as_ptr().cast(),
         })
     }
 }

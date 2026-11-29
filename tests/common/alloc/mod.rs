@@ -1,4 +1,4 @@
-use std::{array::from_fn, marker, mem};
+use std::{marker, mem};
 
 use o3::alloc::{self, array};
 
@@ -89,32 +89,8 @@ unsafe impl<R, T, E, L> alloc::raw::Shape for EmptyRows<R, T, E, L> {
 // SAFETY: all four planes have the same zero extent.
 unsafe impl<R, T, E, L> alloc::raw::Rows for EmptyRows<R, T, E, L> {}
 
-type Slots<S = ()> = array::Block<mem::MaybeUninit<Box<u64>>, usize, S>;
-
 pub struct Wrapped {
-    pub block: Slots<(usize, usize)>,
-}
-
-impl Wrapped {
-    pub fn try_new() -> Result<Self, alloc::Error> {
-        let mut owner = Self {
-            block: array::Block::try_new(5, (3, 0))?,
-        };
-        for (index, value) in [(3, 10), (4, 20), (0, 30), (1, 40)] {
-            owner.block[index].write(alloc::BoxExt::try_new(value)?);
-            owner.block.state_mut().1 += 1;
-        }
-        Ok(owner)
-    }
-
-    pub fn values(&self) -> [u64; 4] {
-        let (head, _) = *self.block.state();
-        from_fn(|index| {
-            let slot = &self.block[(head + index) % self.block.len()];
-            // SAFETY: the owner retains this initialized logical prefix.
-            **unsafe { slot.assume_init_ref() }
-        })
-    }
+    pub block: array::Block<mem::MaybeUninit<Box<u64>>, usize, (usize, usize)>,
 }
 
 impl Drop for Wrapped {

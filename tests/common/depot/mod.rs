@@ -2,7 +2,6 @@ use o3::depot::{self, array::bits};
 
 pub mod arena;
 pub mod compact;
-pub mod heap;
 pub mod index;
 pub mod map;
 pub mod model;

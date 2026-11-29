@@ -7,9 +7,8 @@ pub(crate) use entry::Drain;
 pub use entry::Entry;
 pub use index::Index;
 pub use reserve::Reserve;
-pub use slot::{Live, Vacant};
-pub use store::Store;
-pub(crate) use store::{Capacity, Node};
+pub use slot::{Live, Reserved, Vacant, Write};
+pub use store::{Capacity, Node, Store};
 
 use crate::depot::arena::{
     linked,
@@ -73,9 +72,10 @@ pub struct Bound<'a, T, Tag = (), const TRACK: bool = true> {
 }
 
 impl<Tag> fifo::Fifo<Tag> {
+    /// # Safety
     /// This state's live partition belongs to this exact store with the
     /// unchanged TRACK accounting policy.
-    pub(crate) unsafe fn bind<'a, T, const TRACK: bool>(
+    pub unsafe fn bind<'a, T, const TRACK: bool>(
         &'a mut self,
         store: &'a slots::Store<T>,
     ) -> Bound<'a, T, Tag, TRACK> {
@@ -93,17 +93,19 @@ impl<T, Tag, const TRACK: bool> linked::Source<T> for Bound<'_, T, Tag, TRACK> {
     }
 }
 
+impl<T, Tag, const TRACK: bool> Bound<'_, T, Tag, TRACK> {
+    pub fn pop_front(&mut self) -> Option<T> {
+        let index = self.state.links.head()?;
+        Some(unsafe { self.state.pop::<_, TRACK>(self.store, index) })
+    }
+}
+
 impl<'a, T, Tag> Bound<'a, T, Tag> {
     /// # Safety
     /// `index` is the unchanged front of this bound queue.
     pub(in crate::depot) unsafe fn detach(self, index: slots::Index<Tag>) -> Live<T, Self, Tag> {
         unsafe { self.state.unlink(self.store, index) };
         unsafe { Live::detached(self, index) }
-    }
-
-    pub fn pop_front(&mut self) -> Option<T> {
-        let index = self.state.links.head()?;
-        Some(unsafe { self.state.pop::<_, true>(self.store, index) })
     }
 
     pub fn front_entry(self) -> Option<slots::Front<'a, T, Tag>> {
@@ -119,7 +121,7 @@ impl<'a, T, Tag, const TRACK: bool> slots::Vacant<T, Bound<'a, T, Tag, TRACK>, T
 }
 
 impl<T, Tag, const TRACK: bool> Live<T, Bound<'_, T, Tag, TRACK>, Tag> {
-    pub(in crate::depot) fn publish<const FRONT: bool>(self) {
+    pub fn publish<const FRONT: bool>(self) {
         let (owner, index) = unsafe { self.into_raw_parts() };
         // SAFETY: the bound owner retains this detached node's queue and store.
         unsafe { owner.state.link::<_, FRONT>(owner.store, index) };

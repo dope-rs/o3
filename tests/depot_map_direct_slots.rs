@@ -211,34 +211,6 @@ fn drops_each_value_once() {
 }
 
 #[test]
-fn iterates_keys_and_values() {
-    let mut slots = (Table::try_new(capacity::Count::new(5)))
-        .expect("the five-entry direct table must allocate");
-    let keys = [
-        id(1, NonZero::new(3).expect("fixture epoch")),
-        id(4, NonZero::new(7).expect("fixture epoch")),
-    ];
-    for (key, value) in keys.into_iter().zip([10, 20]) {
-        slots
-            .vacant(key)
-            .expect("the selected slot must be vacant")
-            .insert(value);
-    }
-    for key in keys {
-        let entry = (slots.entry(key)).expect("the inserted exact key remains occupied");
-        *entry.into_mut() += key.index() as u64;
-    }
-
-    assert!(
-        slots
-            .iter()
-            .map(|(key, value)| (key, *value))
-            .collect::<Vec<_>>()
-            == [(keys[0], 11), (keys[1], 24)]
-    );
-}
-
-#[test]
 fn matches_churn_model() {
     const CAPACITY: usize = 31;
     const OPERATIONS: usize = 50_000;

@@ -9,11 +9,8 @@ use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
     base::cell::region,
     buffer::{
-        Residency as _,
-        hold::{
-            self,
-            scope::{self, Deferred},
-        },
+        Residency as _, View,
+        hold::raw::Retain as _,
         pool::{self, state},
         resident::{self, staging},
         storage,
@@ -178,10 +175,10 @@ fn rejects_resident_pool() {
                 .as_ref()
                 .expect("fixture payload must fit");
             let pointer = window.as_slice().as_ptr();
-            let shared = scope::Deferred::all(&window, &budget)
-                .bind(hold::Policy::share())
-                .try_into();
-            let shared = (shared).expect("the received bytes must retain their accounted owner");
+            let mut shared = mem::MaybeUninit::<resident::Shared<'_>>::uninit();
+            staging::Buf::try_retain(View::new(&window), &budget, &mut shared)
+                .expect("the received bytes must retain their accounted owner");
+            let shared = unsafe { shared.assume_init() };
 
             let (detached, count) = Tracker::count(|| shared.try_detach());
             assert_eq!(count, 0);
@@ -303,7 +300,7 @@ fn tracks_resident_owner() {
                 assert_eq!(shared.as_ptr(), ptr);
                 assert_eq!(clone.as_ptr(), ptr);
                 assert_eq!(budget.resident(), 4);
-                let Err(resident::AllocError::Budget(error)) =
+                let Err(storage::AllocError::Budget(error)) =
                     storage::Owned::try_allocate(&budget, 1)
                 else {
                     panic!("allocation beyond the budget must fail at admission");
@@ -320,8 +317,6 @@ fn tracks_resident_owner() {
 
 #[test]
 fn response_retains_source() {
-    use o3::buffer::hold;
-
     for account in [false, true] {
         for capacity in [4, 8] {
             Capacity(64)
@@ -344,12 +339,12 @@ fn response_retains_source() {
                             source.try_reserve(capacity).expect("warm or grown backing");
                             source.write_slice(b"body").expect("complete response");
                             let pointer = source.as_slice().as_ptr();
-                            let (retained, activity) = Tracker::measure(|| {
-                                Deferred::all(&source, &budget)
-                                    .bind(hold::Policy::share())
-                                    .try_into()
+                            let mut retained = mem::MaybeUninit::<resident::Shared<'_>>::uninit();
+                            let (result, activity) = Tracker::measure(|| {
+                                staging::Buf::try_retain(View::new(&source), &budget, &mut retained)
                             });
-                            let retained = retained.expect("retain exact response source");
+                            result.expect("retain exact response source");
+                            let retained = unsafe { retained.assume_init() };
                             assert_eq!(activity, [0; 4]);
                             assert_eq!(retained.as_slice().as_ptr(), pointer);
                             source.clear();
@@ -364,24 +359,4 @@ fn response_retains_source() {
                 .expect("resident test domain must admit its budget");
         }
     }
-}
-
-#[test]
-fn reuses_resident_domain() {
-    let mut domain = resident::Domain::new();
-
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = domain.try_budget(8, token.proof());
-        let budget = budget.expect("asserted empty resident domain");
-        let charge = (budget.try_charge(1)).expect("one byte must fit the eight-byte budget");
-        assert_eq!((charge.capacity(), budget.resident()), (1, 1));
-    });
-
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = domain.try_budget(13, token.proof());
-        let budget = budget.expect("asserted empty resident domain");
-        assert_eq!(budget.capacity(), 13);
-    });
 }

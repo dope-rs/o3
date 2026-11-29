@@ -77,13 +77,28 @@ impl<
 
     pub fn remove(self) -> Slot<O, P, false> {
         let (index, link) = keyed::selected::<_, P>(&self.owner);
-        // SAFETY: both neighbors retain this exact member until reciprocal repair and vacancy.
+        let head = &self.owner.fifo().raw;
+        let before = link.raw.prev_index();
+        let after = link.raw.next_index();
+        // SAFETY: both original neighbors remain live in this owner's exact FIFO.
         unsafe {
-            raw::EndpointHook::from(&link.raw).unlink(index, &self.owner.fifo().raw, |index| {
-                let link = O::link(raw::Proof::new((&self.owner, index)));
-                raw::EndpointHook::from(&link.raw)
-            })
-        };
+            let before = match before {
+                Some(index) => {
+                    let link = O::link(raw::Proof::new((&self.owner, index)));
+                    raw::Neighbor::node(index.raw(), raw::EndpointHook::from(&link.raw))
+                }
+                None => raw::Neighbor::head(links::Index::END, head),
+            };
+            let after = match after {
+                Some(index) => {
+                    let link = O::link(raw::Proof::new((&self.owner, index)));
+                    raw::Neighbor::node(index.raw(), raw::EndpointHook::from(&link.raw))
+                }
+                None => raw::Neighbor::head(links::Index::END, head),
+            };
+            raw::EndpointHook::detach(before, after);
+            raw::EndpointHook::from(&link.raw).clear(index);
+        }
         // SAFETY: the consuming detach committed vacancy in this exact owner.
         Slot::from_source(unsafe { crate::depot::raw::Proof::new(self.owner) })
     }

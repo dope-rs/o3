@@ -1,4 +1,4 @@
-use std::{mem, ops, ptr};
+use std::{mem, num::NonZero, ops, ptr};
 
 use slab::{Vacant, phase};
 
@@ -175,18 +175,21 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
     pub(in crate::depot::queue) fn detach(
         self,
     ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C, phase::Detached> {
-        unsafe { tagged::Linked::new(self.into_phase(phase::Metadata)) }
-            .unlink()
-            .into_inner()
-            .into_phase(phase::Detached)
+        // SAFETY: the original occupied slot retains this initialized hook and root.
+        let hook = &unsafe { self.core.block.metadata.add(self.index.get()).as_ref() }.hook;
+        unsafe { tagged::raw::unlink(&*self.core, self.index, hook) };
+        self.into_phase(phase::Detached)
     }
 
     /// Appends this initialized slot to the destination without retiring its key.
     pub fn move_back(self, lane: Index<N>) {
-        // SAFETY: the occupied slot retains this owner's exact live membership.
-        unsafe { tagged::Linked::new(self.into_phase(phase::Metadata)) }
-            .unlink()
-            .push_at::<false, N>(lane);
+        // SAFETY: this occupied row and admitted lane belong to the same root.
+        let hook = &unsafe { self.core.block.metadata.add(self.index.get()).as_ref() }.hook;
+        let endpoint = unsafe { NonZero::new_unchecked(u32::MAX - lane.index() as u32) };
+        unsafe {
+            tagged::raw::unlink(&*self.core, self.index, hook);
+            tagged::raw::push::<false, _>(&*self.core, endpoint, self.index, hook);
+        }
     }
 
     pub fn take(

@@ -14,14 +14,7 @@ pub struct Reserve<T, H: linked::Source<T>, Tag = ()> {
 }
 
 impl<T, H: linked::Source<T>, Tag> Reserve<T, H, Tag> {
-    pub(crate) fn remaining(&self) -> capacity::Count {
-        capacity::Count::new(self.remaining)
-    }
-
-    pub(crate) fn try_new(
-        owner: H,
-        count: capacity::Count,
-    ) -> Result<Self, capacity::Shortage> {
+    pub(crate) fn try_new(owner: H, count: capacity::Count) -> Result<Self, capacity::Shortage> {
         owner.store().check(count)?;
         // SAFETY: this store just admitted the complete count.
         Ok(unsafe { Self::new(owner, count) })
@@ -78,8 +71,9 @@ impl<T, H: linked::Source<T>, Tag> Drop for Reserve<T, H, Tag> {
     }
 }
 
-const _: () =
-    assert!(mem::size_of::<Reserve<u64, &'static slots::Store<u64>>>() == 2 * mem::size_of::<usize>());
+const _: () = assert!(
+    mem::size_of::<Reserve<u64, &'static slots::Store<u64>>>() == 2 * mem::size_of::<usize>()
+);
 
 type Vacancy<'s, 'a, S, T, Tag> =
     depot::raw::Proof<(&'s mut S, slots::Vacant<T, &'a slots::Store<T>, Tag>), linked::Same>;

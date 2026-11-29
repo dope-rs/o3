@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::pin::Pin;
+use std::{mem::MaybeUninit, pin::Pin};
 
 use common::{
     alloc::system::{Activity, Tracker},
@@ -9,8 +9,8 @@ use common::{
 use o3::{
     base::cell::region,
     buffer::{
-        Residency as _,
-        hold::{self, scope},
+        Residency as _, View,
+        hold::{self, raw::Retain as _},
         resident::{
             self,
             staging::{self, reserve},
@@ -151,9 +151,11 @@ fn narrows_borrowed_bytes() {
             assert_eq!(scoped.resident(), 0);
             assert_eq!(budget.resident(), 0);
 
-            let view =
-                (scoped.get(9..scoped.as_slice().len())).expect("borrowed projection must fit");
-            let part = (view.try_retain()).expect("borrowed projection must retain its source");
+            let part = scoped
+                .try_clone()
+                .expect("borrowed projection must retain its source")
+                .project(9..scoped.as_slice().len())
+                .expect("borrowed projection must fit");
             assert_eq!(part.as_slice(), b"scoped");
             assert_eq!(part.resident(), 0);
             let scoped = scoped.try_detach().expect_err("borrowed owner stays bound");
@@ -240,10 +242,10 @@ fn keeps_both_charges() {
         buf.write_slice(b"abcdefghijkl").expect("accounted append");
         let ptr = buf.as_slice().as_ptr();
         {
-            let kept = (scope::Deferred::all(&buf, &target)
-                .bind(hold::Policy::new(1, 1))
-                .try_into())
-            .expect("staged bytes must fit the target budget");
+            let mut kept = MaybeUninit::<resident::Shared<'_>>::uninit();
+            staging::Buf::try_retain(View::new(&buf), &target, &mut kept)
+                .expect("staged bytes must fit the target budget");
+            let kept = unsafe { kept.assume_init() };
 
             assert_eq!(kept.as_slice().as_ptr(), ptr);
             assert_eq!(target.resident(), 12);

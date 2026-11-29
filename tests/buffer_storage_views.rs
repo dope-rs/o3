@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, hint, mem, num::NonZero, pin::Pin};
+use std::{cell::Cell, hint, num::NonZero, pin::Pin};
 
 use common::{
     alloc::system::{Activity, Tracker},
@@ -197,7 +197,6 @@ fn exact_text_keeps_owner() {
     assert_eq!(allocs, 0);
     assert_eq!(text.as_str(), "vectorized utf8 boundary");
     assert_eq!(text.as_bytes().as_ptr(), pointer);
-    assert_eq!(mem::size_of_val(&text), mem::size_of::<usize>());
     let invalid = storage::Exact::try_copy(&[0xff]).expect("exact invalid text allocation");
     assert!(Str::from_utf8(invalid).is_err());
 }

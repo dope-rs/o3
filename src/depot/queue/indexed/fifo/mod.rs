@@ -10,7 +10,6 @@ use crate::depot::{
 
 mod entry;
 mod nodes;
-pub mod staged;
 
 /// A fixed-capacity FIFO whose physical index is supplied by the caller.
 pub struct List<T = (), I: crate::depot::raw::Compact = u32> {

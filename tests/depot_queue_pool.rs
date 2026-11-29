@@ -110,7 +110,8 @@ fn admission_is_atomic() {
         for value in [10, 11, 12] {
             depot::arena::linked::slots::Reserve::append(
                 // SAFETY: each original item consumes one of the three admitted debits.
-                unsafe { Proof::new(&mut reserved) }, value,
+                unsafe { Proof::new(&mut reserved) },
+                value,
             );
         }
         assert_eq!(first.pop_front(), Some(10));
@@ -122,7 +123,8 @@ fn admission_is_atomic() {
         for value in input {
             depot::arena::linked::slots::Reserve::append(
                 // SAFETY: this unchanged input consumes the two original admitted debits.
-                unsafe { Proof::new(&mut reserved) }, value,
+                unsafe { Proof::new(&mut reserved) },
+                value,
             );
         }
         assert_eq!([first.pop_front(), first.pop_front()], [Some(11), Some(12)]);
@@ -211,7 +213,12 @@ fn reuses_bound_lane() {
         let mut lane = lanes.try_bind_mut(1).expect("last lane");
         let (vacant, state) = lane.borrow_mut().reserve();
         *state = 10;
-        vacant.expect("free node").append(3);
+        let mut reserved = vacant.expect("free node");
+        reserved.vacant().expect("empty reservation").insert(3);
+        reserved
+            .finish()
+            .expect("initialized node")
+            .publish::<false>();
         for value in [5, 7] {
             lane.push_back(value).expect("free node");
         }

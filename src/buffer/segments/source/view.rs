@@ -1,119 +1,106 @@
-use std::{borrow::Borrow, iter, num::NonZero, ops, ptr};
+use std::{iter, num::NonZero, ops, ptr};
 
 use crate::{
-    buffer::{raw, resident, segments::{self, scatter::raw::Position}, storage::NonEmpty},
+    buffer::{
+        raw, resident,
+        segments::{key::Occupied, scatter::raw::Position},
+        storage::NonEmpty,
+    },
     depot::arena::{linked, linked::slots},
     mem::rc,
 };
 
-use super::{Part, Sequence, SequenceState, Source, State, chain, pool, ranges};
+use super::{Data, Part, State, head, ranges};
 
-enum Current<'a, 'd> {
-    Contiguous(Option<&'a [u8]>),
-    Ranges(ranges::Iter<'a, 'd, true>),
-}
-
-impl<'a, 'd> Current<'a, 'd> {
-    fn part(part: &'a Part<'d>) -> Self {
-        match part {
-            Part::Contiguous(owner) => Self::Contiguous(Some(owner.as_ref())),
-            Part::Ranges(owner) => Self::Ranges(owner.iter::<true>()),
-        }
-    }
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        match self {
-            Self::Contiguous(bytes) => bytes.take(),
-            Self::Ranges(ranges) => ranges.next(),
-        }
-    }
-}
-
-pub struct Segments<'a, 'd> {
-    source: &'a Source<'d>,
+pub struct Segments<'a, 'd, I: Copy = (), R: Copy = ()> {
+    source: &'a Data<'d, I, R>,
     node: *const (),
     range: u32,
 }
 
-impl<'a, 'd> Segments<'a, 'd> {
-    fn new(source: &'a Source<'d>) -> Self {
-        match &source.state {
-            State::Empty | State::Contiguous(_) => Self { source, node: ptr::null(), range: 0 },
-            State::Ranges(owner) => Self { source, node: ptr::null(), range: owner.first_index() },
-            State::Node(chain) => Self::linked(source, chain),
-            State::Mixed(chain) => Self::linked(source, chain),
-            State::Prepared(partition) => {
-                let node = match partition.head().get() {
-                    // SAFETY: this immutable partition retains its initialized head in this root.
-                    Some(index) => ptr::from_ref(unsafe { partition.root().nodes.slot(index) }).cast(),
-                    None => ptr::null(),
+impl<'a, 'd, I: Copy, R: Copy> Segments<'a, 'd, I, R> {
+    fn new(source: &'a Data<'d, I, R>) -> Self {
+        let (node, range) = match &source.state {
+            State::Contiguous { .. } => (ptr::null(), 0),
+            State::Ranges { owner, .. } => (ptr::null(), owner.first_index()),
+            State::Plain { root, key } => {
+                let index = match unsafe { key.occupied() } {
+                    Occupied::Single(index) => index,
+                    Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }
+                        .links
+                        .head_raw(),
                 };
-                Self { source, node, range: 0 }
+                (
+                    ptr::from_ref(unsafe { root.get().nodes.slot(index.raw()) }).cast(),
+                    0,
+                )
             }
+            State::Ranged { root, key, .. } => {
+                let index = match unsafe { key.occupied() } {
+                    Occupied::Single(index) => index,
+                    Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }
+                        .links
+                        .head_raw(),
+                };
+                let node = unsafe { root.get().nodes.slot(index.raw()) };
+                let range = Self::first_range(unsafe { &*node.value_ptr() });
+                (ptr::from_ref(node).cast(), range)
+            }
+        };
+        Self {
+            source,
+            node,
+            range,
         }
-    }
-
-    fn linked<const MANY: bool>(source: &'a Source<'d>, chain: &'a chain::Chain<'d, MANY>) -> Self {
-        // SAFETY: this original source retains the initialized head in its exact root.
-        let node = unsafe { chain.handle.header().nodes.slot(chain.head().raw()) };
-        let range = Self::first_range(unsafe { &*node.value_ptr() });
-        Self { source, node: ptr::from_ref(node).cast(), range }
     }
 
     fn first_range(part: &Part<'_>) -> u32 {
         match part {
             Part::Contiguous(_) => 0,
-            Part::Ranges(owner) => owner.first_index(),
+            Part::Ranges(owner, _) => owner.first_index(),
         }
     }
 
     fn next_node(&mut self, node: &'a slots::Node<Part<'d>>) {
         self.node = match &self.source.state {
-            State::Mixed(chain) => match node.next::<()>().get() {
-                // SAFETY: the immutable partition keeps this successor live in the same root.
-                Some(index) => ptr::from_ref(unsafe { chain.handle.header().nodes.slot(index) }).cast(),
+            State::Ranged { root, .. } => match node.next::<()>().get() {
+                Some(index) => ptr::from_ref(unsafe { root.get().nodes.slot(index) }).cast(),
                 None => ptr::null(),
             },
             _ => ptr::null(),
         };
-        // SAFETY: only Node/Mixed call this method, and only their typed root installs node.
         if let Some(node) = unsafe { self.node.cast::<slots::Node<Part<'d>>>().as_ref() } {
-            // SAFETY: the same source borrow retains this initialized successor.
             self.range = Self::first_range(unsafe { &*node.value_ptr() });
         }
     }
 }
 
-impl<'a, 'd> Iterator for Segments<'a, 'd> {
+impl<'a, 'd, I: Copy, R: Copy> Iterator for Segments<'a, 'd, I, R> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let State::Prepared(partition) = &self.source.state {
-            // SAFETY: private construction and this unchanged Source variant bind node
-            // to this exact contiguous store; only its own successors replace it.
+        if let State::Plain { root, .. } = &self.source.state {
             let node = unsafe {
-                self.node.cast::<slots::Node<NonEmpty<resident::Shared<'d>>>>().as_ref()
+                self.node
+                    .cast::<slots::Node<NonEmpty<resident::Shared<'d>>>>()
+                    .as_ref()
             }?;
             let owner: &'a NonEmpty<resident::Shared<'d>> = unsafe { &*node.value_ptr() };
             self.node = match node.next::<()>().get() {
-                Some(index) => ptr::from_ref(unsafe { partition.root().nodes.slot(index) }).cast(),
+                Some(index) => ptr::from_ref(unsafe { root.get().nodes.slot(index) }).cast(),
                 None => ptr::null(),
             };
             return Some(owner.as_ref());
         }
         loop {
-            // SAFETY: Prepared returned above. Only Node/Mixed install a nonnull
-            // address here, always from their exact typed store and retained partition.
             if let Some(node) = unsafe { self.node.cast::<slots::Node<Part<'d>>>().as_ref() } {
-                // SAFETY: construction and next_node retain this source's initialized slot.
                 let part: &'a Part<'d> = unsafe { &*node.value_ptr() };
                 match part {
                     Part::Contiguous(owner) => {
                         self.next_node(node);
                         return Some(owner.as_ref());
                     }
-                    Part::Ranges(owner) => {
-                        // SAFETY: range starts in this exact owner and only next advances it.
+                    Part::Ranges(owner, _) => {
                         if let Some(bytes) = unsafe { owner.next::<false>(&mut self.range) } {
                             return Some(bytes);
                         }
@@ -122,200 +109,146 @@ impl<'a, 'd> Iterator for Segments<'a, 'd> {
                 }
             } else {
                 return match &self.source.state {
-                    State::Empty | State::Node(_) | State::Mixed(_) | State::Prepared(_) => None,
-                    State::Contiguous(owner) if self.range == 0 => {
+                    State::Plain { .. } | State::Ranged { .. } => None,
+                    State::Contiguous { owner, .. } if self.range == 0 => {
                         self.range = 1;
                         Some(owner.as_ref())
                     }
-                    State::Contiguous(_) => None,
-                    // SAFETY: this index is initialized from this same retained owner.
-                    State::Ranges(owner) => unsafe { owner.next::<false>(&mut self.range) },
+                    State::Contiguous { .. } => None,
+                    State::Ranges { owner, .. } => unsafe { owner.next::<false>(&mut self.range) },
                 };
             }
         }
     }
 }
 
-impl iter::FusedIterator for Segments<'_, '_> {}
+impl<I: Copy, R: Copy> iter::FusedIterator for Segments<'_, '_, I, R> {}
+
+enum Current<'a, 'd, R: Copy> {
+    Contiguous(Option<&'a [u8]>),
+    Ranges(ranges::Iter<'a, 'd, true>, R),
+}
+
+impl<'a, 'd, R: Copy> Current<'a, 'd, R> {
+    fn part(part: &'a Part<'d>, ranges: R) -> Self {
+        match part {
+            Part::Contiguous(owner) => Self::Contiguous(Some(owner.as_ref())),
+            Part::Ranges(owner, _) => Self::Ranges(owner.iter::<true>(), ranges),
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        match self {
+            Self::Contiguous(bytes) => bytes.take(),
+            Self::Ranges(ranges, _) => ranges.next(),
+        }
+    }
+}
 
 #[derive(Clone)]
-pub struct Contiguous<'a, 'd>(linked::Iter<'a, NonEmpty<resident::Shared<'d>>>);
-
-impl<'a, 'd> Contiguous<'a, 'd> {
-    pub(super) fn new(parts: linked::Iter<'a, NonEmpty<resident::Shared<'d>>>) -> Self {
-        Self(parts)
-    }
+enum Parts<'a, 'd, R: Copy> {
+    Ranged(linked::Iter<'a, Part<'d>>, R),
+    Plain(linked::Iter<'a, NonEmpty<resident::Shared<'d>>>),
 }
 
-impl<'a> Iterator for Contiguous<'a, '_> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Some(self.0.next()?.as_ref())
-    }
-}
-
-impl iter::FusedIterator for Contiguous<'_, '_> {}
-
-impl<'d> Sequence<'d> {
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        match &self.state {
-            SequenceState::Empty => Some(&[]),
-            SequenceState::Contiguous(owner) => Some(owner.as_ref()),
-            SequenceState::Prepared(_) => None,
-        }
-    }
-
-    pub fn segments(&self) -> segments::Chunks<'_, Contiguous<'_, 'd>> {
-        match &self.state {
-            SequenceState::Empty => segments::Chunks::One(None),
-            SequenceState::Contiguous(owner) => segments::Chunks::One(Some(owner.as_ref())),
-            SequenceState::Prepared(partition) => segments::Chunks::Many(partition.segments()),
-        }
-    }
-}
-
-impl<'d> Source<'d> {
-    pub fn segments(&self) -> Segments<'_, 'd> {
-        Segments::new(self)
-    }
-
-    pub fn runs(&self) -> Cursor<'_, 'd> {
-        Cursor::new(self)
-    }
-
-    pub fn try_slice(&self, bytes: &[u8]) -> Result<Option<Self>, rc::Error> {
-        if bytes.is_empty() {
-            return Ok(Some(Self { state: State::Empty }));
-        }
-        match &self.state {
-            State::Empty => Ok(None),
-            State::Contiguous(owner) => retain_contiguous(owner, bytes),
-            State::Ranges(owner) => retain_ranges(owner, bytes),
-            State::Node(chain) => retain_part(chain.front(), bytes),
-            State::Prepared(partition) => {
-                // SAFETY: this immutable partition retains its complete typed node chain.
-                for owner in unsafe { partition.parts_from(partition.head()) } {
-                    let selected = retain_contiguous(owner, bytes)?;
-                    if selected.is_some() {
-                        return Ok(selected);
-                    }
-                }
-                Ok(None)
-            }
-            State::Mixed(chain) => {
-                // SAFETY: this borrow retains the complete partition from its head.
-                let parts = unsafe { chain.parts_from(chain.head()) };
-                for part in parts {
-                    let selected = retain_part(part, bytes)?;
-                    if selected.is_some() {
-                        return Ok(selected);
-                    }
-                }
-                Ok(None)
-            }
-        }
-    }
-}
-
-fn retain_part<'d>(part: &Part<'d>, bytes: &[u8]) -> Result<Option<Source<'d>>, rc::Error> {
-    match part {
-        Part::Contiguous(owner) => retain_contiguous(owner, bytes),
-        Part::Ranges(owner) => retain_ranges(owner, bytes),
-    }
-}
-
-pub(super) fn selection(source: &[u8], bytes: &[u8]) -> Option<ops::Range<usize>> {
-    let start = (bytes.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
-    let end = start.checked_add(bytes.len())?;
-    if end > source.len() {
-        return None;
-    }
-    Some(start..end)
-}
-
-fn retain_contiguous<'d>(
-    owner: &NonEmpty<resident::Shared<'d>>,
-    bytes: &[u8],
-) -> Result<Option<Source<'d>>, rc::Error> {
-    let Some(range) = selection(owner.as_ref(), bytes) else {
-        return Ok(None);
-    };
-    // SAFETY: selection admitted this nonempty range in the retained source.
-    let bytes = unsafe { raw::range(owner.as_ref().as_ptr(), range.start, bytes.len()) };
-    let owner = unsafe { owner.get_ref().try_view(bytes)? };
-    Ok(Some(Source {
-        // SAFETY: the selected slice is nonempty and the same owner retains it.
-        state: State::Contiguous(unsafe { NonEmpty::assume(owner) }),
-    }))
-}
-
-fn retain_ranges<'d>(
-    owner: &ranges::Owned<'d>,
-    bytes: &[u8],
-) -> Result<Option<Source<'d>>, rc::Error> {
-    Ok(match owner.try_slice(bytes)? {
-        Some(owner) => Some(Source { state: State::Ranges(owner) }),
-        None => None,
-    })
-}
-
-enum Parts<'a, 'd> {
-    Mixed(linked::Iter<'a, Part<'d>>),
-    Contiguous(linked::Iter<'a, NonEmpty<resident::Shared<'d>>>),
-}
-
-pub struct Cursor<'a, 'd> {
-    ranges: Option<ranges::Iter<'a, 'd, true>>,
-    parts: Option<Parts<'a, 'd>>,
+#[derive(Clone)]
+pub struct Cursor<'a, 'd, R: Copy = ()> {
+    ranges: Option<(ranges::Iter<'a, 'd, true>, R)>,
+    parts: Option<Parts<'a, 'd, R>>,
     current: &'a [u8],
     remaining: usize,
 }
 
-impl<'a, 'd> Cursor<'a, 'd> {
-    fn new(source: &'a Source<'d>) -> Self {
+impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
+    fn new<I: Copy>(source: &'a Data<'d, I, R>) -> Self {
         let (current, ranges, parts, remaining) = match &source.state {
-            State::Empty => return Self::empty(),
-            State::Contiguous(owner) => (owner.as_ref(), None, None, owner.len().get()),
-            State::Ranges(owner) => (&[][..], Some(owner.iter::<true>()), None, owner.len()),
-            State::Node(chain) => match chain.front() {
-                Part::Contiguous(owner) => (owner.as_ref(), None, None, owner.len().get()),
-                Part::Ranges(owner) => (&[][..], Some(owner.iter::<true>()), None, owner.len()),
-            },
-            State::Mixed(chain) => (
+            State::Contiguous { owner, .. } => (owner.as_ref(), None, None, owner.len().get()),
+            State::Ranges { owner, ranges } => (
                 &[][..],
+                Some((owner.iter::<true>(), *ranges)),
                 None,
-                // SAFETY: the head begins this immutably retained live partition.
-                Some(Parts::Mixed(unsafe { chain.parts_from(chain.head()) })),
-                chain.totals().len,
+                owner.len(),
             ),
-            State::Prepared(partition) => return Self::from_partition(partition),
+            State::Plain { root, key } => {
+                return unsafe { Self::plain(root.get(), key.occupied()) };
+            }
+            State::Ranged { root, key, ranges } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => match unsafe { root.get().nodes.value(index) } {
+                    Part::Contiguous(owner) => (owner.as_ref(), None, None, owner.len().get()),
+                    Part::Ranges(owner, _) => (
+                        &[][..],
+                        Some((owner.iter::<true>(), *ranges)),
+                        None,
+                        owner.len(),
+                    ),
+                },
+                Occupied::Multi(index) => {
+                    let descriptor = unsafe { root.get().descriptors.value(index) };
+                    (
+                        &[][..],
+                        None,
+                        Some(Parts::Ranged(
+                            unsafe {
+                                linked::Iter::new(&root.get().nodes, descriptor.links.head_raw())
+                            },
+                            *ranges,
+                        )),
+                        descriptor.totals.len.get(),
+                    )
+                }
+            },
         };
-        let mut cursor = Self { ranges, parts, current, remaining };
+        let mut cursor = Self {
+            ranges,
+            parts,
+            current,
+            remaining,
+        };
         if cursor.current.is_empty() {
             cursor.current = cursor.next_run();
         }
         cursor
     }
 
-    fn from_partition<H>(
-        partition: &'a pool::Partition<NonEmpty<resident::Shared<'d>>, (), H>,
-    ) -> Self
-    where
-        H: Borrow<pool::Header<NonEmpty<resident::Shared<'d>>>>,
-    {
-        let mut cursor = Self {
-            // SAFETY: the immutable partition retains its exact typed chain and byte sum.
-            parts: Some(Parts::Contiguous(unsafe { partition.parts_from(partition.head()) })),
-            remaining: partition.len(),
-            ..Self::empty()
+    unsafe fn plain(
+        root: &'a super::pool::Header<NonEmpty<resident::Shared<'d>>>,
+        key: Occupied,
+    ) -> Self {
+        let (current, parts, remaining) = match key {
+            Occupied::Single(index) => {
+                let owner = unsafe { root.nodes.value(index) };
+                (owner.as_ref(), None, owner.len().get())
+            }
+            Occupied::Multi(index) => {
+                let descriptor = unsafe { root.descriptors.value(index) };
+                (
+                    &[][..],
+                    Some(Parts::Plain(unsafe {
+                        linked::Iter::new(&root.nodes, descriptor.links.head_raw())
+                    })),
+                    descriptor.totals.len.get(),
+                )
+            }
         };
-        cursor.current = cursor.next_run();
+        let mut cursor = Self {
+            ranges: None,
+            parts,
+            current,
+            remaining,
+        };
+        if cursor.current.is_empty() {
+            cursor.current = cursor.next_run();
+        }
         cursor
     }
 
     fn empty() -> Self {
-        Self { ranges: None, parts: None, current: &[], remaining: 0 }
+        Self {
+            ranges: None,
+            parts: None,
+            current: &[],
+            remaining: 0,
+        }
     }
 
     pub fn chunk(&self) -> &[u8] {
@@ -335,7 +268,7 @@ impl<'a, 'd> Cursor<'a, 'd> {
 
     fn next_run(&mut self) -> &'a [u8] {
         loop {
-            if let Some(ranges) = self.ranges.as_mut() {
+            if let Some((ranges, _)) = self.ranges.as_mut() {
                 if let Some(bytes) = ranges.next() {
                     return bytes;
                 }
@@ -344,21 +277,20 @@ impl<'a, 'd> Cursor<'a, 'd> {
             let Some(parts) = self.parts.as_mut() else {
                 return &[];
             };
-            let part = match parts {
-                Parts::Contiguous(parts) => {
+            match parts {
+                Parts::Plain(parts) => {
                     return match parts.next() {
                         Some(owner) => owner.as_ref(),
                         None => &[],
                     };
                 }
-                Parts::Mixed(parts) => match parts.next() {
-                    Some(part) => part,
+                Parts::Ranged(parts, ranges) => match parts.next() {
+                    Some(Part::Contiguous(owner)) => return owner.as_ref(),
+                    Some(Part::Ranges(owner, _)) => {
+                        self.ranges = Some((owner.iter::<true>(), *ranges))
+                    }
                     None => return &[],
                 },
-            };
-            match part {
-                Part::Contiguous(owner) => return owner.as_ref(),
-                Part::Ranges(owner) => self.ranges = Some(owner.iter::<true>()),
             }
         }
     }
@@ -367,12 +299,16 @@ impl<'a, 'd> Cursor<'a, 'd> {
         let len = cap.min(self.current.len());
         let (bytes, suffix) = self.current.split_at(len);
         self.remaining -= len;
-        self.current = if suffix.is_empty() { self.next_run() } else { suffix };
+        self.current = if suffix.is_empty() {
+            self.next_run()
+        } else {
+            suffix
+        };
         bytes
     }
 }
 
-impl<'a> Iterator for Cursor<'a, '_> {
+impl<'a, R: Copy> Iterator for Cursor<'a, '_, R> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -383,14 +319,25 @@ impl<'a> Iterator for Cursor<'a, '_> {
     }
 }
 
-impl iter::FusedIterator for Cursor<'_, '_> {}
+impl<R: Copy> iter::FusedIterator for Cursor<'_, '_, R> {}
 
-// SAFETY: the immutable source retains every range and its exact byte total.
-unsafe impl<'d> raw::Chunks for Source<'d> {
-    type Cursor<'a> = Cursor<'a, 'd> where Self: 'a;
+impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
+    pub fn segments(&self) -> Segments<'_, 'd, I, R> {
+        Segments::new(self)
+    }
+    pub fn runs(&self) -> Cursor<'_, 'd, R> {
+        Cursor::new(self)
+    }
+}
+
+unsafe impl<'d, I: Copy, R: Copy> raw::Chunks for Data<'d, I, R> {
+    type Cursor<'a>
+        = Cursor<'a, 'd, R>
+    where
+        Self: 'a;
 
     fn len(&self) -> usize {
-        Source::len(self)
+        Data::len(self).get()
     }
 
     fn chunks(&self) -> Self::Cursor<'_> {
@@ -398,124 +345,118 @@ unsafe impl<'d> raw::Chunks for Source<'d> {
     }
 }
 
-// SAFETY: this partition's private construction binds its exact root, live chain
-// and byte total for the whole borrow, whether the original root is owned or borrowed.
-unsafe impl<'d, H> raw::Chunks for pool::Partition<NonEmpty<resident::Shared<'d>>, (), H>
-where
-    H: Borrow<pool::Header<NonEmpty<resident::Shared<'d>>>>,
-{
-    type Cursor<'a> = Cursor<'a, 'd> where Self: 'a;
-
-    fn len(&self) -> usize {
-        pool::Partition::len(self)
-    }
-
-    fn chunks(&self) -> Self::Cursor<'_> {
-        Cursor::from_partition(self)
-    }
-}
-
-// SAFETY: a positive remainder always retains a nonempty current run. Consuming
-// a run installs the next one before another advance can observe this cursor.
-unsafe impl<'a> raw::Scatter<'a> for Cursor<'a, '_> {
+unsafe impl<'a, R: Copy> raw::Scatter<'a> for Cursor<'a, '_, R> {
     fn remaining(&self) -> usize {
-        Cursor::remaining(self)
+        self.remaining
     }
 
     unsafe fn advance<const MAX: usize>(&mut self, cap: NonZero<usize>) -> raw::Chunk<'a, MAX> {
         let bytes = self.advance_bytes(cap.get());
-        // SAFETY: current was nonempty; the admitted cap bounds the exact prefix
-        // by MAX, and both slices remain borrowed from the same immutable source.
         unsafe { raw::Chunk::new(bytes) }
     }
 }
 
-impl<'d> Source<'d> {
+impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
     /// # Safety
-    /// Position is fresh or belongs to this exact source after completed prefix
+    /// Position is fresh or belongs to this same owner after completed prefix
     /// rebases. Surviving nodes, ranges and bytes are unchanged. Offset is below
-    /// len for a nonempty source; an empty source admits only offset zero.
+    /// len for a nonempty owner; an empty owner admits only zero.
     pub unsafe fn resume<'a>(
         &'a self,
         position: &mut Position,
         offset: usize,
-    ) -> Cursor<'a, 'd> {
+    ) -> Cursor<'a, 'd, R> {
         if offset < position.start {
             *position = Position::new();
         }
         let mut parts = None;
         let (mut current, len) = match &self.state {
-            State::Empty => return Cursor::empty(),
-            State::Contiguous(owner) => {
+            State::Contiguous { owner, .. } => {
                 *position = Position::new();
                 (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
             }
-            State::Ranges(owner) => {
+            State::Ranges { owner, ranges } => {
                 position.index = slots::Index::NONE;
                 if position.range == u32::MAX {
                     position.range = owner.first_index();
                     position.start = 0;
                 }
-                // SAFETY: the saved member remains in this exact retained range sequence.
-                (Current::Ranges(unsafe { owner.iter_from::<true>(position.range) }), owner.len())
+                (
+                    Current::Ranges(unsafe { owner.iter_from::<true>(position.range) }, *ranges),
+                    owner.len(),
+                )
             }
-            State::Node(chain) => {
-                let part = chain.front();
-                let current = match part {
-                    Part::Contiguous(owner) => Current::Contiguous(Some(owner.as_ref())),
-                    Part::Ranges(owner) => {
-                        let index = if position.range == u32::MAX {
-                            owner.first_index()
-                        } else {
-                            position.range
-                        };
-                        // SAFETY: the saved range belongs to this same retained single node.
-                        Current::Ranges(unsafe { owner.iter_from::<true>(index) })
-                    }
-                };
-                (current, part.len())
-            }
-            State::Mixed(chain) => {
-                if position.index == slots::Index::NONE {
-                    position.index = chain.head();
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => {
+                    position.index = index;
+                    let owner = unsafe { root.get().nodes.value(index) };
+                    (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
                 }
-                // SAFETY: a fresh or rebased checkpoint names this chain's live suffix.
-                let mut rest = unsafe { chain.parts_from(position.index) };
-                let Some(part) = rest.next() else {
-                    return Cursor::empty();
-                };
-                let current = match part {
-                    Part::Contiguous(owner) => Current::Contiguous(Some(owner.as_ref())),
-                    Part::Ranges(owner) => {
-                        let index = if position.range == u32::MAX {
-                            owner.first_index()
-                        } else {
-                            position.range
-                        };
-                        // SAFETY: the saved range belongs to this same retained part.
-                        Current::Ranges(unsafe { owner.iter_from::<true>(index) })
+                Occupied::Multi(index) => {
+                    let descriptor = unsafe { root.get().descriptors.value(index) };
+                    if position.index == slots::Index::NONE {
+                        position.index = descriptor.links.head_raw();
                     }
-                };
-                parts = Some(Parts::Mixed(rest));
-                (current, chain.totals().len)
-            }
-            State::Prepared(partition) => {
-                if position.index == slots::Index::NONE {
-                    position.index = partition.head();
+                    let mut rest = unsafe { linked::Iter::new(&root.get().nodes, position.index) };
+                    let Some(owner) = rest.next() else {
+                        return Cursor::empty();
+                    };
+                    parts = Some(Parts::Plain(rest));
+                    (
+                        Current::Contiguous(Some(owner.as_ref())),
+                        descriptor.totals.len.get(),
+                    )
                 }
-                // SAFETY: this fresh or rebased checkpoint belongs to the same typed partition.
-                let mut rest = unsafe { partition.parts_from(position.index) };
-                let Some(owner) = rest.next() else {
-                    return Cursor::empty();
-                };
-                parts = Some(Parts::Contiguous(rest));
-                (Current::Contiguous(Some(owner.as_ref())), partition.len())
-            }
+            },
+            State::Ranged { root, key, ranges } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => {
+                    position.index = index;
+                    match unsafe { root.get().nodes.value(index) } {
+                        Part::Contiguous(owner) => {
+                            (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
+                        }
+                        Part::Ranges(owner, _) => {
+                            let index = if position.range == u32::MAX {
+                                owner.first_index()
+                            } else {
+                                position.range
+                            };
+                            (
+                                Current::Ranges(unsafe { owner.iter_from::<true>(index) }, *ranges),
+                                owner.len(),
+                            )
+                        }
+                    }
+                }
+                Occupied::Multi(index) => {
+                    let descriptor = unsafe { root.get().descriptors.value(index) };
+                    if position.index == slots::Index::NONE {
+                        position.index = descriptor.links.head_raw();
+                    }
+                    let mut rest = unsafe { linked::Iter::new(&root.get().nodes, position.index) };
+                    let Some(part) = rest.next() else {
+                        return Cursor::empty();
+                    };
+                    let current = match part {
+                        Part::Contiguous(owner) => Current::Contiguous(Some(owner.as_ref())),
+                        Part::Ranges(owner, _) => {
+                            let index = if position.range == u32::MAX {
+                                owner.first_index()
+                            } else {
+                                position.range
+                            };
+                            Current::Ranges(unsafe { owner.iter_from::<true>(index) }, *ranges)
+                        }
+                    };
+                    parts = Some(Parts::Ranged(rest, *ranges));
+                    (current, descriptor.totals.len.get())
+                }
+            },
         };
         loop {
             let range = match &current {
                 Current::Contiguous(_) => u32::MAX,
-                Current::Ranges(ranges) => ranges.position(),
+                Current::Ranges(ranges, _) => ranges.position(),
             };
             if let Some(bytes) = current.next() {
                 let skip = offset - position.start;
@@ -524,10 +465,9 @@ impl<'d> Source<'d> {
                     return Cursor {
                         ranges: match current {
                             Current::Contiguous(_) => None,
-                            Current::Ranges(ranges) => Some(ranges),
+                            Current::Ranges(ranges, proof) => Some((ranges, proof)),
                         },
                         parts,
-                        // SAFETY: the containing run admits this nonempty exact suffix.
                         current: unsafe { raw::range(bytes.as_ptr(), skip, bytes.len() - skip) },
                         remaining: len - offset,
                     };
@@ -538,13 +478,13 @@ impl<'d> Source<'d> {
                     return Cursor::empty();
                 };
                 let (index, next) = match rest {
-                    Parts::Mixed(rest) => {
+                    Parts::Ranged(rest, ranges) => {
                         let Some((index, part)) = rest.next_with_index() else {
                             return Cursor::empty();
                         };
-                        (index, Current::part(part))
+                        (index, Current::part(part, *ranges))
                     }
-                    Parts::Contiguous(rest) => {
+                    Parts::Plain(rest) => {
                         let Some((index, owner)) = rest.next_with_index() else {
                             return Cursor::empty();
                         };
@@ -554,6 +494,185 @@ impl<'d> Source<'d> {
                 position.index = index;
                 current = next;
             }
+        }
+    }
+}
+
+impl<'d> super::pool::Header<NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// key belongs to this live root; its nodes and bytes remain borrowed.
+    pub unsafe fn chunks<'a>(
+        &'a self,
+        key: &'a super::Key,
+    ) -> Cursor<'a, 'd, std::convert::Infallible> {
+        match key.state() {
+            None => Cursor::empty(),
+            Some(key) => unsafe { Cursor::plain(self, key) },
+        }
+    }
+}
+
+pub struct View<'a, 'd, R: Copy = ()> {
+    span: Span<'a, 'd, R>,
+}
+
+enum Span<'a, 'd, R: Copy> {
+    Contiguous {
+        owner: &'a NonEmpty<resident::Shared<'d>>,
+        bytes: ops::Range<usize>,
+    },
+    Ranges {
+        owner: &'a ranges::Owned<'d>,
+        index: u32,
+        start: u32,
+        end: u32,
+        ranges: R,
+    },
+}
+
+impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
+    pub fn segment(&mut self, mut index: usize) -> Option<View<'_, 'd, R>> {
+        let span = match &self.state {
+            State::Contiguous { owner, .. } => {
+                if index != 0 {
+                    return None;
+                }
+                Span::Contiguous {
+                    owner,
+                    bytes: 0..owner.len().get(),
+                }
+            }
+            State::Ranges { owner, ranges } => {
+                if index >= owner.count().get() as usize {
+                    return None;
+                }
+                let index = owner.first + index as u32;
+                let (start, end) = unsafe { owner.span(index) };
+                Span::Ranges {
+                    owner,
+                    index,
+                    start,
+                    end,
+                    ranges: *ranges,
+                }
+            }
+            State::Plain { root, key } => {
+                let mut nodes = unsafe {
+                    linked::Iter::new(&root.get().nodes, head(root.get(), &key.occupied()))
+                };
+                loop {
+                    let owner = nodes.next()?;
+                    if index == 0 {
+                        break Span::Contiguous {
+                            owner,
+                            bytes: 0..owner.len().get(),
+                        };
+                    }
+                    index -= 1;
+                }
+            }
+            State::Ranged { root, key, ranges } => {
+                let mut nodes = unsafe {
+                    linked::Iter::new(&root.get().nodes, head(root.get(), &key.occupied()))
+                };
+                loop {
+                    let part = nodes.next()?;
+                    let count = part.count().get() as usize;
+                    if index < count {
+                        break match part {
+                            Part::Contiguous(owner) => Span::Contiguous {
+                                owner,
+                                bytes: 0..owner.len().get(),
+                            },
+                            Part::Ranges(owner, _) => {
+                                let index = owner.first + index as u32;
+                                let (start, end) = unsafe { owner.span(index) };
+                                Span::Ranges {
+                                    owner,
+                                    index,
+                                    start,
+                                    end,
+                                    ranges: *ranges,
+                                }
+                            }
+                        };
+                    }
+                    index -= count;
+                }
+            }
+        };
+        Some(View { span })
+    }
+}
+
+impl<'d, R: Copy> View<'_, 'd, R> {
+    pub fn len(&self) -> usize {
+        match &self.span {
+            Span::Contiguous { bytes, .. } => bytes.end - bytes.start,
+            Span::Ranges { start, end, .. } => (*end - *start) as usize,
+        }
+    }
+
+    pub fn project(mut self, range: ops::Range<usize>) -> Option<Self> {
+        if range.start > range.end || range.end > self.len() {
+            return None;
+        }
+        match &mut self.span {
+            Span::Contiguous { bytes, .. } => {
+                bytes.end = bytes.start + range.end;
+                bytes.start += range.start;
+            }
+            Span::Ranges { start, end, .. } => {
+                *end = *start + range.end as u32;
+                *start += range.start as u32;
+            }
+        }
+        Some(self)
+    }
+
+    pub fn try_project(self) -> Result<Option<Part<'d, R>>, rc::Error> {
+        Ok(Some(match self.span {
+            Span::Contiguous { owner, bytes } => {
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                let bytes = unsafe { owner.as_ref().get_unchecked(bytes) };
+                let owner = unsafe { owner.get_ref().try_view(bytes) }?;
+                Part::Contiguous(unsafe { NonEmpty::assume(owner) })
+            }
+            Span::Ranges {
+                owner,
+                index,
+                start,
+                end,
+                ranges,
+            } => {
+                if start == end {
+                    return Ok(None);
+                }
+                Part::Ranges(
+                    unsafe { owner.try_project(index, start as usize..end as usize) }?,
+                    ranges,
+                )
+            }
+        }))
+    }
+}
+
+impl<R: Copy> AsRef<[u8]> for View<'_, '_, R> {
+    fn as_ref(&self) -> &[u8] {
+        match &self.span {
+            Span::Contiguous { owner, bytes } => unsafe {
+                owner.as_ref().get_unchecked(bytes.clone())
+            },
+            Span::Ranges {
+                owner, start, end, ..
+            } => unsafe {
+                owner
+                    .source()
+                    .as_ref()
+                    .get_unchecked(*start as usize..*end as usize)
+            },
         }
     }
 }

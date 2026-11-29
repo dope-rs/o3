@@ -3,7 +3,7 @@ use std::cell::Cell;
 use crate::depot::{
     self,
     queue::round::{
-        self,
+        self, phase,
         values::{Head, Slot},
     },
 };
@@ -24,7 +24,7 @@ impl<'a, T: Copy, const G: usize, P, const N: usize> Snapshot<'a, T, G, P, N> {
 
 impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, round::Place, N> {
     pub fn insert(
-        source: depot::raw::Proof<Self, depot::index::Initialized<super::Values<T, G, N>>>,
+        source: depot::raw::Proof<&Self, depot::index::Initialized<super::Values<T, G, N>>>,
     ) -> bool {
         source.into_inner().0.set()
     }
@@ -68,5 +68,33 @@ impl<T: Copy, const G: usize, const N: usize> Snapshot<'_, T, G, round::Turn, N>
         let head = self.filter::<true>(test)?;
         // SAFETY: the callback ended and both exact front memberships were revalidated.
         Some(Head::consume(unsafe { depot::raw::Proof::new(head) }))
+    }
+}
+
+impl<'a, T: Copy, const G: usize, const N: usize> depot::raw::Admit
+    for depot::raw::Proof<Snapshot<'a, T, G, round::Front, N>, phase::Ready>
+{
+    type Output = Option<Head<'a, T, G, N>>;
+
+    fn admit(self) -> Self::Output {
+        let snapshot = self.into_inner();
+        // SAFETY: projection preserves this closed owner's source and retained Ready loan.
+        let source = unsafe { depot::raw::Proof::<_, phase::Ready>::new(snapshot.0) };
+        depot::raw::Admit::admit(source).map(Head)
+    }
+}
+
+impl<'a, T: Copy, const G: usize, const N: usize> depot::raw::Admit
+    for depot::raw::Proof<Snapshot<'a, T, G, round::Turn, N>, phase::Ready>
+{
+    type Output = Option<depot::raw::Proof<Head<'a, T, G, N>, phase::Active>>;
+
+    fn admit(self) -> Self::Output {
+        let snapshot = self.into_inner();
+        // SAFETY: projection preserves this closed owner's source and retained Ready loan.
+        let source = unsafe { depot::raw::Proof::<_, phase::Ready>::new(snapshot.0) };
+        let head = depot::raw::Admit::admit(source)?;
+        // SAFETY: the same closed owner's initialized head retains the admitted active turn.
+        Some(unsafe { depot::raw::Proof::new(Head(head.into_inner())) })
     }
 }

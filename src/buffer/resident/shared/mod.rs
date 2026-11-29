@@ -18,7 +18,24 @@ impl<'d> resident::Budget<'d> {
         &self,
         source: &impl bounded::Source,
     ) -> Result<Shared<'d>, resident::copy::Error> {
-        Ok(storage::Owned::try_copy(source, self)?.freeze())
+        let mut owner = std::mem::MaybeUninit::<Shared<'d>>::uninit();
+        storage::Owned::try_copy(source, self, &mut owner)?;
+        // SAFETY: the original copy initializer wrote this exact output after successful admission.
+        Ok(unsafe { owner.assume_init() })
+    }
+}
+
+impl<'d> From<storage::Owned<resident::Budget<'d>>> for Shared<'d> {
+    #[inline]
+    fn from(owner: storage::Owned<resident::Budget<'d>>) -> Self {
+        owner.freeze()
+    }
+}
+
+impl<'d> From<buffer::hold::Retained<'d>> for Shared<'d> {
+    #[inline]
+    fn from(owner: buffer::hold::Retained<'d>) -> Self {
+        owner.into_shared()
     }
 }
 

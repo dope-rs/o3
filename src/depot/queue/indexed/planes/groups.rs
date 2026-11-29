@@ -1,34 +1,26 @@
 use std::{marker, num::NonZero};
 
-use crate::{
-    alloc,
-    depot::{
-        capacity,
-        heap::indexed,
-        queue::{
-            indexed::{lanes::runtime, planes::bound},
-            links, tagged,
-        },
-    },
-};
+use crate::depot::capacity;
 
 /// A row count derived without erasing its admitted root count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Rows<C: crate::depot::raw::Count, const N: usize>(
-    pub(in crate::depot::queue::indexed::planes) C,
-);
+pub struct Rows<C: crate::depot::raw::Count, const N: usize>(C);
 
 impl<C: crate::depot::raw::Count, const N: usize> Rows<C, N> {
-    const fn new(count: C) -> Self {
+    pub const fn new(count: C) -> Self {
         const {
             let _ = <Self as crate::depot::raw::Count>::MAX;
         }
         Self(count)
     }
+
+    pub const fn root(self) -> C {
+        self.0
+    }
 }
 
-// SAFETY: the private constructor retains the immutable root count and admits its exact product.
+// SAFETY: construction retains the immutable root count and admits its exact product.
 unsafe impl<C: crate::depot::raw::Count, const N: usize> crate::depot::raw::Count for Rows<C, N> {
     const MAX: u32 = {
         assert!(N != 0 && N <= u32::MAX as usize);
@@ -53,7 +45,7 @@ pub struct Buckets<C: crate::depot::raw::Count, const MULTIPLIER: usize> {
 }
 
 impl<C: crate::depot::raw::Count, const MULTIPLIER: usize> Buckets<C, MULTIPLIER> {
-    fn new(root: C) -> Self {
+    pub fn new(root: C) -> Self {
         const {
             assert!(C::MIN != 0);
             let _ = <Self as crate::depot::raw::Count>::MAX;
@@ -80,83 +72,5 @@ unsafe impl<C: crate::depot::raw::Count, const MULTIPLIER: usize> crate::depot::
 
     fn count(self) -> capacity::Count {
         capacity::Count::new(self.count.get())
-    }
-}
-
-/// Priorities and one fixed-width companion store sharing a current prefix.
-pub struct Index<
-    P: Ord,
-    C: crate::depot::raw::Count + alloc::raw::Extent,
-    T,
-    const N: usize,
-    const MULTIPLIER: usize,
-> {
-    pub(in crate::depot::queue::indexed::planes) priority: indexed::Min<P, C>,
-    pub(in crate::depot::queue::indexed::planes) records:
-        runtime::Fifo<T, Rows<C, N>, Buckets<C, MULTIPLIER>, links::List>,
-}
-
-impl<
-    P: Ord,
-    C: crate::depot::raw::Count + alloc::raw::Extent,
-    T,
-    const N: usize,
-    const MULTIPLIER: usize,
-> Index<P, C, T, N, MULTIPLIER>
-{
-    pub fn reserve(
-        capacity: C,
-    ) -> Result<runtime::Fifo<T, Rows<C, N>, Buckets<C, MULTIPLIER>, links::List>, alloc::Error>
-    {
-        runtime::Fifo::try_new(tagged::Domain::bounded(
-            Rows::new(capacity),
-            Buckets::new(capacity),
-        ))
-    }
-}
-/// One exclusive companion loan. It proves geometry, not row occupancy.
-pub struct Side<
-    'storage,
-    'id,
-    T,
-    C: crate::depot::raw::Count,
-    const N: usize,
-    const MULTIPLIER: usize,
-> {
-    pub(in crate::depot::queue::indexed::planes) fifo:
-        &'storage mut runtime::Fifo<T, Rows<C, N>, Buckets<C, MULTIPLIER>, links::List>,
-    pub(in crate::depot::queue::indexed::planes) brand: marker::PhantomData<capacity::Domain<'id>>,
-}
-
-impl<'id, T, C: crate::depot::raw::Count, const N: usize, const MULTIPLIER: usize>
-    Side<'_, 'id, T, C, N, MULTIPLIER>
-{
-    pub fn bucket(&self, hash: u64) -> impl Iterator<Item = (bound::ActiveKey<'id>, &T)> + '_ {
-        self.fifo.bucket(hash).into_iter().map(|live| {
-            let row = live.key().get() / N;
-            // SAFETY: this actual Fifo has exactly active * N nodes and cannot be resized.
-            let index = unsafe { links::Index::new_usize(row) };
-            let key = bound::ActiveKey(capacity::Key::new(unsafe {
-                crate::depot::raw::Proof::new(index)
-            }));
-            (key, live.into())
-        })
-    }
-
-    pub fn group(
-        &mut self,
-        key: bound::ActiveKey<'id>,
-    ) -> runtime::Group<'_, T, Rows<C, N>, Buckets<C, MULTIPLIER>, links::List, N> {
-        // SAFETY: the same root issued this active key and retains exactly N nodes per row.
-        let first = unsafe { links::Index::new_usize(key.index() * N) };
-        unsafe { runtime::Group::new(self.fifo, first) }
-    }
-
-    pub(in crate::depot::queue::indexed::planes) fn clear(
-        mut self,
-        key: bound::ActiveKey<'id>,
-    ) -> links::Index {
-        self.group(key).clear();
-        key.0.into_inner()
     }
 }

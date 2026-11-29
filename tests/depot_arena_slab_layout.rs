@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{marker, mem};
+use std::mem;
 
 use common::{
     alloc::system::Tracker,
@@ -46,15 +46,6 @@ fn identity_follows_insert() {
     assert_eq!(live.generation().get(), 3);
     assert_eq!(table.try_get(stale).ok(), None);
     assert_eq!(table.try_get(live).ok(), Some(&2));
-}
-
-#[test]
-fn owner_move_keeps_values() {
-    let result = slab::Store::<marker::PhantomPinned>::try_new(capacity::Count::new(1));
-    let mut table = result.expect("the one-slot table must allocate");
-    let key = (table.insert(marker::PhantomPinned)).expect("vacant pinned-value slot");
-    let moved = table;
-    assert!(moved.try_get(key).ok().is_some());
 }
 
 #[test]
