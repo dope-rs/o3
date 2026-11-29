@@ -12,7 +12,7 @@ pub trait Brand: Sealed {}
 
 /// The invariant identity of one generative region.
 /// Copyable identity proof carried by capabilities derived from a region token.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct Identity<'id, const ID: u8 = 0>(marker::PhantomData<*mut &'id ()>);
 
@@ -24,6 +24,23 @@ impl<'id, const ID: u8> Identity<'id, ID> {
     /// Binds newly owned state to this exact region identity.
     pub const fn bind<T>(self, value: T) -> region::Value<Self, T> {
         values::Value::new(value)
+    }
+
+    pub const fn reborrow(&self) -> Identity<'_, ID> {
+        Identity(marker::PhantomData)
+    }
+}
+
+impl Identity<'_> {
+    pub fn scope<R>(f: impl for<'id> FnOnce(Identity<'id>) -> R) -> R {
+        f(Identity(marker::PhantomData))
+    }
+
+    pub fn scope_mut<T: ?Sized, R>(
+        root: &mut T,
+        f: impl for<'id> FnOnce(Identity<'id>, &'id mut T) -> R,
+    ) -> R {
+        f(Identity(marker::PhantomData), root)
     }
 }
 

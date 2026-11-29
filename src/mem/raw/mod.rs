@@ -47,8 +47,14 @@ pub struct Vacant<'a, T> {
 
 /// # Safety
 /// This exact cell is initialized and its lifecycle is frozen for the loan.
-pub(crate) unsafe fn project<T, M>(source: &slot::Storage<T, M>) -> &T {
+pub unsafe fn project<T, M>(source: &slot::Storage<T, M>) -> &T {
     unsafe { initialized(&source.value) }
+}
+
+/// # Safety
+/// This exact cell is initialized and remains initialized for the returned loan.
+pub unsafe fn project_mut<T, M>(source: &mut slot::Storage<T, M>) -> &mut T {
+    unsafe { initialized_mut(&mut source.value) }
 }
 
 /// # Safety
@@ -58,15 +64,15 @@ pub(crate) unsafe fn initialized<T>(source: &Option<T>) -> &T {
 }
 
 /// # Safety
-/// This exact cell is initialized and its lifecycle is frozen for the loan.
-pub(crate) unsafe fn project_mut<T, M>(source: &mut slot::Storage<T, M>) -> &mut T {
-    unsafe { &mut *source.value.as_mut_slice().as_mut_ptr() }
+/// `source` is `Some` and remains initialized for the returned loan.
+unsafe fn initialized_mut<T>(source: &mut Option<T>) -> &mut T {
+    unsafe { &mut *source.as_mut_slice().as_mut_ptr() }
 }
 
 /// # Safety
 /// This exact cell is initialized. End every authority depending on that
 /// initialization before transferring this exclusive take capability.
-pub(crate) unsafe fn occupy<T, M>(storage: &mut slot::Storage<T, M>) -> Occupied<'_, T> {
+pub unsafe fn occupy<T, M>(storage: &mut slot::Storage<T, M>) -> Occupied<'_, T> {
     Occupied {
         source: &mut storage.value,
         bound: ThreadBound::NEW,
@@ -98,14 +104,14 @@ impl<'a, T> Occupied<'a, T> {
 
     pub fn get_mut(&mut self) -> &mut T {
         // SAFETY: this short loan projects the retained Some's sole value.
-        unsafe { &mut *self.source.as_mut_slice().as_mut_ptr() }
+        unsafe { initialized_mut(self.source) }
     }
 
     /// Transfers the retained initialized loan without ending storage ownership.
     pub fn into_mut(self) -> &'a mut T {
         // SAFETY: consuming this capability transfers its original exclusive loan.
         // Storage keeps the same initialized value and destruction obligation.
-        unsafe { &mut *self.source.as_mut_slice().as_mut_ptr() }
+        unsafe { initialized_mut(self.source) }
     }
 
     pub fn take(self) -> (T, Vacant<'a, T>) {
@@ -124,6 +130,14 @@ impl<'a, T> Occupied<'a, T> {
                 bound: ThreadBound::NEW,
             },
         )
+    }
+}
+
+impl<T> super::Return for Occupied<'_, T> {
+    type Item = ();
+
+    fn return_item(self, _: ()) {
+        self.clear();
     }
 }
 
