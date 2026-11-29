@@ -3,11 +3,9 @@ use std::{
     num, ptr, vec,
 };
 
-use storage::backing;
-
 use crate::{
     buffer,
-    buffer::{pool::owners, storage, storage::regions},
+    buffer::{pool::owners, storage::regions},
     mem,
     mem::rc,
 };
@@ -48,19 +46,16 @@ impl Tag {
 
     #[inline]
     pub(in crate::buffer) fn bytes(&self) -> usize {
-        self.root().bytes()
-    }
-
-    #[inline]
-    pub(in crate::buffer) fn root<'a, 'd>(&'a self) -> backing::Root<'a, 'd> {
-        use backing::Root;
-
         let pointer = self.untag();
         match self.kind() {
-            // SAFETY: each exact tag borrows its initialized backing for the owner borrow.
-            Kind::Allocation => Root::Allocation(unsafe { pointer.cast().as_ref() }),
-            Kind::Vec => Root::Vec(unsafe { pointer.cast().as_ref() }),
-            Kind::Pool => Root::Pool(unsafe { pointer.cast().as_ref() }),
+            // SAFETY: each exact tag retains its initialized original backing.
+            Kind::Allocation => {
+                unsafe { pointer.cast::<crate::buffer::raw::Header<()>>().as_ref() }
+                    .capacity()
+                    .get() as usize
+            }
+            Kind::Vec => unsafe { pointer.cast::<Header>().as_ref() }.capacity(),
+            Kind::Pool => unsafe { owners::capacity_of::<owners::Plain>(pointer) }.get() as usize,
         }
     }
 
@@ -140,6 +135,12 @@ impl Header {
             *source = T::default();
             return Ok(regions::Shared::empty(None));
         }
+        Self::try_allocated(source)
+    }
+
+    pub(in crate::buffer) fn try_allocated<T: Default + Into<vec::Vec<u8>>>(
+        source: &mut T,
+    ) -> Result<regions::Shared<Option<regions::Tag>>, crate::alloc::Exhausted> {
         let allocation = crate::alloc::BoxExt::try_new(MaybeUninit::uninit())?;
         let (bytes, len, capacity) = take(source).into().into_raw_parts();
         let pointer = ptr::NonNull::from(Box::leak(allocation).write(Header {

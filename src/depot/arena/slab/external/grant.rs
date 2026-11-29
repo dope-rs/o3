@@ -1,4 +1,4 @@
-use std::{mem::MaybeUninit, pin::Pin, ptr};
+use std::{mem::MaybeUninit, ptr};
 
 use crate::depot::arena::slab::{self, Vacancy, external};
 
@@ -48,7 +48,10 @@ impl<'a, T, G: external::Generation, Tag> external::Anchor<'a, T, G, Tag> {
         unsafe { &mut *ptr::addr_of_mut!((*stamp).value).cast::<MaybeUninit<T>>() }
     }
 
-    pub fn occupy(mut self, value: T) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
+    pub fn occupy(
+        mut self,
+        value: T,
+    ) -> (external::Key<G, Tag>, external::Anchored<'a, T, G, Tag>) {
         self.uninit().write(value);
         // SAFETY: the exact reserved value was initialized above.
         unsafe { self.assume_init() }
@@ -56,7 +59,9 @@ impl<'a, T, G: external::Generation, Tag> external::Anchor<'a, T, G, Tag> {
 
     /// # Safety
     /// The exact reserved value is initialized, unborrowed, and was not previously pinned.
-    pub unsafe fn assume_init(mut self) -> (external::Key<G, Tag>, Pin<&'a mut T>) {
+    pub unsafe fn assume_init(
+        mut self,
+    ) -> (external::Key<G, Tag>, external::Anchored<'a, T, G, Tag>) {
         let generation = self.generation;
         let stamp = self.inner.entry.uninit().as_mut_ptr();
         // SAFETY: value is initialized by the caller; this writes the only
@@ -64,6 +69,9 @@ impl<'a, T, G: external::Generation, Tag> external::Anchor<'a, T, G, Tag> {
         unsafe { ptr::addr_of_mut!((*stamp).generation).write(generation) };
         let (key, value) = unsafe { self.inner.assume_init() };
         *self.state = generation.next();
-        (external::Key::new(key.index(), generation), value.pinned())
+        (
+            external::Key::new(key.index(), generation),
+            external::Anchored(value),
+        )
     }
 }

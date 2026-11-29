@@ -147,5 +147,3 @@ unsafe impl crate::depot::raw::Compact for u32 {
 }
 
 mod exacts;
-
-mod tagged;

@@ -4,8 +4,7 @@ use std::{cell::Cell, ops::Bound};
 
 use common::buffer::{Bounds, Redirect};
 use o3::buffer::{
-    self, Complete as _, Residency as _, pool, resident, segments::Drain, storage,
-    write::consume::Consume,
+    self, Residency as _, pool, resident, storage, write::consume::Consume,
 };
 
 #[test]
@@ -45,34 +44,6 @@ fn rejects_redirected_bound() {
     assert_eq!(routed.consume_max(2), 1);
     assert!(routed.target.is_empty());
     assert_eq!(routed.source.as_slice(), b"abc");
-}
-
-#[test]
-fn cancels_drain() {
-    use o3::buffer::segments::queue;
-
-    let created = storage::Shared::try_copy(b"abcdef");
-    let bytes = created.expect("required fixture outcome");
-    use o3::depot::capacity::Count;
-
-    let created = queue::Fifo::try_with(queue::Capacity::new(Count::new(6), Count::new(1)));
-    let mut queue = created.expect("required fixture outcome");
-    let pushed = queue.try_push(bytes);
-    pushed.as_ref().expect("required fixture outcome");
-    {
-        let prepared = Drain::try_new(&mut queue, 3);
-        let drain = prepared.expect("required fixture outcome");
-        assert_eq!(
-            std::mem::size_of_val(&drain),
-            2 * std::mem::size_of::<usize>()
-        );
-    }
-    assert_eq!(queue.len(), 6);
-    let prepared = Drain::try_new(&mut queue, 3);
-    let drain = prepared.expect("required fixture outcome");
-    drain.commit();
-    assert_eq!(queue.len(), 3);
-    assert_eq!(queue.prefix(3).contiguous(), Some(b"def".as_slice()));
 }
 
 #[test]

@@ -2,18 +2,14 @@ use std::{mem, ops};
 
 use crate::{
     buffer,
-    buffer::{
-        hold, is_within, segments,
-        segments::queue,
-        storage,
-    },
+    buffer::{is_within, segments::queue, storage},
 };
 
 /// A validated logical byte range tied to its immutable queue owner.
 pub struct Slice<'a, T> {
-    pub(in crate::buffer::segments::queue) queue: &'a queue::Fifo<T>,
-    pub(in crate::buffer::segments::queue) start: u32,
-    pub(in crate::buffer::segments::queue) end: u32,
+    pub(in crate::buffer::segments) queue: &'a queue::Fifo<T>,
+    pub(in crate::buffer::segments) start: u32,
+    pub(in crate::buffer::segments) end: u32,
 }
 
 impl<T> Clone for Slice<'_, T> {
@@ -70,36 +66,6 @@ impl<'a, T> Slice<'a, T> {
     #[must_use]
     pub const fn fragments(self) -> queue::Iter<'a, T> {
         queue::Iter::new(self)
-    }
-
-    /// Retains each projected owner within `policy`, copying through `retain`
-    /// when its complete allocation would exceed that owner's bound.
-    /// Failure releases every copied owner and reserved metadata slot.
-    pub fn try_bound<'d>(
-        &self,
-        pool: &segments::source::Pool<'d>,
-        retain: &hold::Retention<T>,
-        policy: hold::Policy,
-    ) -> Result<segments::Source<'d>, queue::RetainError>
-    where
-        T: buffer::raw::Segment + buffer::raw::Convert<buffer::resident::Shared<'d>>,
-    {
-        let (count, logical) = if self.end == self.queue.len {
-            let first = if self.start == 0 {
-                self.queue.cursor()
-            } else {
-                // SAFETY: this slice retains its admitted range in the unchanged queue.
-                unsafe { self.queue.cursor().at(self.start) }
-            };
-            (
-                segments::Count::new(self.queue.segments() as u32 - first.segment),
-                first.start,
-            )
-        } else {
-            (segments::Count::new(self.views(0, 0).count() as u32), 0)
-        };
-        let first = if logical == 0 { 0 } else { self.queue.segments() as u32 - count.into_raw() };
-        pool.try_build(self, count, first, logical, retain, policy)
     }
 
     /// Emits at most one view per original owner, retaining the same immutable

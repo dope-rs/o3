@@ -29,7 +29,7 @@ pub use scatter::Scatter;
 pub(in crate::buffer) use slices::{Exclusive, Prefix, SliceExt};
 
 /// # Safety
-/// The `buffer::raw::Source` contract must hold. `buffer::Cursor` must expose that same range.
+/// The `buffer::raw::Source` contract must hold. `buffer::Source` must expose that same range.
 /// Consumption must advance exactly the proved prefix and preserve the remaining bytes.
 pub unsafe trait Consume: AsRef<[u8]> {
     fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>);
@@ -102,6 +102,14 @@ pub unsafe trait Convert<T, const BRANCH: u8 = 0> {
 unsafe impl<T> Convert<T> for T {
     fn into(self) -> T {
         self
+    }
+}
+
+// SAFETY: Infallible has no values, so conversion cannot move owners or bytes,
+// alter ranges or residency, or allocate, copy, clone or introduce sharing.
+unsafe impl Convert<()> for std::convert::Infallible {
+    fn into(self) {
+        match self {}
     }
 }
 
@@ -302,6 +310,9 @@ unsafe impl<T: buffer::raw::Consume> Source for T {}
 
 // SAFETY: this immutable borrow preserves the owner's visible range and contents.
 unsafe impl Source for &buffer::storage::Shared {}
+
+// SAFETY: shared access through this exclusive loan preserves the owner's range and contents.
+unsafe impl Source for &mut buffer::resident::Shared<'_> {}
 
 /// # Safety
 /// `AsMut::as_mut` returns the full Source range with its pre-call pointer and length, unchanged after the loan.

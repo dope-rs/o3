@@ -5,10 +5,7 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::cell::Cell;
 
-use common::{
-    alloc::system::Tracker,
-    buffer::scatter::Source,
-};
+use common::{alloc::system::Tracker, buffer::scatter::Source};
 use o3::buffer::{
     pool,
     storage::{self, Owned},
@@ -26,16 +23,12 @@ fn commits_bounded_edit() {
     let mut edit = lease.try_prefix::<2>(0).expect("initialized prefix");
     *edit.prefix() = *b"AB";
     edit.write_byte(b'c').expect("first byte");
-    let mut bounded = edit.bounded();
-    let error = bounded
+    let error = edit
         .write_slices([b"de", b"fgh"])
         .expect_err("second fragment exceeds remaining space");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (3, 2));
-    bounded
-        .write_slices([b"de", b"", b"fg"])
-        .expect("exact fit");
-    bounded.commit();
+    edit.write_slices([b"de", b"", b"fg"]).expect("exact fit");
     edit.commit();
     assert_eq!(lease.as_slice(), b"ABcdefg");
 }
@@ -70,9 +63,7 @@ fn keeps_prefixed_edit() {
     assert!(owner.is_empty());
     {
         let mut output = edit::Edit::try_new(owner.spare(), b"??").expect("discarded prefix");
-        let mut body = output.bounded();
-        body.write_slice(b"lost").expect("discarded tail");
-        body.commit();
+        output.write_slice(b"lost").expect("discarded tail");
         *output.prefix() = *b"NO";
     }
     assert!(owner.is_empty());
@@ -80,9 +71,7 @@ fn keeps_prefixed_edit() {
     let mut writer = owner.spare();
     writer.write_slice(b"ab").expect("staged prefix");
     let mut output = edit::Edit::try_new(writer, b"??").expect("admitted prefix");
-    let mut body = output.bounded();
-    body.write_slice(b"efg").expect("disjoint tail");
-    body.commit();
+    output.write_slice(b"efg").expect("disjoint tail");
     assert_eq!(output.len(), 7);
     *output.prefix() = *b"CD";
     output.commit();
@@ -92,7 +81,6 @@ fn keeps_prefixed_edit() {
     let mut output = edit::Edit::try_new(empty.spare(), &[]).expect("empty prefix");
     assert!(output.prefix().is_empty());
     assert!(output.is_empty());
-    output.bounded().commit();
     output.commit();
     assert!(empty.is_empty());
 }
@@ -143,21 +131,15 @@ fn rejects_vector_growth() {
 #[test]
 fn admission_then_init() {
     let calls = Cell::new(Some(0));
-    let source = Source(b"body", &calls);
     let mut owner = storage::Owned::try_with(6).expect("admitted");
-    let mut spare = owner.spare();
-    spare.write_slice(b"hi").expect("admitted");
-    {
-        let mut short = spare.bounded();
-        short.write_byte(0).expect("staged prefix");
-        let error = short.try_init(&source).expect_err("shortfall").into_parts();
-        assert_eq!((error.0.get(), error.1), (4, 3));
-        assert_eq!(calls.get(), Some(0));
-    }
-    let mut writer = spare.bounded();
-    writer.try_init(&source).expect("admitted");
-    writer.commit();
-    spare.try_complete().expect("admitted");
+    owner.write_slice(b"hi").expect("admitted");
+    let error = owner
+        .try_init(&Source(b"large", &calls))
+        .expect_err("shortfall")
+        .into_parts();
+    assert_eq!((error.0.get(), error.1), (5, 4));
+    assert_eq!((owner.as_slice(), calls.get()), (&b"hi"[..], Some(0)));
+    owner.try_init(&Source(b"body", &calls)).expect("admitted");
     assert_eq!(calls.get(), Some(1));
     assert_eq!(owner.as_slice(), b"hibody");
 }

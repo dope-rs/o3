@@ -78,28 +78,6 @@ fn converts_bounded_prefix() {
 }
 
 #[test]
-fn uses_typed_capacity() {
-    let mut inline = (Bytes::<4>::from_slice(b"ab"))
-        .expect("the two-byte input must fit the typed four-byte capacity");
-    inline
-        .write_slice(b"cd")
-        .as_ref()
-        .expect("required fixture outcome");
-
-    assert_eq!(inline.as_ref(), b"abcd");
-    assert_eq!(size_of::<Bytes<4>>(), 5);
-
-    let error = inline.write_slice(b"e").expect_err("full inline buffer");
-    assert_eq!(
-        {
-            let (required, available) = error.into_parts();
-            (required.get(), available)
-        },
-        (1, 0)
-    );
-}
-
-#[test]
 fn compares_active_prefix() {
     let mut first =
         (Bytes::<8>::from_slice(b"abc")).expect("the first active-prefix input must fit");

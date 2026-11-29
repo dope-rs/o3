@@ -1,6 +1,6 @@
 use std::{alloc, marker, mem, num::NonZero, ptr};
 
-pub use block::Block;
+pub use block::{Block, Uninit};
 pub use extent::Extent;
 pub use layout::Layout;
 pub use rows::Rows;
@@ -397,7 +397,7 @@ impl<S> Bundle<S> {
 }
 
 impl<S> Bundle<S> {
-    pub(crate) fn try_tail<T>(self, len: usize) -> Result<Bundle<Tail<S, T>>, Overflow> {
+    pub fn try_tail<T>(self, len: usize) -> Result<Bundle<Tail<S, T>>, Overflow> {
         let (layout, offset) = Layout::<T>::try_extend(self.layout, len)?;
         Ok(Bundle {
             layout,
@@ -411,7 +411,7 @@ impl<S> Bundle<S> {
 
     /// # Safety
     /// The caller carries a nominal proof that this exact extension fits.
-    pub(crate) unsafe fn tail<T>(self, len: usize) -> Bundle<Tail<S, T>> {
+    pub unsafe fn tail<T>(self, len: usize) -> Bundle<Tail<S, T>> {
         // SAFETY: the nominal proof covers this exact array extension.
         let (layout, offset) = unsafe { Layout::<T>::extend(self.layout, len) };
         Bundle {
@@ -431,7 +431,7 @@ pub struct Fields<'a, S> {
 }
 
 impl<T> Fields<'_, Layout<T>> {
-    pub(crate) const fn root(self) -> ptr::NonNull<T> {
+    pub const fn root(self) -> ptr::NonNull<T> {
         self.pointer.cast()
     }
 }

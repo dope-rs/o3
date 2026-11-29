@@ -56,3 +56,42 @@ impl<'a, T, const G: usize, const N: usize, P> Snapshot<&'a round::Lanes<T, G, N
         self.resolve::<FAIR>()
     }
 }
+
+impl<O> From<round::Location<O, phase::Head>> for Snapshot<O, round::Front> {
+    fn from(head: round::Location<O, phase::Head>) -> Self {
+        Self::new(head.owner, head.position)
+    }
+}
+
+impl<O> From<round::Location<O, phase::Head>> for Snapshot<O, round::Turn> {
+    fn from(head: round::Location<O, phase::Head>) -> Self {
+        Self::new(head.owner, head.position)
+    }
+}
+
+impl<'a, T, const G: usize, const N: usize> crate::depot::raw::Admit
+    for crate::depot::raw::Proof<Snapshot<&'a round::Lanes<T, G, N>, round::Front>, phase::Ready>
+{
+    type Output = Option<round::Location<&'a round::Lanes<T, G, N>, phase::Head>>;
+
+    fn admit(self) -> Self::Output {
+        self.into_inner().resolve::<false>()
+    }
+}
+
+impl<'a, T, const G: usize, const N: usize> crate::depot::raw::Admit
+    for crate::depot::raw::Proof<Snapshot<&'a round::Lanes<T, G, N>, round::Turn>, phase::Ready>
+{
+    type Output = Option<
+        crate::depot::raw::Proof<
+            round::Location<&'a round::Lanes<T, G, N>, phase::Head>,
+            phase::Active,
+        >,
+    >;
+
+    fn admit(self) -> Self::Output {
+        let head = self.into_inner().resolve::<true>()?;
+        // SAFETY: resolve retained this same FIFO front and active group turn.
+        Some(unsafe { crate::depot::raw::Proof::new(head) })
+    }
+}

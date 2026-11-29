@@ -1,7 +1,4 @@
-use crate::buffer::{
-    write,
-    write::{consume, spans},
-};
+use crate::buffer::{write, write::consume};
 
 /// Exclusive editable prefix and staged writes for one buffer owner.
 #[must_use = "commit the staged suffix after editing the prefix"]
@@ -40,10 +37,6 @@ impl<'a, const N: usize> Edit<'a, N> {
 
     pub(in crate::buffer) fn new(prefix: &'a mut [u8; N], spare: write::Spare<'a>) -> Self {
         Self { prefix, spare }
-    }
-
-    pub fn bounded(&mut self) -> spans::Writer<'_, 'a> {
-        self.spare.bounded()
     }
 
     /// Stages another suffix while retaining this edit's disjoint fixed prefix.

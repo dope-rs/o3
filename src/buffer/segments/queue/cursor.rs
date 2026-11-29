@@ -4,8 +4,8 @@ use crate::{buffer, buffer::segments::queue};
 
 pub struct Cursor<'a, T> {
     pub(in crate::buffer::segments::queue) queue: &'a queue::Fifo<T>,
-    pub(in crate::buffer::segments::queue) segment: u32,
-    pub(in crate::buffer::segments::queue) start: u32,
+    pub(in crate::buffer::segments) segment: u32,
+    pub(in crate::buffer::segments) start: u32,
 }
 
 impl<'a, T> Cursor<'a, T> {
@@ -58,7 +58,7 @@ impl<'a, T: buffer::raw::Segment> Cursor<'a, T> {
 
     /// # Safety
     /// `offset` is between this cursor's start and its queue's byte length, inclusive.
-    pub(in crate::buffer::segments::queue) unsafe fn at(&self, offset: u32) -> Self {
+    pub(in crate::buffer::segments) unsafe fn at(&self, offset: u32) -> Self {
         if offset as usize == self.len() {
             return Self {
                 queue: self.queue,

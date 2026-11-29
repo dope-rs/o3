@@ -93,8 +93,7 @@ pub(in crate::buffer) mod retained {
     }
 
     impl<'d> Retained<'d> {
-        pub(in crate::buffer) const EMPTY: Self =
-            Shared::empty(Owner::shared(resident::Kind::Slice));
+        pub const EMPTY: Self = Shared::empty(Owner::shared(resident::Kind::Slice));
 
         pub fn into_shared(self) -> resident::Shared<'d> {
             let Self { bytes, owner } = self;

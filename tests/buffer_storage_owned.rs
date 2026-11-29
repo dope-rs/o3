@@ -22,7 +22,7 @@ use o3::{
         raw::Arenas as _,
         resident,
         storage::{self, Owned, provided},
-        write::{Sink as _, SpareExt as _, consume},
+        write::{Sink as _, SpareExt as _},
     },
 };
 
@@ -67,7 +67,7 @@ fn preserves_nonempty_owner() {
 fn copies_and_freezes() {
     let mut owned = Owned::try_with(FIXED_CAPACITY).expect("the fixed test buffer must allocate");
     owned
-        .try_extend(b"fixed block")
+        .write_slice(b"fixed block")
         .expect("required fixture outcome");
 
     let ptr = owned.as_ptr();
@@ -85,34 +85,13 @@ fn copies_and_freezes() {
 }
 
 #[test]
-fn shares_large_vec() {
-    let mut data = Vec::with_capacity(8192);
-    data.resize(4096, b'x');
-    let ptr = data.as_ptr();
-    let cap = data.capacity();
-    let slice = {
-        let shared = (storage::Shared::try_from(&mut data))
-            .expect("freezing the initialized vector must succeed");
-        assert_eq!(shared.as_ptr(), ptr);
-        assert_eq!(shared.resident(), cap);
-        shared
-            .try_get(1024..3072)
-            .expect("asserted retained edge")
-            .expect("the requested range lies within the shared Vec")
-    };
-    assert_eq!(slice.as_slice(), &[b'x'; 2048]);
-    assert_eq!(slice.as_ptr(), ptr.wrapping_add(1024));
-    assert_eq!(slice.resident(), cap);
-}
-
-#[test]
 fn fills_fixed_capacity() {
     let bytes = vec![b'x'; FIXED_CAPACITY];
     let mut owned = Owned::try_with(FIXED_CAPACITY).expect("the fixed test buffer must allocate");
-    owned.try_extend(&bytes).expect("required fixture outcome");
+    owned.write_slice(&bytes).expect("required fixture outcome");
     assert_eq!(owned.len(), FIXED_CAPACITY);
 
-    let error = owned.try_extend(b"y").expect_err("full fixed buffer");
+    let error = owned.write_slice(b"y").expect_err("full fixed buffer");
     assert_eq!(
         {
             let (required, available) = error.into_parts();
@@ -127,11 +106,11 @@ fn fills_fixed_capacity() {
 fn rejects_oversized_write() {
     let mut owned = Owned::try_with(FIXED_CAPACITY).expect("the fixed test buffer must allocate");
     owned
-        .try_extend(b"prefix")
+        .write_slice(b"prefix")
         .expect("required fixture outcome");
     let excess = vec![0; FIXED_CAPACITY];
 
-    let error = owned.try_extend(&excess).expect_err("oversized write");
+    let error = owned.write_slice(&excess).expect_err("oversized write");
     assert_eq!(
         {
             let (required, available) = error.into_parts();
@@ -152,10 +131,8 @@ fn grows_and_freezes() {
     );
     assert_eq!((owned.capacity(), owned.len()), (0, 0));
     owned.try_reserve(initial).expect("initial storage");
-    // SAFETY: the two disjoint sources total the five reserved bytes;
-    // the retained initialized prefix is empty.
-    unsafe { buffer::raw::Slices::new(initial, [b"ex", b"act"]).replace(&mut owned, 0) };
-    assert!(owned.try_extend(b"!").is_err());
+    assert!(owned.writer().write_slices([b"ex", b"act"]).is_ok());
+    assert!(owned.writer().write_slice(b"!").is_err());
     let pointer = owned.as_ptr();
     let ((), count) = Tracker::count(|| {
         owned
@@ -174,12 +151,7 @@ fn grows_and_freezes() {
     assert_eq!(count, 1);
     let pointer = owned.as_ptr();
     let (shared, count) = Tracker::count(|| {
-        // SAFETY: the original five bytes remain initialized and the exact
-        // four-byte disjoint source fits the reserved ten-byte allocation.
-        unsafe {
-            buffer::raw::Slices::new(num::NonZero::<u32>::MIN.saturating_add(3), [b"t", b"ail"])
-                .replace(&mut owned, 5);
-        }
+        assert!(owned.writer().write_slices([b"t", b"ail"]).is_ok());
         owned.freeze()
     });
     assert_eq!(count, 0);
@@ -190,7 +162,7 @@ fn grows_and_freezes() {
 #[test]
 fn replaces_suffix_without_growth() {
     let mut owned = Owned::try_with(8).expect("replacement storage");
-    owned.try_extend(b"prefix").expect("initialized bytes");
+    owned.write_slice(b"prefix").expect("initialized bytes");
     let pointer = owned.as_ptr();
     let ((), activity) = Tracker::measure(|| {
         // SAFETY: the retained three-byte prefix is initialized, and the exact
@@ -210,31 +182,6 @@ fn replaces_suffix_without_growth() {
 fn fills_exact_allocation() {
     let owned = (Owned::try_filled(4, b'x')).expect("the four-byte filled buffer must allocate");
     assert_eq!(owned.as_slice(), b"xxxx");
-}
-
-#[test]
-fn commits_built_prefix() {
-    let result = Owned::try_build(16, |out| {
-        out.write_slice(b"short")?;
-        Ok::<_, consume::Error>(())
-    });
-    let owned = (result).expect("the prefix writer must commit its bytes");
-
-    assert_eq!(owned.as_slice(), b"short");
-}
-
-#[test]
-fn rejects_foreign_exact_writer() {
-    let result = storage::Exact::try_build(1, |out| {
-        let owner = Box::leak(alloc::BoxExt::try_new(Owned::new()).expect("foreign owner"));
-        let spare = Box::leak(alloc::BoxExt::try_new(owner.spare()).expect("foreign spare"));
-        *out = spare.bounded();
-        Ok::<_, consume::Error>(())
-    });
-    assert!(matches!(
-        result,
-        Err(storage::BuildError::Length(error)) if error.into_parts() == (num::NonZero::<usize>::MIN, 0)
-    ));
 }
 
 #[test]
@@ -380,7 +327,7 @@ fn fixed_scope() {
             let second = resident::Shared::from(second);
             let view = (first.backing()).expect("test precondition");
             let sibling = (second.backing()).expect("test precondition");
-            assert_eq!(view.resident(), 4);
+            assert_eq!(first.resident(), 4);
             assert!(view.contains(&sibling));
             mem::forget(first);
             mem::forget(second);

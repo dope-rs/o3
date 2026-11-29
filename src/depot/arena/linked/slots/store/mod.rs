@@ -28,7 +28,10 @@ impl<T> Unpin for Store<T> {}
 impl<T> Store<T> {
     pub(crate) const END: u32 = u32::MAX;
 
-    pub(crate) const unsafe fn new(
+    /// # Safety
+    /// The base owns this admitted uninitialized extent and outlives every store loan.
+    /// Destroy its live values before returning the allocation.
+    pub const unsafe fn new(
         base: ptr::NonNull<slots::Node<T>>,
         capacity: slots::Capacity<T>,
     ) -> Self {
@@ -42,11 +45,11 @@ impl<T> Store<T> {
         }
     }
 
-    pub(crate) const fn capacity(&self) -> slots::Capacity<T> {
+    pub const fn capacity(&self) -> slots::Capacity<T> {
         self.capacity
     }
 
-    pub(crate) const fn pointer(&self) -> ptr::NonNull<Node<T>> {
+    pub const fn pointer(&self) -> ptr::NonNull<Node<T>> {
         self.slots.cast()
     }
 
@@ -169,7 +172,10 @@ impl<T> Store<T> {
         unsafe { slots::Live::detached(self, index) }
     }
 
-    pub(crate) unsafe fn drop_values(&mut self) {
+    /// # Safety
+    /// Every live value is solely owned and every region loan has ended.
+    /// Do not access any value through this store after this terminal operation.
+    pub unsafe fn drop_values(&mut self) {
         if !mem::needs_drop::<T>() {
             return;
         }
@@ -329,7 +335,7 @@ impl<T> linked::Source<T> for &Store<T> {
 const _: () = assert!(mem::size_of::<Store<u64>>() == 3 * mem::size_of::<usize>());
 
 #[repr(C)]
-pub(crate) struct Node<T> {
+pub struct Node<T> {
     pub(super) value: cell::UnsafeCell<mem::MaybeUninit<T>>,
     pub(super) next: cell::Cell<u32>,
 }
@@ -379,14 +385,14 @@ impl<T> Node<T> {
 /// A slot count whose exact allocation layout has been validated.
 #[repr(transparent)]
 #[derive(Debug)]
-pub(crate) struct Capacity<T> {
+pub struct Capacity<T> {
     /// The absent-link sentinel is excluded from every admitted extent.
     raw: bounded::U32<0, { u32::MAX - 1 }>,
     value: marker::PhantomData<fn(T) -> T>,
 }
 
 impl<T> Capacity<T> {
-    pub(crate) fn new(capacity: usize) -> Result<Self, alloc::Overflow> {
+    pub fn new(capacity: usize) -> Result<Self, alloc::Overflow> {
         let raw = bounded::U32::from_usize(capacity).ok_or(alloc::Overflow)?;
         alloc::raw::Layout::<Node<T>>::try_layout(raw.into_usize())?;
         Ok(Self {
@@ -403,7 +409,7 @@ impl<T> Capacity<T> {
         self.raw.get() as usize
     }
 
-    pub(crate) fn bundle(self) -> alloc::raw::Bundle<alloc::raw::Layout<Node<T>>> {
+    pub fn bundle(self) -> alloc::raw::Bundle<alloc::raw::Layout<Node<T>>> {
         use alloc::raw::Bundle;
 
         unsafe { Bundle::root::<Node<T>>(self.len()) }

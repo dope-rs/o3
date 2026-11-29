@@ -115,20 +115,27 @@ impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         &mut self,
         order: [(Index<N>, I); M],
     ) -> Option<(I, slab::Slot<'_, T, Tag, MAX, tagged::Hook, N, C>)> {
-        let (item, entry) = tagged::Endpoint::select(self, order)?;
-        let (core, index) = entry.into_inner();
-        Some((
-            item,
-            slab::Slot {
-                core,
-                index,
-                phase: phase::Occupied,
-            },
-        ))
+        for (lane, item) in order {
+            // SAFETY: the admitted lane names this original head array.
+            let head = unsafe { self.block.heads().get_unchecked(lane.index()) };
+            if let Some(index) = head.first() {
+                return Some((
+                    item,
+                    slab::Slot {
+                        core: self,
+                        index,
+                        phase: phase::Occupied,
+                    },
+                ));
+            }
+        }
+        None
     }
     pub fn front_pair(&self, lane: Index<N>) -> Option<(slab::Handle<Tag, MAX>, &T)> {
-        let (lane, index) = tagged::Endpoint::indexed(self, lane).front()?.into_inner();
-        Some(unsafe { lane.into_store().block.pair(index) })
+        // SAFETY: the admitted lane names this original head array.
+        let head = unsafe { self.block.heads().get_unchecked(lane.index()) };
+        let index = head.first()?;
+        Some(unsafe { self.block.pair(index) })
     }
 }
 

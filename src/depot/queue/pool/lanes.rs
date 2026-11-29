@@ -2,7 +2,10 @@ use std::mem;
 
 use pool::Missing;
 
-use crate::depot::queue::{links, pool};
+use crate::depot::{
+    capacity,
+    queue::{links, pool},
+};
 
 /// Owns a fixed index domain of persistent FIFO lanes.
 pub struct Lanes<T, S = (), const TRACK: bool = true> {
@@ -71,6 +74,11 @@ impl<T, S, const TRACK: bool> Lanes<T, S, TRACK> {
 }
 
 impl<T, S> Lanes<T, S> {
+    /// Checks this exact store without reserving slots.
+    pub fn check(&self, count: capacity::Count) -> Result<(), capacity::Shortage> {
+        self.block.store.check(count)
+    }
+
     pub fn available(&self) -> usize {
         self.block.store.available()
     }

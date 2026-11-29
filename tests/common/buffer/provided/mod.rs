@@ -4,7 +4,7 @@ pub use fixed::{Fixed, Native};
 pub use input::Input;
 use o3::{
     alloc,
-    buffer::{bytes::bounded, resident, storage::provided},
+    buffer::{resident, storage::provided},
 };
 use provided::view;
 
@@ -94,7 +94,6 @@ pub enum Error {
     Buffer(collections::TryReserveError),
     SlotEmpty,
     Projection(view::LengthError),
-    Bounded(bounded::Overflow),
     NativeIndex(provided::native::Index),
     Account(provided::account::Cause),
     Scope {

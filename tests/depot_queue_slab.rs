@@ -65,28 +65,20 @@ fn retires_failed_epoch() {
 
 #[test]
 fn aligns_and_drops() {
-    let drops = Cell::new(Some(0));
+    let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
     {
         let mut fifo = (slab::Slab::<Aligned<'_>, Tag>::try_from(capacity::Count::new(2)))
             .expect("the two-slot over-aligned FIFO must allocate");
-        assert!(
-            fifo.vacant()
-                .map(|vacant| vacant.insert(Aligned(Counted(&drops))))
-                .is_some()
-        );
-        assert!(
-            fifo.vacant()
-                .map(|vacant| vacant.insert(Aligned(Counted(&drops))))
-                .is_some()
-        );
+        for drops in &drops {
+            let _ = fifo.vacant()
+                .expect("vacant aligned slot")
+                .insert(Aligned(Counted(drops)));
+        }
 
         let addr = fifo.front_pair().expect("aligned fifo front").1 as *const Aligned<'_> as usize;
         assert_eq!(addr % mem::align_of::<Aligned<'_>>(), 0);
-        {
-            let popped = fifo.pop_front();
-            assert!(popped.is_some());
-        }
-        assert_eq!(drops.get(), Some(1));
+        drop(fifo.pop_front().expect("first aligned owner"));
+        assert_eq!(drops.each_ref().map(Cell::get), [Some(1), Some(0)]);
     }
-    assert_eq!(drops.get(), Some(2));
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
 }

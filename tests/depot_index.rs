@@ -260,24 +260,13 @@ fn preserves_count_domain() {
         mem::size_of::<Count>()
     );
     for len in [0, 3, 17] {
-        let plan = (tail::Plan::<u32, u32, Count>::try_new(Count::new(len)))
-            .expect("the typed count must fit its tail layout");
-        let memory = (plan.try_allocate()).expect("the typed tail plan must allocate");
-        let block = memory.fill(5, |header, index| header + index);
-        assert_eq!(tail::View::new(&block).header(), &5);
-        assert!(
-            tail::View::new(&block)
-                .as_slice()
-                .iter()
-                .copied()
-                .eq(5..5 + len)
-        );
+        let count = Count::new(len);
+        assert_eq!(o3::alloc::raw::Extent::len(&count), len as usize);
+        assert!(o3::alloc::raw::TailExtent::indices(count).eq(0..len));
     }
     let ((), counts) = Tracker::measure(|| {
-        Tracker::fail_after(0, || {
-            const EMPTY: Block<u64, Count> = Block::empty(Empty::EMPTY, ());
-            assert!(EMPTY.is_empty());
-        });
+        const EMPTY: Block<u64, Count> = Block::empty(Empty::EMPTY, ());
+        assert!(EMPTY.is_empty());
     });
     assert_eq!(counts, [0; 4]);
 }

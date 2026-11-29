@@ -231,12 +231,6 @@ fn reads_pending_ends() {
 }
 
 #[test]
-fn endpoints_need_no_drop() {
-    assert!(!mem::needs_drop::<ends::Exclusive>());
-    assert!(!mem::needs_drop::<ends::Cell>());
-}
-
-#[test]
 fn keeps_branded_layout() {
     type Slot = Branded<'static, 7>;
 

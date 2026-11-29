@@ -5,7 +5,7 @@ use crate::depot::queue::links;
 /// Stable one-to-one compact-index mapping.
 /// # Safety
 /// Hooks stay stable/non-aliasing; unchecked nodes are represented.
-pub unsafe trait Hooks {
+pub unsafe trait Hooks<const PLANE: usize = 0> {
     /// # Safety
     /// The hook is exclusively detached in this exact reciprocal chain and store.
     /// Implementations publish this exact hook once and preserve cardinality.
@@ -14,7 +14,7 @@ pub unsafe trait Hooks {
         chain: &links::Chain<C>,
         index: links::Index,
     ) {
-        unsafe { chain.link_back(self, index) };
+        unsafe { chain.link_back::<PLANE, _>(self, index, self.hook_raw(index)) };
     }
     /// # Safety
     /// The index is linked in this exact reciprocal chain and store.
@@ -24,7 +24,7 @@ pub unsafe trait Hooks {
         chain: &'a links::Chain<C>,
         index: links::Index,
     ) -> links::Detached<'a> {
-        unsafe { chain.unlink(self, index) }
+        unsafe { chain.unlink::<PLANE, _>(self, index) }
     }
     /// # Safety
     /// `index` remains the live reciprocal front of this exact chain and hook
@@ -35,28 +35,28 @@ pub unsafe trait Hooks {
         index: links::Index,
     ) -> links::Detached<'a> {
         // SAFETY: the caller retains this exact front, chain, and hook store.
-        unsafe { chain.pop(self, index) }.0
+        unsafe { chain.pop::<PLANE, _>(self, index) }.0
     }
 
     /// # Safety
     /// The index is this exact reciprocal cycle's live head.
     /// Implementations preserve this exact cycle and hook store, returning its new live head.
     unsafe fn cycle_step(&self, cycle: &links::Cycle, index: links::Index) -> links::Index {
-        unsafe { cycle.next_live(self, index) }
+        unsafe { cycle.next_live::<PLANE, _>(self, index) }
     }
 
     /// # Safety
     /// The cycle is reciprocal and this exact hook is exclusively detached.
     /// Implementations preserve this exact cycle and hook store.
     unsafe fn cycle_push(&self, cycle: &links::Cycle, index: links::Index) {
-        unsafe { cycle.push(self, index) };
+        unsafe { cycle.push::<PLANE, _>(self, index) };
     }
 
     /// # Safety
     /// The index is linked in this exact reciprocal cycle.
     /// Implementations preserve this exact cycle and hook store.
     unsafe fn cycle_unlink(&self, cycle: &links::Cycle, index: links::Index) {
-        unsafe { cycle.unlink_key(self, index) };
+        unsafe { cycle.unlink_key::<PLANE, _>(self, index) };
     }
 
     /// # Safety
@@ -64,7 +64,7 @@ pub unsafe trait Hooks {
     /// Implementations detach its exact first hook and preserve the remaining list.
     unsafe fn acquire(&self, free: &links::Free) -> Option<links::Index> {
         let index = free.front()?;
-        unsafe { free.acquire_at(self, index) };
+        unsafe { free.acquire_at::<PLANE, _>(self, index) };
         Some(index)
     }
     /// # Safety
@@ -77,19 +77,21 @@ pub unsafe trait Hooks {
 
     /// # Safety
     /// This detached hook and the chain's reciprocal endpoints belong to this exact store.
-    unsafe fn push(&self, detached: links::Detached<'_>, chain: &links::Chain) {
-        unsafe { chain.push(self, detached) };
+    unsafe fn push<C: crate::depot::raw::ChainCount>(
+        &self,
+        detached: links::Detached<'_>,
+        chain: &links::Chain<C>,
+    ) {
+        unsafe { chain.push::<PLANE, _>(self, detached) };
     }
 
     /// # Safety
     /// `index` names a node represented by this view.
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook;
     /// # Safety
-    /// `list` and its reciprocal hooks belong to this exact plane; `index` stays exclusively vacant.
-    unsafe fn link_raw(&mut self, list: &links::List, index: links::Index) {
+    /// `hook` is the exclusively detached slot at `index` in this exact list's plane.
+    unsafe fn link_raw(&self, list: &links::List, index: links::Index, hook: &links::Hook) {
         let domain = &*self;
-        // SAFETY: the contract retains this vacant hook and its exact reciprocal list.
-        let hook = unsafe { domain.hook_raw(index) };
         let adjacent = list.first().map(|next| {
             // SAFETY: this observed head belongs to the same retained hook plane.
             (next, unsafe { domain.hook_raw(next) }.into())
@@ -101,13 +103,12 @@ pub unsafe trait Hooks {
     }
 
     /// # Safety
-    /// `index` stays exclusively linked in this exact list and reciprocal hook plane.
-    unsafe fn unlink_raw(&mut self, list: &links::List, index: links::Index) {
+    /// `hook` stays exclusively linked in this exact list and reciprocal hook plane.
+    /// The owner retains detached membership; this operation leaves the hook's words unchanged.
+    unsafe fn unlink_raw(&self, list: &links::List, hook: &links::Hook) {
         let domain = &*self;
-        // SAFETY: the contract retains this linked hook and its exact reciprocal list.
-        let hook = unsafe { domain.hook_raw(index) };
         // SAFETY: the original neighbors retain this exact member until this commit.
-        unsafe { EndpointHook::from(hook).unlink(index, list, |key| domain.hook_raw(key).into()) };
+        unsafe { EndpointHook::from(hook).unlink::<PLANE, _, _>(list, domain) };
     }
 }
 
@@ -147,8 +148,15 @@ unsafe impl<T> Hooks for [Node<T>] {
     }
 }
 
+// SAFETY: the original slice gives each represented index one stable, distinct hook.
+unsafe impl<K, Q, P> Hooks for [crate::depot::raw::StagedNode<K, Q, P>] {
+    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
+        &unsafe { self.get_unchecked(index.get()) }.hook
+    }
+}
+
 mod endpoint;
 pub(in crate::depot) use endpoint::{EndpointHook, EndpointWord, Neighbor};
 
 mod lanes;
-pub(in crate::depot) use lanes::{LaneStore, LaneUndo};
+pub(in crate::depot) use lanes::LaneStore;

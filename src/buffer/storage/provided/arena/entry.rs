@@ -83,17 +83,22 @@ impl<L: Layout> Registration<'_, L> {
 
 impl<'d, L: Layout> provided::Prefix<'_, 'd, &[u8], L> {
     #[inline]
-    pub(in crate::buffer) fn try_account_with<A, T>(
+    pub(in crate::buffer) fn try_account_with<A, F, T>(
         &self,
         budget: resident::Budget<'d>,
         admission: A,
-    ) -> Result<ops::ControlFlow<A::Declined, T>, account::Cause>
+        place: &mut MaybeUninit<T>,
+    ) -> Result<ops::ControlFlow<A::Declined>, account::Cause>
     where
         A: resident::Admission,
-        T: From<storage::Shared<Option<provided::Account<'d, L>>>>,
+        F: From<storage::Shared<Option<provided::Account<'d, L>>>>,
+        T: From<F>,
     {
         if self.bytes.is_empty() {
-            return Ok(ops::ControlFlow::Continue(storage::Shared::new().into()));
+            place.write(T::from(F::from(storage::Shared::<
+                Option<provided::Account<'d, L>>,
+            >::new())));
+            return Ok(ops::ControlFlow::Continue(()));
         }
         let pointer = self.owner.entry;
         // SAFETY: the owner retains this scope's stable slot. Occupied
@@ -139,7 +144,8 @@ impl<'d, L: Layout> provided::Prefix<'_, 'd, &[u8], L> {
         let owner = unsafe { provided::Account::from_raw(pointer.cast()) };
         // SAFETY: the counted edge retains the same slot as these admitted prefix bytes.
         let extent = unsafe { storage::Shared::assume(self.bytes, Some(owner)) };
-        Ok(ops::ControlFlow::Continue(extent.into()))
+        place.write(T::from(F::from(extent)));
+        Ok(ops::ControlFlow::Continue(()))
     }
 }
 

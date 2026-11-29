@@ -1,140 +1,128 @@
+use std::mem::MaybeUninit;
+
 use resident::Admission as _;
 
 use crate::buffer::{
-    self,
+    self, Residency,
     hold::{Error, Retained},
     resident, storage,
     storage::{provided, regions::ResidentBacking},
 };
 
 /// # Safety
-/// Source and view bytes remain unchanged through shared access and these methods; Cursor/Complete selection and Read splitting preserve exact visible ranges and prefix/suffix.
-/// Successful copies/retains preserve selected bytes, order, length, and ownership for 'd; backing identity may change.
-pub unsafe trait Retain<'d>: buffer::Source {
-    /// Bounds retained Residency by max(plan.len(), resident(plan)), including retries.
-    fn resident<'a>(_: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        0
-    }
-
-    /// Uniquely owns the copied bytes with output Residency at most their length.
-    fn try_copy<'a>(
-        plan: &Self::View<'a>,
+/// Selected views retain this source's unchanged initialized bytes.
+/// Copies own those bytes for 'd with residency at most their length.
+/// Retained edges preserve them for 'd within max(length, source residency).
+/// Optional retention respects its limit and budget. Failure or decline leaves
+/// the original owner and selection unchanged.
+/// Ok(()) or Ok(true) initializes the exact borrowed destination once.
+/// Err or Ok(false) performs no destination write.
+pub unsafe trait Retain<'d>: AsRef<[u8]> + Residency {
+    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-    ) -> Result<storage::Owned<resident::Budget<'d>>, Error>
-    where
-        Self: 'a,
-    {
-        storage::Owned::try_from_slice(budget, buffer::Read::as_slice(plan))
-            .map_err(Error::Resident)
+        place: &mut MaybeUninit<T>,
+    ) -> Result<(), Error> {
+        storage::Owned::try_from_slice(budget, view.as_slice(), place).map_err(Error::Resident)
     }
 
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain<T: From<Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-    ) -> Result<Retained<'d>, Error>
-    where
-        Self: 'a,
-    {
-        Self::try_copy(plan, budget).map(Into::into)
+        place: &mut MaybeUninit<T>,
+    ) -> Result<(), Error> {
+        Self::try_copy(view, budget, place)
     }
 
-    /// Optionally retains the original backing without copying payload bytes.
-    /// Existing charges require residency at most `limit`; fresh charges must also fit.
-    /// A decline or error preserves the borrowed plan for fallback.
-    fn try_retain_with<'a>(
-        _: &Self::View<'a>,
+    fn try_retain_with<T: From<Retained<'d>>>(
+        _: buffer::View<'_, Self>,
         _: &resident::Budget<'d>,
         _: usize,
-    ) -> Result<Option<Retained<'d>>, Error>
-    where
-        Self: 'a,
-    {
-        Ok(None)
+        _: &mut MaybeUninit<T>,
+    ) -> Result<bool, Error> {
+        Ok(false)
     }
 }
 
-// SAFETY: The immutable provided view retains its exact range and original registration.
+// SAFETY: slices copy their selected immutable bytes and issue no retained source edge.
+// The original copy initializer writes place once only after allocation succeeds.
+unsafe impl<'d> Retain<'d> for [u8] {}
+unsafe impl<'d> Retain<'d> for &[u8] {}
+
+// SAFETY: the selected range borrows this exact provided owner and registration.
+// Accounting writes this same place once after all fallible admission; decline/error writes none.
 unsafe impl<'d, L: provided::Layout> Retain<'d> for storage::Shared<provided::Owner<'d, L>>
 where
     resident::Kind<'d>: From<provided::Account<'d, L>>,
 {
-    fn resident<'a>(plan: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        plan.resident()
-    }
-
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain<T: From<Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-    ) -> Result<Retained<'d>, Error>
-    where
-        Self: 'a,
-    {
-        let std::ops::ControlFlow::Continue(owner) = provided::Prefix::from_view(*plan)
-            .try_account_with(*budget, ())
+        place: &mut MaybeUninit<T>,
+    ) -> Result<(), Error> {
+        let std::ops::ControlFlow::Continue(()) = provided::Prefix::from_view(view)
+            .try_account_with::<_, Retained<'d>, T>(*budget, (), place)
             .map_err(Error::Account)?;
-        Ok(owner)
+        Ok(())
     }
 
-    fn try_retain_with<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain_with<T: From<Retained<'d>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         limit: usize,
-    ) -> Result<Option<Retained<'d>>, Error>
-    where
-        Self: 'a,
-    {
-        Ok(provided::Prefix::from_view(*plan)
-            .try_account_with(*budget, resident::Cap(limit))
+        place: &mut MaybeUninit<T>,
+    ) -> Result<bool, Error> {
+        Ok(provided::Prefix::from_view(view)
+            .try_account_with::<_, Retained<'d>, T>(*budget, resident::Cap(limit), place)
             .map_err(Error::Account)?
-            .continue_value())
+            .is_continue())
     }
 }
 
-// SAFETY: The immutable view clones its original owner and preserves its exact range.
+fn try_share<'d, O, T: From<Retained<'d>>>(
+    view: buffer::View<'_, storage::Shared<Option<O>>>,
+    place: &mut MaybeUninit<T>,
+) -> Result<(), Error>
+where
+    Option<O>: buffer::raw::Retain + Residency + ResidentBacking<'d>,
+{
+    let owner = if view.is_empty() {
+        Retained::EMPTY
+    } else {
+        view.try_clone()
+            .map_err(resident::AllocError::Retain)?
+            .into()
+    };
+    place.write(T::from(owner));
+    Ok(())
+}
+
+// SAFETY: cloning the selected immutable range retains its original allocation edge.
+// The shared initializer writes the borrowed place once only after successful retention.
 unsafe impl<'d, O> Retain<'d> for storage::Shared<Option<O>>
 where
-    Option<O>: buffer::raw::Retain + buffer::Residency + ResidentBacking<'d> + Unpin,
+    Option<O>: buffer::raw::Retain + Residency + ResidentBacking<'d>,
 {
-    fn resident<'a>(plan: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        plan.resident()
-    }
-
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain<T: From<Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
         _: &resident::Budget<'d>,
-    ) -> Result<Retained<'d>, Error>
-    where
-        Self: 'a,
-    {
-        if plan.is_empty() {
-            return Ok(Retained::EMPTY);
-        }
-        let inner = plan.try_clone().map_err(resident::AllocError::Retain)?;
-        Ok(inner.into())
+        place: &mut MaybeUninit<T>,
+    ) -> Result<(), Error> {
+        try_share(view, place)
     }
 
-    fn try_retain_with<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain_with<T: From<Retained<'d>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         limit: usize,
-    ) -> Result<Option<Retained<'d>>, Error>
-    where
-        Self: 'a,
-    {
-        let resident = plan.as_slice().len().max(Self::resident(plan));
-        let additional = plan.source.owner().additional(*budget, resident);
+        place: &mut MaybeUninit<T>,
+    ) -> Result<bool, Error> {
+        let resident = view.len().max(view.resident());
+        let additional = view.source.owner().additional(*budget, resident);
         if resident::Cap(limit).check(*budget, additional).is_break() {
-            return Ok(None);
+            return Ok(false);
         }
-        Self::try_retain(plan, budget).map(Some)
+        try_share(view, place)?;
+        Ok(true)
     }
 }

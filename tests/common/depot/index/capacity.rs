@@ -3,20 +3,6 @@ use std::num::NonZero;
 
 use o3::{depot, depot::capacity};
 
-use crate::common::depot::index::Zero;
-
-#[derive(Clone, Copy, Debug)]
-pub struct Single;
-
-// SAFETY: the sole represented position in this one-slot extent is zero.
-unsafe impl depot::raw::Count<Zero> for Single {
-    const MAX: u32 = 1;
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new(1)
-    }
-}
-
 /// A fixture count retaining its exact value and static upper bound, including zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]

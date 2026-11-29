@@ -1,13 +1,25 @@
 use std::{mem, num::NonZero, ptr};
 
-use super::{ContiguousPool, Part, Pool, Prepared, Sequence, SequenceState, Source, State, pool, ranges};
+use crate::buffer::raw::Retain as _;
 
-type Header<'d> = super::pool::Header<Part<'d>, NonZero<u32>>;
-type ContiguousHeader<'d> = pool::Header<storage::NonEmpty<resident::Shared<'d>>>;
+use super::{Data, Part, State, hold, pool::Header, ranges};
 use crate::{
-    buffer::{self, hold::{Charge, ranges::retain}, resident, storage, segments::{self, assembly, assembly::total, key::{Key, Occupied}}},
-    depot::{arena::linked::{self, fifo::ends, slots}, capacity},
-    mem::{Rejected, raw, rc},
+    buffer::{
+        self,
+        hold::Charge,
+        resident,
+        segments::{
+            self, assembly,
+            assembly::total,
+            key::{Key, Occupied},
+        },
+        storage,
+    },
+    depot::{
+        arena::linked::{self, fifo::ends, slots},
+        capacity,
+    },
+    mem::{Rejected, raw},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -15,7 +27,7 @@ use crate::{
 pub(super) struct Totals<L = ()> {
     pub(super) nodes: NonZero<u32>,
     pub(super) logical: L,
-    pub(super) len: usize,
+    pub(super) len: NonZero<usize>,
     pub(super) resident: usize,
 }
 
@@ -30,28 +42,43 @@ impl Totals<NonZero<u32>> {
     }
 
     pub(super) fn try_join(self, added: Self) -> Result<Self, total::Error> {
-        let logical = self.logical.checked_add(added.logical.get()).ok_or_else(|| {
-            total::Error::Count(assembly::Overflow {
-                current: segments::Count::new(self.logical.get()),
-                added: segments::Count::new(added.logical.get()),
-            })
-        })?;
-        let len = total::Error::logical(self.len, added.len)?;
+        let logical = self
+            .logical
+            .checked_add(added.logical.get())
+            .ok_or_else(|| {
+                total::Error::Count(assembly::Overflow {
+                    current: segments::Count::new(self.logical.get()),
+                    added: segments::Count::new(added.logical.get()),
+                })
+            })?;
+        let len = self
+            .len
+            .checked_add(added.len.get())
+            .ok_or(total::Error::Logical(assembly::Overflow {
+                current: self.len.get(),
+                added: added.len.get(),
+            }))?;
         let resident = total::Error::resident(self.resident, added.resident)?;
         // SAFETY: each node owns at least one logical range. The checked logical
         // sum therefore bounds this positive physical sum without another check.
         let nodes = unsafe { NonZero::new_unchecked(self.nodes.get() + added.nodes.get()) };
-        Ok(Self { nodes, logical, len, resident })
-    }
-
-    fn plain(self) -> Totals<()> {
-        Totals { nodes: self.nodes, logical: (), len: self.len, resident: self.resident }
+        Ok(Self {
+            nodes,
+            logical,
+            len,
+            resident,
+        })
     }
 }
 
 impl From<Totals<()>> for Totals<NonZero<u32>> {
     fn from(totals: Totals<()>) -> Self {
-        Self { nodes: totals.nodes, logical: totals.nodes, len: totals.len, resident: totals.resident }
+        Self {
+            nodes: totals.nodes,
+            logical: totals.nodes,
+            len: totals.len,
+            resident: totals.resident,
+        }
     }
 }
 
@@ -67,994 +94,9 @@ impl<L> Descriptor<L> {
     /// live tail. len and resident are the removed head's admitted totals.
     pub(super) unsafe fn remove_front(&mut self, next: slots::Index, len: usize, resident: usize) {
         self.totals.nodes = segments::Plural(self.totals.nodes).tail();
-        self.totals.len -= len;
+        self.totals.len = unsafe { NonZero::new_unchecked(self.totals.len.get() - len) };
         self.totals.resident -= resident;
         self.links = unsafe { ends::Exclusive::from_ends(next, self.links.tail_raw()) };
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Chain<'d, const MANY: bool = true> {
-    pub(super) handle: Pool<'d>,
-    pub(super) index: slots::Index,
-}
-
-impl<'d, const MANY: bool> Chain<'d, MANY> {
-    pub(super) fn try_clone(&self) -> Result<Self, retain::Error> {
-        let totals = self.totals();
-        let pool = Pool::try_new(segments::Plan {
-            segments: totals.nodes.get() as usize,
-            chains: usize::from(MANY),
-        }).map_err(retain::Error::Metadata)?;
-        let root = pool.header();
-        let mut links = ends::Exclusive::empty();
-        // SAFETY: the immutable source retains this entire live partition.
-        for part in unsafe { self.parts_from(self.head()) } {
-            let part = part.try_clone().map_err(retain::Error::Retain)?;
-            // SAFETY: this private allocation admitted exactly the source's physical count.
-            let index = unsafe { slots::Vacant::insert_one(&root.nodes, part).into_index() };
-            unsafe { links.append_end(&root.nodes, index) };
-        }
-        let index = if MANY {
-            // SAFETY: the private allocation also admitted its sole descriptor.
-            unsafe { slots::Vacant::insert_one(&root.descriptors, Descriptor { links, totals }).into_index() }
-        } else {
-            links.head_raw()
-        };
-        Ok(Self { handle: pool, index })
-    }
-
-    pub(super) fn totals(&self) -> Totals<NonZero<u32>> {
-        if MANY {
-            // SAFETY: this phase retains its live descriptor in this exact pool.
-            unsafe { self.handle.header().descriptors.value(self.index) }.totals
-        } else {
-            Totals::part(self.front())
-        }
-    }
-
-    pub(super) fn head(&self) -> slots::Index {
-        if MANY {
-            // SAFETY: this phase retains its live descriptor.
-            unsafe { self.handle.header().descriptors.value(self.index) }.links.head_raw()
-        } else {
-            self.index
-        }
-    }
-
-    fn links(&self) -> ends::Exclusive<slots::Index> {
-        if MANY {
-            // SAFETY: only this chain owns these ends; the copy is consumed before its owner changes.
-            unsafe { ptr::read(&self.handle.header().descriptors.value(self.index).links) }
-        } else {
-            // SAFETY: this phase owns exactly this one nonempty node.
-            unsafe { ends::Exclusive::from_ends(self.index, self.index) }
-        }
-    }
-
-    /// # Safety
-    /// The index is a live suffix of this same immutably borrowed chain.
-    pub(super) unsafe fn parts_from(&self, index: slots::Index) -> linked::Iter<'_, Part<'d>> {
-        unsafe { linked::Iter::new(&self.handle.header().nodes, index) }
-    }
-
-    pub(super) fn front(&self) -> &Part<'d> {
-        // SAFETY: either phase proves a nonempty live partition in its retained pool.
-        unsafe { self.handle.header().nodes.value(self.head()) }
-    }
-
-    /// # Safety
-    /// All destination node credits were admitted. KEEP transfers this exact pool
-    /// edge to the final Source; descriptor names a reused slot only in this root.
-    unsafe fn move_into<const KEEP: bool>(
-        self,
-        root: &Header<'d>,
-        descriptor: Option<slots::Index>,
-    ) -> ends::Exclusive<slots::Index> {
-        let original = mem::ManuallyDrop::new(self);
-        let input = original.handle.header();
-        let links = original.links();
-        let input_descriptor = if MANY { Some(original.index) } else { None };
-        let output = unsafe {
-            move_links(input, links, input_descriptor, root, descriptor)
-        };
-        if !KEEP {
-            // SAFETY: the edge was not selected for the final Source.
-            unsafe { drop(ptr::read(&original.handle)) };
-        }
-        output
-    }
-}
-
-impl<'d> Chain<'d, false> {
-    /// # Safety
-    /// output is the Source state that exclusively owns this exact Node.
-    pub(super) unsafe fn take_contiguous(&mut self, output: *mut State<'d>) -> Option<resident::Shared<'d>> {
-        let root = self.handle.header();
-        // SAFETY: the Node phase retains this initialized Part and its one return right.
-        let Part::Contiguous(owner) = (unsafe { &mut *root.nodes.value_ptr(self.index) }) else {
-            return None;
-        };
-        let owner = unsafe { ptr::read(owner) }.into_storage();
-        let original = mem::ManuallyDrop::new(unsafe { ptr::read(self) });
-        unsafe { ptr::write(output, State::Empty) };
-        // SAFETY: the matched payload field was consumed once. This same-slot marker
-        // transfers only the vacant metadata return right to its existing destructor.
-        unsafe {
-            root.nodes.set_next(original.index, original.index);
-            drop(slots::Vacant::detached(&root.nodes, original.index));
-            drop(ptr::read(&original.handle));
-        }
-        Some(owner)
-    }
-}
-
-impl<'d> Prepared<'d> {
-    pub fn try_take(&mut self, amount: usize) -> Result<Sequence<'d>, segments::Error> {
-        let len = self.len();
-        buffer::write::consume::Error::check(amount, len).map_err(segments::Error::Boundary)?;
-        let Some(amount_nz) = NonZero::new(amount) else { return Ok(Sequence::EMPTY); };
-        if amount != len {
-            // SAFETY: this unchanged partition owns the admitted proper prefix.
-            let (selected, []) = unsafe { select_prepared::<0>(self, amount_nz) };
-            return unsafe { take_prepared(self, selected) };
-        }
-        // SAFETY: the admitted whole prefix is nonempty and retains this key.
-        let state = match unsafe { self.key.occupied() } {
-            Occupied::Single(index) => {
-                let owner = unsafe { self.root().nodes.take::<_, true>(index) };
-                self.key = Key::EMPTY;
-                SequenceState::Contiguous(owner)
-            }
-            Occupied::Multi(_) => {
-                let handle = self.root.try_clone().map_err(segments::Error::Retain)?;
-                let key = mem::replace(&mut self.key, Key::EMPTY);
-                SequenceState::Prepared(unsafe { Prepared::from_parts(handle, key) })
-            }
-        };
-        Ok(Sequence { state })
-    }
-
-    pub fn try_consume(&mut self, amount: usize) -> Result<(), buffer::write::consume::Error> {
-        let len = self.len();
-        buffer::write::consume::Error::check(amount, len)?;
-        let Some(amount_nz) = NonZero::new(amount) else { return Ok(()); };
-        if amount == len {
-            self.clear();
-        } else {
-            // SAFETY: the proper prefix remains in the same exclusively borrowed root.
-            let (selected, []) = unsafe { select_prepared::<0>(self, amount_nz) };
-            unsafe { discard_prepared(self, selected) };
-        }
-        Ok(())
-    }
-
-    pub fn try_append(&mut self, source: &mut Sequence<'d>) -> Result<(), segments::Error> {
-        let Some(added) = source.totals() else { return Ok(()); };
-        let totals = match self.totals() {
-            Some(prior) => Totals::from(prior).try_join(added.into())?.plain(),
-            None => added,
-        };
-        let pointer = ptr::from_ref(self.root());
-        // SAFETY: the original target keeps this root through admission and publication.
-        let root = unsafe { &*pointer };
-        let same = match &source.state {
-            SequenceState::Prepared(partition) => ptr::eq(partition.root(), root),
-            _ => false,
-        };
-        root.nodes.check(capacity::Count::new(if same { 0 } else { added.nodes.get() }))
-            .map_err(segments::Error::SegmentCapacity)?;
-        let descriptor = match self.key.state() {
-            Some(Occupied::Multi(index)) => Some(index),
-            _ => match &source.state {
-                SequenceState::Prepared(partition) if same => match partition.key.state() {
-                    Some(Occupied::Multi(index)) => Some(index),
-                    _ => None,
-                },
-                _ => None,
-            },
-        };
-        if totals.nodes.get() > 1 && descriptor.is_none() {
-            root.descriptors.check(capacity::Count::new(1))
-                .map_err(segments::Error::ChainCapacity)?;
-        }
-        let mut links = match self.key.state() {
-            None => ends::Exclusive::empty(),
-            Some(Occupied::Single(index)) => unsafe { ends::Exclusive::from_ends(index, index) },
-            Some(Occupied::Multi(index)) => unsafe { ptr::read(&root.descriptors.value(index).links) },
-        };
-        let incoming = match mem::replace(&mut source.state, SequenceState::Empty) {
-            SequenceState::Empty => ends::Exclusive::empty(),
-            SequenceState::Contiguous(owner) => {
-                // SAFETY: exact destination node admission precedes source consumption.
-                let index = unsafe { slots::Vacant::insert_one(&root.nodes, owner).into_index() };
-                unsafe { ends::Exclusive::from_ends(index, index) }
-            }
-            SequenceState::Prepared(partition) => {
-                let input = partition.root();
-                let incoming = match partition.key.state() {
-                    None => ends::Exclusive::empty(),
-                    Some(Occupied::Single(index)) => unsafe {
-                        move_links(input, ends::Exclusive::from_ends(index, index), None, root, descriptor)
-                    },
-                    Some(Occupied::Multi(index)) => unsafe {
-                        move_links(input, ptr::read(&input.descriptors.value(index).links), Some(index), root, descriptor)
-                    },
-                };
-                // SAFETY: every original node and descriptor transferred above.
-                unsafe { partition.release_empty() };
-                incoming
-            }
-        };
-        if links.head_raw() == slots::Index::NONE { links = incoming; }
-        else { unsafe { links.append_chain(&root.nodes, incoming) }; }
-        // SAFETY: the unchanged target root owns all admitted, linked output nodes.
-        self.key = unsafe { publish_key(root, links, totals, descriptor) };
-        Ok(())
-    }
-
-    pub(super) fn try_clone(&self) -> Result<Self, retain::Error> {
-        let Some(totals) = self.totals() else {
-            return Ok(self.root.try_clone().map_err(retain::Error::Retain)?.into_partition());
-        };
-        let pool = ContiguousPool::try_new(segments::Plan {
-            segments: totals.nodes.get() as usize,
-            chains: usize::from(totals.nodes.get() > 1),
-        }).map_err(retain::Error::Metadata)?;
-        let root = pool.header();
-        let mut links = ends::Exclusive::empty();
-        // SAFETY: this unchanged partition retains the complete source sequence.
-        for owner in unsafe { self.parts_from(self.head()) } {
-            let owner = owner.try_clone().map_err(retain::Error::Retain)?;
-            // SAFETY: the private destination admitted this exact physical count.
-            let index = unsafe { slots::Vacant::insert_one(&root.nodes, owner).into_index() };
-            unsafe { links.append_end(&root.nodes, index) };
-        }
-        // SAFETY: every node and the possible descriptor were admitted together.
-        Ok(unsafe { publish_prepared(pool, links, totals, None) })
-    }
-}
-
-impl<'d> Sequence<'d> {
-    pub const EMPTY: Self = Self { state: SequenceState::Empty };
-
-    pub fn len(&self) -> usize {
-        match &self.state {
-            SequenceState::Empty => 0,
-            SequenceState::Contiguous(owner) => owner.len().get(),
-            SequenceState::Prepared(partition) => partition.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool { matches!(self.state, SequenceState::Empty) }
-
-    pub fn count(&self) -> segments::Count {
-        match &self.state {
-            SequenceState::Empty => segments::Count::EMPTY,
-            SequenceState::Contiguous(_) => segments::Count::ONE,
-            SequenceState::Prepared(partition) => partition.count(),
-        }
-    }
-
-    fn totals(&self) -> Option<Totals<()>> {
-        match &self.state {
-            SequenceState::Empty => None,
-            SequenceState::Contiguous(owner) => Some(Totals {
-                nodes: NonZero::<u32>::MIN, logical: (),
-                len: owner.len().get(), resident: buffer::Residency::resident(owner),
-            }),
-            SequenceState::Prepared(partition) => partition.totals(),
-        }
-    }
-
-    pub fn try_consume(&mut self, amount: usize) -> Result<(), buffer::write::consume::Error> {
-        match &mut self.state {
-            SequenceState::Empty => buffer::write::consume::Error::check(amount, 0),
-            SequenceState::Contiguous(owner) => {
-                let len = owner.len().get();
-                buffer::write::consume::Error::check(amount, len)?;
-                if amount == len {
-                    self.state = SequenceState::Empty;
-                } else if let Some(amount) = NonZero::new(amount) {
-                    // SAFETY: this exclusive owner has an admitted strict prefix and nonempty suffix.
-                    unsafe { owner.consume_prefix(amount) };
-                }
-                Ok(())
-            }
-            SequenceState::Prepared(partition) => {
-                partition.try_consume(amount)?;
-                match partition.key.state() {
-                    None => self.state = SequenceState::Empty,
-                    Some(Occupied::Single(index)) => {
-                        // SAFETY: this detached sequence relinquishes its one remaining metadata node.
-                        let owner = unsafe { partition.root().nodes.take::<_, true>(index) };
-                        partition.key = Key::EMPTY;
-                        self.state = SequenceState::Contiguous(owner);
-                    }
-                    Some(Occupied::Multi(_)) => {}
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-enum Plain<'a, 'd> {
-    Contiguous(&'a mut storage::NonEmpty<resident::Shared<'d>>, *mut State<'d>),
-    Prepared(&'a mut Prepared<'d>, *mut State<'d>),
-}
-
-impl<'a, 'd> Plain<'a, 'd> {
-    fn new(source: &'a mut Source<'d>) -> Option<Self> {
-        let state = &raw mut source.state;
-        match &mut source.state {
-            State::Contiguous(owner) => Some(Self::Contiguous(owner, state)),
-            State::Prepared(partition) => Some(Self::Prepared(partition, state)),
-            _ => None,
-        }
-    }
-
-    fn handle(&self) -> Option<&ContiguousPool<'d>> {
-        match self {
-            Self::Contiguous(..) => None,
-            Self::Prepared(partition, _) => Some(&partition.root),
-        }
-    }
-
-    fn descriptor(&self, same: bool) -> Option<slots::Index> {
-        if same && let Self::Prepared(partition, _) = self
-            && let Some(Occupied::Multi(index)) = partition.key.state()
-        {
-            return Some(index);
-        }
-        None
-    }
-
-    /// # Safety
-    /// All destination credits were admitted; KEEP transfers this original root
-    /// edge, otherwise this source relinquishes it after moving its partition.
-    unsafe fn move_into<const KEEP: bool>(self, output: &ContiguousHeader<'d>, descriptor: Option<slots::Index>) -> ends::Exclusive<slots::Index> {
-        match self {
-            Self::Contiguous(owner, state) => {
-                let owner = unsafe { ptr::read(owner) };
-                let index = unsafe { slots::Vacant::insert_one(&output.nodes, owner).into_index() };
-                unsafe { ptr::write(state, State::Empty) };
-                unsafe { ends::Exclusive::from_ends(index, index) }
-            }
-            Self::Prepared(partition, state) => {
-                let original = mem::ManuallyDrop::new(unsafe { ptr::read(partition) });
-                let input = original.root();
-                let (links, input_descriptor) = match original.key.state() {
-                    None => (ends::Exclusive::empty(), None),
-                    Some(Occupied::Single(index)) => (unsafe { ends::Exclusive::from_ends(index, index) }, None),
-                    Some(Occupied::Multi(index)) => (unsafe { ptr::read(&input.descriptors.value(index).links) }, Some(index)),
-                };
-                let links = if links.head_raw() == slots::Index::NONE {
-                    links
-                } else {
-                    unsafe { move_links(input, links, input_descriptor, output, descriptor) }
-                };
-                unsafe { ptr::write(state, State::Empty) };
-                if !KEEP { unsafe { drop(ptr::read(&original.root)) }; }
-                links
-            }
-        }
-    }
-}
-
-fn admit_plain(root: &ContiguousHeader<'_>, left: &Plain<'_, '_>, right: &Plain<'_, '_>, counts: (NonZero<u32>, NonZero<u32>), totals: Totals<()>) -> Result<Option<slots::Index>, Space> {
-    let left_same = left.handle().is_some_and(|handle| ptr::addr_eq(handle.header(), root));
-    let right_same = right.handle().is_some_and(|handle| ptr::addr_eq(handle.header(), root));
-    let nodes = if left_same { 0 } else { counts.0.get() }
-        + if right_same { 0 } else { counts.1.get() };
-    root.nodes.check(capacity::Count::new(nodes)).map_err(Space::Nodes)?;
-    let descriptor = left.descriptor(left_same).or_else(|| right.descriptor(right_same));
-    if totals.nodes.get() > 1 && descriptor.is_none() {
-        root.descriptors.check(capacity::Count::new(1)).map_err(Space::Descriptors)?;
-    }
-    Ok(descriptor)
-}
-
-/// # Safety
-/// Exact totals and metadata are admitted in root. LEFT/RIGHT select the sole
-/// original edge transferred to handle; all other root edges are relinquished.
-unsafe fn join_plain<'d, const LEFT: bool, const RIGHT: bool>(
-    left: Plain<'_, 'd>, right: Plain<'_, 'd>, root: &ContiguousHeader<'d>,
-    totals: Totals<()>, descriptor: Option<slots::Index>, handle: ContiguousPool<'d>,
-) {
-    let destination = match &left {
-        Plain::Contiguous(_, destination) | Plain::Prepared(_, destination) => *destination,
-    };
-    let mut links = unsafe { left.move_into::<LEFT>(root, descriptor) };
-    let incoming = unsafe { right.move_into::<RIGHT>(root, descriptor) };
-    unsafe { links.append_chain(&root.nodes, incoming) };
-    unsafe { ptr::write(destination, State::Prepared(publish_prepared(handle, links, totals, descriptor))) };
-}
-
-fn grow_plain<'d>(left: Plain<'_, 'd>, right: Plain<'_, 'd>, counts: (NonZero<u32>, NonZero<u32>), totals: Totals<()>) -> Result<(), assembly::Error> {
-    let prefer_right = counts.0 < counts.1;
-    let same = match (left.handle(), right.handle()) {
-        (Some(left), Some(right)) => ptr::eq(left.header(), right.header()),
-        _ => false,
-    };
-    let first = if prefer_right { right.handle() } else { left.handle() };
-    let mut rejected = None;
-    if let Some(handle) = first {
-        let root = ptr::from_ref(handle.header());
-        match admit_plain(unsafe { &*root }, &left, &right, counts, totals) {
-            Ok(descriptor) => {
-                let handle = unsafe { ptr::read(handle) };
-                if prefer_right {
-                    unsafe { join_plain::<false, true>(left, right, &*root, totals, descriptor, handle) };
-                } else {
-                    unsafe { join_plain::<true, false>(left, right, &*root, totals, descriptor, handle) };
-                }
-                return Ok(());
-            }
-            Err(error) => rejected = Some(error),
-        }
-    }
-    if !same {
-        let second = if prefer_right { left.handle() } else { right.handle() };
-        if let Some(handle) = second {
-            let root = ptr::from_ref(handle.header());
-            match admit_plain(unsafe { &*root }, &left, &right, counts, totals) {
-                Ok(descriptor) => {
-                    let handle = unsafe { ptr::read(handle) };
-                    if prefer_right {
-                        unsafe { join_plain::<true, false>(left, right, &*root, totals, descriptor, handle) };
-                    } else {
-                        unsafe { join_plain::<false, true>(left, right, &*root, totals, descriptor, handle) };
-                    }
-                    return Ok(());
-                }
-                Err(error) => rejected = Some(error),
-            }
-        }
-    }
-    let handle = ContiguousPool::try_reserve(counts.0.get(), totals.nodes).map_err(|allocation| {
-        match rejected {
-            Some(Space::Nodes(shortage)) => assembly::Error::Nodes { shortage, allocation },
-            Some(Space::Descriptors(shortage)) => assembly::Error::Descriptors { shortage, allocation },
-            None => assembly::Error::Metadata(allocation),
-        }
-    })?;
-    let root = ptr::from_ref(handle.header());
-    unsafe { join_plain::<false, false>(left, right, &*root, totals, None, handle) };
-    Ok(())
-}
-
-impl<'d> Chain<'d> {
-    pub(super) fn try_extend(
-        target: &mut Source<'d>,
-        mut source: Source<'d>,
-    ) -> Result<(), Rejected<Source<'d>, assembly::Error>> {
-        let Some(added) = source.totals() else { return Ok(()); };
-        let Some(prior) = target.totals() else {
-            mem::swap(target, &mut source);
-            return Ok(());
-        };
-        let totals = match prior.try_join(added) {
-            Ok(totals) => totals,
-            Err(error) => return Err(Rejected::new(source, assembly::Error::Total(error))),
-        };
-        if let (Some(left), Some(right)) = (Plain::new(target), Plain::new(&mut source)) {
-            return match grow_plain(left, right, (prior.nodes, added.nodes), totals.plain()) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(Rejected::new(source, error)),
-            };
-        }
-        let same_root = match (root(target), root(&source)) {
-            (Some(left), Some(right)) => ptr::eq(left, right),
-            _ => false,
-        };
-        let prefer_source = prior.nodes < added.nodes;
-        let first = if prefer_source {
-            Self::try_existing::<true>(target, &mut source, totals)
-        } else {
-            Self::try_existing::<false>(target, &mut source, totals)
-        };
-        let mut rejected = match first {
-            Some(Ok(())) => return Ok(()),
-            Some(Err(error)) => Some(error),
-            None => None,
-        };
-        if !same_root {
-            let second = if prefer_source {
-                Self::try_existing::<false>(target, &mut source, totals)
-            } else {
-                Self::try_existing::<true>(target, &mut source, totals)
-            };
-            match second {
-                Some(Ok(())) => return Ok(()),
-                Some(Err(error)) => rejected = Some(error),
-                None => {}
-            }
-        }
-        let pool = match Pool::try_reserve(prior.nodes.get(), totals.nodes) {
-            Ok(pool) => pool,
-            Err(allocation) => {
-                let error = match rejected {
-                    Some(Space::Nodes(shortage)) => assembly::Error::Nodes { shortage, allocation },
-                    Some(Space::Descriptors(shortage)) => assembly::Error::Descriptors { shortage, allocation },
-                    None => assembly::Error::Metadata(allocation),
-                };
-                return Err(Rejected::new(source, error));
-            }
-        };
-        let pointer = ptr::from_ref(pool.header());
-        // SAFETY: the fresh pool admitted both exact physical partitions and one descriptor.
-        unsafe { Self::join_commit::<false, false>(&*pointer, target, &mut source, totals, None, pool) };
-        Ok(())
-    }
-
-    pub(super) fn try_join(target: &mut Source<'d>, source: &mut Source<'d>) -> Result<(), segments::Error> {
-        let Some(added) = source.totals() else { return Ok(()); };
-        if target.is_empty() {
-            mem::swap(target, source);
-            return Ok(());
-        }
-        let prior = target.totals();
-        if let (Some(left), Some(right)) = (Plain::new(target), Plain::new(source)) {
-            let (Some(left_handle), Some(right_handle)) = (left.handle(), right.handle()) else {
-                return Err(segments::Error::DifferentPool);
-            };
-            if !ptr::eq(left_handle.header(), right_handle.header()) {
-                return Err(segments::Error::DifferentPool);
-            }
-            let totals = match prior {
-                Some(prior) => prior.try_join(added)?.plain(),
-                None => added.plain(),
-            };
-            let pointer = ptr::from_ref(left_handle.header());
-            let counts = (prior.map_or(NonZero::<u32>::MIN, |prior| prior.nodes), added.nodes);
-            let descriptor = admit_plain(unsafe { &*pointer }, &left, &right, counts, totals)
-                .map_err(segments::Error::from)?;
-            let handle = unsafe { ptr::read(left_handle) };
-            unsafe { join_plain::<true, false>(left, right, &*pointer, totals, descriptor, handle) };
-            return Ok(());
-        }
-        let (Some(left), Some(right)) = (root(target), root(source)) else {
-            return Err(segments::Error::DifferentPool);
-        };
-        if !ptr::eq(left, right) { return Err(segments::Error::DifferentPool); }
-        let pointer = ptr::from_ref(left);
-        let totals = match prior {
-            Some(prior) => prior.try_join(added)?,
-            None => added,
-        };
-        // SAFETY: the unchanged Sources retain their identical physical root.
-        unsafe { Self::join_at(&*pointer, target, source, totals) }
-    }
-
-    pub(super) fn append_in(pool: &Pool<'d>, target: &mut Source<'d>, source: &mut Source<'d>) -> Result<(), segments::Error> {
-        let Some(added) = source.totals() else { return Ok(()); };
-        let totals = match target.totals() {
-            Some(prior) => prior.try_join(added)?,
-            None => added,
-        };
-        unsafe { Self::join_at(pool.header(), target, source, totals) }
-    }
-
-    fn try_existing<const RIGHT: bool>(target: &mut Source<'d>, source: &mut Source<'d>, totals: Totals<NonZero<u32>>) -> Option<Result<(), Space>> {
-        let selected = if RIGHT { &source.state } else { &target.state };
-        let (pointer, edge) = match selected {
-            State::Node(chain) => (ptr::from_ref(chain.handle.header()), ptr::from_ref(&chain.handle)),
-            State::Mixed(chain) => (ptr::from_ref(chain.handle.header()), ptr::from_ref(&chain.handle)),
-            _ => return None,
-        };
-        // SAFETY: the selected original Source holds this same edge until commit.
-        let root = unsafe { &*pointer };
-        let descriptor = match admit(root, target, source, totals) {
-            Ok(descriptor) => descriptor,
-            Err(error) => return Some(Err(error)),
-        };
-        let handle = unsafe { ptr::read(edge) };
-        if RIGHT {
-            unsafe { Self::join_commit::<false, true>(root, target, source, totals, descriptor, handle) };
-        } else {
-            unsafe { Self::join_commit::<true, false>(root, target, source, totals, descriptor, handle) };
-        }
-        Some(Ok(()))
-    }
-
-    /// # Safety
-    /// A supplied root is retained by the external Pool or one of these unchanged Sources.
-    unsafe fn join_at(root: &Header<'d>, target: &mut Source<'d>, source: &mut Source<'d>, totals: Totals<NonZero<u32>>) -> Result<(), segments::Error> {
-        let left = same(target, root);
-        let right = same(source, root);
-        if target.is_empty() && right {
-            mem::swap(target, source);
-            return Ok(());
-        }
-        let descriptor = admit(root, target, source, totals).map_err(segments::Error::from)?;
-        match &target.state {
-            State::Node(chain) if left => {
-                let handle = unsafe { ptr::read(&chain.handle) };
-                unsafe { Self::join_commit::<true, false>(root, target, source, totals, descriptor, handle) };
-            }
-            State::Mixed(chain) if left => {
-                let handle = unsafe { ptr::read(&chain.handle) };
-                unsafe { Self::join_commit::<true, false>(root, target, source, totals, descriptor, handle) };
-            }
-            _ => match &source.state {
-                State::Node(chain) if right => {
-                    let handle = unsafe { ptr::read(&chain.handle) };
-                    unsafe { Self::join_commit::<false, true>(root, target, source, totals, descriptor, handle) };
-                }
-                State::Mixed(chain) if right => {
-                    let handle = unsafe { ptr::read(&chain.handle) };
-                    unsafe { Self::join_commit::<false, true>(root, target, source, totals, descriptor, handle) };
-                }
-                _ => {
-                    let handle = Pool::try_hold(root).map_err(segments::Error::Retain)?;
-                    unsafe { Self::join_commit::<false, false>(root, target, source, totals, descriptor, handle) };
-                }
-            },
-        }
-        Ok(())
-    }
-
-    /// # Safety
-    /// Exact total/node/descriptor admission is complete. The selected edge is moved
-    /// from LEFT or RIGHT, or is already independent, and both partitions are exclusive.
-    unsafe fn join_commit<const LEFT: bool, const RIGHT: bool>(
-        root: &Header<'d>, target: &mut Source<'d>, source: &mut Source<'d>,
-        totals: Totals<NonZero<u32>>, descriptor: Option<slots::Index>, handle: Pool<'d>,
-    ) {
-        let mut links = unsafe { move_state::<LEFT>(&mut target.state, root, descriptor) };
-        let incoming = unsafe { move_state::<RIGHT>(&mut source.state, root, descriptor) };
-        if links.head_raw() == slots::Index::NONE {
-            links = incoming;
-        } else {
-            unsafe { links.append_chain(&root.nodes, incoming) };
-        }
-        target.state = unsafe { publish(handle, links, totals, descriptor) };
-    }
-
-    pub(super) fn pop_part<const KEEP: bool>(source: &mut Source<'d>) -> Option<Part<'d>> {
-        let output = &raw mut source.state;
-        match &mut source.state {
-            State::Empty => None,
-            State::Contiguous(owner) => {
-                let owner = unsafe { ptr::read(owner) };
-                unsafe { ptr::write(output, State::Empty) };
-                Some(Part::Contiguous(owner))
-            }
-            State::Ranges(owner) => {
-                let owner = unsafe { ptr::read(owner) };
-                unsafe { ptr::write(output, State::Empty) };
-                Some(Part::Ranges(owner))
-            }
-            State::Prepared(partition) => {
-                let part = partition.pop().map(Part::Contiguous);
-                if partition.is_empty() {
-                    source.state = State::Empty;
-                } else if !KEEP {
-                    inline_node(source);
-                }
-                part
-            }
-            State::Node(chain) => {
-                let head = chain.index;
-                let part = unsafe { ptr::read(chain.handle.header().nodes.value_ptr(head)) };
-                unsafe { unlink_chain::<false, KEEP, 0>(chain, output, head, []) };
-                Some(part)
-            }
-            State::Mixed(chain) => {
-                let head = chain.head();
-                let part = unsafe { ptr::read(chain.handle.header().nodes.value_ptr(head)) };
-                unsafe { unlink_chain::<true, KEEP, 0>(chain, output, head, []) };
-                Some(part)
-            }
-        }
-    }
-
-    pub(super) fn try_take<const KEEP: bool>(source: &mut Source<'d>, amount: usize) -> Result<Source<'d>, segments::Error> {
-        Prefix::<0>::new(source, amount).map_err(segments::Error::Boundary)?.try_commit::<KEEP>()
-    }
-}
-
-/// # Safety
-/// len is this unchanged Source's first-span length, or zero if empty.
-/// Every destination's component sums fit the original outstanding admission.
-pub unsafe fn pop_front<const KEEP: bool, const N: usize>(
-    source: &mut Source<'_>, len: usize, targets: [&mut Charge; N],
-) -> usize {
-    let output = &raw mut source.state;
-    let resident = match &mut source.state {
-        State::Empty => return 0,
-        State::Contiguous(owner) => {
-            let resident = buffer::Residency::resident(owner);
-            source.state = State::Empty;
-            resident
-        }
-        State::Ranges(owner) => {
-            if owner.pop_front() {
-                if N != 0 && owner.resident() != 0 {
-                    for target in targets { super::hold::add(target, len, 0, 0); }
-                }
-                return 0;
-            }
-            let resident = owner.resident();
-            source.state = State::Empty;
-            resident
-        }
-        State::Prepared(partition) => {
-            let root = partition.root.header();
-            // SAFETY: Source retains this exact nonempty partition.
-            match unsafe { partition.key.occupied() } {
-                Occupied::Single(head) => {
-                    let stored = unsafe { root.nodes.value(head) };
-                    let resident = buffer::Residency::resident(stored);
-                    let _owner = unsafe { ptr::read(stored.get_ref().owner()) };
-                    drop(unsafe { slots::Vacant::detached(&root.nodes, head) });
-                    let _root = unsafe { ptr::read(&partition.root) };
-                    unsafe { ptr::write(output, State::Empty) };
-                    resident
-                }
-                Occupied::Multi(index) => {
-                    let descriptor = unsafe { &mut *root.descriptors.value_ptr(index) };
-                    let head = descriptor.links.head_raw();
-                    let stored = unsafe { root.nodes.value(head) };
-                    let resident = buffer::Residency::resident(stored);
-                    let _owner = unsafe { ptr::read(stored.get_ref().owner()) };
-                    if descriptor.totals.nodes.get() == 2 {
-                        let tail = descriptor.links.tail_raw();
-                        if KEEP { partition.key = Key::single(tail); }
-                        drop(unsafe { root.descriptors.detached(index) });
-                        drop(unsafe { slots::Vacant::detached(&root.nodes, head) });
-                        if !KEEP {
-                            unsafe { inline_prepared(partition, output, tail) };
-                        }
-                    } else {
-                        unsafe { descriptor.remove_front(root.nodes.next(head), len, resident) };
-                        drop(unsafe { slots::Vacant::detached(&root.nodes, head) });
-                    }
-                    resident
-                }
-            }
-        }
-        State::Node(chain) => return unsafe {
-            pop_linked::<false, KEEP, N>(chain, output, len, targets)
-        },
-        State::Mixed(chain) => return unsafe {
-            pop_linked::<true, KEEP, N>(chain, output, len, targets)
-        },
-    };
-    if N != 0 && resident != 0 {
-        for target in targets { super::hold::add(target, len, resident, 1); }
-    }
-    resident
-}
-
-/// # Safety
-/// chain and output name this Source's same live state; len is its first span.
-unsafe fn pop_linked<'d, const MANY: bool, const KEEP: bool, const N: usize>(
-    chain: *mut Chain<'d, MANY>, output: *mut State<'d>, len: usize,
-    targets: [&mut Charge; N],
-) -> usize {
-    let head = unsafe { (*chain).head() };
-    let root = unsafe { (*chain).handle.header() };
-    let part = unsafe { &mut *root.nodes.value_ptr(head) };
-    let resident = match part {
-        Part::Contiguous(owner) => {
-            let resident = buffer::Residency::resident(owner);
-            let _owner = unsafe { ptr::read(owner.get_ref().owner()) };
-            if MANY {
-                unsafe { unlink_chain::<MANY, KEEP, 1>(chain, output, head, [(len, resident)]) };
-            } else {
-                unsafe { unlink_chain::<MANY, KEEP, 0>(chain, output, head, []) };
-            }
-            resident
-        }
-        Part::Ranges(owner) => {
-            if owner.pop_front() {
-                let resident = if N == 0 { 0 } else { owner.resident() };
-                if MANY {
-                    let descriptor = unsafe { &mut *root.descriptors.value_ptr((*chain).index) };
-                    descriptor.totals.logical = unsafe { NonZero::new_unchecked(descriptor.totals.logical.get() - 1) };
-                    descriptor.totals.len -= len;
-                } else if !KEEP {
-                    unsafe { inline_chain(chain, output, head) };
-                }
-                if resident != 0 {
-                    for target in targets { super::hold::add(target, len, 0, 0); }
-                }
-                return 0;
-            }
-            let resident = owner.resident();
-            let _owner = unsafe { ptr::read(&owner.owner) };
-            if MANY {
-                unsafe { unlink_chain::<MANY, KEEP, 1>(chain, output, head, [(len, resident)]) };
-            } else {
-                unsafe { unlink_chain::<MANY, KEEP, 0>(chain, output, head, []) };
-            }
-            resident
-        }
-    };
-    if N != 0 && resident != 0 {
-        for target in targets { super::hold::add(target, len, resident, 1); }
-    }
-    resident
-}
-
-/// # Safety
-/// This original head has transferred its destruction authority. Its coordinate
-/// bytes remain unchanged under that moved owner until this call recycles it.
-/// R is zero for value return or one for the last logical span's exact totals.
-unsafe fn unlink_chain<'d, const MANY: bool, const KEEP: bool, const R: usize>(
-    chain: *mut Chain<'d, MANY>, output: *mut State<'d>, head: slots::Index,
-    removed: [(usize, usize); R],
-) {
-    let root = unsafe { (*chain).handle.header() };
-    if MANY {
-        let descriptor = unsafe { &mut *root.descriptors.value_ptr((*chain).index) };
-        let after = unsafe { root.nodes.next(head) };
-        if descriptor.totals.nodes.get() == 2 {
-            drop(unsafe { slots::Vacant::detached(&root.nodes, head) });
-            drop(unsafe { root.descriptors.detached((*chain).index) });
-            if KEEP {
-                let original = mem::ManuallyDrop::new(unsafe { ptr::read(chain) });
-                let handle = unsafe { ptr::read(&original.handle) };
-                unsafe { ptr::write(output, State::Node(Chain { handle, index: after })) };
-            } else {
-                unsafe { inline_chain(chain, output, after) };
-            }
-        } else {
-            let (logical, len, resident) = if R == 0 {
-                // The value-return caller keeps the moved owner alive. Only this
-                // local coordinate loan is used, and ends before the slot returns.
-                let part = unsafe { root.nodes.value(head) };
-                (part.count().get(), part.len(), part.resident())
-            } else {
-                let (len, resident) = removed[0];
-                (1, len, resident)
-            };
-            drop(unsafe { slots::Vacant::detached(&root.nodes, head) });
-            descriptor.totals.logical = unsafe { NonZero::new_unchecked(descriptor.totals.logical.get() - logical) };
-            unsafe { descriptor.remove_front(after, len, resident) };
-        }
-    } else {
-        let original = mem::ManuallyDrop::new(unsafe { ptr::read(chain) });
-        unsafe { ptr::write(output, State::Empty) };
-        drop(unsafe { slots::Vacant::detached(&root.nodes, head) });
-        unsafe { drop(ptr::read(&original.handle)) };
-    }
-}
-
-/// # Safety
-/// The original chain's descriptor, if any, was retired. head is its sole
-/// remaining live node; output retains this exact chain's original storage.
-unsafe fn inline_chain<'d, const MANY: bool>(
-    chain: *mut Chain<'d, MANY>, output: *mut State<'d>, head: slots::Index,
-) {
-    let original = mem::ManuallyDrop::new(unsafe { ptr::read(chain) });
-    let part = unsafe { original.handle.header().nodes.take::<_, true>(head) };
-    unsafe {
-        ptr::write(output, state(part));
-        drop(ptr::read(&original.handle));
-    }
-}
-
-
-fn root<'a, 'd>(source: &'a Source<'d>) -> Option<&'a Header<'d>> {
-    match &source.state {
-        State::Node(chain) => Some(chain.handle.header()),
-        State::Mixed(chain) => Some(chain.handle.header()),
-        _ => None,
-    }
-}
-
-fn same(source: &Source<'_>, target: &Header<'_>) -> bool {
-    root(source).is_some_and(|root| ptr::addr_eq(root, target))
-}
-
-fn needed(source: &Source<'_>, same: bool) -> u32 {
-    if same { 0 } else { source.totals().map_or(0, |totals| totals.nodes.get()) }
-}
-
-fn descriptor(source: &Source<'_>, root: &Header<'_>) -> Option<slots::Index> {
-    match &source.state {
-        State::Mixed(chain) if ptr::addr_eq(chain.handle.header(), root) => Some(chain.index),
-        _ => None,
-    }
-}
-
-/// # Safety
-/// Every inserted node is covered by the destination's unconsumed admission;
-/// KEEP transfers the original edge to the final Source instead of dropping it.
-unsafe fn move_state<'d, const KEEP: bool>(
-    source: &mut State<'d>, root: &Header<'d>, descriptor: Option<slots::Index>,
-) -> ends::Exclusive<slots::Index> {
-    let links = match source {
-        State::Empty => return ends::Exclusive::empty(),
-        State::Contiguous(part) => {
-            let part = Part::Contiguous(unsafe { ptr::read(part) });
-            let index = unsafe { slots::Vacant::insert_one(&root.nodes, part).into_index() };
-            unsafe { ends::Exclusive::from_ends(index, index) }
-        }
-        State::Ranges(part) => {
-            let part = Part::Ranges(unsafe { ptr::read(part) });
-            let index = unsafe { slots::Vacant::insert_one(&root.nodes, part).into_index() };
-            unsafe { ends::Exclusive::from_ends(index, index) }
-        }
-        State::Prepared(partition) => {
-            let original = mem::ManuallyDrop::new(unsafe { ptr::read(partition) });
-            let input = original.root();
-            let links = match original.key.state() {
-                None => ends::Exclusive::empty(),
-                Some(Occupied::Single(index)) => {
-                    let links = unsafe { ends::Exclusive::from_ends(index, index) };
-                    unsafe { move_links(input, links, None, root, descriptor) }
-                }
-                Some(Occupied::Multi(index)) => {
-                    let links = unsafe { ptr::read(&input.descriptors.value(index).links) };
-                    unsafe { move_links(input, links, Some(index), root, descriptor) }
-                }
-            };
-            // A plain root is distinct from this destination Part root.
-            unsafe { drop(ptr::read(&original.root)) };
-            links
-        }
-        State::Node(chain) => unsafe { ptr::read(chain).move_into::<KEEP>(root, descriptor) },
-        State::Mixed(chain) => unsafe { ptr::read(chain).move_into::<KEEP>(root, descriptor) },
-    };
-    unsafe { ptr::write(source, State::Empty) };
-    links
-}
-
-/// # Safety
-/// The retained pool owns these linked nodes and their exact positive totals.
-/// A descriptor is either the nominated existing live slot or was admitted vacant.
-unsafe fn publish<'d>(handle: Pool<'d>, links: ends::Exclusive<slots::Index>, totals: Totals<NonZero<u32>>, descriptor: Option<slots::Index>) -> State<'d> {
-    if totals.nodes.get() == 1 {
-        State::Node(Chain { handle, index: links.head_raw() })
-    } else {
-        let root = handle.header();
-        let value = Descriptor { links, totals };
-        let index = match descriptor {
-            Some(index) => {
-                unsafe { *root.descriptors.value_ptr(index) = value };
-                index
-            }
-            None => unsafe { slots::Vacant::insert_one(&root.descriptors, value).into_index() },
-        };
-        State::Mixed(Chain { handle, index })
-    }
-}
-
-/// # Safety
-/// The original root owns these exact live nodes and any nominated descriptor.
-unsafe fn publish_prepared<'d>(
-    handle: ContiguousPool<'d>,
-    links: ends::Exclusive<slots::Index>,
-    totals: Totals<()>,
-    descriptor: Option<slots::Index>,
-) -> Prepared<'d> {
-    let key = unsafe { publish_key(handle.header(), links, totals, descriptor) };
-    unsafe { Prepared::from_parts(handle, key) }
-}
-
-/// # Safety
-/// The root owns the linked nodes and exact totals. A nominated descriptor is
-/// already live in this root; otherwise its vacant credit was admitted.
-unsafe fn publish_key(
-    root: &ContiguousHeader<'_>, links: ends::Exclusive<slots::Index>,
-    totals: Totals<()>, descriptor: Option<slots::Index>,
-) -> Key {
-    if totals.nodes.get() == 1 {
-        Key::single(links.head_raw())
-    } else {
-        let value = Descriptor { links, totals };
-        let index = match descriptor {
-            Some(index) => {
-                unsafe { *root.descriptors.value_ptr(index) = value };
-                index
-            }
-            None => unsafe { slots::Vacant::insert_one(&root.descriptors, value).into_index() },
-        };
-        Key::multi(index)
     }
 }
 
@@ -1072,31 +114,36 @@ impl From<Space> for segments::Error {
     }
 }
 
-fn admit(root: &Header<'_>, target: &Source<'_>, source: &Source<'_>, totals: Totals<NonZero<u32>>) -> Result<Option<slots::Index>, Space> {
-    let nodes = needed(target, same(target, root)) + needed(source, same(source, root));
-    root.nodes.check(capacity::Count::new(nodes)).map_err(Space::Nodes)?;
-    let descriptor = descriptor(target, root).or_else(|| descriptor(source, root));
-    if totals.nodes.get() > 1 && descriptor.is_none() {
-        root.descriptors.check(capacity::Count::new(1)).map_err(Space::Descriptors)?;
+unsafe fn publish_key<T, L>(
+    root: &Header<T, L>,
+    links: ends::Exclusive<slots::Index>,
+    totals: Totals<L>,
+    descriptor: Option<slots::Index>,
+) -> Key {
+    if totals.nodes.get() == 1 {
+        Key::single(links.head_raw())
+    } else {
+        let value = Descriptor { links, totals };
+        let index = match descriptor {
+            Some(index) => {
+                unsafe { *root.descriptors.value_ptr(index) = value };
+                index
+            }
+            None => unsafe { slots::Vacant::insert_one(&root.descriptors, value).into_index() },
+        };
+        Key::multi(index)
     }
-    Ok(descriptor)
 }
 
-pub struct Prefix<'a, 'd, const N: usize = 1> {
-    source: &'a mut Source<'d>,
-    amount: usize,
-    charge: [Charge; N],
-    selected: Option<Selection<NonZero<u32>, Boundary<'d>>>,
-}
-
-struct Selection<L, B> {
+struct Selection<'d> {
     first: slots::Index,
     last: slots::Index,
     next: slots::Index,
     full_nodes: u32,
-    prefix: Totals<L>,
-    suffix: Totals<L>,
-    boundary: Option<B>,
+    prefix: Totals,
+    remaining: NonZero<u32>,
+    frontier_resident: usize,
+    boundary: Option<ContiguousBoundary<'d>>,
 }
 
 struct ContiguousBoundary<'d> {
@@ -1112,932 +159,1540 @@ impl ContiguousBoundary<'_> {
     }
 }
 
-impl<'d> From<Selection<(), ContiguousBoundary<'d>>> for Selection<NonZero<u32>, Boundary<'d>> {
-    fn from(selected: Selection<(), ContiguousBoundary<'d>>) -> Self {
-        Self {
-            first: selected.first, last: selected.last, next: selected.next,
-            full_nodes: selected.full_nodes,
-            prefix: selected.prefix.into(), suffix: selected.suffix.into(),
-            boundary: selected.boundary.map(|boundary| Boundary::Contiguous {
-                source: boundary.source, amount: boundary.amount,
-            }),
-        }
-    }
+pub struct Cut<'a, 'd, const N: usize> {
+    source: &'a mut Data<'d, (), std::convert::Infallible>,
+    charge: [Charge; N],
+    detail: Detail<'d>,
 }
 
-impl<'d> Selection<NonZero<u32>, Boundary<'d>> {
-    /// # Safety
-    /// This selection belongs to this unchanged typed contiguous partition.
-    unsafe fn into_prepared(self, partition: &Prepared<'d>) -> Selection<(), ContiguousBoundary<'d>> {
-        Selection {
-            first: self.first, last: self.last, next: self.next, full_nodes: self.full_nodes,
-            prefix: self.prefix.plain(), suffix: self.suffix.plain(),
-            boundary: self.boundary.map(|boundary| ContiguousBoundary {
-                // SAFETY: the selected frontier is the same typed node in this root.
-                source: unsafe { partition.root().nodes.value_ptr(self.next) },
-                amount: boundary.amount(),
-            }),
-        }
-    }
+// The original Data tag selects this endpoint under the same exclusive loan.
+union Detail<'d> {
+    contiguous: NonZero<usize>,
+    plain: mem::ManuallyDrop<Selection<'d>>,
 }
 
-enum Boundary<'d> {
-    Contiguous {
-        source: *mut storage::NonEmpty<resident::Shared<'d>>,
-        amount: NonZero<usize>,
-    },
-    Ranges {
-        source: *mut ranges::Owned<'d>,
-        end: u32,
-        finish: u32,
-        next: u32,
-        start: u32,
-        amount: NonZero<usize>,
-    },
-}
-
-impl<'d> Boundary<'d> {
-    fn amount(&self) -> NonZero<usize> {
-        match self {
-            Self::Contiguous { amount, .. } | Self::Ranges { amount, .. } => *amount,
-        }
-    }
-
-    unsafe fn part(part: &mut Part<'d>, amount: NonZero<usize>) -> Self {
-        match part {
-            Part::Contiguous(source) => Self::Contiguous { source, amount },
-            Part::Ranges(source) => unsafe { Self::ranges(source, amount) },
-        }
-    }
-
-    unsafe fn ranges(source: &mut ranges::Owned<'d>, amount: NonZero<usize>) -> Self {
-        let mut left = amount.get();
-        let mut index = source.first;
-        loop {
-            let (start, end) = unsafe { source.span(index) };
-            let len = (end - start) as usize;
-            if left <= len {
-                let finish = start + left as u32;
-                let (next, start) = if left == len {
-                    let next = index + 1;
-                    (next, unsafe { source.span(next) }.0)
-                } else {
-                    (index, finish)
-                };
-                return Self::Ranges { source, end: index + 1, finish, next, start, amount };
-            }
-            left -= len;
-            index += 1;
-        }
-    }
-
-    fn count(&self) -> u32 {
-        match self {
-            Self::Contiguous { .. } => 1,
-            // SAFETY: Prefix retains the original Source exclusively until this selection is consumed.
-            Self::Ranges { source, end, .. } => end - unsafe { (**source).first },
-        }
-    }
-
-    fn remaining(&self) -> u32 {
-        match self {
-            Self::Contiguous { .. } => 1,
-            Self::Ranges { source, next, .. } => (unsafe { (**source).end }) - next,
-        }
-    }
-
-    /// # Safety
-    /// This boundary remains inside its Prefix's unchanged exclusive source.
-    unsafe fn retain(&self) -> Result<Cut<'_, 'd>, rc::Error> {
-        use buffer::raw::Retain as _;
-        Ok(match *self {
-            Self::Contiguous { source, amount } => {
-                let source = unsafe { &mut *source };
-                let edge = source.get_ref().owner().try_retain()?;
-                Cut::Contiguous { source, edge, amount }
-            }
-            Self::Ranges { source, end, finish, next, start, amount } => {
-                let source = unsafe { &mut *source };
-                let edge = source.owner.try_clone()?;
-                Cut::Ranges { source, edge, end, finish, next, start, amount }
-            }
+impl Totals<()> {
+    fn try_join(self, added: Self) -> Result<Self, total::Error> {
+        let nodes = self
+            .nodes
+            .checked_add(added.nodes.get())
+            .ok_or(total::Error::Count(assembly::Overflow {
+                current: segments::Count::new(self.nodes.get()),
+                added: segments::Count::new(added.nodes.get()),
+            }))?;
+        let len = self
+            .len
+            .checked_add(added.len.get())
+            .ok_or(total::Error::Logical(assembly::Overflow {
+                current: self.len.get(),
+                added: added.len.get(),
+            }))?;
+        let resident = total::Error::resident(self.resident, added.resident)?;
+        Ok(Self {
+            nodes,
+            logical: (),
+            len,
+            resident,
         })
     }
-
-    /// # Safety
-    /// The original Source remains exclusively borrowed and this proper prefix is discarded once.
-    unsafe fn discard(self) {
-        match self {
-            Self::Contiguous { source, amount } => {
-                let owner = unsafe { &mut *source };
-                // SAFETY: a nonempty suffix remains in the original admitted owner.
-                unsafe { owner.consume_prefix(amount) };
-            }
-            Self::Ranges { source, next, start, amount, .. } => {
-                let owner = unsafe { &mut *source };
-                owner.first = next;
-                owner.start = start;
-                owner.len -= amount.get();
-            }
-        }
-    }
 }
 
-/// # Safety
-/// amount is a nonempty proper prefix of this unchanged exclusive partition.
-unsafe fn select_prepared<'d, const N: usize>(partition: &mut Prepared<'d>, amount: NonZero<usize>) -> (Selection<(), ContiguousBoundary<'d>>, [Charge; N]) {
-    let mut charge = [Charge::default(); N];
-    let root = partition.root();
-    // SAFETY: the proper prefix proves this original key nonempty.
-    let (before, first) = match unsafe { partition.key.occupied() } {
-        Occupied::Single(index) => {
-            let owner = unsafe { root.nodes.value(index) };
-            (Totals { nodes: NonZero::<u32>::MIN, logical: (), len: owner.len().get(), resident: buffer::Residency::resident(owner) }, index)
-        }
-        Occupied::Multi(index) => {
-            let descriptor = unsafe { root.descriptors.value(index) };
-            (descriptor.totals, descriptor.links.head_raw())
-        }
-    };
-    let mut next = first;
-    let mut last = slots::Index::NONE;
-    let mut full_nodes = 0u32;
-    let mut full_resident = 0usize;
-    let mut left = amount;
-    let boundary = loop {
-        // SAFETY: the admitted byte prefix stays in this same exclusive partition.
-        let owner = unsafe { &mut *root.nodes.value_ptr(next) };
-        let len = owner.len().get();
-        let resident = buffer::Residency::resident(owner);
-        if N == 1 && resident != 0 {
-            for charge in &mut charge {
-                charge.logical_bytes += left.get().min(len);
-                charge.resident_bytes += resident;
-                charge.owners += 1;
-            }
-        }
-        if left.get() < len {
-            break Some(ContiguousBoundary { source: owner, amount: left });
-        }
-        full_nodes += 1;
-        full_resident += resident;
-        last = next;
-        next = unsafe { root.nodes.next(next) };
-        match NonZero::new(left.get() - len) {
-            Some(remaining) => left = remaining,
-            None => break None,
-        }
-    };
-    let prefix_resident = match &boundary {
-        Some(_) => full_resident + buffer::Residency::resident(unsafe { root.nodes.value(next) }),
-        None => full_resident,
-    };
-    // SAFETY: a proper nonempty prefix and suffix were selected above; every
-    // plain node is exactly one logical span.
-    let nodes = unsafe { NonZero::new_unchecked(full_nodes + u32::from(boundary.is_some())) };
-    let remaining = unsafe { NonZero::new_unchecked(before.nodes.get() - full_nodes) };
-    let prefix = Totals { nodes, logical: (), len: amount.get(), resident: prefix_resident };
-    let suffix = Totals { nodes: remaining, logical: (), len: before.len - amount.get(), resident: before.resident - full_resident };
-    (Selection { first, last, next, full_nodes, prefix, suffix, boundary }, charge)
-}
-
-impl<'a, 'd, const N: usize> Prefix<'a, 'd, N> {
-    pub fn len(&self) -> usize { self.amount }
-
-    pub fn charges(&self) -> [Charge; N] { self.charge }
-
-    pub fn split_charges(&self) -> [Charge; N] {
-        let mut charges = [Charge::default(); N];
-        if N == 1 {
-            let charge = match self.selected.as_ref().and_then(|selected| selected.boundary.as_ref()) {
-                Some(Boundary::Contiguous { source, .. }) => Charge::from_split(buffer::Residency::resident(unsafe { &**source })),
-                Some(Boundary::Ranges { source, .. }) => Charge::from_split(unsafe { (**source).resident() }),
-                None => Charge::default(),
-            };
-            for output in &mut charges { *output = charge; }
-        }
-        charges
-    }
-
-    pub fn released_charges(&self) -> [Charge; N] {
-        let mut charges = self.charge;
-        for (charge, split) in charges.iter_mut().zip(self.split_charges()) {
-            charge.resident_bytes -= split.resident_bytes;
-            charge.owners -= split.owners;
-        }
-        charges
-    }
-
-}
-
-impl<'a, 'd, const N: usize> Prefix<'a, 'd, N> {
-    pub(super) fn new(source: &'a mut Source<'d>, amount: usize) -> Result<Self, buffer::write::consume::Error> {
-        let len = source.len();
-        buffer::write::consume::Error::check(amount, len)?;
-        let Some(amount_nz) = NonZero::new(amount) else {
-            return Ok(Self { source, amount, charge: [Charge::default(); N], selected: None });
-        };
-        if amount == len {
-            let mut charge = [Charge::default(); N];
-            if N == 1 {
-                let total = Charge::from(&*source);
-                for charge in &mut charge { *charge = total; }
-            }
-            return Ok(Self { source, amount, charge, selected: None });
-        }
-        let (selected, charge) = match &mut source.state {
-            State::Empty => (None, [Charge::default(); N]),
-            State::Contiguous(owner) => {
-                let resident = buffer::Residency::resident(owner);
-                let mut charge = [Charge::default(); N];
-                if N == 1 {
-                    for item in &mut charge { *item = Charge::from_owner(amount, resident); }
-                }
-                let suffix = Totals { logical: NonZero::<u32>::MIN, nodes: NonZero::<u32>::MIN, len: owner.len().get() - amount, resident };
-                let selected = Some(Selection {
-                    first: slots::Index::NONE, last: slots::Index::NONE, next: slots::Index::NONE, full_nodes: 0,
-                    prefix: Totals { len: amount, ..suffix }, suffix,
-                    boundary: Some(Boundary::Contiguous { source: owner, amount: amount_nz }),
-                });
-                (selected, charge)
-            }
-            State::Ranges(owner) => {
-                let resident = owner.resident();
-                let mut charge = [Charge::default(); N];
-                if N == 1 {
-                    for item in &mut charge { *item = Charge::from_owner(amount, resident); }
-                }
-                let boundary = unsafe { Boundary::ranges(owner, amount_nz) };
-                let selected = Some(Selection {
-                        first: slots::Index::NONE, last: slots::Index::NONE, next: slots::Index::NONE, full_nodes: 0,
-                        prefix: Totals {
-                            logical: unsafe { NonZero::new_unchecked(boundary.count()) },
-                            nodes: NonZero::<u32>::MIN, len: amount, resident,
-                        },
-                        suffix: Totals {
-                            logical: unsafe { NonZero::new_unchecked(boundary.remaining()) },
-                            nodes: NonZero::<u32>::MIN, len: owner.len() - amount, resident,
-                        },
-                        boundary: Some(boundary),
-                });
-                (selected, charge)
-            }
-            State::Prepared(partition) => {
-                let (selected, charge) = unsafe { select_prepared::<N>(partition, amount_nz) };
-                (Some(selected.into()), charge)
-            }
-            State::Node(chain) => unsafe { Self::select::<false>(chain, amount_nz) },
-            State::Mixed(chain) => unsafe { Self::select::<true>(chain, amount_nz) },
-        };
-        Ok(Self { source, amount, selected, charge })
-    }
-
-    unsafe fn select<const MANY: bool>(chain: &mut Chain<'d, MANY>, amount: NonZero<usize>) -> (Option<Selection<NonZero<u32>, Boundary<'d>>>, [Charge; N]) {
-        let root = chain.handle.header();
-        let before = chain.totals();
-        let first = chain.head();
-        let mut next = first;
-        let mut last = slots::Index::NONE;
-        let mut full_nodes = 0u32;
-        let mut full_count = 0u32;
-        let mut full_resident = 0usize;
-        let mut charge = [Charge::default(); N];
-        let mut left = amount;
-        let boundary = loop {
-            // SAFETY: the byte prefix and this live partition were admitted together.
-            let part = unsafe { &mut *root.nodes.value_ptr(next) };
-            let totals = Totals::part(part);
-            if N == 1 && totals.resident != 0 {
-                for charge in &mut charge {
-                    charge.logical_bytes += left.get().min(totals.len);
-                    charge.resident_bytes += totals.resident;
-                    charge.owners += 1;
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    unsafe fn totals(&self, key: &Occupied) -> Totals<()> {
+        match *key {
+            Occupied::Single(index) => {
+                let owner = unsafe { self.nodes.value(index) };
+                Totals {
+                    nodes: NonZero::<u32>::MIN,
+                    logical: (),
+                    len: owner.len(),
+                    resident: buffer::Residency::resident(owner),
                 }
             }
-            if left.get() < totals.len {
-                break Some(unsafe { Boundary::part(part, left) });
-            }
-            full_nodes += 1;
-            full_count += totals.logical.get();
-            full_resident += totals.resident;
-            last = next;
-            next = unsafe { root.nodes.next(next) };
-            match NonZero::new(left.get() - totals.len) {
-                Some(remaining) => left = remaining,
-                None => break None,
-            }
-        };
-        let (count, resident, remaining) = match &boundary {
-            Some(boundary) => {
-                let part = unsafe { root.nodes.value(next) };
-                (full_count + boundary.count(), full_resident + part.resident(), before.logical.get() - full_count - part.count().get() + boundary.remaining())
-            }
-            None => (full_count, full_resident, before.logical.get() - full_count),
-        };
-        let prefix = Totals {
-            logical: unsafe { NonZero::new_unchecked(count) },
-            nodes: unsafe { NonZero::new_unchecked(full_nodes + u32::from(boundary.is_some())) },
-            len: amount.get(), resident,
-        };
-        let suffix = Totals {
-            logical: unsafe { NonZero::new_unchecked(remaining) },
-            nodes: unsafe { NonZero::new_unchecked(before.nodes.get() - full_nodes) },
-            len: before.len - amount.get(), resident: before.resident - full_resident,
-        };
-        (Some(Selection { first, last, next, full_nodes, prefix, suffix, boundary }), charge)
-    }
-
-    pub fn resident(&self) -> usize {
-        if self.amount == 0 { return 0; }
-        match &self.selected {
-            Some(selected) => selected.prefix.resident,
-            None => self.source.totals().map_or(0, |totals| totals.resident),
-        }
-    }
-
-    pub fn try_commit<const KEEP: bool>(self) -> Result<Source<'d>, segments::Error> {
-        if self.amount == 0 { return Ok(Source::EMPTY); }
-        let Some(selected) = self.selected else {
-            let mut output = mem::replace(self.source, Source::EMPTY);
-            inline_node(&mut output);
-            return Ok(output);
-        };
-        let destination = &raw mut self.source.state;
-        if let State::Prepared(partition) = &mut self.source.state {
-            // SAFETY: destination is the exact Source retaining this exclusive partition.
-            return unsafe { commit_prepared::<KEEP>(partition, destination, selected) };
-        }
-        let Some(pointer) = root(self.source).map(ptr::from_ref) else {
-            return match selected.boundary {
-                Some(boundary) => {
-                    let part = unsafe { boundary.retain() }.map_err(segments::Error::Retain)?.commit();
-                    Ok(Source { state: state(part) })
-                }
-                None => Ok(mem::replace(self.source, Source::EMPTY)),
-            };
-        };
-        let root = unsafe { &*pointer };
-        let cut = match &selected.boundary {
-            Some(boundary) => Some(unsafe { boundary.retain() }.map_err(segments::Error::Retain)?),
-            None => None,
-        };
-        if selected.prefix.nodes.get() == 1 {
-            let part = match cut {
-                Some(cut) => cut.commit(),
-                None => unsafe { root.nodes.take::<_, true>(selected.first) },
-            };
-            // The selected owner now lives outside metadata. The suffix's original
-            // pool edge remains live until its last required slot operation finishes.
-            drop(unsafe { suffix::<KEEP>(self.source, selected.next, selected.suffix, root, None) });
-            return Ok(Source { state: state(part) });
-        }
-        if !KEEP && selected.suffix.nodes.get() == 1
-            && let State::Mixed(chain) = &mut self.source.state
-        {
-            let split = cut.map(Cut::commit);
-            let original = mem::ManuallyDrop::new(unsafe { ptr::read(chain) });
-            unsafe { ptr::write(&mut self.source.state, State::Empty) };
-            let (remaining, vacant) = unsafe { root.nodes.detached(selected.next) }.take();
-            self.source.state = state(remaining);
-            let split = match split {
-                Some(part) => unsafe { vacant.insert(part).into_index() },
-                None => { drop(vacant); slots::Index::NONE }
-            };
-            // A multi-part prefix leaves at least one whole original node before
-            // its possible cut, and the donated last slot is already initialized.
-            unsafe { root.nodes.set_next(selected.last, split) };
-            let tail = if split == slots::Index::NONE { selected.last } else { split };
-            let links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
-            unsafe { *root.descriptors.value_ptr(original.index) = Descriptor { links, totals: selected.prefix } };
-            let handle = unsafe { ptr::read(&original.handle) };
-            return Ok(Source { state: State::Mixed(Chain { handle, index: original.index }) });
-        }
-        let handle = Pool::try_hold(root).map_err(segments::Error::Retain)?;
-        root.nodes.check(capacity::Count::new(u32::from(cut.is_some()))).map_err(segments::Error::SegmentCapacity)?;
-        let donor = if selected.suffix.nodes.get() == 1 { descriptor(self.source, root) } else { None };
-        if donor.is_none() {
-            root.descriptors.check(capacity::Count::new(1)).map_err(segments::Error::ChainCapacity)?;
-        }
-        let split = cut.map(Cut::commit);
-        let links = unsafe { take_selected::<KEEP>(self.source, root, &selected, split, donor) };
-        Ok(Source { state: unsafe { publish(handle, links, selected.prefix, donor) } })
-    }
-
-    pub(super) fn move_to(self, pool: &Pool<'d>, target: &mut Source<'d>) -> Result<(), segments::Error> {
-        if self.amount == 0 { return Ok(()); }
-        let Some(selected) = self.selected else { return Chain::append_in(pool, target, self.source); };
-        let output = pool.header();
-        let target_same = same(target, output);
-        let input_same = same(self.source, output);
-        let cut = match &selected.boundary {
-            Some(boundary) => Some(unsafe { boundary.retain() }.map_err(segments::Error::Retain)?),
-            None => None,
-        };
-        let totals = match target.totals() {
-            Some(prior) => prior.try_join(selected.prefix)?,
-            None => selected.prefix,
-        };
-        let nodes = needed(target, target_same) + if input_same { u32::from(cut.is_some()) } else { selected.prefix.nodes.get() };
-        output.nodes.check(capacity::Count::new(nodes)).map_err(segments::Error::SegmentCapacity)?;
-        let donor = if totals.nodes.get() > 1 {
-            descriptor(target, output).or_else(|| {
-                if input_same && selected.suffix.nodes.get() == 1 { descriptor(self.source, output) } else { None }
-            })
-        } else { None };
-        if totals.nodes.get() > 1 && donor.is_none() {
-            output.descriptors.check(capacity::Count::new(1)).map_err(segments::Error::ChainCapacity)?;
-        }
-        match &target.state {
-            State::Node(chain) if target_same => {
-                let handle = unsafe { ptr::read(&chain.handle) };
-                let split = cut.map(Cut::commit);
-                unsafe { Self::move_commit::<true>(self.source, target, output, &selected, split, totals, donor, handle) };
-            }
-            State::Mixed(chain) if target_same => {
-                let handle = unsafe { ptr::read(&chain.handle) };
-                let split = cut.map(Cut::commit);
-                unsafe { Self::move_commit::<true>(self.source, target, output, &selected, split, totals, donor, handle) };
-            }
-            _ => {
-                let handle = pool.try_clone().map_err(segments::Error::Retain)?;
-                let split = cut.map(Cut::commit);
-                unsafe { Self::move_commit::<false>(self.source, target, output, &selected, split, totals, donor, handle) };
-            }
-        }
-        Ok(())
-    }
-
-    /// # Safety
-    /// Both partitions and all output credits were admitted. KEEP moves the target's
-    /// original pool edge; otherwise handle is the already-retained destination edge.
-    unsafe fn move_commit<const KEEP: bool>(
-        source: &mut Source<'d>, target: &mut Source<'d>, output: &Header<'d>, selected: &Selection<NonZero<u32>, Boundary<'d>>,
-        split: Option<Part<'d>>, totals: Totals<NonZero<u32>>, donor: Option<slots::Index>, handle: Pool<'d>,
-    ) {
-        let moved = unsafe { take_selected::<true>(source, output, selected, split, donor) };
-        let mut prior = unsafe { move_state::<KEEP>(&mut target.state, output, donor) };
-        if prior.head_raw() == slots::Index::NONE { prior = moved; }
-        else { unsafe { prior.append_chain(&output.nodes, moved) }; }
-        target.state = unsafe { publish(handle, prior, totals, donor) };
-    }
-
-    pub fn discard<const KEEP: bool>(self) {
-        if self.amount == 0 { return; }
-        let Some(selected) = self.selected else {
-            self.source.state = State::Empty;
-            return;
-        };
-        let destination = &raw mut self.source.state;
-        if let State::Prepared(partition) = &mut self.source.state {
-            if KEEP || selected.suffix.nodes.get() > 1 {
-                let selected = unsafe { selected.into_prepared(partition) };
-                unsafe { discard_prepared(partition, selected) };
-                return;
-            }
-            let pointer = ptr::from_ref(partition.root());
-            if let Some(boundary) = selected.boundary {
-                unsafe { boundary.discard() };
-            }
-            let root = unsafe { &*pointer };
-            let edge = unsafe {
-                prepared_suffix::<KEEP>(partition, destination, selected.next, selected.suffix.plain(), None)
-            };
-            if selected.full_nodes != 0 {
-                unsafe { root.nodes.set_next(selected.last, slots::Index::NONE) };
-                drop(unsafe { slots::Drain::new(&root.nodes, selected.first) });
-            }
-            drop(edge);
-            return;
-        }
-        let pointer = root(self.source).map(ptr::from_ref);
-        if let Some(boundary) = selected.boundary {
-            // SAFETY: no retain, source mutation, or external call occurred after selection.
-            unsafe { boundary.discard() };
-        }
-        if let Some(pointer) = pointer {
-            let root = unsafe { &*pointer };
-            let edge = unsafe { suffix::<KEEP>(self.source, selected.next, selected.suffix, root, None) };
-            if selected.full_nodes != 0 {
-                unsafe { root.nodes.set_next(selected.last, slots::Index::NONE) };
-                drop(unsafe { slots::Drain::new(&root.nodes, selected.first) });
-            }
-            drop(edge);
+            Occupied::Multi(index) => unsafe { self.descriptors.value(index) }.totals,
         }
     }
 }
 
-impl<'a, 'd> Prefix<'a, 'd, 1> {
-    pub fn charge(&self) -> Charge { let [charge] = self.charge; charge }
-
-    pub fn split_charge(&self) -> Charge {
-        let [charge] = self.split_charges();
-        charge
-    }
-
-    pub fn released_charge(&self) -> Charge {
-        let [charge] = self.released_charges();
-        charge
-    }
-}
-
-impl<'d, const N: usize> AsRef<Source<'d>> for Prefix<'_, 'd, N> {
-    fn as_ref(&self) -> &Source<'d> { self.source }
-}
-
-/// # Safety
-/// selected is this partition's unchanged proper prefix. The retained root
-/// outlives both the suffix update and every retired prefix node.
-unsafe fn discard_prepared<'d>(partition: &mut Prepared<'d>, selected: Selection<(), ContiguousBoundary<'d>>) {
-    let pointer = ptr::from_ref(partition.root());
-    if let Some(boundary) = selected.boundary {
-        unsafe { boundary.discard() };
-    }
-    let root = unsafe { &*pointer };
-    unsafe { set_prepared_suffix(partition, selected.next, selected.suffix, None) };
-    if selected.full_nodes != 0 {
-        unsafe { root.nodes.set_next(selected.last, slots::Index::NONE) };
-        drop(unsafe { slots::Drain::new(&root.nodes, selected.first) });
-    }
-}
-
-/// # Safety
-/// destination is the Source state owning this partition; selected retains its
-/// unchanged proper prefix. No other owner can mutate its payload or topology.
-unsafe fn commit_prepared<'d, const KEEP: bool>(
-    partition: &mut Prepared<'d>,
-    destination: *mut State<'d>,
-    selected: Selection<NonZero<u32>, Boundary<'d>>,
-) -> Result<Source<'d>, segments::Error> {
-    use buffer::raw::Retain as _;
-
-    let selected = unsafe { selected.into_prepared(partition) };
-    if KEEP || selected.suffix.nodes.get() > 1 {
-        return unsafe { take_prepared(partition, selected) }.map(Source::from);
-    }
-    let pointer = ptr::from_ref(partition.root());
-    let root = unsafe { &*pointer };
-    let cut = match &selected.boundary {
-        Some(boundary) => {
-            // SAFETY: the original typed selection retains this exact frontier.
-            let owner = unsafe { &mut *boundary.source };
-            let edge = owner.get_ref().owner().try_retain().map_err(segments::Error::Retain)?;
-            Some((owner, edge, boundary.amount))
-        }
-        None => None,
-    };
-    if selected.prefix.nodes.get() == 1 {
-        let owner = match cut {
-            Some((owner, edge, amount)) => unsafe { owner.split_retained(amount, edge) },
-            None => unsafe { root.nodes.take::<_, true>(selected.first) },
-        };
-        drop(unsafe {
-            prepared_suffix::<KEEP>(partition, destination, selected.next, selected.suffix, None)
-        });
-        return Ok(Source { state: State::Contiguous(owner) });
-    }
-    // SAFETY: the unchanged selection contains a multi-node prefix and a
-    // nonempty suffix. Its original typed partition therefore owns a descriptor.
-    let index = unsafe { partition.key.multi_index() };
-    let split = match cut {
-        Some((owner, edge, amount)) => Some(unsafe { owner.split_retained(amount, edge) }),
-        None => None,
-    };
-    let original = mem::ManuallyDrop::new(unsafe { ptr::read(partition) });
-    let (remaining, vacant) = unsafe { root.nodes.detached(selected.next) }.take();
-    unsafe { ptr::write(destination, State::Contiguous(remaining)) };
-    let split = match split {
-        Some(owner) => unsafe { vacant.insert(owner).into_index() },
-        None => { drop(vacant); slots::Index::NONE }
-    };
-    unsafe { root.nodes.set_next(selected.last, split) };
-    let tail = if split == slots::Index::NONE { selected.last } else { split };
-    let links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
-    let handle = unsafe { ptr::read(&original.root) };
-    Ok(Source {
-        state: State::Prepared(unsafe { publish_prepared(handle, links, selected.prefix, Some(index)) }),
-    })
-}
-
-/// # Safety
-/// selected is this exclusive partition's unchanged proper prefix. The input
-/// retains its original root edge even when its partition becomes empty later.
-unsafe fn take_prepared<'d>(
-    partition: &mut Prepared<'d>, selected: Selection<(), ContiguousBoundary<'d>>,
-) -> Result<Sequence<'d>, segments::Error> {
-    use buffer::raw::Retain as _;
-
-    let pointer = ptr::from_ref(partition.root());
-    let root = unsafe { &*pointer };
-    let cut = match &selected.boundary {
-        Some(boundary) => {
-            // SAFETY: the typed selection retained this exact original owner.
-            let owner = unsafe { &mut *boundary.source };
-            let edge = owner.get_ref().owner().try_retain().map_err(segments::Error::Retain)?;
-            Some((owner, edge, boundary.amount))
-        }
-        None => None,
-    };
-    if selected.prefix.nodes.get() == 1 {
-        let owner = match cut {
-            Some((owner, edge, amount)) => unsafe { owner.split_retained(amount, edge) },
-            None => unsafe { root.nodes.take::<_, true>(selected.first) },
-        };
-        unsafe { set_prepared_suffix(partition, selected.next, selected.suffix, None) };
-        return Ok(Sequence { state: SequenceState::Contiguous(owner) });
-    }
-    let handle = ContiguousPool::try_hold(root).map_err(segments::Error::Retain)?;
-    root.nodes.check(capacity::Count::new(u32::from(cut.is_some())))
-        .map_err(segments::Error::SegmentCapacity)?;
-    let donor = if selected.suffix.nodes.get() == 1 {
-        match partition.key.state() {
-            Some(Occupied::Multi(index)) => Some(index),
-            _ => None,
-        }
-    } else { None };
-    if donor.is_none() {
-        root.descriptors.check(capacity::Count::new(1)).map_err(segments::Error::ChainCapacity)?;
-    }
-    let split = match cut {
-        Some((owner, edge, amount)) => {
-            let owner = unsafe { owner.split_retained(amount, edge) };
-            unsafe { slots::Vacant::insert_one(&root.nodes, owner).into_index() }
-        }
-        None => slots::Index::NONE,
-    };
-    unsafe { set_prepared_suffix(partition, selected.next, selected.suffix, donor) };
-    unsafe { root.nodes.set_next(selected.last, split) };
-    let tail = if split == slots::Index::NONE { selected.last } else { split };
-    let links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
-    Ok(Sequence { state: SequenceState::Prepared(unsafe { publish_prepared(handle, links, selected.prefix, donor) }) })
-}
-
-/// # Safety
-/// destination is this partition's exact Source state. head and totals describe
-/// its proper nonempty suffix; donor is its descriptor transferred to the prefix.
-unsafe fn prepared_suffix<'d, const KEEP: bool>(
-    partition: &mut Prepared<'d>,
-    destination: *mut State<'d>,
-    head: slots::Index,
-    totals: Totals<()>,
-    donor: Option<slots::Index>,
-) -> Option<ContiguousPool<'d>> {
-    let pointer = ptr::from_ref(partition.root());
-    let root = unsafe { &*pointer };
-    unsafe { set_prepared_suffix(partition, head, totals, donor) };
-    if KEEP || totals.nodes.get() > 1 { return None; }
-    let original = mem::ManuallyDrop::new(unsafe { ptr::read(partition) });
-    let owner = unsafe { root.nodes.take::<_, true>(head) };
-    unsafe { ptr::write(destination, State::Contiguous(owner)) };
-    Some(unsafe { ptr::read(&original.root) })
-}
-
-/// # Safety
-/// head and totals are this unchanged partition's proper suffix. Its nominated
-/// descriptor, if any, transfers within the same retained root.
-unsafe fn set_prepared_suffix<'d>(
-    partition: &mut Prepared<'d>, head: slots::Index, totals: Totals<()>,
-    donor: Option<slots::Index>,
-) {
-    let pointer = ptr::from_ref(partition.root());
-    let root = unsafe { &*pointer };
-    if let Some(Occupied::Multi(index)) = partition.key.state() {
-        if totals.nodes.get() > 1 {
-            let descriptor = unsafe { &mut *root.descriptors.value_ptr(index) };
-            descriptor.links = unsafe { ends::Exclusive::from_ends(head, descriptor.links.tail_raw()) };
-            descriptor.totals = totals;
-            return;
-        }
-        if donor != Some(index) {
-            drop(unsafe { root.descriptors.detached(index) });
+impl Header<Part<'_>, NonZero<u32>> {
+    unsafe fn totals(&self, key: &Occupied) -> Totals<NonZero<u32>> {
+        match *key {
+            Occupied::Single(index) => Totals::part(unsafe { self.nodes.value(index) }),
+            Occupied::Multi(index) => unsafe { self.descriptors.value(index) }.totals,
         }
     }
-    partition.key = Key::single(head);
 }
 
-/// # Safety
-/// The selected Source and destination retain their original roots. All extra
-/// nodes and any descriptor have been admitted, and split is this exact frontier.
-unsafe fn take_selected<'d, const KEEP: bool>(
-    source: &mut Source<'d>, output: &Header<'d>, selected: &Selection<NonZero<u32>, Boundary<'d>>,
-    split: Option<Part<'d>>, donor: Option<slots::Index>,
+fn admit<T, L, const N: usize>(
+    root: &Header<T, L>,
+    nodes: [capacity::Count; N],
+    descriptor: Option<slots::Index>,
+    total_nodes: NonZero<u32>,
+) -> Result<(), Space> {
+    if const { N != 0 } {
+        root.nodes.check(nodes[0]).map_err(Space::Nodes)?;
+    }
+    if total_nodes.get() > 1 && descriptor.is_none() {
+        root.descriptors
+            .check(capacity::Count::new(1))
+            .map_err(Space::Descriptors)?;
+    }
+    Ok(())
+}
+
+// N=0 is the same typed root; N=1 is a distinct root with admitted destination nodes.
+// The original key is sole, and descriptor is only a same-root nominated donor.
+unsafe fn transfer<S, T: From<S>, L, K, const N: usize>(
+    output: &Header<T, K>,
+    input: &Header<S, L>,
+    original: &Occupied,
+    count: [capacity::Count; N],
+    descriptor: Option<slots::Index>,
 ) -> ends::Exclusive<slots::Index> {
-    let input = root(source).map(ptr::from_ref);
-    let split = match split {
-        Some(part) => unsafe { slots::Vacant::insert_one(&output.nodes, part).into_index() },
-        None => slots::Index::NONE,
+    let (links, old_descriptor) = match original {
+        Occupied::Single(index) => (unsafe { ends::Exclusive::from_ends(*index, *index) }, None),
+        Occupied::Multi(index) => (
+            unsafe { ptr::read(&input.descriptors.value(*index).links) },
+            Some(*index),
+        ),
     };
-    let mut links = if split == slots::Index::NONE {
-        ends::Exclusive::empty()
-    } else { unsafe { ends::Exclusive::from_ends(split, split) } };
-    let destination = &raw mut source.state;
-    if let State::Prepared(partition) = &mut source.state {
-        let pointer = ptr::from_ref(partition.root());
-        let input = unsafe { &*pointer };
-        let edge = unsafe {
-            prepared_suffix::<KEEP>(partition, destination, selected.next, selected.suffix.plain(), None)
-        };
-        if selected.full_nodes != 0 {
-            let reserve = unsafe { slots::Reserve::new(&output.nodes, capacity::Count::new(selected.full_nodes)) };
-            unsafe { reserve.move_through::<false>(&input.nodes, selected.first, selected.last, &mut links) };
-        }
-        drop(edge);
-        return links;
-    }
-    if let Some(pointer) = input {
-        let input = unsafe { &*pointer };
-        let edge = unsafe { suffix::<KEEP>(source, selected.next, selected.suffix, output, donor) };
-        if selected.full_nodes != 0 {
-            if ptr::eq(input, output) {
-                unsafe { input.nodes.set_next(selected.last, split) };
-                let tail = if split == slots::Index::NONE { selected.last } else { split };
-                links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
-            } else {
-                let reserve = unsafe { slots::Reserve::new(&output.nodes, capacity::Count::new(selected.full_nodes)) };
-                unsafe { reserve.move_through::<false>(&input.nodes, selected.first, selected.last, &mut links) };
-            }
-        }
-        drop(edge);
-    }
-    links
-}
-
-/// # Safety
-/// This proper nonempty suffix belongs to the original Source. A nominated donor
-/// remains live only in output and will be overwritten by its sole new owner.
-unsafe fn suffix<'d, const KEEP: bool>(source: &mut Source<'d>, head: slots::Index, totals: Totals<NonZero<u32>>, output: &Header<'d>, donor: Option<slots::Index>) -> Option<Pool<'d>> {
-    let state_slot = &raw mut source.state;
-    match &mut source.state {
-        State::Mixed(chain) => {
-            let root = chain.handle.header();
-            if totals.nodes.get() > 1 {
-                let descriptor = unsafe { &mut *root.descriptors.value_ptr(chain.index) };
-                descriptor.links = unsafe { ends::Exclusive::from_ends(head, descriptor.links.tail_raw()) };
-                descriptor.totals = totals;
-                return None;
-            }
-            let original = mem::ManuallyDrop::new(unsafe { ptr::read(chain) });
-            if !ptr::eq(root, output) || donor != Some(original.index) {
-                drop(unsafe { root.descriptors.detached(original.index) });
-            }
-            let handle = unsafe { ptr::read(&original.handle) };
-            if KEEP {
-                unsafe { ptr::write(state_slot, State::Node(Chain { handle, index: head })) };
-                None
-            } else {
-                let part = unsafe { root.nodes.take::<_, true>(head) };
-                unsafe { ptr::write(state_slot, state(part)) };
-                Some(handle)
-            }
-        }
-        State::Node(chain) if !KEEP => {
-            let original = mem::ManuallyDrop::new(unsafe { ptr::read(chain) });
-            let part = unsafe { original.handle.header().nodes.take::<_, true>(original.index) };
-            unsafe { ptr::write(state_slot, state(part)) };
-            Some(unsafe { ptr::read(&original.handle) })
-        }
-        _ => None,
-    }
-}
-
-/// # Safety
-/// This original partition's descriptor, if any, was retired. index is its sole
-/// live node and output retains this exact partition's original storage.
-unsafe fn inline_prepared<'d>(
-    partition: *mut Prepared<'d>, output: *mut State<'d>, index: slots::Index,
-) {
-    let root = unsafe { ptr::read(&(*partition).root) };
-    let owner = unsafe { root.header().nodes.take::<_, true>(index) };
-    unsafe { ptr::write(output, State::Contiguous(owner)) };
-}
-
-fn inline_node(source: &mut Source<'_>) {
-    let state_slot = &raw mut source.state;
-    match &mut source.state {
-        State::Node(chain) => unsafe { inline_chain(chain, state_slot, chain.index) },
-        State::Prepared(partition) => {
-            if let Some(Occupied::Single(index)) = partition.key.state() {
-                unsafe { inline_prepared(partition, state_slot, index) };
-            }
-        }
-        _ => {}
-    }
-}
-
-enum Cut<'a, 'd> {
-    Contiguous {
-        source: &'a mut storage::NonEmpty<resident::Shared<'d>>,
-        edge: resident::State<'d>,
-        amount: NonZero<usize>,
-    },
-    Ranges {
-        source: &'a mut ranges::Owned<'d>,
-        edge: raw::Owner<ranges::Header<'d>>,
-        end: u32,
-        finish: u32,
-        next: u32,
-        start: u32,
-        amount: NonZero<usize>,
-    },
-}
-
-impl<'a, 'd> Cut<'a, 'd> {
-    fn commit(self) -> Part<'d> {
-        match self {
-            Self::Contiguous { source, edge, amount } => {
-                // SAFETY: this retained edge and strict prefix still borrow the exact original owner.
-                Part::Contiguous(unsafe { source.split_retained(amount, edge) })
-            }
-            Self::Ranges { source, edge, end, finish, next, start, amount } => {
-                let prefix = ranges::Owned {
-                    owner: edge,
-                    first: source.first,
-                    end,
-                    start: source.start,
-                    finish,
-                    len: amount.get(),
-                };
-                source.first = next;
-                source.start = start;
-                source.len -= amount.get();
-                Part::Ranges(prefix)
-            }
-        }
-    }
-}
-
-impl<'d, const MANY: bool> Chain<'d, MANY> {
-    /// # Safety
-    /// The caller owns this initialized chain's sole destruction right and
-    /// must not access or drop it after this call. The admitted sums fit total.
-    pub(super) unsafe fn release(&mut self, total: &mut Charge) {
-        let root = self.handle.header();
-        if MANY {
-            // SAFETY: this owner retains the original complete partition and its descriptor.
-            let descriptor = unsafe { root.descriptors.detached(self.index) };
-            super::hold::consume(unsafe {
-                slots::Drain::new(&root.nodes, descriptor.get().links.head_raw())
-            }, total);
-            drop(descriptor);
-        } else {
-            let node = unsafe { root.nodes.detached(self.index) };
-            super::hold::Group::from(node.get()).charge(total);
-            drop(node);
-        }
-        // SAFETY: nodes and descriptor were consumed, leaving this original edge alone.
-        unsafe { ptr::drop_in_place(&mut self.handle) };
-    }
-}
-
-impl<const MANY: bool> Drop for Chain<'_, MANY> {
-    fn drop(&mut self) {
-        // SAFETY: the static phase retains this exact complete partition.
-        unsafe { clear::<MANY, _, _>(self.handle.header(), self.index) };
-    }
-}
-
-/// # Safety
-/// Both partitions belong to these retained roots and all destination credits
-/// are admitted. A reused descriptor belongs to the same output root. Conversion
-/// returns normally without observing, changing, or reentering either store.
-pub(super) unsafe fn move_links<S, T, L, R>(
-    input: &super::pool::Header<S, L>,
-    links: ends::Exclusive<slots::Index>,
-    input_descriptor: Option<slots::Index>,
-    output: &super::pool::Header<T, R>,
-    output_descriptor: Option<slots::Index>,
-) -> ends::Exclusive<slots::Index>
-where
-    T: From<S>,
-{
-    let same = ptr::addr_eq(input, output);
-    let links = if same {
+    let links = if const { N == 0 } {
         links
     } else {
-        let nodes = match input_descriptor {
-            Some(index) => unsafe { input.descriptors.value(index) }.totals.nodes.get(),
-            None => 1,
-        };
-        unsafe {
-            slots::Reserve::new(&output.nodes, capacity::Count::new(nodes))
-                .move_from(&input.nodes, links)
-        }
+        unsafe { slots::Reserve::new(&output.nodes, count[0]).move_from(&input.nodes, links) }
     };
-    if let Some(index) = input_descriptor
-        && (!same || output_descriptor != Some(index))
+    if let Some(index) = old_descriptor
+        && (N != 0 || descriptor != Some(index))
     {
-        // SAFETY: every node has transferred out of this original descriptor.
         drop(unsafe { input.descriptors.detached(index) });
     }
     links
 }
 
+unsafe fn append_links<T, L, const FRONT: bool>(
+    root: &Header<T, L>,
+    target: &mut Key,
+    old: Option<&Occupied>,
+    incoming: ends::Exclusive<slots::Index>,
+    total: Totals<L>,
+    descriptor: Option<slots::Index>,
+) {
+    let links = match old {
+        None => incoming,
+        Some(old) => {
+            let prior = match old {
+                Occupied::Single(index) => unsafe { ends::Exclusive::from_ends(*index, *index) },
+                Occupied::Multi(index) => unsafe {
+                    ptr::read(&root.descriptors.value(*index).links)
+                },
+            };
+            let (mut first, last) = if FRONT {
+                (incoming, prior)
+            } else {
+                (prior, incoming)
+            };
+            unsafe { first.append_chain(&root.nodes, last) };
+            first
+        }
+    };
+    *target = unsafe { publish_key(root, links, total, descriptor) };
+}
+
+/// # Safety
+/// N is zero for an already shared root, or one for a distinct input and node count.
+/// EDGE is zero when the final target retains its root, or one for its empty root field.
+/// The keys are sole and disjoint; left/right are their unchanged decoded values.
+unsafe fn append<T, L: Copy, const N: usize, const EDGE: usize>(
+    output: &Header<T, L>,
+    target: &mut Key,
+    left: Option<Occupied>,
+    right: Occupied,
+    origin: [(&Header<T, L>, capacity::Count); N],
+    root_slot: [&mut mem::MaybeUninit<raw::Owner<Header<T, L>>>; EDGE],
+    total: Totals<L>,
+) -> Result<(), segments::Error> {
+    let descriptor = match &left {
+        Some(Occupied::Multi(index)) => Some(*index),
+        _ => match &right {
+            Occupied::Multi(index) if N == 0 => Some(*index),
+            _ => None,
+        },
+    };
+    if const { N == 0 } {
+        admit::<_, _, 0>(output, [], descriptor, total.nodes)?;
+    } else {
+        admit::<_, _, 1>(output, [origin[0].1], descriptor, total.nodes)?;
+    }
+    if const { EDGE != 0 } {
+        root_slot[0].write(output.try_hold().map_err(segments::Error::Retain)?);
+    }
+    let incoming = if const { N == 0 } {
+        unsafe { transfer::<_, _, _, _, 0>(output, output, &right, [], descriptor) }
+    } else {
+        unsafe { transfer::<_, _, _, _, 1>(output, origin[0].0, &right, [origin[0].1], descriptor) }
+    };
+    unsafe {
+        append_links::<_, _, false>(output, target, left.as_ref(), incoming, total, descriptor)
+    };
+    Ok(())
+}
+
+// Only concrete identity/Part conversions reach this private operation.
+// On success origin's edge was consumed; the owning caller suppresses its consumed value's Drop.
+unsafe fn try_existing<S, T: From<S>, L, K, const N: usize, const FRONT: bool>(
+    output: &Header<T, K>,
+    target: &mut Key,
+    origin: &mut raw::Owner<Header<S, L>>,
+    left: &Occupied,
+    right: &Occupied,
+    nodes: [capacity::Count; N],
+    total: Totals<K>,
+) -> Result<(), Space> {
+    let descriptor = match left {
+        Occupied::Multi(index) => Some(*index),
+        _ => match right {
+            Occupied::Multi(index) if N == 0 => Some(*index),
+            _ => None,
+        },
+    };
+    admit(output, nodes, descriptor, total.nodes)?;
+    let incoming =
+        unsafe { transfer::<_, _, _, _, N>(output, origin.get(), right, nodes, descriptor) };
+    drop(unsafe { ptr::read(origin) });
+    unsafe { append_links::<_, _, FRONT>(output, target, Some(left), incoming, total, descriptor) };
+    Ok(())
+}
+
+// Both original root fields and sole keys stay unchanged on Err.
+// On Ok the final target field owns the new root; origin's field was consumed.
+unsafe fn grow_fresh<S, T: From<S>, L, K, const FRONT: bool>(
+    target_root: &mut raw::Owner<Header<T, K>>,
+    target: &mut Key,
+    origin: &mut raw::Owner<Header<S, L>>,
+    left: &Occupied,
+    right: &Occupied,
+    counts: (NonZero<u32>, NonZero<u32>),
+    total: Totals<K>,
+    rejected: Space,
+) -> Result<(), assembly::Error> {
+    let current = if FRONT { counts.1 } else { counts.0 };
+    let fresh = match Header::<T, K>::try_reserve(current.get(), total.nodes) {
+        Ok(fresh) => fresh,
+        Err(allocation) => {
+            return Err(match rejected {
+                Space::Nodes(shortage) => assembly::Error::Nodes {
+                    shortage,
+                    allocation,
+                },
+                Space::Descriptors(shortage) => assembly::Error::Descriptors {
+                    shortage,
+                    allocation,
+                },
+            });
+        }
+    };
+    let output = unsafe { &*ptr::from_ref(fresh.get()) };
+    let (mut first, last) = if FRONT {
+        let first = unsafe {
+            transfer::<_, _, _, _, 1>(
+                output,
+                origin.get(),
+                right,
+                [capacity::Count::new(counts.1.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(origin) });
+        let last = unsafe {
+            transfer::<T, T, K, K, 1>(
+                output,
+                target_root.get(),
+                left,
+                [capacity::Count::new(counts.0.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(target_root) });
+        (first, last)
+    } else {
+        let first = unsafe {
+            transfer::<T, T, K, K, 1>(
+                output,
+                target_root.get(),
+                left,
+                [capacity::Count::new(counts.0.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(target_root) });
+        let last = unsafe {
+            transfer::<_, _, _, _, 1>(
+                output,
+                origin.get(),
+                right,
+                [capacity::Count::new(counts.1.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(origin) });
+        (first, last)
+    };
+    unsafe { first.append_chain(&output.nodes, last) };
+    *target = unsafe { publish_key(output, first, total, None) };
+    unsafe { ptr::write(target_root, fresh) };
+    Ok(())
+}
+
+unsafe fn grow_pair<T, L: Copy>(
+    left_root: &mut raw::Owner<Header<T, L>>,
+    left_key: &mut Key,
+    right_root: &mut raw::Owner<Header<T, L>>,
+    right_key: &mut Key,
+    left: Occupied,
+    right: Occupied,
+    counts: (NonZero<u32>, NonZero<u32>),
+    total: Totals<L>,
+) -> Result<(), assembly::Error> {
+    let left_pointer = ptr::from_ref(left_root.get());
+    let right_pointer = ptr::from_ref(right_root.get());
+    let rejected;
+    if ptr::eq(left_pointer, right_pointer) {
+        match unsafe {
+            try_existing::<_, _, _, _, 0, false>(
+                &*left_pointer,
+                left_key,
+                right_root,
+                &left,
+                &right,
+                [],
+                total,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(error) => rejected = error,
+        }
+    } else if counts.0 < counts.1 {
+        match unsafe {
+            try_existing::<_, _, _, _, 1, true>(
+                &*right_pointer,
+                right_key,
+                left_root,
+                &right,
+                &left,
+                [capacity::Count::new(counts.0.get())],
+                total,
+            )
+        } {
+            Ok(()) => {
+                unsafe { ptr::write(left_root, ptr::read(right_root)) };
+                *left_key = unsafe { ptr::read(right_key) };
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+        match unsafe {
+            try_existing::<_, _, _, _, 1, false>(
+                &*left_pointer,
+                left_key,
+                right_root,
+                &left,
+                &right,
+                [capacity::Count::new(counts.1.get())],
+                total,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(error) => rejected = error,
+        }
+    } else {
+        match unsafe {
+            try_existing::<_, _, _, _, 1, false>(
+                &*left_pointer,
+                left_key,
+                right_root,
+                &left,
+                &right,
+                [capacity::Count::new(counts.1.get())],
+                total,
+            )
+        } {
+            Ok(()) => return Ok(()),
+            Err(_) => {}
+        }
+        match unsafe {
+            try_existing::<_, _, _, _, 1, true>(
+                &*right_pointer,
+                right_key,
+                left_root,
+                &right,
+                &left,
+                [capacity::Count::new(counts.0.get())],
+                total,
+            )
+        } {
+            Ok(()) => {
+                unsafe { ptr::write(left_root, ptr::read(right_root)) };
+                *left_key = unsafe { ptr::read(right_key) };
+                return Ok(());
+            }
+            Err(error) => rejected = error,
+        }
+    }
+    unsafe {
+        grow_fresh::<_, _, _, _, false>(
+            left_root, left_key, right_root, &left, &right, counts, total, rejected,
+        )
+    }
+}
+
+// The final ranged node type can receive a plain node; a plain root cannot hold ranges.
+unsafe fn grow_converted<'d, const FRONT: bool>(
+    target_root: &mut raw::Owner<Header<Part<'d>, NonZero<u32>>>,
+    target: &mut Key,
+    origin: &mut raw::Owner<Header<storage::NonEmpty<resident::Shared<'d>>>>,
+    left: Occupied,
+    right: Occupied,
+    counts: (NonZero<u32>, NonZero<u32>),
+    total: Totals<NonZero<u32>>,
+) -> Result<(), assembly::Error> {
+    let output = unsafe { &*ptr::from_ref(target_root.get()) };
+    let rejected = match unsafe {
+        try_existing::<_, _, _, _, 1, FRONT>(
+            output,
+            target,
+            origin,
+            &left,
+            &right,
+            [capacity::Count::new(counts.1.get())],
+            total,
+        )
+    } {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    unsafe {
+        grow_fresh::<_, _, _, _, FRONT>(
+            target_root,
+            target,
+            origin,
+            &left,
+            &right,
+            counts,
+            total,
+            rejected,
+        )
+    }
+}
+
+// value is an initialized field of the same owning caller and is consumed only on Ok.
+unsafe fn grow_inline<S, T: From<S>, L: Copy, const FRONT: bool>(
+    root: &mut raw::Owner<Header<T, L>>,
+    key: &mut Key,
+    value: *mut S,
+    old: Occupied,
+    prior_nodes: NonZero<u32>,
+    total: Totals<L>,
+) -> Result<(), assembly::Error> {
+    let input = unsafe { &*ptr::from_ref(root.get()) };
+    let descriptor = match &old {
+        Occupied::Multi(index) => Some(*index),
+        _ => None,
+    };
+    let rejected = match admit::<_, _, 1>(input, [capacity::Count::new(1)], descriptor, total.nodes)
+    {
+        Ok(()) => {
+            let index = unsafe {
+                slots::Vacant::insert_one(&input.nodes, T::from(ptr::read(value))).into_index()
+            };
+            let added = unsafe { ends::Exclusive::from_ends(index, index) };
+            unsafe {
+                append_links::<_, _, FRONT>(input, key, Some(&old), added, total, descriptor)
+            };
+            return Ok(());
+        }
+        Err(error) => error,
+    };
+    let current = if FRONT { 1 } else { prior_nodes.get() };
+    let fresh = match Header::<T, L>::try_reserve(current, total.nodes) {
+        Ok(fresh) => fresh,
+        Err(allocation) => {
+            return Err(match rejected {
+                Space::Nodes(shortage) => assembly::Error::Nodes {
+                    shortage,
+                    allocation,
+                },
+                Space::Descriptors(shortage) => assembly::Error::Descriptors {
+                    shortage,
+                    allocation,
+                },
+            });
+        }
+    };
+    let output = unsafe { &*ptr::from_ref(fresh.get()) };
+    let (mut first, last) = if FRONT {
+        let index = unsafe {
+            slots::Vacant::insert_one(&output.nodes, T::from(ptr::read(value))).into_index()
+        };
+        let first = unsafe { ends::Exclusive::from_ends(index, index) };
+        let last = unsafe {
+            transfer::<T, T, L, L, 1>(
+                output,
+                input,
+                &old,
+                [capacity::Count::new(prior_nodes.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(root) });
+        (first, last)
+    } else {
+        let first = unsafe {
+            transfer::<T, T, L, L, 1>(
+                output,
+                input,
+                &old,
+                [capacity::Count::new(prior_nodes.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(root) });
+        let index = unsafe {
+            slots::Vacant::insert_one(&output.nodes, T::from(ptr::read(value))).into_index()
+        };
+        (first, unsafe { ends::Exclusive::from_ends(index, index) })
+    };
+    unsafe { first.append_chain(&output.nodes, last) };
+    *key = unsafe { publish_key(output, first, total, None) };
+    unsafe { ptr::write(root, fresh) };
+    Ok(())
+}
+
+unsafe fn initial_pair<A, B, T: From<A> + From<B>, L>(
+    root: &Header<T, L>,
+    left: *mut A,
+    right: *mut B,
+    total: Totals<L>,
+) -> Key {
+    let first =
+        unsafe { slots::Vacant::insert_one(&root.nodes, T::from(ptr::read(left))).into_index() };
+    let last =
+        unsafe { slots::Vacant::insert_one(&root.nodes, T::from(ptr::read(right))).into_index() };
+    unsafe { root.nodes.set_next(first, last) };
+    let links = unsafe { ends::Exclusive::from_ends(first, last) };
+    unsafe { publish_key(root, links, total, None) }
+}
+
+// The new ranged root has admitted the original plain nodes and this one range owner.
+unsafe fn promote_inline<'d, const FRONT: bool>(
+    output: &Header<Part<'d>, NonZero<u32>>,
+    origin: &mut raw::Owner<Header<storage::NonEmpty<resident::Shared<'d>>>>,
+    old: Occupied,
+    count: NonZero<u32>,
+    value: *mut ranges::Owned<'d>,
+    total: Totals<NonZero<u32>>,
+) -> Key {
+    let (mut first, last) = if FRONT {
+        let index = unsafe {
+            slots::Vacant::insert_one(&output.nodes, Part::Ranges(ptr::read(value), ()))
+                .into_index()
+        };
+        let first = unsafe { ends::Exclusive::from_ends(index, index) };
+        let last = unsafe {
+            transfer::<_, _, _, _, 1>(
+                output,
+                origin.get(),
+                &old,
+                [capacity::Count::new(count.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(origin) });
+        (first, last)
+    } else {
+        let first = unsafe {
+            transfer::<_, _, _, _, 1>(
+                output,
+                origin.get(),
+                &old,
+                [capacity::Count::new(count.get())],
+                None,
+            )
+        };
+        drop(unsafe { ptr::read(origin) });
+        let index = unsafe {
+            slots::Vacant::insert_one(&output.nodes, Part::Ranges(ptr::read(value), ()))
+                .into_index()
+        };
+        (first, unsafe { ends::Exclusive::from_ends(index, index) })
+    };
+    unsafe { first.append_chain(&output.nodes, last) };
+    unsafe { publish_key(output, first, total, None) }
+}
+
+impl Totals<()> {
+    fn inline(owner: &storage::NonEmpty<resident::Shared<'_>>) -> Self {
+        Self {
+            nodes: NonZero::<u32>::MIN,
+            logical: (),
+            len: owner.len(),
+            resident: buffer::Residency::resident(owner),
+        }
+    }
+}
+
+impl Totals<NonZero<u32>> {
+    fn ranges(owner: &ranges::Owned<'_>) -> Self {
+        Self {
+            nodes: NonZero::<u32>::MIN,
+            logical: owner.count(),
+            len: owner.len,
+            resident: owner.resident(),
+        }
+    }
+}
+
+impl<'d> From<ranges::Owned<'d>> for Part<'d> {
+    fn from(owner: ranges::Owned<'d>) -> Self {
+        Self::Ranges(owner, ())
+    }
+}
+
+impl<'d, R: Copy> Data<'d, (), R> {
+    pub fn try_extend(
+        target: &mut Option<Self>,
+        source: Self,
+    ) -> Result<(), Rejected<Self, assembly::Error>> {
+        match target {
+            Some(target) => target.try_append(source),
+            None => {
+                *target = Some(source);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn try_append(&mut self, source: Self) -> Result<(), Rejected<Self, assembly::Error>> {
+        let mut source = mem::ManuallyDrop::new(source);
+        match self.append_from(&mut source) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Rejected::new(mem::ManuallyDrop::into_inner(source), error)),
+        }
+    }
+
+    fn append_from(&mut self, source: &mut Self) -> Result<(), assembly::Error> {
+        let output = ptr::addr_of_mut!(self.state);
+        match (&mut self.state, &mut source.state) {
+            (
+                State::Contiguous {
+                    owner: left,
+                    inline: (),
+                },
+                State::Contiguous {
+                    owner: right,
+                    inline: (),
+                },
+            ) => {
+                let prior: Totals<()> = Totals::<()>::inline(left);
+                let added: Totals<()> = Totals::<()>::inline(right);
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                let root =
+                    Header::<storage::NonEmpty<resident::Shared<'d>>>::try_reserve(1, total.nodes)
+                        .map_err(assembly::Error::Metadata)?;
+                let key = unsafe { initial_pair(root.get(), left, right, total) };
+                unsafe { ptr::write(output, State::Plain { root, key }) };
+            }
+            (
+                State::Contiguous {
+                    owner: left,
+                    inline: (),
+                },
+                State::Ranges {
+                    owner: right,
+                    ranges,
+                },
+            ) => {
+                let prior: Totals<NonZero<u32>> = Totals::<()>::inline(left).into();
+                let added: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(right);
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                let root = Header::<Part<'d>, NonZero<u32>>::try_reserve(1, total.nodes)
+                    .map_err(assembly::Error::Metadata)?;
+                let key = unsafe { initial_pair(root.get(), left, right, total) };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root,
+                            key,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Ranges {
+                    owner: left,
+                    ranges,
+                },
+                State::Contiguous {
+                    owner: right,
+                    inline: (),
+                },
+            ) => {
+                let prior: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(left);
+                let added: Totals<NonZero<u32>> = Totals::<()>::inline(right).into();
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                let root = Header::<Part<'d>, NonZero<u32>>::try_reserve(1, total.nodes)
+                    .map_err(assembly::Error::Metadata)?;
+                let key = unsafe { initial_pair(root.get(), left, right, total) };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root,
+                            key,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Ranges {
+                    owner: left,
+                    ranges,
+                },
+                State::Ranges {
+                    owner: right,
+                    ranges: _,
+                },
+            ) => {
+                let prior: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(left);
+                let added: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(right);
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                let root = Header::<Part<'d>, NonZero<u32>>::try_reserve(1, total.nodes)
+                    .map_err(assembly::Error::Metadata)?;
+                let key = unsafe { initial_pair(root.get(), left, right, total) };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root,
+                            key,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Plain { root, key },
+                State::Contiguous {
+                    owner: value,
+                    inline: (),
+                },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<()> = unsafe { root.get().totals(&old) };
+                let added: Totals<()> = Totals::<()>::inline(value);
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_inline::<_, _, _, false>(root, key, value, old, prior.nodes, total)
+                }?;
+            }
+            (
+                State::Contiguous {
+                    owner: value,
+                    inline: (),
+                },
+                State::Plain { root, key },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<()> = unsafe { root.get().totals(&old) };
+                let added: Totals<()> = Totals::<()>::inline(value);
+                let total = added.try_join(prior).map_err(assembly::Error::Total)?;
+                unsafe { grow_inline::<_, _, _, true>(root, key, value, old, prior.nodes, total) }?;
+                let root = unsafe { ptr::read(root) };
+                let key = unsafe { ptr::read(key) };
+                unsafe { ptr::write(output, State::Plain { root, key }) };
+            }
+            (
+                State::Plain { root, key },
+                State::Ranges {
+                    owner: value,
+                    ranges,
+                },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<NonZero<u32>> = unsafe { root.get().totals(&old) }.into();
+                let added: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(value);
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                let fresh =
+                    Header::<Part<'d>, NonZero<u32>>::try_reserve(prior.nodes.get(), total.nodes)
+                        .map_err(assembly::Error::Metadata)?;
+                let next = unsafe {
+                    promote_inline::<false>(fresh.get(), root, old, prior.nodes, value, total)
+                };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root: fresh,
+                            key: next,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Ranges {
+                    owner: value,
+                    ranges,
+                },
+                State::Plain { root, key },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<NonZero<u32>> = unsafe { root.get().totals(&old) }.into();
+                let added: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(value);
+                let total = added.try_join(prior).map_err(assembly::Error::Total)?;
+                let fresh = Header::<Part<'d>, NonZero<u32>>::try_reserve(1, total.nodes)
+                    .map_err(assembly::Error::Metadata)?;
+                let next = unsafe {
+                    promote_inline::<true>(fresh.get(), root, old, prior.nodes, value, total)
+                };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root: fresh,
+                            key: next,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Ranged {
+                    root,
+                    key,
+                    ranges: _,
+                },
+                State::Contiguous {
+                    owner: value,
+                    inline: (),
+                },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<NonZero<u32>> = unsafe { root.get().totals(&old) };
+                let added: Totals<NonZero<u32>> = Totals::<()>::inline(value).into();
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_inline::<_, _, _, false>(root, key, value, old, prior.nodes, total)
+                }?;
+            }
+            (
+                State::Contiguous {
+                    owner: value,
+                    inline: (),
+                },
+                State::Ranged { root, key, ranges },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<NonZero<u32>> = unsafe { root.get().totals(&old) };
+                let added: Totals<NonZero<u32>> = Totals::<()>::inline(value).into();
+                let total = added.try_join(prior).map_err(assembly::Error::Total)?;
+                unsafe { grow_inline::<_, _, _, true>(root, key, value, old, prior.nodes, total) }?;
+                let root = unsafe { ptr::read(root) };
+                let key = unsafe { ptr::read(key) };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root,
+                            key,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Ranged {
+                    root,
+                    key,
+                    ranges: _,
+                },
+                State::Ranges {
+                    owner: value,
+                    ranges: _,
+                },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<NonZero<u32>> = unsafe { root.get().totals(&old) };
+                let added: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(value);
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_inline::<_, _, _, false>(root, key, value, old, prior.nodes, total)
+                }?;
+            }
+            (
+                State::Ranges {
+                    owner: value,
+                    ranges,
+                },
+                State::Ranged {
+                    root,
+                    key,
+                    ranges: _,
+                },
+            ) => {
+                let old = unsafe { key.occupied() };
+                let prior: Totals<NonZero<u32>> = unsafe { root.get().totals(&old) };
+                let added: Totals<NonZero<u32>> = Totals::<NonZero<u32>>::ranges(value);
+                let total = added.try_join(prior).map_err(assembly::Error::Total)?;
+                unsafe { grow_inline::<_, _, _, true>(root, key, value, old, prior.nodes, total) }?;
+                let root = unsafe { ptr::read(root) };
+                let key = unsafe { ptr::read(key) };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root,
+                            key,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+            (
+                State::Plain {
+                    root: left_root,
+                    key: left_key,
+                },
+                State::Plain {
+                    root: right_root,
+                    key: right_key,
+                },
+            ) => {
+                let left = unsafe { left_key.occupied() };
+                let right = unsafe { right_key.occupied() };
+                let prior = unsafe { left_root.get().totals(&left) };
+                let added = unsafe { right_root.get().totals(&right) };
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_pair(
+                        left_root,
+                        left_key,
+                        right_root,
+                        right_key,
+                        left,
+                        right,
+                        (prior.nodes, added.nodes),
+                        total,
+                    )
+                }?;
+            }
+            (
+                State::Ranged {
+                    root: left_root,
+                    key: left_key,
+                    ranges: _,
+                },
+                State::Ranged {
+                    root: right_root,
+                    key: right_key,
+                    ranges: _,
+                },
+            ) => {
+                let left = unsafe { left_key.occupied() };
+                let right = unsafe { right_key.occupied() };
+                let prior = unsafe { left_root.get().totals(&left) };
+                let added = unsafe { right_root.get().totals(&right) };
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_pair(
+                        left_root,
+                        left_key,
+                        right_root,
+                        right_key,
+                        left,
+                        right,
+                        (prior.nodes, added.nodes),
+                        total,
+                    )
+                }?;
+            }
+            (
+                State::Ranged {
+                    root,
+                    key,
+                    ranges: _,
+                },
+                State::Plain {
+                    root: origin,
+                    key: source_key,
+                },
+            ) => {
+                let left = unsafe { key.occupied() };
+                let right = unsafe { source_key.occupied() };
+                let prior = unsafe { root.get().totals(&left) };
+                let added: Totals<NonZero<u32>> = unsafe { origin.get().totals(&right) }.into();
+                let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_converted::<false>(
+                        root,
+                        key,
+                        origin,
+                        left,
+                        right,
+                        (prior.nodes, added.nodes),
+                        total,
+                    )
+                }?;
+            }
+            (
+                State::Plain {
+                    root: origin,
+                    key: source_key,
+                },
+                State::Ranged { root, key, ranges },
+            ) => {
+                let left = unsafe { key.occupied() };
+                let right = unsafe { source_key.occupied() };
+                let prior = unsafe { root.get().totals(&left) };
+                let added: Totals<NonZero<u32>> = unsafe { origin.get().totals(&right) }.into();
+                let total = added.try_join(prior).map_err(assembly::Error::Total)?;
+                unsafe {
+                    grow_converted::<true>(
+                        root,
+                        key,
+                        origin,
+                        left,
+                        right,
+                        (prior.nodes, added.nodes),
+                        total,
+                    )
+                }?;
+                let root = unsafe { ptr::read(root) };
+                let key = unsafe { ptr::read(key) };
+                unsafe {
+                    ptr::write(
+                        output,
+                        State::Ranged {
+                            root,
+                            key,
+                            ranges: *ranges,
+                        },
+                    )
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// Both keys exclusively own disjoint partitions in this root; no node loans remain.
+    pub unsafe fn try_join(
+        &self,
+        target: &mut Key,
+        source: &mut Key,
+    ) -> Result<(), segments::Error> {
+        let Some(right) = source.state() else {
+            return Ok(());
+        };
+        let Some(left) = target.state() else {
+            mem::swap(target, source);
+            return Ok(());
+        };
+        let total = unsafe { self.totals(&left) }.try_join(unsafe { self.totals(&right) })?;
+        unsafe { append::<_, _, 0, 0>(self, target, Some(left), right, [], [], total) }?;
+        *source = Key::EMPTY;
+        Ok(())
+    }
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// target is sole in this live root and no node loans remain.
+    /// N is zero for source's same native root, or one for a distinct source root.
+    /// Any pooled source key is sole and disjoint from target.
+    pub unsafe fn try_append<const N: usize, I: Copy>(
+        &self,
+        target: &mut Key,
+        source: Data<'d, I, std::convert::Infallible>,
+    ) -> Result<(), Rejected<Data<'d, I, std::convert::Infallible>, segments::Error>> {
+        let mut source = mem::ManuallyDrop::new(source);
+        match unsafe { self.append_from::<N, I>(target, &mut source) } {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Rejected::new(mem::ManuallyDrop::into_inner(source), error)),
+        }
+    }
+
+    unsafe fn append_from<const N: usize, I: Copy>(
+        &self,
+        target: &mut Key,
+        source: &mut Data<'d, I, std::convert::Infallible>,
+    ) -> Result<(), segments::Error> {
+        match &mut source.state {
+            State::Contiguous { owner, .. } => unsafe { self.insert(target, owner) }?,
+            State::Plain { root, key } => {
+                let right = unsafe { key.occupied() };
+                match target.state() {
+                    None if N == 0 => *target = unsafe { ptr::read(key) },
+                    left => {
+                        let input = if const { N == 0 } { self } else { root.get() };
+                        let added = unsafe { input.totals(&right) };
+                        let total = match &left {
+                            None => added,
+                            Some(left) => unsafe { self.totals(left) }.try_join(added)?,
+                        };
+                        if const { N == 0 } {
+                            unsafe {
+                                append::<_, _, 0, 0>(self, target, left, right, [], [], total)?;
+                            }
+                        } else {
+                            unsafe {
+                                append::<_, _, 1, 0>(
+                                    self,
+                                    target,
+                                    left,
+                                    right,
+                                    [(input, capacity::Count::new(added.nodes.get()))],
+                                    [],
+                                    total,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                let original = unsafe { ptr::read(root) };
+                drop(original);
+                return Ok(());
+            }
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        }
+        Ok(())
+    }
+}
+
+impl<'d, I: Copy> Data<'d, I, std::convert::Infallible> {
+    /// # Safety
+    /// Both values were issued from this native root. Every pooled key is sole,
+    /// disjoint, and belongs to root; no node or byte loans remain.
+    pub unsafe fn try_join<J: Copy + buffer::raw::Convert<I>>(
+        target: &mut Option<Self>,
+        source: Data<'d, J, std::convert::Infallible>,
+        root: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    ) -> Result<(), Rejected<Data<'d, J, std::convert::Infallible>, segments::Error>> {
+        let Some(target) = target else {
+            let source = mem::ManuallyDrop::new(source);
+            let state = match unsafe { ptr::read(&source.state) } {
+                State::Contiguous { owner, inline } => State::Contiguous {
+                    owner,
+                    inline: buffer::raw::Convert::into(inline),
+                },
+                State::Plain { root, key } => State::Plain { root, key },
+                State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match ranges {},
+            };
+            *target = Some(Self { state });
+            return Ok(());
+        };
+        let mut source = mem::ManuallyDrop::new(source);
+        match unsafe { target.join_from(&mut source, root) } {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Rejected::new(mem::ManuallyDrop::into_inner(source), error)),
+        }
+    }
+
+    unsafe fn join_from<J: Copy>(
+        &mut self,
+        source: &mut Data<'d, J, std::convert::Infallible>,
+        root: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    ) -> Result<(), segments::Error> {
+        let target_slot = ptr::addr_of_mut!(self.state);
+        match &mut self.state {
+            State::Plain { key, .. } => return unsafe { root.append_from::<0, J>(key, source) },
+            State::Contiguous { owner: left, .. } => match &mut source.state {
+                State::Plain {
+                    root: input,
+                    key: incoming,
+                } => {
+                    let right = unsafe { incoming.occupied() };
+                    let total =
+                        Totals::<()>::inline(left).try_join(unsafe { root.totals(&right) })?;
+                    let descriptor = match &right {
+                        Occupied::Multi(index) => Some(*index),
+                        Occupied::Single(_) => None,
+                    };
+                    admit::<_, _, 1>(root, [capacity::Count::new(1)], descriptor, total.nodes)?;
+                    let index = unsafe {
+                        slots::Vacant::insert_one(&root.nodes, ptr::read(left)).into_index()
+                    };
+                    let links = unsafe { ends::Exclusive::from_ends(index, index) };
+                    unsafe {
+                        append_links::<_, _, true>(
+                            root,
+                            incoming,
+                            Some(&right),
+                            links,
+                            total,
+                            descriptor,
+                        );
+                    }
+                    let output = State::Plain {
+                        root: unsafe { ptr::read(input) },
+                        key: unsafe { ptr::read(incoming) },
+                    };
+                    unsafe { ptr::write(target_slot, output) };
+                }
+                State::Contiguous { owner: right, .. } => {
+                    let total = Totals::<()>::inline(left).try_join(Totals::<()>::inline(right))?;
+                    admit::<_, _, 1>(root, [capacity::Count::new(2)], None, total.nodes)?;
+                    let edge = root.try_hold().map_err(segments::Error::Retain)?;
+                    let key = unsafe { initial_pair(root, left, right, total) };
+                    unsafe { ptr::write(target_slot, State::Plain { root: edge, key }) };
+                }
+                State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+            },
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        }
+        Ok(())
+    }
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// key exclusively owns its live partition in this root; no node loans remain.
+    pub unsafe fn try_insert(
+        &self,
+        key: &mut Key,
+        owner: storage::NonEmpty<resident::Shared<'d>>,
+    ) -> Result<(), Rejected<storage::NonEmpty<resident::Shared<'d>>, segments::Error>> {
+        let mut owner = mem::ManuallyDrop::new(owner);
+        match unsafe { self.insert(key, &mut owner) } {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Rejected::new(mem::ManuallyDrop::into_inner(owner), error)),
+        }
+    }
+
+    // owner is the original exclusive field; Err leaves it unchanged, Ok consumes it.
+    #[inline(always)]
+    unsafe fn insert(
+        &self,
+        key: &mut Key,
+        owner: &mut storage::NonEmpty<resident::Shared<'d>>,
+    ) -> Result<(), segments::Error> {
+        let Some(state) = key.state() else {
+            let Some(node) = self.nodes.vacant() else {
+                return Err(segments::Error::SegmentCapacity(capacity::Shortage::ONE));
+            };
+            *key = Key::single(unsafe { node.insert(ptr::read(owner)).into_index() });
+            return Ok(());
+        };
+        let prior = unsafe { self.totals(&state) };
+        let Some(nodes) = prior.nodes.checked_add(1) else {
+            let error = total::Error::Count(assembly::Overflow {
+                current: segments::Count::new(prior.nodes.get()),
+                added: segments::Count::ONE,
+            });
+            return Err(error.into());
+        };
+        let Some(len) = prior.len.checked_add(owner.len().get()) else {
+            let error = total::Error::Logical(assembly::Overflow {
+                current: prior.len.get(),
+                added: owner.len().get(),
+            });
+            return Err(error.into());
+        };
+        let resident = total::Error::resident(prior.resident, buffer::Residency::resident(owner))?;
+        let totals = Totals {
+            nodes,
+            logical: (),
+            len,
+            resident,
+        };
+        if let Err(error) = self.nodes.check(capacity::Count::new(1)) {
+            return Err(segments::Error::SegmentCapacity(error));
+        }
+        match state {
+            Occupied::Single(first) => {
+                let Some(descriptor) = self.descriptors.vacant() else {
+                    return Err(segments::Error::ChainCapacity(capacity::Shortage::ONE));
+                };
+                let index = unsafe {
+                    slots::Vacant::insert_one(&self.nodes, ptr::read(owner)).into_index()
+                };
+                unsafe { self.nodes.set_next(first, index) };
+                let links = unsafe { ends::Exclusive::from_ends(first, index) };
+                *key = Key::multi(unsafe {
+                    descriptor.insert(Descriptor { links, totals }).into_index()
+                });
+            }
+            Occupied::Multi(descriptor_index) => {
+                let index = unsafe {
+                    slots::Vacant::insert_one(&self.nodes, ptr::read(owner)).into_index()
+                };
+                let descriptor = unsafe { &mut *self.descriptors.value_ptr(descriptor_index) };
+                unsafe { descriptor.links.append_end(&self.nodes, index) };
+                descriptor.totals = totals;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) unsafe fn head<T, L>(root: &Header<T, L>, key: &Occupied) -> slots::Index {
+    match *key {
+        Occupied::Single(index) => index,
+        Occupied::Multi(index) => unsafe { root.descriptors.value(index) }.links.head_raw(),
+    }
+}
+
+pub unsafe fn front<'a, T, L>(root: &'a Header<T, L>, key: &'a Key) -> Option<&'a T> {
+    let key = key.state()?;
+    let index = unsafe { head(root, &key) };
+    Some(unsafe { root.nodes.value(index) })
+}
+
+impl<I: Copy, R: Copy> Data<'_, I, R> {
+    pub fn len(&self) -> NonZero<usize> {
+        match &self.state {
+            State::Contiguous { owner, .. } => owner.len(),
+            State::Ranges { owner, .. } => owner.len,
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.len(),
+                Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }.totals.len,
+            },
+            State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.len(),
+                Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }.totals.len,
+            },
+        }
+    }
+
+    pub fn count(&self) -> NonZero<u32> {
+        let count = match &self.state {
+            State::Contiguous { .. } => return NonZero::<u32>::MIN,
+            State::Ranges { owner, .. } => owner.count(),
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(_) => return NonZero::<u32>::MIN,
+                Occupied::Multi(index) => {
+                    unsafe { root.get().descriptors.value(index) }.totals.nodes
+                }
+            },
+            State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.count(),
+                Occupied::Multi(index) => {
+                    unsafe { root.get().descriptors.value(index) }
+                        .totals
+                        .logical
+                }
+            },
+        };
+        count
+    }
+
+    pub fn part_count(&self) -> NonZero<u32> {
+        let count = match &self.state {
+            State::Contiguous { .. } | State::Ranges { .. } => return NonZero::<u32>::MIN,
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(_) => return NonZero::<u32>::MIN,
+                Occupied::Multi(index) => {
+                    unsafe { root.get().descriptors.value(index) }.totals.nodes
+                }
+            },
+            State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                Occupied::Single(_) => return NonZero::<u32>::MIN,
+                Occupied::Multi(index) => {
+                    unsafe { root.get().descriptors.value(index) }.totals.nodes
+                }
+            },
+        };
+        count
+    }
+
+    pub fn front(&self) -> storage::NonEmpty<&[u8]> {
+        let bytes = match &self.state {
+            State::Contiguous { owner, .. } => owner.as_ref(),
+            State::Ranges { owner, .. } => owner.first(),
+            State::Plain { root, key } => {
+                let index = match unsafe { key.occupied() } {
+                    Occupied::Single(index) => index,
+                    Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }
+                        .links
+                        .head_raw(),
+                };
+                unsafe { root.get().nodes.value(index) }.as_ref()
+            }
+            State::Ranged { root, key, .. } => {
+                let index = match unsafe { key.occupied() } {
+                    Occupied::Single(index) => index,
+                    Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }
+                        .links
+                        .head_raw(),
+                };
+                unsafe { root.get().nodes.value(index) }.first()
+            }
+        };
+        // SAFETY: every stored node and range was issued with positive length.
+        unsafe { storage::NonEmpty::assume(bytes) }
+    }
+
+    pub fn contiguous(&self) -> Option<&[u8]> {
+        match &self.state {
+            State::Contiguous { owner, .. } => Some(owner.as_ref()),
+            State::Ranges { owner, .. } => owner.contiguous(),
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => Some(unsafe { root.get().nodes.value(index) }.as_ref()),
+                Occupied::Multi(_) => None,
+            },
+            State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => match unsafe { root.get().nodes.value(index) } {
+                    Part::Contiguous(owner) => Some(owner.as_ref()),
+                    Part::Ranges(owner, _) => owner.contiguous(),
+                },
+                Occupied::Multi(_) => None,
+            },
+        }
+    }
+}
+
+impl<I: Copy, R: Copy> buffer::Residency for Data<'_, I, R> {
+    fn resident(&self) -> usize {
+        match &self.state {
+            State::Contiguous { owner, .. } => buffer::Residency::resident(owner),
+            State::Ranges { owner, .. } => owner.resident(),
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => {
+                    buffer::Residency::resident(unsafe { root.get().nodes.value(index) })
+                }
+                Occupied::Multi(index) => {
+                    unsafe { root.get().descriptors.value(index) }
+                        .totals
+                        .resident
+                }
+            },
+            State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.resident(),
+                Occupied::Multi(index) => {
+                    unsafe { root.get().descriptors.value(index) }
+                        .totals
+                        .resident
+                }
+            },
+        }
+    }
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// key is an unchanged live partition in this root.
+    pub unsafe fn len(&self, key: &Key) -> usize {
+        match key.state() {
+            None => 0,
+            Some(Occupied::Single(index)) => unsafe { self.nodes.value(index) }.len().get(),
+            Some(Occupied::Multi(index)) => {
+                unsafe { self.descriptors.value(index) }.totals.len.get()
+            }
+        }
+    }
+
+    /// # Safety
+    /// key is an unchanged live partition in this root.
+    pub unsafe fn count(&self, key: &Key) -> segments::Count {
+        match key.state() {
+            None => segments::Count::EMPTY,
+            Some(Occupied::Single(_)) => segments::Count::ONE,
+            Some(Occupied::Multi(index)) => {
+                segments::Count::new(unsafe { self.descriptors.value(index) }.totals.nodes.get())
+            }
+        }
+    }
+
+    /// # Safety
+    /// key is an unchanged live partition in this root.
+    pub unsafe fn resident(&self, key: &Key) -> usize {
+        match key.state() {
+            None => 0,
+            Some(Occupied::Single(index)) => {
+                buffer::Residency::resident(unsafe { self.nodes.value(index) })
+            }
+            Some(Occupied::Multi(index)) => {
+                unsafe { self.descriptors.value(index) }.totals.resident
+            }
+        }
+    }
+
+    /// # Safety
+    /// key is an unchanged live partition in this root for the returned borrow.
+    pub unsafe fn contiguous<'a>(&'a self, key: &'a Key) -> Option<&'a [u8]> {
+        match key.state() {
+            None => Some(&[]),
+            Some(Occupied::Single(index)) => Some(unsafe { self.nodes.value(index) }.as_ref()),
+            Some(Occupied::Multi(_)) => None,
+        }
+    }
+}
+
+impl<T, L> Header<T, L> {
+    /// # Safety
+    /// key is the unchanged sole partition in this original root.
+    pub unsafe fn usage(&self, key: &Key) -> segments::Plan {
+        match key.state() {
+            None => segments::Plan {
+                segments: 0,
+                chains: 0,
+            },
+            Some(Occupied::Single(_)) => segments::Plan {
+                segments: 1,
+                chains: 0,
+            },
+            Some(Occupied::Multi(index)) => segments::Plan {
+                segments: unsafe { self.descriptors.value(index) }.totals.nodes.get() as usize,
+                chains: 1,
+            },
+        }
+    }
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// key owns an unchanged live partition in self for the returned borrow.
+    pub unsafe fn runs<'a>(
+        &'a self,
+        key: &'a Key,
+    ) -> (
+        usize,
+        linked::Iter<'a, storage::NonEmpty<resident::Shared<'d>>>,
+    ) {
+        let (len, first) = match key.state() {
+            None => (0, slots::Index::NONE),
+            Some(Occupied::Single(index)) => {
+                (unsafe { self.nodes.value(index) }.len().get(), index)
+            }
+            Some(Occupied::Multi(index)) => {
+                let descriptor = unsafe { self.descriptors.value(index) };
+                (descriptor.totals.len.get(), descriptor.links.head_raw())
+            }
+        };
+        (len, unsafe { linked::Iter::new(&self.nodes, first) })
+    }
+}
+
+/// # Safety
+/// key is the sole live partition in root, with no outstanding node or descriptor
+/// loans. root remains live through the complete return of that partition.
+/// The consumed key may only be overwritten or dropped after this call.
+pub unsafe fn clear_key<T, L>(root: &Header<T, L>, key: &Key) {
+    match key.state() {
+        None => {}
+        Some(Occupied::Single(index)) => unsafe { clear::<false, _, _>(root, index) },
+        Some(Occupied::Multi(index)) => unsafe { clear::<true, _, _>(root, index) },
+    }
+}
+
 /// # Safety
 /// This static phase owns the initialized single node or complete descriptor
 /// partition at index in this retained root.
-pub(super) unsafe fn clear<const MANY: bool, T, L>(
-    root: &super::pool::Header<T, L>,
-    index: slots::Index,
-) {
+unsafe fn clear<const MANY: bool, T, L>(root: &Header<T, L>, index: slots::Index) {
     if MANY {
         let descriptor = unsafe { root.descriptors.detached(index) };
         drop(unsafe { slots::Drain::new(&root.nodes, descriptor.get().links.head_raw()) });
@@ -2047,9 +1702,1315 @@ pub(super) unsafe fn clear<const MANY: bool, T, L>(
     }
 }
 
-fn state(part: Part<'_>) -> State<'_> {
-    match part {
-        Part::Contiguous(part) => State::Contiguous(part),
-        Part::Ranges(part) => State::Ranges(part),
+unsafe fn suffix<'d>(
+    root: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    key: &mut Key,
+    head: slots::Index,
+    remaining: NonZero<u32>,
+    removed_len: usize,
+    removed_resident: usize,
+    donor: Option<slots::Index>,
+) {
+    if let Occupied::Multi(index) = unsafe { key.occupied() } {
+        if remaining.get() > 1 {
+            let descriptor = unsafe { &mut *root.descriptors.value_ptr(index) };
+            descriptor.links =
+                unsafe { ends::Exclusive::from_ends(head, descriptor.links.tail_raw()) };
+            descriptor.totals.nodes = remaining;
+            descriptor.totals.len =
+                unsafe { NonZero::new_unchecked(descriptor.totals.len.get() - removed_len) };
+            descriptor.totals.resident -= removed_resident;
+            return;
+        }
+        if donor != Some(index) {
+            drop(unsafe { root.descriptors.detached(index) });
+        }
+    }
+    *key = Key::single(head);
+}
+
+impl<'d> Data<'d, (), std::convert::Infallible> {
+    /// # Safety
+    /// amount is a positive strict prefix of this unchanged source. N is zero
+    /// or one. The exclusive loan lasts through admission and final consumption.
+    pub unsafe fn cut<const N: usize>(&mut self, amount: NonZero<usize>) -> Cut<'_, 'd, N> {
+        let mut charge = [Charge::default(); N];
+        let detail = match &mut self.state {
+            State::Contiguous { owner, .. } => {
+                if N == 1 {
+                    let value =
+                        Charge::from_owner(amount.get(), buffer::Residency::resident(owner));
+                    for item in &mut charge {
+                        *item = value;
+                    }
+                }
+                Detail { contiguous: amount }
+            }
+            State::Plain { root, key } => {
+                let (selected, value) = unsafe { select_plain::<N>(root.get(), key, amount) };
+                charge = value;
+                Detail {
+                    plain: mem::ManuallyDrop::new(selected),
+                }
+            }
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        };
+        Cut {
+            source: self,
+            charge,
+            detail,
+        }
+    }
+}
+
+// The original final Data exclusively owns this key and admits a strict prefix.
+unsafe fn select_plain<'d, const N: usize>(
+    root: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    key: &Key,
+    amount: NonZero<usize>,
+) -> (Selection<'d>, [Charge; N]) {
+    let mut charge = [Charge::default(); N];
+    let (before_nodes, first) = match unsafe { key.occupied() } {
+        Occupied::Single(index) => {
+            let owner = unsafe { &mut *root.nodes.value_ptr(index) };
+            let resident = buffer::Residency::resident(owner);
+            if N == 1 {
+                for item in &mut charge {
+                    *item = Charge::from_owner(amount.get(), resident);
+                }
+            }
+            let prefix = Totals {
+                nodes: NonZero::<u32>::MIN,
+                logical: (),
+                len: amount,
+                resident,
+            };
+            return (
+                Selection {
+                    first: index,
+                    last: slots::Index::NONE,
+                    next: index,
+                    full_nodes: 0,
+                    prefix,
+                    remaining: NonZero::<u32>::MIN,
+                    frontier_resident: resident,
+                    boundary: Some(ContiguousBoundary {
+                        source: owner,
+                        amount,
+                    }),
+                },
+                charge,
+            );
+        }
+        Occupied::Multi(index) => {
+            let descriptor = unsafe { root.descriptors.value(index) };
+            (descriptor.totals.nodes, descriptor.links.head_raw())
+        }
+    };
+    let mut next = first;
+    let mut last = slots::Index::NONE;
+    let mut full_nodes = 0u32;
+    let mut full_resident = 0usize;
+    let mut left = amount;
+    let (boundary, frontier_resident) = loop {
+        let owner = unsafe { &mut *root.nodes.value_ptr(next) };
+        let len = owner.len().get();
+        let resident = buffer::Residency::resident(owner);
+        if N == 1 && resident != 0 {
+            for item in &mut charge {
+                item.logical_bytes += left.get().min(len);
+                item.resident_bytes += resident;
+                item.owners += 1;
+            }
+        }
+        if left.get() < len {
+            break (
+                Some(ContiguousBoundary {
+                    source: owner,
+                    amount: left,
+                }),
+                resident,
+            );
+        }
+        full_nodes += 1;
+        full_resident += resident;
+        last = next;
+        next = unsafe { root.nodes.next(next) };
+        match NonZero::new(left.get() - len) {
+            Some(remaining) => left = remaining,
+            None => break (None, 0),
+        }
+    };
+    let nodes = unsafe { NonZero::new_unchecked(full_nodes + u32::from(boundary.is_some())) };
+    let remaining = unsafe { NonZero::new_unchecked(before_nodes.get() - full_nodes) };
+    let prefix = Totals {
+        nodes,
+        logical: (),
+        len: amount,
+        resident: full_resident + frontier_resident,
+    };
+    (
+        Selection {
+            first,
+            last,
+            next,
+            full_nodes,
+            prefix,
+            remaining,
+            frontier_resident,
+            boundary,
+        },
+        charge,
+    )
+}
+
+impl<const N: usize> Cut<'_, '_, N> {
+    pub fn charges(&self) -> [Charge; N] {
+        self.charge
+    }
+
+    pub fn resident(&self) -> usize {
+        if const { N == 1 } {
+            return self.charge[0].resident_bytes;
+        }
+        match &self.source.state {
+            State::Contiguous { owner, .. } => buffer::Residency::resident(owner),
+            State::Plain { .. } => unsafe { self.detail.plain.prefix.resident },
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        }
+    }
+
+    pub fn split_charges(&self) -> [Charge; N] {
+        let mut output = [Charge::default(); N];
+        if N == 1 {
+            let resident = match &self.source.state {
+                State::Contiguous { .. } => self.charge[0].resident_bytes,
+                State::Plain { .. } => unsafe { self.detail.plain.frontier_resident },
+                State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+            };
+            for item in &mut output {
+                *item = Charge::from_split(resident);
+            }
+        }
+        output
+    }
+
+    pub fn released_charges(&self) -> [Charge; N] {
+        let mut output = self.charge;
+        for (charge, split) in output.iter_mut().zip(self.split_charges()) {
+            charge.resident_bytes -= split.resident_bytes;
+            charge.owners -= split.owners;
+        }
+        output
+    }
+}
+
+impl<'d, const N: usize> AsRef<Data<'d, (), std::convert::Infallible>> for Cut<'_, 'd, N> {
+    fn as_ref(&self) -> &Data<'d, (), std::convert::Infallible> {
+        self.source
+    }
+}
+
+impl<'d, const N: usize> Cut<'_, 'd, N> {
+    pub fn write(
+        self,
+        output: &mut mem::MaybeUninit<Data<'d, (), std::convert::Infallible>>,
+    ) -> Result<(), segments::Error> {
+        let Self {
+            source,
+            detail,
+            charge: _,
+        } = self;
+        let source_slot = ptr::addr_of_mut!(source.state);
+        let destination = unsafe { ptr::addr_of_mut!((*output.as_mut_ptr()).state) };
+        match &mut source.state {
+            State::Contiguous { owner, .. } => {
+                let amount = unsafe { detail.contiguous };
+                let edge = owner
+                    .get_ref()
+                    .owner()
+                    .try_retain()
+                    .map_err(segments::Error::Retain)?;
+                // SAFETY: the original exclusive loan retains this strict prefix.
+                let owner = unsafe { owner.split_retained(amount, edge) };
+                unsafe { ptr::write(destination, State::Contiguous { owner, inline: () }) };
+                Ok(())
+            }
+            State::Plain { root, key } => {
+                let selected = unsafe { mem::ManuallyDrop::into_inner(detail.plain) };
+
+                let pointer = ptr::from_ref(root.get());
+                let input = unsafe { &*pointer };
+                let cut = match selected.boundary {
+                    Some(boundary) => {
+                        let owner = unsafe { &mut *boundary.source };
+                        let edge = owner
+                            .get_ref()
+                            .owner()
+                            .try_retain()
+                            .map_err(segments::Error::Retain)?;
+                        Some((owner, edge, boundary.amount))
+                    }
+                    None => None,
+                };
+                if selected.prefix.nodes.get() == 1 {
+                    let owner = match cut {
+                        Some((owner, edge, amount)) => unsafe {
+                            owner.split_retained(amount, edge)
+                        },
+                        None => unsafe { input.nodes.take::<_, true>(selected.first) },
+                    };
+                    unsafe {
+                        suffix(
+                            input,
+                            key,
+                            selected.next,
+                            selected.remaining,
+                            selected.prefix.len.get(),
+                            selected.prefix.resident - selected.frontier_resident,
+                            None,
+                        )
+                    };
+                    if selected.remaining.get() == 1 {
+                        let remaining = unsafe { input.nodes.take::<_, true>(selected.next) };
+                        let original = unsafe { ptr::read(root) };
+                        unsafe {
+                            ptr::write(
+                                source_slot,
+                                State::Contiguous {
+                                    owner: remaining,
+                                    inline: (),
+                                },
+                            )
+                        };
+                        drop(original);
+                    }
+                    unsafe { ptr::write(destination, State::Contiguous { owner, inline: () }) };
+                    return Ok(());
+                }
+                if selected.remaining.get() == 1 {
+                    // A multi prefix and a nonempty suffix retain the original descriptor.
+                    let descriptor = unsafe { key.multi_index() };
+                    let split = match cut {
+                        Some((owner, edge, amount)) => {
+                            Some(unsafe { owner.split_retained(amount, edge) })
+                        }
+                        None => None,
+                    };
+                    let (remaining, vacancy) =
+                        unsafe { input.nodes.detached(selected.next) }.take();
+                    let original = unsafe { ptr::read(root) };
+                    unsafe {
+                        ptr::write(
+                            source_slot,
+                            State::Contiguous {
+                                owner: remaining,
+                                inline: (),
+                            },
+                        )
+                    };
+                    let split = match split {
+                        Some(owner) => unsafe { vacancy.insert(owner).into_index() },
+                        None => {
+                            drop(vacancy);
+                            slots::Index::NONE
+                        }
+                    };
+                    unsafe { input.nodes.set_next(selected.last, split) };
+                    let tail = if split == slots::Index::NONE {
+                        selected.last
+                    } else {
+                        split
+                    };
+                    let links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
+                    let key =
+                        unsafe { publish_key(input, links, selected.prefix, Some(descriptor)) };
+                    unsafe {
+                        ptr::write(
+                            destination,
+                            State::Plain {
+                                root: original,
+                                key,
+                            },
+                        )
+                    };
+                    return Ok(());
+                }
+                unsafe { raw::Edge::try_retain(input) }.map_err(segments::Error::Retain)?;
+                let retained = unsafe { raw::Owner::from_raw(ptr::NonNull::from(input)) };
+                input
+                    .nodes
+                    .check(capacity::Count::new(u32::from(cut.is_some())))
+                    .map_err(segments::Error::SegmentCapacity)?;
+                input
+                    .descriptors
+                    .check(capacity::Count::new(1))
+                    .map_err(segments::Error::ChainCapacity)?;
+                let split = match cut {
+                    Some((owner, edge, amount)) => {
+                        let owner = unsafe { owner.split_retained(amount, edge) };
+                        unsafe { slots::Vacant::insert_one(&input.nodes, owner).into_index() }
+                    }
+                    None => slots::Index::NONE,
+                };
+                unsafe {
+                    suffix(
+                        input,
+                        key,
+                        selected.next,
+                        selected.remaining,
+                        selected.prefix.len.get(),
+                        selected.prefix.resident - selected.frontier_resident,
+                        None,
+                    )
+                };
+                unsafe { input.nodes.set_next(selected.last, split) };
+                let tail = if split == slots::Index::NONE {
+                    selected.last
+                } else {
+                    split
+                };
+                let links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
+                let key = unsafe { publish_key(input, links, selected.prefix, None) };
+                unsafe {
+                    ptr::write(
+                        destination,
+                        State::Plain {
+                            root: retained,
+                            key,
+                        },
+                    )
+                };
+                Ok(())
+            }
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        }
+    }
+}
+
+// This sole node and its unchanged range capability are consumed into the
+// disjoint final field. The caller returns its original vacant node afterward.
+unsafe fn write_node<'a, 'd, R: Copy>(
+    root: &'a Header<Part<'d>, NonZero<u32>>,
+    index: slots::Index,
+    destination: *mut Option<Data<'d, (), R>>,
+    ranges: R,
+) -> slots::Vacant<Part<'d>, &'a slots::Store<Part<'d>>> {
+    let state = match unsafe { &mut *root.nodes.value_ptr(index) } {
+        Part::Contiguous(owner) => State::Contiguous {
+            owner: unsafe { ptr::read(owner) },
+            inline: (),
+        },
+        Part::Ranges(owner, _) => State::Ranges {
+            owner: unsafe { ptr::read(owner) },
+            ranges,
+        },
+    };
+    unsafe {
+        ptr::write(destination, Some(Data { state }));
+        root.nodes.set_next(index, index);
+        slots::Vacant::detached(&root.nodes, index)
+    }
+}
+
+impl<const N: usize> Cut<'_, '_, N> {
+    pub fn discard(self) {
+        let Self {
+            source,
+            detail,
+            charge: _,
+        } = self;
+        let destination = ptr::addr_of_mut!(source.state);
+        match &mut source.state {
+            State::Contiguous { owner, .. } => unsafe { owner.consume_prefix(detail.contiguous) },
+            State::Plain { root, key } => {
+                let selected = unsafe { mem::ManuallyDrop::into_inner(detail.plain) };
+                if let Some(boundary) = selected.boundary {
+                    unsafe { boundary.discard() };
+                }
+                let input = unsafe { &*ptr::from_ref(root.get()) };
+                unsafe {
+                    suffix(
+                        input,
+                        key,
+                        selected.next,
+                        selected.remaining,
+                        selected.prefix.len.get(),
+                        selected.prefix.resident - selected.frontier_resident,
+                        None,
+                    )
+                };
+                if selected.remaining.get() == 1 {
+                    let owner = unsafe { input.nodes.take::<_, true>(selected.next) };
+                    let original = unsafe { ptr::read(root) };
+                    unsafe { ptr::write(destination, State::Contiguous { owner, inline: () }) };
+                    unsafe {
+                        retire_prefix(
+                            &input.nodes,
+                            selected.first,
+                            selected.last,
+                            selected.full_nodes,
+                        )
+                    };
+                    drop(original);
+                } else {
+                    unsafe {
+                        retire_prefix(
+                            &input.nodes,
+                            selected.first,
+                            selected.last,
+                            selected.full_nodes,
+                        )
+                    };
+                }
+            }
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        }
+    }
+}
+
+// This exact prefix is detached from the still-live original root.
+// Drain drops the original values; it does not return T through an intermediate.
+unsafe fn retire_prefix<T>(
+    nodes: &slots::Store<T>,
+    first: slots::Index,
+    last: slots::Index,
+    count: u32,
+) {
+    if count != 0 {
+        unsafe { nodes.set_next(last, slots::Index::NONE) };
+        drop(unsafe { slots::Drain::new(nodes, first) });
+    }
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// key solely owns this root's partition and no node loans remain.
+    pub unsafe fn try_take(
+        &self,
+        key: &mut Key,
+        amount: usize,
+    ) -> Result<Option<Data<'d, (), std::convert::Infallible>>, segments::Error> {
+        let whole = unsafe { self.len(key) };
+        buffer::write::consume::Error::check(amount, whole).map_err(segments::Error::Boundary)?;
+        let Some(amount) = NonZero::new(amount) else {
+            return Ok(None);
+        };
+        if amount.get() == whole {
+            let state = match unsafe { key.occupied() } {
+                Occupied::Single(index) => {
+                    let owner = unsafe { self.nodes.take::<_, true>(index) };
+                    *key = Key::EMPTY;
+                    State::Contiguous { owner, inline: () }
+                }
+                Occupied::Multi(_) => {
+                    let root = self.try_hold().map_err(segments::Error::Retain)?;
+                    let key = mem::replace(key, Key::EMPTY);
+                    State::Plain { root, key }
+                }
+            };
+            return Ok(Some(Data { state }));
+        }
+        let (selected, []) = unsafe { select_plain::<0>(self, key, amount) };
+        let cut = match &selected.boundary {
+            Some(boundary) => {
+                let owner = unsafe { &mut *boundary.source };
+                let edge = owner
+                    .get_ref()
+                    .owner()
+                    .try_retain()
+                    .map_err(segments::Error::Retain)?;
+                Some((owner, edge, boundary.amount))
+            }
+            None => None,
+        };
+        if selected.prefix.nodes.get() == 1 {
+            let owner = match cut {
+                Some((owner, edge, amount)) => unsafe { owner.split_retained(amount, edge) },
+                None => unsafe { self.nodes.take::<_, true>(selected.first) },
+            };
+            unsafe {
+                suffix(
+                    self,
+                    key,
+                    selected.next,
+                    selected.remaining,
+                    selected.prefix.len.get(),
+                    selected.prefix.resident - selected.frontier_resident,
+                    None,
+                )
+            };
+            return Ok(Some(Data {
+                state: State::Contiguous { owner, inline: () },
+            }));
+        }
+        let root = self.try_hold().map_err(segments::Error::Retain)?;
+        self.nodes
+            .check(capacity::Count::new(u32::from(cut.is_some())))
+            .map_err(segments::Error::SegmentCapacity)?;
+        let donor = if selected.remaining.get() == 1 {
+            match unsafe { key.occupied() } {
+                Occupied::Multi(index) => Some(index),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if donor.is_none() {
+            self.descriptors
+                .check(capacity::Count::new(1))
+                .map_err(segments::Error::ChainCapacity)?;
+        }
+        let split = match cut {
+            Some((owner, frontier, amount)) => {
+                let owner = unsafe { owner.split_retained(amount, frontier) };
+                unsafe { slots::Vacant::insert_one(&self.nodes, owner).into_index() }
+            }
+            None => slots::Index::NONE,
+        };
+        unsafe {
+            suffix(
+                self,
+                key,
+                selected.next,
+                selected.remaining,
+                selected.prefix.len.get(),
+                selected.prefix.resident - selected.frontier_resident,
+                donor,
+            );
+            self.nodes.set_next(selected.last, split);
+        }
+        let tail = if split == slots::Index::NONE {
+            selected.last
+        } else {
+            split
+        };
+        let links = unsafe { ends::Exclusive::from_ends(selected.first, tail) };
+        let key = unsafe { publish_key(self, links, selected.prefix, donor) };
+        Ok(Some(Data {
+            state: State::Plain { root, key },
+        }))
+    }
+}
+
+// This exact plain node transfers its byte owner into the final Data field.
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// key solely owns this root's partition, with no outstanding node loans.
+    pub unsafe fn pop(&self, key: &mut Key) -> Option<storage::NonEmpty<resident::Shared<'d>>> {
+        let original = key.state()?;
+        let head = match original {
+            Occupied::Single(index) => {
+                *key = Key::EMPTY;
+                index
+            }
+            Occupied::Multi(index) => {
+                let descriptor = unsafe { &mut *self.descriptors.value_ptr(index) };
+                let head = descriptor.links.head_raw();
+                if descriptor.totals.nodes.get() == 2 {
+                    *key = Key::single(descriptor.links.tail_raw());
+                    drop(unsafe { self.descriptors.detached(index) });
+                } else {
+                    let owner = unsafe { self.nodes.value(head) };
+                    unsafe {
+                        descriptor.remove_front(
+                            self.nodes.next(head),
+                            owner.len().get(),
+                            buffer::Residency::resident(owner),
+                        )
+                    };
+                }
+                head
+            }
+        };
+        Some(unsafe { self.nodes.take::<_, true>(head) })
+    }
+
+    /// # Safety
+    /// key is the sole unchanged partition, whole is its exact length, and amount <= whole.
+    pub unsafe fn consume(&self, key: &mut Key, amount: NonZero<usize>, whole: usize) {
+        match unsafe { key.occupied() } {
+            Occupied::Single(index) => {
+                if amount.get() == whole {
+                    unsafe { clear::<false, _, _>(self, index) };
+                    *key = Key::EMPTY;
+                } else {
+                    unsafe { (&mut *self.nodes.value_ptr(index)).consume_prefix(amount) };
+                }
+            }
+            Occupied::Multi(index) => {
+                if amount.get() == whole {
+                    unsafe { clear::<true, _, _>(self, index) };
+                    *key = Key::EMPTY;
+                } else {
+                    let (selected, []) = unsafe { select_plain::<0>(self, key, amount) };
+                    unsafe { discard_plain(self, key, selected) };
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// key is the sole unchanged partition and whole is its exact length.
+    /// output.len() <= whole; output does not overlap the retained source bytes.
+    pub unsafe fn copy_prefix(&self, key: &mut Key, output: &mut [u8], whole: usize) {
+        let Some(amount) = NonZero::new(output.len()) else {
+            return;
+        };
+        let original = unsafe { key.occupied() };
+        if amount.get() == whole {
+            unsafe { copy_whole(self, key, original, output.as_mut_ptr()) };
+            return;
+        }
+        match original {
+            Occupied::Single(index) => {
+                let owner = unsafe { &mut *self.nodes.value_ptr(index) };
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        owner.as_ref().as_ptr(),
+                        output.as_mut_ptr(),
+                        amount.get(),
+                    );
+                }
+                unsafe { owner.consume_prefix(amount) };
+            }
+            Occupied::Multi(index) => {
+                let row = unsafe { self.descriptors.value(index) };
+                let first = row.links.head_raw();
+                let before_nodes = row.totals.nodes;
+                let mut next = first;
+                let mut last = slots::Index::NONE;
+                let mut full_nodes = 0;
+                let mut full_resident = 0;
+                let mut left = amount;
+                let boundary = loop {
+                    let owner = unsafe { self.nodes.value(next) };
+                    let len = owner.len().get();
+                    let used = left.get().min(len);
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            owner.as_ref().as_ptr(),
+                            output.as_mut_ptr().add(amount.get() - left.get()),
+                            used,
+                        );
+                    }
+                    if left.get() < len {
+                        break Some(left);
+                    }
+                    full_nodes += 1;
+                    full_resident += buffer::Residency::resident(owner);
+                    last = next;
+                    next = unsafe { self.nodes.next(next) };
+                    match NonZero::new(left.get() - len) {
+                        Some(remaining) => left = remaining,
+                        None => break None,
+                    }
+                };
+                // Every immutable byte loan above ended. Reacquire only the
+                // original frontier field after all copies have completed.
+                if let Some(boundary) = boundary {
+                    unsafe { (&mut *self.nodes.value_ptr(next)).consume_prefix(boundary) };
+                }
+                let remaining = unsafe { NonZero::new_unchecked(before_nodes.get() - full_nodes) };
+                unsafe {
+                    suffix(
+                        self,
+                        key,
+                        next,
+                        remaining,
+                        amount.get(),
+                        full_resident,
+                        None,
+                    )
+                };
+                unsafe { retire_prefix(&self.nodes, first, last, full_nodes) };
+            }
+        }
+    }
+}
+
+unsafe fn discard_plain<'d>(
+    root: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    key: &mut Key,
+    selected: Selection<'d>,
+) {
+    if let Some(boundary) = selected.boundary {
+        unsafe { boundary.discard() };
+    }
+    unsafe {
+        suffix(
+            root,
+            key,
+            selected.next,
+            selected.remaining,
+            selected.prefix.len.get(),
+            selected.prefix.resident - selected.frontier_resident,
+            None,
+        )
+    };
+    unsafe {
+        retire_prefix(
+            &root.nodes,
+            selected.first,
+            selected.last,
+            selected.full_nodes,
+        )
+    };
+}
+
+/// # Safety
+/// The distinct roots retain this unchanged proper prefix and its nonempty suffix.
+/// All destination nodes are admitted; split is the installed frontier node or NONE.
+unsafe fn take_plain_foreign<'d>(
+    input: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    source: &mut Key,
+    output: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    selected: &Selection<'d>,
+    split: slots::Index,
+) -> ends::Exclusive<slots::Index> {
+    let mut links = if split == slots::Index::NONE {
+        ends::Exclusive::empty()
+    } else {
+        unsafe { ends::Exclusive::from_ends(split, split) }
+    };
+    unsafe {
+        suffix(
+            input,
+            source,
+            selected.next,
+            selected.remaining,
+            selected.prefix.len.get(),
+            selected.prefix.resident - selected.frontier_resident,
+            None,
+        )
+    };
+    if selected.full_nodes != 0 {
+        let reserve = unsafe {
+            slots::Reserve::new(&output.nodes, capacity::Count::new(selected.full_nodes))
+        };
+        unsafe {
+            reserve.move_through::<false>(&input.nodes, selected.first, selected.last, &mut links)
+        };
+    }
+    links
+}
+
+impl<'d> Header<storage::NonEmpty<resident::Shared<'d>>> {
+    /// # Safety
+    /// input is a distinct live root. The sole keys own disjoint partitions;
+    /// target belongs to self and source belongs to input. whole is the exact
+    /// unchanged source length, and 0 < amount <= whole.
+    /// EDGE is zero with an already retained target root, or one with an empty
+    /// target and its disjoint uninitialized final root field.
+    pub unsafe fn try_move_foreign<const EDGE: usize>(
+        &self,
+        target: &mut Key,
+        input: &Self,
+        source: &mut Key,
+        amount: NonZero<usize>,
+        whole: usize,
+        root_slot: [&mut mem::MaybeUninit<raw::Owner<Self>>; EDGE],
+    ) -> Result<(), segments::Error> {
+        let left = target.state();
+        if amount.get() == whole {
+            let right = unsafe { source.occupied() };
+            let added = unsafe { input.totals(&right) };
+            let total = match &left {
+                None => added,
+                Some(left) => unsafe { self.totals(left) }.try_join(added)?,
+            };
+            unsafe {
+                append::<_, _, 1, EDGE>(
+                    self,
+                    target,
+                    left,
+                    right,
+                    [(input, capacity::Count::new(added.nodes.get()))],
+                    root_slot,
+                    total,
+                )
+            }?;
+            *source = Key::EMPTY;
+            return Ok(());
+        }
+        let (selected, []) = unsafe { select_plain::<0>(input, source, amount) };
+        let cut = match &selected.boundary {
+            None => None,
+            Some(boundary) => {
+                let owner = unsafe { &mut *boundary.source };
+                let edge = owner
+                    .get_ref()
+                    .owner()
+                    .try_retain()
+                    .map_err(segments::Error::Retain)?;
+                Some((owner, edge, boundary.amount))
+            }
+        };
+        let total = match &left {
+            None => selected.prefix,
+            Some(left) => unsafe { self.totals(left) }.try_join(selected.prefix)?,
+        };
+        self.nodes
+            .check(capacity::Count::new(selected.prefix.nodes.get()))
+            .map_err(segments::Error::SegmentCapacity)?;
+        let donor = match left {
+            Some(Occupied::Multi(index)) => Some(index),
+            _ => None,
+        };
+        if total.nodes.get() > 1 && donor.is_none() {
+            self.descriptors
+                .check(capacity::Count::new(1))
+                .map_err(segments::Error::ChainCapacity)?;
+        }
+        if const { EDGE != 0 } {
+            root_slot[0].write(self.try_hold().map_err(segments::Error::Retain)?);
+        }
+        let split = match cut {
+            None => slots::Index::NONE,
+            Some((owner, edge, amount)) => unsafe {
+                let value = owner.split_retained(amount, edge);
+                slots::Vacant::insert_one(&self.nodes, value).into_index()
+            },
+        };
+        let moved = unsafe { take_plain_foreign(input, source, self, &selected, split) };
+        unsafe { append_links::<_, _, false>(self, target, left.as_ref(), moved, total, donor) };
+        Ok(())
+    }
+}
+
+/// # Safety
+/// offset is strictly below this unchanged source's length. Every target sum
+/// fits the original outstanding admission.
+pub unsafe fn pop_prefix<const N: usize>(
+    source: &mut Data<'_, (), std::convert::Infallible>,
+    offset: &mut usize,
+    mut targets: [&mut Charge; N],
+) -> (usize, usize) {
+    let mut released = (0, 0);
+    loop {
+        let state = ptr::addr_of_mut!(source.state);
+        let (len, resident) = match &mut source.state {
+            State::Contiguous { .. } => return released,
+            State::Plain { root, key } => match unsafe { key.occupied() } {
+                Occupied::Single(_) => return released,
+                Occupied::Multi(index) => {
+                    let input = root.get();
+                    let descriptor = unsafe { input.descriptors.value(index) };
+                    let head = descriptor.links.head_raw();
+                    let len = unsafe { input.nodes.value(head) }.len().get();
+                    if len > *offset {
+                        return released;
+                    }
+                    *offset -= len;
+                    let resident = unsafe { pop_plain(ptr::from_mut(root), state, index, len) };
+                    (len, resident)
+                }
+            },
+            State::Ranges { ranges, .. } | State::Ranged { ranges, .. } => match *ranges {},
+        };
+        if N != 0 && resident != 0 {
+            for target in &mut targets {
+                hold::add(target, len, resident, 1);
+            }
+        }
+        released.0 += resident;
+        released.1 += 1;
+    }
+}
+
+// root and output name fields of the same exclusively borrowed State::Plain.
+// index is that key's live Multi descriptor and len is its unchanged head span.
+unsafe fn pop_plain<'d, R: Copy>(
+    root: *mut raw::Owner<Header<storage::NonEmpty<resident::Shared<'d>>>>,
+    output: *mut State<'d, (), R>,
+    index: slots::Index,
+    len: usize,
+) -> usize {
+    let input = unsafe { (*root).get() };
+    let descriptor = unsafe { &mut *input.descriptors.value_ptr(index) };
+    let head = descriptor.links.head_raw();
+    let stored = unsafe { input.nodes.value(head) };
+    let resident = buffer::Residency::resident(stored);
+    let _owner = unsafe { ptr::read(stored.get_ref().owner()) };
+    if descriptor.totals.nodes.get() == 2 {
+        let tail = descriptor.links.tail_raw();
+        drop(unsafe { input.descriptors.detached(index) });
+        drop(unsafe { slots::Vacant::detached(&input.nodes, head) });
+        let remaining = unsafe { input.nodes.take::<_, true>(tail) };
+        let original = unsafe { ptr::read(root) };
+        unsafe {
+            ptr::write(
+                output,
+                State::Contiguous {
+                    owner: remaining,
+                    inline: (),
+                },
+            )
+        };
+        drop(original);
+    } else {
+        unsafe { descriptor.remove_front(input.nodes.next(head), len, resident) };
+        drop(unsafe { slots::Vacant::detached(&input.nodes, head) });
+    }
+    resident
+}
+
+/// # Safety
+/// len is this unchanged Data's first-span length, or zero if empty.
+/// Every target sum fits the original outstanding admission.
+pub unsafe fn pop_front<const N: usize>(
+    source: &mut Option<Data<'_, (), impl Copy>>,
+    len: usize,
+    targets: [&mut Charge; N],
+) -> usize {
+    let output = ptr::from_mut(source);
+    let Some(source) = source.as_mut() else {
+        return 0;
+    };
+    let state = ptr::addr_of_mut!(source.state);
+    let resident = match &mut source.state {
+        State::Contiguous { owner, .. } => {
+            let resident = buffer::Residency::resident(owner);
+            unsafe {
+                ptr::drop_in_place(source);
+                ptr::write(output, None);
+            }
+            resident
+        }
+        State::Ranges { owner, .. } => {
+            if owner.pop_front() {
+                if N != 0 && owner.resident() != 0 {
+                    for target in targets {
+                        hold::add(target, len, 0, 0);
+                    }
+                }
+                return 0;
+            }
+            let resident = owner.resident();
+            unsafe {
+                ptr::drop_in_place(source);
+                ptr::write(output, None);
+            }
+            resident
+        }
+        State::Plain { root, key } => match unsafe { key.occupied() } {
+            Occupied::Single(index) => {
+                let input = root.get();
+                let stored = unsafe { input.nodes.value(index) };
+                let resident = buffer::Residency::resident(stored);
+                let _owner = unsafe { ptr::read(stored.get_ref().owner()) };
+                drop(unsafe { slots::Vacant::detached(&input.nodes, index) });
+                let _root = unsafe { ptr::read(root) };
+                unsafe { ptr::write(output, None) };
+                resident
+            }
+            Occupied::Multi(index) => unsafe { pop_plain(ptr::from_mut(root), state, index, len) },
+        },
+        State::Ranged { root, key, ranges } => {
+            let ranges = *ranges;
+            let input = unsafe { &*ptr::from_ref(root.get()) };
+            let (head, descriptor) = match unsafe { key.occupied() } {
+                Occupied::Single(index) => (index, None),
+                Occupied::Multi(index) => {
+                    let head = unsafe { input.descriptors.value(index) }.links.head_raw();
+                    (head, Some(index))
+                }
+            };
+            let resident = match unsafe { &mut *input.nodes.value_ptr(head) } {
+                Part::Contiguous(owner) => {
+                    let resident = buffer::Residency::resident(owner);
+                    let _owner = unsafe { ptr::read(owner.get_ref().owner()) };
+                    unsafe { retire_ranged(root, output, descriptor, head, len, resident, ranges) };
+                    resident
+                }
+                Part::Ranges(owner, _) => {
+                    if owner.pop_front() {
+                        let resident = if N == 0 { 0 } else { owner.resident() };
+                        match descriptor {
+                            None => {
+                                let original = unsafe { ptr::read(root) };
+                                drop(unsafe { write_node(input, head, output, ranges) });
+                                drop(original);
+                            }
+                            Some(index) => {
+                                let row = unsafe { &mut *input.descriptors.value_ptr(index) };
+                                row.totals.logical =
+                                    unsafe { NonZero::new_unchecked(row.totals.logical.get() - 1) };
+                                row.totals.len =
+                                    unsafe { NonZero::new_unchecked(row.totals.len.get() - len) };
+                            }
+                        }
+                        if resident != 0 {
+                            for target in targets {
+                                hold::add(target, len, 0, 0);
+                            }
+                        }
+                        return 0;
+                    }
+                    let resident = owner.resident();
+                    let _owner = unsafe { ptr::read(&owner.owner) };
+                    unsafe { retire_ranged(root, output, descriptor, head, len, resident, ranges) };
+                    resident
+                }
+            };
+            resident
+        }
+    };
+    if N != 0 && resident != 0 {
+        for target in targets {
+            hold::add(target, len, resident, 1);
+        }
+    }
+    resident
+}
+
+// root is the root field of this same original State::Ranged, exclusively
+// borrowed by the caller. Its original head destruction was moved out and is
+// kept alive until return. No field reference is passed across parent writes.
+unsafe fn retire_ranged<'d, R: Copy>(
+    root: *mut raw::Owner<Header<Part<'d>, NonZero<u32>>>,
+    output: *mut Option<Data<'d, (), R>>,
+    descriptor: Option<slots::Index>,
+    head: slots::Index,
+    len: usize,
+    resident: usize,
+    ranges: R,
+) {
+    let input = unsafe { (*root).get() };
+    match descriptor {
+        None => {
+            let original = unsafe { ptr::read(root) };
+            unsafe { ptr::write(output, None) };
+            drop(unsafe { slots::Vacant::detached(&input.nodes, head) });
+            drop(original);
+        }
+        Some(index) => {
+            let row = unsafe { &mut *input.descriptors.value_ptr(index) };
+            let after = unsafe { input.nodes.next(head) };
+            if row.totals.nodes.get() == 2 {
+                drop(unsafe { slots::Vacant::detached(&input.nodes, head) });
+                drop(unsafe { input.descriptors.detached(index) });
+                let original = unsafe { ptr::read(root) };
+                drop(unsafe { write_node(input, after, output, ranges) });
+                drop(original);
+            } else {
+                drop(unsafe { slots::Vacant::detached(&input.nodes, head) });
+                row.totals.logical =
+                    unsafe { NonZero::new_unchecked(row.totals.logical.get() - 1) };
+                unsafe { row.remove_front(after, len, resident) };
+            }
+        }
+    }
+}
+
+impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
+    pub fn next_part(input: &mut Option<Self>) -> Option<Part<'d, R>> {
+        let source = ptr::from_mut(input);
+        let input = input.as_mut()?;
+        let part = match &mut input.state {
+            State::Contiguous { owner, .. } => {
+                let owner = unsafe { ptr::read(owner) };
+                unsafe { ptr::write(source, None) };
+                Part::Contiguous(owner)
+            }
+            State::Ranges { owner, ranges } => {
+                let owner = unsafe { ptr::read(owner) };
+                let ranges = *ranges;
+                unsafe { ptr::write(source, None) };
+                Part::Ranges(owner, ranges)
+            }
+            State::Plain { root, key } => {
+                let input = root.get();
+                let owner = match unsafe { key.occupied() } {
+                    Occupied::Single(index) => {
+                        let owner = unsafe { input.nodes.take::<_, true>(index) };
+                        let original = unsafe { ptr::read(root) };
+                        unsafe { ptr::write(source, None) };
+                        drop(original);
+                        owner
+                    }
+                    Occupied::Multi(index) => {
+                        let row = unsafe { &mut *input.descriptors.value_ptr(index) };
+                        let head = row.links.head_raw();
+                        let next = unsafe { input.nodes.next(head) };
+                        let owner = unsafe { input.nodes.take::<_, true>(head) };
+                        if row.totals.nodes.get() == 2 {
+                            drop(unsafe { input.descriptors.detached(index) });
+                            *key = Key::single(next);
+                        } else {
+                            unsafe {
+                                row.remove_front(
+                                    next,
+                                    owner.len().get(),
+                                    buffer::Residency::resident(&owner),
+                                )
+                            };
+                        }
+                        owner
+                    }
+                };
+                Part::Contiguous(owner)
+            }
+            State::Ranged { root, key, ranges } => {
+                let proof = *ranges;
+                let input = root.get();
+                let part = match unsafe { key.occupied() } {
+                    Occupied::Single(index) => {
+                        let part = unsafe { input.nodes.take::<_, true>(index) };
+                        let original = unsafe { ptr::read(root) };
+                        unsafe { ptr::write(source, None) };
+                        drop(original);
+                        part
+                    }
+                    Occupied::Multi(index) => {
+                        let row = unsafe { &mut *input.descriptors.value_ptr(index) };
+                        let head = row.links.head_raw();
+                        let next = unsafe { input.nodes.next(head) };
+                        let part = unsafe { input.nodes.take::<_, true>(head) };
+                        if row.totals.nodes.get() == 2 {
+                            drop(unsafe { input.descriptors.detached(index) });
+                            *key = Key::single(next);
+                        } else {
+                            row.totals.logical = unsafe {
+                                NonZero::new_unchecked(
+                                    row.totals.logical.get() - part.count().get(),
+                                )
+                            };
+                            unsafe { row.remove_front(next, part.len().get(), part.resident()) };
+                        }
+                        part
+                    }
+                };
+                match part {
+                    Part::Contiguous(owner) => Part::Contiguous(owner),
+                    Part::Ranges(owner, ()) => Part::Ranges(owner, proof),
+                }
+            }
+        };
+        Some(part)
+    }
+}
+
+// The caller admitted the complete byte extent and owns this decoded key.
+pub(super) unsafe fn copy_whole<'d>(
+    root: &Header<storage::NonEmpty<resident::Shared<'d>>>,
+    key: &mut Key,
+    original: Occupied,
+    mut output: *mut u8,
+) {
+    *key = Key::EMPTY;
+    match original {
+        Occupied::Single(index) => {
+            let owner = unsafe { root.nodes.detached(index) };
+            let bytes = owner.get().as_ref();
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        }
+        Occupied::Multi(index) => {
+            let descriptor = unsafe { root.descriptors.detached(index) };
+            let nodes =
+                unsafe { slots::Drain::new(&root.nodes, descriptor.get().links.head_raw()) };
+            for owner in nodes {
+                let bytes = owner.get().as_ref();
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                output = unsafe { output.add(bytes.len()) };
+            }
+            drop(descriptor);
+        }
+    }
+}
+
+/// # Safety
+/// page contains at least one admitted range. Its bytes and source remain unchanged.
+pub unsafe fn try_page<'a, 'd, N: buffer::raw::Length, E>(
+    source: &mut Option<Data<'d>>,
+    page: buffer::hold::ranges::Set<'a, &mut storage::Owned, N>,
+) -> Result<
+    buffer::Input<
+        (
+            Option<Data<'d>>,
+            crate::base::Either<
+                storage::NonEmpty<resident::Shared<'d>>,
+                buffer::Input<raw::Owner<ranges::Header<'d>>, &'a [(N, N)]>,
+            >,
+        ),
+        (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+    >,
+    E,
+>
+where
+    E: From<crate::alloc::Error> + From<assembly::Error>,
+{
+    let (page, spans, len) = page.into_parts();
+    let len = unsafe { NonZero::new_unchecked(len) };
+    // SAFETY: this nonempty Set admitted the complete u32 range count.
+    let logical = unsafe { NonZero::new_unchecked(spans.len() as u32) };
+    let last = if logical.get() == 1 {
+        // SAFETY: the Set admitted this sole nonempty range.
+        let &(start, end) = unsafe { &*spans.as_ptr() };
+        let mut owner = resident::Shared::from(mem::take(page).freeze());
+        unsafe {
+            buffer::bytes::scope::raw::project(&mut owner, start.into_usize()..end.into_usize())
+        };
+        crate::base::Either::Left(unsafe { storage::NonEmpty::assume(owner) })
+    } else {
+        let owner = ranges::Header::try_freeze(page)?;
+        // SAFETY: freezing preserves this Set's origin and every admitted range.
+        crate::base::Either::Right(unsafe { buffer::Input::from_parts(owner, spans) })
+    };
+    let prior: Totals<NonZero<u32>> = match source.as_ref() {
+        None => {
+            // SAFETY: this nonempty Set admitted its positive exact byte sum.
+            let proof = (len, logical, NonZero::<u32>::MIN);
+            // SAFETY: only the final page contributes to these admitted totals.
+            return Ok(unsafe { buffer::Input::from_parts((None, last), proof) });
+        }
+        Some(source) => match &source.state {
+            State::Contiguous { owner, .. } => Totals::<()>::inline(owner).into(),
+            State::Ranges { owner, .. } => Totals::ranges(owner),
+            State::Plain { root, key } => unsafe { root.get().totals(&key.occupied()) }.into(),
+            State::Ranged { root, key, .. } => unsafe { root.get().totals(&key.occupied()) },
+        },
+    };
+    let resident = match &last {
+        crate::base::Either::Left(owner) => buffer::Residency::resident(owner),
+        crate::base::Either::Right(input) => {
+            buffer::Residency::resident(input.source.get().source())
+        }
+    };
+    let added = Totals {
+        nodes: NonZero::<u32>::MIN,
+        logical,
+        len,
+        resident,
+    };
+    let total = prior.try_join(added).map_err(assembly::Error::Total)?;
+    // SAFETY: the nonempty page contributes positive bytes to this checked sum.
+    let proof = (total.len, total.logical, total.nodes);
+    let source = (source.take(), last);
+    // SAFETY: this exact source tuple retains the admitted total and range origins.
+    Ok(unsafe { buffer::Input::from_parts(source, proof) })
+}
+
+impl<'a, 'd, N: buffer::raw::Length>
+    buffer::Input<
+        (
+            Option<Data<'d>>,
+            crate::base::Either<
+                storage::NonEmpty<resident::Shared<'d>>,
+                buffer::Input<raw::Owner<ranges::Header<'d>>, &'a [(N, N)]>,
+            >,
+        ),
+        (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+    >
+{
+    pub fn len(&self) -> usize {
+        self.proof.0.get()
+    }
+    pub fn count(&self) -> segments::Count {
+        segments::Count::new(self.proof.1.get())
+    }
+    pub fn part_count(&self) -> segments::Count {
+        segments::Count::new(self.proof.2.get())
     }
 }

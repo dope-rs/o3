@@ -1,5 +1,9 @@
 use crate::{
-    buffer::{pool, storage::alloc, write::consume},
+    buffer::{
+        pool,
+        storage::{self, alloc},
+        write::consume,
+    },
     mem::{credit, rc},
 };
 
@@ -10,6 +14,16 @@ pub enum AllocError {
     Retain(rc::Error),
     Layout(pool::LayoutError),
     Exhausted(crate::alloc::Exhausted),
+}
+
+impl From<storage::AllocError<credit::Error>> for AllocError {
+    fn from(error: storage::AllocError<credit::Error>) -> Self {
+        match error {
+            storage::AllocError::Capacity(error) => Self::Capacity(error),
+            storage::AllocError::Exhausted(error) => Self::Exhausted(error),
+            storage::AllocError::Budget(error) => Self::Budget(error),
+        }
+    }
 }
 
 impl From<alloc::Error<credit::Error>> for AllocError {

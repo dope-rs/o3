@@ -3,14 +3,14 @@ pub mod common;
 use std::cell::Cell;
 
 use common::{Counted, alloc::system::Tracker};
-use o3::depot::{capacity::Count, heap::queue};
+use o3::depot::{capacity::Count, heap::raw::Min};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn owns_two_orders_and_one_bounded_pass() {
-    let (created, counts) = Tracker::measure(|| queue::Min::<u64, String>::try_new(Count::new(3)));
+    let (created, counts) = Tracker::measure(|| Min::<u64, String>::try_new(Count::new(3)));
     let mut queue = created.expect("three resident slots");
     assert_eq!(counts[0], 1);
     assert_eq!(queue.capacity(), 3);
@@ -19,40 +19,48 @@ fn owns_two_orders_and_one_bounded_pass() {
     let input = [String::from("a"), String::from("b"), String::from("c")];
     let (output, counts) = Tracker::measure(|| {
         for (priority, value) in [30, 10, 20].into_iter().zip(input) {
-            queue.vacant().expect("original free slot").push_back(priority, value);
+            let mut entry = queue.vacant().expect("original free slot");
+            entry.slot().get_mut().write(value);
+            unsafe { entry.publish(priority) };
         }
         assert!(queue.vacant().is_none());
         assert_eq!(queue.min(), Some(&10));
-        {
-            let pass = queue.sweep();
-            assert_eq!(pass.len(), 3);
-        }
-        assert_eq!(queue.len(), 3);
+        assert!(queue.remove_min(&9).is_none());
         {
             let mut pass = queue.sweep();
+            assert_eq!(pass.len(), 3);
             for expected in ["a", "b", "c"] {
                 let mut front = pass.next().expect("initial cardinality");
                 assert_eq!(front.get_mut().as_str(), expected);
-                front.move_to_back();
+                front.rotate();
             }
             assert!(pass.next().is_none());
         }
-        let (priority, b) = queue.min_entry().expect("minimum").pop();
-        assert_eq!(priority, 10);
+        let b = queue
+            .remove_min(&10)
+            .expect("inclusive minimum")
+            .into_inner();
         let a = {
             let mut pass = queue.sweep();
             assert_eq!(pass.len(), 2);
-            let (priority, a) = pass.next().expect("first admitted head").remove();
-            assert_eq!(priority, 30);
+            let a = pass
+                .next()
+                .expect("first admitted head")
+                .remove()
+                .into_inner();
             let mut second = pass.next().expect("remaining admitted head");
             assert_eq!(second.get_mut().as_str(), "c");
-            second.move_to_back();
+            second.rotate();
             assert!(pass.next().is_none());
             a
         };
-        let (priority, c) = queue.front().expect("rotated survivor").remove();
-        assert_eq!(priority, 20);
-        assert!(queue.is_empty());
+        let c = queue
+            .sweep()
+            .next()
+            .expect("rotated survivor")
+            .remove()
+            .into_inner();
+        assert_eq!(queue.len(), 0);
         assert!(queue.sweep().next().is_none());
         [a, b, c]
     });
@@ -61,30 +69,29 @@ fn owns_two_orders_and_one_bounded_pass() {
 }
 
 #[test]
-fn ordering_and_retirement_preserve_both_owners() {
-    use common::depot::heap::observed::Priority;
-
-    let comparisons = Cell::new(0);
-    let priorities = Cell::new(0);
+fn retirement_consumes_the_original_value_once() {
     let values = Cell::new(Some(0));
-    let compare = || {
-        assert_eq!((priorities.get(), values.get()), (0, Some(0)));
-        comparisons.set(comparisons.get() + 1);
-    };
-    let release = || priorities.set(priorities.get() + 1);
-    let mut queue = queue::Min::try_new(Count::new(3)).expect("shared heap and resident allocation");
+    let mut selected = std::ptr::null_mut();
+    let mut queue = Min::try_new(Count::new(3)).expect("shared allocation");
     for (priority, value) in [(30, 3), (10, 1), (20, 2)] {
-        queue.vacant().expect("admitted free slot").push_back(
-            Priority::new(priority, &compare, &release),
-            common::Owner { value, drops: Counted(&values) },
-        );
+        let mut entry = queue.vacant().expect("admitted free slot");
+        let mut slot = entry.slot();
+        let value = slot.get_mut().write(common::Owner {
+            value,
+            drops: Counted(&values),
+        });
+        if priority == 10 {
+            selected = value as *mut _;
+        }
+        drop(slot);
+        unsafe { entry.publish(priority) };
     }
-    let removed = queue.min_entry().expect("minimum retains its known position").pop();
-    assert_eq!((removed.0.value, removed.1.value), (10, 1));
-    assert_ne!(comparisons.get(), 0);
-    assert_eq!((priorities.get(), values.get()), (0, Some(0)));
-    drop(queue);
-    assert_eq!((priorities.get(), values.get()), (2, Some(2)));
+    let mut removed = queue.remove_min(&10).expect("known minimum");
+    assert_eq!(removed.get_mut() as *mut _, selected);
+    assert_eq!(removed.get_mut().value, 1);
+    assert_eq!(values.get(), Some(0));
     drop(removed);
-    assert_eq!((priorities.get(), values.get()), (3, Some(3)));
+    assert_eq!(values.get(), Some(1));
+    drop(queue);
+    assert_eq!(values.get(), Some(3));
 }

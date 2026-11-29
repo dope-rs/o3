@@ -38,3 +38,20 @@ impl<'a, T, const G: usize, const N: usize> Group<'a, T, G, N> {
         Some((lane, value))
     }
 }
+
+impl<'a, T, const G: usize, const N: usize> crate::depot::raw::Admit
+    for crate::depot::raw::Proof<Group<'a, T, G, N>, phase::Ready>
+{
+    type Output = Option<
+        crate::depot::raw::Proof<
+            round::Location<&'a round::Lanes<T, G, N>, phase::Head>,
+            phase::Active,
+        >,
+    >;
+
+    fn admit(self) -> Self::Output {
+        let head = self.into_inner().select()?;
+        // SAFETY: selection retains this group's current lane and that lane's front.
+        Some(unsafe { crate::depot::raw::Proof::new(head) })
+    }
+}

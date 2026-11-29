@@ -1,9 +1,7 @@
-use std::pin;
-
 use cycle::Policy;
 
 use crate::depot::arena::slab::{
-    entries, entry,
+    self, entries, entry,
     key::{self, cycle},
     storage,
 };
@@ -47,7 +45,13 @@ where
     }
 
     /// Installs the first value and projects it at its final address.
-    pub fn occupy(mut self, value: T) -> (key::Handle<Tag, MAX>, pin::Pin<&'a mut T>) {
+    pub fn occupy(
+        mut self,
+        value: T,
+    ) -> (
+        key::Handle<Tag, MAX>,
+        slab::Anchored<'a, T, Tag, MAX, RECYCLE, PARTITIONS, S>,
+    ) {
         self.entry.uninit().write(value);
         // SAFETY: the exact reserved value was initialized above.
         unsafe { self.assume_init() }
@@ -57,12 +61,14 @@ where
     /// The exact reserved value is initialized, unborrowed, and was not previously pinned.
     pub(in crate::depot) unsafe fn assume_init(
         self,
-    ) -> (key::Handle<Tag, MAX>, pin::Pin<&'a mut T>) {
+    ) -> (
+        key::Handle<Tag, MAX>,
+        slab::Anchored<'a, T, Tag, MAX, RECYCLE, PARTITIONS, S>,
+    ) {
         let key = self.key();
         // SAFETY: this consumes the same initialized reservation.
         let busy = unsafe { self.entry.assume_init() };
-        // SAFETY: the installed value stays at this slot address for the pinned
-        // owner's full returned loan; the exclusive slot exposes no move-out API.
-        (key, unsafe { pin::Pin::new_unchecked(busy.into_mut()) })
+        // The original pinned owner and selected slot continue through polling and retirement.
+        (key, entry::Slot::from_parts(busy, self.state))
     }
 }

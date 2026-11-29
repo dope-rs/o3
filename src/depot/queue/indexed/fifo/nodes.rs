@@ -23,6 +23,19 @@ pub struct NodeEntry<'a, T, P = (), const N: usize = 1, C: raw::ChainCount = u32
     node: &'a Node<T, P, N>,
 }
 
+impl<T, P, const N: usize, C: raw::ChainCount> Default for Store<T, P, N, C> {
+    fn default() -> Self {
+        const { assert!(N > 0) };
+        Self {
+            block: array::Block::empty(
+                // SAFETY: this Count has no nodes or payloads.
+                unsafe { crate::alloc::raw::Empty::assume(capacity::Count::EMPTY) },
+                [const { links::Chain::new() }; N],
+            ),
+        }
+    }
+}
+
 impl<T, P, const N: usize, C: raw::ChainCount> Store<T, P, N, C> {
     pub(in crate::depot::queue::indexed) fn try_count(
         count: capacity::Count,
@@ -135,7 +148,7 @@ impl<T, P, const N: usize, C: raw::ChainCount> NodeEntry<'_, T, P, N, C> {
         unsafe {
             self.store
                 .chain::<Q>()
-                .detach_hook::<true, _>(&hooks, index, &self.node.hooks[Q])
+                .detach_hook::<true, 0, _>(&hooks, index, &self.node.hooks[Q])
         }
         .0
         .idle();
@@ -152,7 +165,7 @@ impl<T, P, const N: usize, C: raw::ChainCount> NodeEntry<'_, T, P, N, C> {
         unsafe {
             self.store
                 .chain::<Q>()
-                .detach_hook::<false, _>(&hooks, index, &self.node.hooks[Q])
+                .detach_hook::<false, 0, _>(&hooks, index, &self.node.hooks[Q])
         }
         .0
         .idle();
@@ -172,7 +185,7 @@ impl<T, P, const N: usize, C: raw::ChainCount> NodeEntry<'_, T, P, N, C> {
         let hooks = Hooks::<_, _, N, C, Q>(self.store);
         let chain = self.store.chain::<Q>();
         let vacant = if LINKED {
-            unsafe { chain.detach_hook::<false, _>(&hooks, index, &self.node.hooks[Q]) }.0
+            unsafe { chain.detach_hook::<false, 0, _>(&hooks, index, &self.node.hooks[Q]) }.0
         } else {
             unsafe { links::Detached::new(&self.node.hooks[Q], index) }
         };

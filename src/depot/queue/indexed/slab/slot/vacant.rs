@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, num::NonZero};
 
 use slab::{Slot, phase};
 
@@ -57,7 +57,10 @@ impl<'a, T, Tag, const MAX: u32, C: crate::depot::raw::Count>
     /// Issues this generation while retaining its cancellation duty in the same slot.
     pub fn key(
         self,
-    ) -> (slab::Handle<Tag, MAX>, Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Issued>) {
+    ) -> (
+        slab::Handle<Tag, MAX>,
+        Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Issued>,
+    ) {
         let key = self.handle();
         (key, self.into_phase(phase::Issued))
     }
@@ -105,7 +108,12 @@ impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count>
 {
     fn link_back(&mut self) {
         // SAFETY: the initialized reservation retains its exact detached slot.
-        unsafe { self.core.chain.link_back(&self.core.block, self.index) };
+        let hook = unsafe { crate::depot::raw::Hooks::hook_raw(&self.core.block, self.index) };
+        unsafe {
+            self.core
+                .chain
+                .link_back(&self.core.block, self.index, hook)
+        };
     }
 }
 
@@ -134,11 +142,11 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         self,
         lane: Index<N>,
     ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C> {
-        // SAFETY: the initialized reservation retains its exact detached slot.
-        unsafe { tagged::Vacant::new(self) }
-            .push_at::<FRONT, N>(lane)
-            .into_inner()
-            .into_phase(phase::Occupied)
+        // SAFETY: the initialized reservation and admitted lane share this original root.
+        let hook = &unsafe { self.core.block.metadata.add(self.index.get()).as_ref() }.hook;
+        let endpoint = unsafe { NonZero::new_unchecked(u32::MAX - lane.index() as u32) };
+        unsafe { tagged::raw::push::<FRONT, _>(&*self.core, endpoint, self.index, hook) };
+        self.into_phase(phase::Occupied)
     }
 }
 
@@ -151,9 +159,7 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
     }
     /// # Safety
     /// This exact selected payload has been initialized once.
-    pub(in crate::depot) unsafe fn assume_init(
-        self,
-    ) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C> {
+    pub(in crate::depot) unsafe fn assume_init(self) -> Slot<'a, T, Tag, MAX, tagged::Hook, N, C> {
         let lane = self.phase.0;
         // SAFETY: the target retains the same initialized, unpublished reservation.
         unsafe { self.into_phase(phase::Vacant).assume_init() }.publish::<false>(lane)

@@ -1,24 +1,11 @@
 use std::{alloc::Layout, num::NonZero};
 
-pub use entry::{Entry, direct::Direct, stored::Stored, vacancy::Vacancy};
+pub use capacity::Capacity;
 
-use crate::{
-    alloc,
-    depot::{capacity::Count, heap, raw::Live},
-};
-
-mod entry;
+use crate::{alloc, depot::capacity::Count};
 
 mod capacity;
-pub mod hole;
-pub mod indexed;
-pub mod keyed;
-pub mod queue;
-mod owner;
-pub(in crate::depot) use capacity::Capacity;
-pub mod resident;
-
-pub(in crate::depot) mod raw;
+pub mod raw;
 
 /// The plane whose layout extension exceeded the allocation bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,168 +13,6 @@ pub enum Plane {
     Entries,
     Positions,
     Residents,
-}
-
-/// Observable effect of one committed heap mutation on its minimum.
-#[must_use = "the minimum change must be consumed by the observing policy"]
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Change {
-    Contents,
-    Minimum,
-}
-
-/// Exact outcome of probing one key for a mutable occupied entry.
-#[must_use = "the probed entry state must be consumed by the mutation policy"]
-pub enum Probe<T> {
-    OutOfRange,
-    Vacant,
-    Occupied(T),
-    Conflict,
-}
-
-const _: () = assert!(std::mem::size_of::<Change>() == 1);
-
-/// One admitted physical identity, before comparing its stored generation.
-pub(in crate::depot::heap) struct Slot<'a, S: heap::raw::Store> {
-    owner: &'a mut S,
-    key: S::Key,
-    position: S::Position,
-}
-
-/// One resolved generation retaining its exact heap and physical slot.
-pub(in crate::depot::heap) enum Lookup<'a, S: heap::raw::Store> {
-    Vacant(heap::Vacancy<&'a mut S, S::Key>),
-    Occupied(heap::Entry<&'a mut S, S::Key>),
-    Conflict(heap::Entry<&'a mut S, S::Key>),
-}
-
-impl<'a, S: heap::raw::Store> Slot<'a, S> {
-    pub(in crate::depot::heap) fn new(owner: &'a mut S, key: S::Key) -> Option<Self> {
-        let position = *owner
-            .positions()
-            .get(crate::depot::raw::Address::index(key))?;
-        Some(Self {
-            owner,
-            key,
-            position,
-        })
-    }
-
-    /// Consumes the original physical admission without repeating its bounds check.
-    pub(in crate::depot::heap) fn from_source<C>(
-        live: Live<(&'a mut S, C), S::Key, ()>,
-    ) -> (Self, C) {
-        let ((owner, context), key) = live.into_inner();
-        // SAFETY: Live retains this exact initialized reverse-map position and owner.
-        let position = unsafe {
-            *owner
-                .positions()
-                .get_unchecked(crate::depot::raw::Address::index(key))
-        };
-        (
-            Self {
-                owner,
-                key,
-                position,
-            },
-            context,
-        )
-    }
-
-    pub(in crate::depot::heap) fn map<C, T>(
-        self,
-        context: C,
-        vacant: impl FnOnce(heap::Vacancy<&'a mut S, S::Key>, C) -> T,
-        occupied: impl FnOnce(heap::Entry<&'a mut S, S::Key>, C) -> T,
-    ) -> T {
-        let Self {
-            owner,
-            key,
-            position,
-        } = self;
-        match <S::Position as crate::depot::raw::Link>::item(position) {
-            // SAFETY: this absent reverse-map identity leaves one spare entry.
-            None => vacant(unsafe { heap::Vacancy::new(owner, key) }, context),
-            Some(position) => {
-                // SAFETY: the retained reverse map identifies this owner's initialized entry.
-                let entry = unsafe {
-                    heap::Entry::new(owner, crate::depot::raw::Word::offset(position), key)
-                };
-                occupied(entry, context)
-            }
-        }
-    }
-
-    pub(in crate::depot::heap) fn lookup(self) -> Lookup<'a, S> {
-        self.map(
-            (),
-            |entry, ()| Lookup::Vacant(entry),
-            |entry, ()| {
-                if entry.value().identity == entry.next {
-                    Lookup::Occupied(entry)
-                } else {
-                    Lookup::Conflict(entry)
-                }
-            },
-        )
-    }
-
-    pub(in crate::depot::heap) fn replace(self, priority: S::Priority) {
-        self.map(
-            priority,
-            |vacant, priority| vacant.prepare(priority).store(),
-            |entry, priority| {
-                heap::raw::Hole::replace::<false>(entry.prepare_key(priority));
-            },
-        );
-    }
-
-    pub(in crate::depot::heap) fn clear(self) {
-        self.map(
-            (),
-            |_, ()| {},
-            |entry, ()| {
-                entry.with_key(()).clear();
-            },
-        );
-    }
-
-    pub(in crate::depot::heap) fn retire(self) {
-        self.map(
-            (),
-            |_, ()| {},
-            |entry, ()| {
-                if entry.value().identity == entry.next {
-                    entry.with_key(()).clear();
-                }
-            },
-        );
-    }
-}
-
-impl<'a, S: heap::raw::Store> Lookup<'a, S> {
-    pub(in crate::depot::heap) fn try_new(
-        owner: &'a mut S,
-        key: S::Key,
-    ) -> Result<Self, keyed::Error<S::Key>> {
-        let capacity = owner.positions().len();
-        Ok(Slot::new(owner, key)
-            .ok_or(keyed::Error { key, capacity })?
-            .lookup())
-    }
-
-    pub(in crate::depot::heap) fn probe<T>(
-        owner: &'a mut S,
-        key: S::Key,
-        occupied: impl FnOnce(heap::Entry<&'a mut S, S::Key>) -> T,
-    ) -> heap::Probe<T> {
-        match Slot::new(owner, key).map(Slot::lookup) {
-            None => heap::Probe::OutOfRange,
-            Some(Self::Vacant(_)) => heap::Probe::Vacant,
-            Some(Self::Occupied(entry)) => heap::Probe::Occupied(occupied(entry)),
-            Some(Self::Conflict(_)) => heap::Probe::Conflict,
-        }
-    }
 }
 
 /// Exact failure to construct or grow a heap allocation.
@@ -199,7 +24,7 @@ pub enum Error<C = Count> {
     },
     Layout {
         capacity: C,
-        plane: heap::Plane,
+        plane: Plane,
         entries: Layout,
         positions: Layout,
         residents: Layout,

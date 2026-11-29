@@ -205,38 +205,13 @@ fn empty_copy_is_free() {
 }
 
 #[test]
-fn build_keeps_source() {
-    let source = [17, 29];
-    let (result, activity) = Tracker::measure(|| {
-        storage::Exact::try_build(8, |out| {
-            out.write_slice(b"partial")
-                .as_ref()
-                .expect("required fixture outcome");
-            Err(source.as_slice())
-        })
-    });
-
-    let error = match result {
-        Err(storage::BuildError::Build(error)) => Some(error),
-        _ => None,
-    }
-    .expect("the callback failure must reach its caller intact");
-    assert_eq!(error, source);
-    assert_eq!(error.as_ptr(), source.as_ptr());
-    assert_eq!((activity[0], activity[2]), (1, 1));
-    assert_eq!(activity[1], activity[3]);
-}
-
-#[test]
 fn short_build_frees_owner() {
-    let (result, activity) =
-        Tracker::measure(|| storage::Exact::try_build(5, |out| out.write_slice(b"four")));
-
-    let gap = match result {
-        Err(storage::BuildError::Length(gap)) => Some(gap),
-        _ => None,
-    }
-    .expect("underfill must return the exact missing span");
+    let (result, activity) = Tracker::measure(|| {
+        let mut owner = storage::Owned::try_with(5).expect("exact capacity");
+        owner.write_slice(b"four").expect("partial prefix");
+        storage::Exact::try_from(owner)
+    });
+    let gap = result.expect_err("underfill must return the exact missing span");
     let (expected, actual) = gap.into_parts();
     assert_eq!((expected.get(), actual), (5, 4));
     assert_eq!((activity[0], activity[2]), (1, 1));
@@ -244,30 +219,11 @@ fn short_build_frees_owner() {
 }
 
 #[test]
-fn exhaustion_skips_build() {
-    let mut invoked = false;
-    let (result, activity) = Tracker::measure(|| {
-        Tracker::fail_after(0, || {
-            storage::Exact::try_build(5, |out| {
-                invoked = true;
-                out.write_slice(b"exact")
-            })
-        })
-    });
-    assert!(!invoked, "allocation failure must precede the callback");
-    assert!(matches!(
-        result,
-        Err(storage::BuildError::Exhausted(alloc::Exhausted))
-    ));
-    assert_eq!(activity, [0; 4]);
-}
-
-#[test]
 fn build_transfers() {
     let (result, allocs) = Tracker::measure(|| {
-        storage::Exact::try_build(5, |out| {
-            b"exact".iter().try_for_each(|byte| out.write_byte(*byte))
-        })
+        let mut owner = storage::Owned::try_with(5).expect("exact capacity");
+        owner.write_slice(b"exact").expect("exact bytes");
+        storage::Exact::try_from(owner)
     });
     let exact = (result).expect("the complete writer must produce an exact owner");
     assert_eq!((allocs[0], allocs[2]), (1, 0));
@@ -282,18 +238,11 @@ fn build_transfers() {
 }
 
 #[test]
-fn empty_build_calls() {
-    let mut called = false;
+fn empty_exact_is_free() {
     let (result, activity) = Tracker::measure(|| {
-        Tracker::fail_after(0, || {
-            storage::Exact::try_build(0, |out| {
-                called = true;
-                out.write_slice(&[])
-            })
-        })
+        Tracker::fail_after(0, || storage::Exact::try_from(storage::Owned::new()))
     });
-    let exact = (result).expect("empty construction must succeed without allocation");
-    assert!(called);
+    let exact = result.expect("empty construction must succeed without allocation");
     assert!(exact.as_slice().is_empty());
     assert_eq!(activity, [0; 4]);
 }

@@ -32,7 +32,7 @@ impl<T: Copy, const G: usize, const N: usize> Head<'_, T, G, N> {
         Self(self.0.rotate())
     }
 
-    pub(super) fn consume(source: depot::raw::Proof<Self, phase::Active>) -> T {
+    pub fn consume(source: depot::raw::Proof<Self, phase::Active>) -> T {
         let head = source.into_inner();
         let value = head.get();
         // SAFETY: projection preserves the same owner's exact active-front membership.

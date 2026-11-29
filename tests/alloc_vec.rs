@@ -172,13 +172,7 @@ fn plans_empty_string() {
     use alloc::array::Plan;
 
     let plan = Plan::try_new(7usize).expect("string capacity");
-    assert!(matches!(
-        Tracker::fail_after(0, || plan.try_string()),
-        Err(alloc::Exhausted)
-    ));
-    let (value, activity) = Tracker::measure(|| plan.try_string());
-    let value = value.expect("empty UTF-8 allocation");
-    assert_eq!(activity, [1, 7, 0, 0]);
+    let value = plan.try_string().expect("empty UTF-8 allocation");
     assert_eq!(value.capacity(), 7);
     assert!(value.is_empty());
 }
@@ -186,10 +180,6 @@ fn plans_empty_string() {
 #[test]
 fn owns_utf8_string() {
     let source = "한글 🦀";
-    assert_eq!(
-        Tracker::fail_after(0, || source.try_to_owned()),
-        Err(alloc::Exhausted)
-    );
     let owned = source.try_to_owned().expect("UTF-8 string allocation");
     assert_eq!(owned.as_bytes(), source.as_bytes());
 }

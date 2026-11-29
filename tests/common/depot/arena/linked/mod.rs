@@ -91,7 +91,6 @@ impl Head {
         unsafe { pool.iter(&self.raw) }.map(|node| (node.key, &node.value))
     }
 }
-pub mod reserve;
 
 pub const NONE: u32 = <u32 as depot::raw::Link>::NONE;
 
