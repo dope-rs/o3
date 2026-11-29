@@ -1,6 +1,6 @@
-use std::{mem, ops, ptr};
+use std::{mem, ops, ptr, slice};
 
-use crate::buffer::{self, storage::Owned};
+use crate::buffer::{self, storage::Owned, write};
 
 impl<P: crate::buffer::raw::Policy> ops::Deref for Owned<P> {
     type Target = [u8];
@@ -29,6 +29,18 @@ impl<P: crate::buffer::raw::Policy> Owned<P> {
 
     pub fn len(&self) -> usize {
         self.len as usize
+    }
+
+    /// Borrows this allocation and advances its initialized prefix directly.
+    pub fn writer(&mut self) -> write::Slice<'_, &mut u32, u32> {
+        let (base, capacity) = match &mut self.allocation {
+            Some(heap) => (heap.as_mut_ptr(), heap.capacity().get() as usize),
+            None => (ptr::NonNull::dangling().as_ptr(), 0),
+        };
+        // SAFETY: the unique heap retains its complete range and disjoint initialized count.
+        let bytes = unsafe { slice::from_raw_parts_mut(base, capacity) };
+        // SAFETY: the initialized prefix fits this heap's admitted u32 capacity.
+        unsafe { write::Slice::from_raw_parts(bytes, &mut self.len) }
     }
 
     /// Returns the allocation pointer without borrowing its initialized prefix.

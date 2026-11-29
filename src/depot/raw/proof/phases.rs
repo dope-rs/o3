@@ -1,15 +1,10 @@
-use crate::depot::{
-    capacity, index,
-    queue::{indexed::fifo::staged, links},
-};
+use crate::depot::{capacity, index, queue::links};
 
 pub trait Sealed {}
 
 impl Sealed for capacity::Physical {}
 impl<P> Sealed for index::Initialized<P> {}
 impl<P> Sealed for index::Unborrowed<P> {}
-
-impl Sealed for staged::Exclusive {}
 
 /// Closed numeric domains with built-in operations.
 pub trait Numeric {}

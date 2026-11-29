@@ -34,7 +34,12 @@ fn drains_only_owner_lane() {
         assert_eq!((policy, *front.get()), (17, 99));
     }
     let mut released = Vec::new();
-    assert!(ledger.drain_owner(1, Index::at::<0>(), |value| released.push(value)) == 3);
+    {
+        let mut drain = Drain::new(&mut ledger, 1, Index::at::<0>()).expect("owner lane");
+        while let Some(item) = drain.next_entry() {
+            released.push(item.remove().into_inner());
+        }
+    }
     assert_eq!(released, [10, 11, 12]);
     assert!(ledger.pop_front(Index::at::<0>()) == Some((2, 20)));
     assert!(ledger.pop_front(Index::at::<0>()) == Some((3, 30)));
@@ -142,7 +147,10 @@ fn rolls_back_batch() {
     for key in [1, 2] {
         assert!(ledger.push_back(lane, key, Box::new(key)).is_ok());
         let mut drain = Drain::new(&mut ledger, key, lane).expect("owner");
-        assert_eq!(*drain.next_entry().expect("entry").remove(), key);
+        assert_eq!(
+            *drain.next_entry().expect("entry").remove().into_inner(),
+            key
+        );
         mem::forget(drain);
     }
     assert!(ledger.push_back(lane, 3, Box::new(3)).is_ok());
@@ -183,8 +191,16 @@ fn clears_owned_slots() {
             "required fixture outcome"
         );
     }
+    let pointer = std::ptr::from_ref(ledger.front(Index::at::<0>()).expect("first value"));
     let mut released = Vec::with_capacity(keys.len());
-    let ((), counts) = Tracker::measure(|| ledger.clear(|value| released.push(value)));
+    let ((), counts) = Tracker::measure(|| {
+        ledger.clear(|value| {
+            if released.is_empty() {
+                assert_eq!(std::ptr::from_ref(&*value), pointer);
+            }
+            released.push(value.into_inner());
+        })
+    });
     assert_eq!(counts, [0; 4]);
     assert_eq!(released, keys);
     assert_eq!(ledger.lane_len(Index::at::<0>()), 0);
@@ -197,7 +213,7 @@ fn clears_owned_slots() {
         );
         assert!(ledger.pop_front(Index::at::<0>()) == Some((key, key)));
     }
-    ledger.clear(|value| released.push(value));
+    ledger.clear(|value| released.push(value.into_inner()));
     assert_eq!(released, keys, "clearing an empty ledger releases nothing");
 }
 #[test]
@@ -325,7 +341,12 @@ fn preserves_sparse_lookup() {
         );
     }
     for key in keys.iter().step_by(2).copied() {
-        assert!(ledger.drain_owner(key, Index::at::<0>(), |value| assert_eq!(value, key)) == 1);
+        let mut drain = Drain::new(&mut ledger, key, Index::at::<0>()).expect("owner lane");
+        assert_eq!(
+            drain.next_entry().expect("entry").remove().into_inner(),
+            key
+        );
+        assert!(drain.next_entry().is_none());
     }
     for key in keys.iter().skip(1).step_by(2).copied() {
         let mut seen = None;
@@ -333,7 +354,12 @@ fn preserves_sparse_lookup() {
         assert_eq!(seen, Some(key));
     }
     for key in keys.iter().skip(1).step_by(2).rev().copied() {
-        assert!(ledger.drain_owner(key, Index::at::<0>(), |value| assert_eq!(value, key)) == 1);
+        let mut drain = Drain::new(&mut ledger, key, Index::at::<0>()).expect("owner lane");
+        assert_eq!(
+            drain.next_entry().expect("entry").remove().into_inner(),
+            key
+        );
+        assert!(drain.next_entry().is_none());
     }
     assert_eq!(ledger.lane_len(Index::at::<0>()), 0);
 }
@@ -354,7 +380,12 @@ fn preserves_dense_chains() {
         let mut seen = None;
         ledger.visit_owner(key, Index::at::<0>(), |value| seen = Some(*value));
         assert_eq!(seen, Some(key));
-        assert!(ledger.drain_owner(key, Index::at::<0>(), |value| assert_eq!(value, key)) == 1);
+        let mut drain = Drain::new(&mut ledger, key, Index::at::<0>()).expect("owner lane");
+        assert_eq!(
+            drain.next_entry().expect("entry").remove().into_inner(),
+            key
+        );
+        assert!(drain.next_entry().is_none());
     }
     assert_eq!(ledger.lane_len(Index::at::<0>()), 0);
     assert_eq!(ledger.available(), 512);
@@ -380,12 +411,14 @@ fn drop_finishes_extraction() {
     assert_eq!(ledger.available(), 1);
     assert!(ledger.get(7, Index::at::<0>()) == Some(&11));
     let mut next = 11;
-    assert!(
-        ledger.drain_owner(7, Index::at::<0>(), |value| {
-            assert_eq!(value, next);
+    {
+        let mut drain = Drain::new(&mut ledger, 7, Index::at::<0>()).expect("owner lane");
+        while let Some(item) = drain.next_entry() {
+            assert_eq!(item.remove().into_inner(), next);
             next += 1;
-        }) == 2
-    );
+        }
+    }
+    assert_eq!(next, 13);
     assert_eq!(ledger.available(), 3);
     assert!(
         (ledger.push_back(Index::at::<1>(), 8, 80)).is_ok(),

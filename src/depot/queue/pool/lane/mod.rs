@@ -85,19 +85,21 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
 }
 
 impl<'a, T, S> Lane<'a, T, S> {
-    /// Reserves one slot and retains the disjoint state loan on both outcomes.
-    pub fn reserve(self) -> (Option<slots::Vacant<T, slots::Bound<'a, T>>>, &'a mut S) {
+    /// Reserves one credit and retains the disjoint state loan on both outcomes.
+    pub fn reserve(self) -> (Option<slots::Reserved<T, slots::Bound<'a, T>>>, &'a mut S) {
         // SAFETY: this lane owns its tracked queue in the exact store.
         let owner = unsafe { self.slot.queue.bind(self.store) };
         (
-            unsafe { slots::Vacant::try_reserve(owner) },
+            unsafe { slots::Reserved::try_reserve(owner) },
             &mut self.slot.state,
         )
     }
 
     /// Reserves one exact slot until insertion or cancellation.
     pub fn vacant(&mut self) -> Option<slots::Vacant<T, slots::Bound<'_, T>>> {
-        self.borrow_mut().reserve().0
+        // SAFETY: this lane owns its tracked queue in the exact store.
+        let owner = unsafe { self.slot.queue.bind(self.store) };
+        unsafe { slots::Vacant::try_reserve(owner) }
     }
 
     pub fn push_back(&mut self, value: T) -> Result<(), T> {
@@ -114,9 +116,9 @@ impl<'a, T, S> Lane<'a, T, S> {
         self,
         count: capacity::Count,
     ) -> Result<slots::Reserve<T, slots::Bound<'a, T>>, capacity::Shortage> {
-        // SAFETY: this lane owns its tracked queue in the exact store.
-        let owner = unsafe { self.slot.queue.bind(self.store) };
-        slots::Reserve::try_new(owner, count)
+        self.store.check(count)?;
+        // SAFETY: this exclusive lane retains the complete count just admitted.
+        Ok(unsafe { self.reserve_exact(count) })
     }
 }
 

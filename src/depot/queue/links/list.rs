@@ -1,6 +1,6 @@
 use std::cell;
 
-use crate::depot::queue::{indexed::keyed, links};
+use crate::depot::queue::links;
 
 /// One allocation-free head-only indexed list.
 #[repr(transparent)]
@@ -30,10 +30,10 @@ impl List {
         links::Index::decode(self.0.get())
     }
 
-    /// Projects the initialized endpoint of this retained nonempty list.
-    pub fn front_from(source: crate::depot::raw::Proof<&Self, keyed::NonEmpty>) -> links::Index {
-        // SAFETY: the consumed source proof retains this list's live non-sentinel head.
-        unsafe { links::Index::new_raw(source.into_inner().0.get()) }
+    /// # Safety
+    /// This exact list retains its initialized non-sentinel head.
+    pub unsafe fn front_key(&self) -> links::Index {
+        unsafe { links::Index::new_raw(self.0.get()) }
     }
 
     pub(in crate::depot) fn set(&self, index: Option<links::Index>) {

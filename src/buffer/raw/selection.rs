@@ -14,12 +14,32 @@ pub(in crate::buffer) type Selection<'a, S, P = usize> = buffer::Input<&'a mut S
 impl<S, P> buffer::Input<S, P> {
     /// # Safety
     /// The source retains the original owner and unchanged bytes for this proof.
+    /// Every bound and count in the proof must remain valid for this exact source.
     pub unsafe fn from_parts(source: S, proof: P) -> Self {
         Self { source, proof }
     }
 
     pub fn into_parts(self) -> (S, P) {
         (self.source, self.proof)
+    }
+}
+
+impl<'a, S: buffer::raw::Source> buffer::Input<&'a mut S> {
+    /// # Safety
+    /// This unchanged source has `start <= count <= len` and `count <= MAX`.
+    /// The original source loan used to prove these bounds must have ended.
+    pub unsafe fn prefix<const MAX: u32>(
+        self,
+        start: usize,
+        count: std::num::NonZero<usize>,
+    ) -> Consumed<'a, S, MAX> {
+        buffer::Input {
+            source: self.source,
+            proof: consume::scope::Prefix {
+                start: start as u32,
+                end: std::num::NonZero::<u32>::MIN.saturating_add(count.get() as u32 - 1),
+            },
+        }
     }
 }
 
@@ -110,3 +130,25 @@ const _: () = {
             == size_of::<Slice<'static, 'static, Vec<u8>>>()
     );
 };
+
+impl buffer::Input<&mut buffer::storage::Shared, (usize, usize)> {
+    pub fn try_prefix(
+        self,
+        limit: usize,
+    ) -> Result<Option<buffer::storage::NonEmpty<buffer::storage::Shared>>, crate::mem::rc::Error>
+    {
+        let (start, len) = self.proof;
+        let Some(amount) = std::num::NonZero::new(limit.min(len)) else {
+            return Ok(None);
+        };
+        let mut owner = if amount.get() == len {
+            mem::take(self.source)
+        } else {
+            buffer::raw::Segment::try_clone(&*self.source)?
+        };
+        // SAFETY: this exclusive loan preserves the admitted tail; clamping stays within it.
+        unsafe { scope::raw::project(&mut owner, start..start + amount.get()) };
+        // SAFETY: this same original projection contains the positive clamped prefix.
+        Ok(Some(unsafe { buffer::storage::NonEmpty::assume(owner) }))
+    }
+}

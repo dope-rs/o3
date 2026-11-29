@@ -19,7 +19,7 @@ pub mod borrowed;
 mod growing;
 mod layout;
 pub mod owners;
-mod raw;
+pub(in crate::buffer) mod raw;
 pub mod state;
 
 #[repr(transparent)]

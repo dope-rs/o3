@@ -86,6 +86,10 @@ impl<'ranges, S: buffer::raw::Source, N: buffer::raw::Length> Set<'ranges, S, N>
         Ok(unsafe { Self::from_parts(source, ranges, actual) })
     }
 
+    pub fn into_parts(self) -> (S, &'ranges [(N, N)], usize) {
+        (self.source, self.ranges, self.len)
+    }
+
     pub fn get(&self, index: usize) -> Option<buffer::View<'_, S>> {
         let &(start, end) = self.ranges.get(index)?;
         Some(self.view(start, end))
@@ -119,7 +123,7 @@ impl<'ranges, S: buffer::raw::Source, N: buffer::raw::Length> Set<'ranges, S, N>
 
 impl<N: buffer::raw::Length> Set<'_, &storage::Shared, N> {
     /// Retains every validated range while preserving this plan for retry.
-    pub fn try_retain<'d>(&self) -> Result<segments::Source<'d>, retain::Error> {
+    pub fn try_retain<'d>(&self) -> Result<Option<segments::Data<'d>>, retain::Error> {
         // SAFETY: this Set admitted the ranges against the owner's full visible extent.
         unsafe {
             retain::collect(
@@ -134,7 +138,7 @@ impl<N: buffer::raw::Length> Set<'_, &storage::Shared, N> {
 
 impl<N: buffer::raw::Length> Set<'_, buffer::View<'_, storage::Shared>, N> {
     /// Retains every validated range while preserving this plan for retry.
-    pub fn try_retain<'d>(&self) -> Result<segments::Source<'d>, retain::Error> {
+    pub fn try_retain<'d>(&self) -> Result<Option<segments::Data<'d>>, retain::Error> {
         // SAFETY: the Set's offsets start at this view, which borrows exactly this owner.
         unsafe { retain::collect(self.source, self.ranges, self.count(), self.len) }
     }
@@ -143,10 +147,11 @@ impl<N: buffer::raw::Length> Set<'_, buffer::View<'_, storage::Shared>, N> {
 impl<'d, N: buffer::raw::Length> Set<'_, resident::Shared<'d>, N> {
     pub fn try_retain(
         self,
-    ) -> Result<segments::Source<'d>, Rejected<resident::Shared<'d>, crate::alloc::Error>> {
+    ) -> Result<Option<segments::Data<'d>>, Rejected<resident::Shared<'d>, crate::alloc::Error>>
+    {
         let count = self.count();
         // SAFETY: the owned source retains every admitted range at its original origin.
-        unsafe { segments::Source::from_ranges(self.source, self.ranges, count, self.len) }
+        unsafe { segments::Data::from_ranges(self.source, self.ranges, count, self.len) }
     }
 }
 

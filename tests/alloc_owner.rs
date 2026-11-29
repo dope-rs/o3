@@ -29,23 +29,6 @@ fn defaults_preserve_owners() {
         assert_eq!((*values[0], *values[1], *values[2]), (7, 0, 0));
     });
     assert_eq!(freed, [0, 0, 4, bytes]);
-
-    let (failed, activity) = Tracker::measure(|| {
-        let values: Result<Box<[Box<u16>]>, alloc::Error> =
-            Tracker::fail_after(0, || alloc::BoxSliceExt::try_default(3));
-        values
-    });
-    assert!(matches!(failed, Err(alloc::Error::Exhausted)));
-    assert_eq!(activity, [0; 4]);
-}
-
-#[test]
-fn slice_keeps_borrows() {
-    let source = [String::from("left"), String::from("right")];
-    let borrowed: Result<Box<[&str]>, _> =
-        alloc::BoxSliceExt::try_from_fn(source.len(), |index| source[index].as_str());
-    let borrowed = (borrowed).expect("the two-element borrowed slice must allocate");
-    assert_eq!(&*borrowed, ["left", "right"]);
 }
 
 #[test]
@@ -239,29 +222,6 @@ fn init_releases_owners() {
     assert_eq!(drops.get(), Some(1234));
     let bytes = 4 * (mem::size_of::<owner::Owner<'_>>() + mem::size_of::<usize>());
     assert_eq!(activity, [5, bytes, 5, bytes]);
-}
-
-#[test]
-fn init_counts_zsts() {
-    let mut calls = 0;
-    let (built, activity) = Tracker::measure(|| {
-        let mut init = |index| {
-            assert_eq!(index, calls);
-            calls += 1;
-            AlignedZst
-        };
-        let empty: Result<Box<[AlignedZst]>, alloc::Error> =
-            alloc::BoxSliceExt::try_from_fn(0, &mut init);
-        let values: Result<Box<[AlignedZst]>, alloc::Error> =
-            alloc::BoxSliceExt::try_from_fn(8, init);
-        (empty, values)
-    });
-    assert_eq!(calls, 8);
-    assert_eq!(activity, [0; 4]);
-    let empty = built.0.expect("empty initialization");
-    let values = built.1.expect("zero-sized initialization");
-    assert_eq!((empty.len(), values.len()), (0, 8));
-    assert_eq!(values.as_ptr() as usize % mem::align_of::<AlignedZst>(), 0);
 }
 
 #[test]

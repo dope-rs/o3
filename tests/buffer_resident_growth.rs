@@ -6,7 +6,7 @@ use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
     alloc,
     base::cell::region,
-    buffer::{resident, storage},
+    buffer::{resident, storage, write::Sink as _},
 };
 
 #[global_allocator]
@@ -20,12 +20,12 @@ fn grows_and_refunds() {
             let ((), count) = Tracker::count(|| owner.try_reserve(&budget, 0).expect("no growth"));
             assert_eq!(count, 0);
             owner.try_reserve(&budget, 4).expect("initial storage");
-            owner.try_extend(b"abc").expect("initialized prefix");
+            owner.write_slice(b"abc").expect("initialized prefix");
             let ((), count) = Tracker::resizes(|| owner.try_reserve(&budget, 8).expect("delta"));
             assert_eq!(count, 1);
             assert_eq!((owner.capacity(), budget.resident()), (8, 8));
             assert_eq!(owner.as_slice(), b"abc");
-            owner.try_extend(b"de").expect("new spare bytes");
+            owner.write_slice(b"de").expect("new spare bytes");
             let frozen = owner.freeze();
             assert_eq!(frozen.as_slice(), b"abcde");
             drop(frozen);
@@ -39,19 +39,19 @@ fn rejects_without_change() {
     Capacity(8)
         .try_scope(|budget| {
             let mut owner = storage::Owned::try_allocate(&budget, 4).expect("initial storage");
-            owner.try_extend(b"abc").expect("initialized prefix");
+            owner.write_slice(b"abc").expect("initialized prefix");
             let pointer = owner.as_ptr();
             assert!(matches!(
                 owner.try_reserve(&budget, 9),
-                Err(resident::AllocError::Budget(_))
+                Err(storage::AllocError::Budget(_))
             ));
             assert_eq!(
                 Tracker::fail_after(0, || owner.try_reserve(&budget, 8)),
-                Err(resident::AllocError::Exhausted(alloc::Exhausted))
+                Err(storage::AllocError::Exhausted(alloc::Exhausted))
             );
             assert!(matches!(
                 owner.try_reserve(&budget, usize::MAX),
-                Err(resident::AllocError::Capacity(_))
+                Err(storage::AllocError::Capacity(_))
             ));
             assert_eq!((owner.as_ptr(), owner.capacity()), (pointer, 4));
             assert_eq!((owner.as_slice(), budget.resident()), (&b"abc"[..], 4));
@@ -98,7 +98,7 @@ fn splits_and_transfers_admitted_capacity() {
             let output = charge.try_split(5).expect("entire remaining debit");
             assert_eq!((charge.capacity(), budget.available()), (0, 0));
             let mut owner = storage::Owned::try_from_charge(output).expect("admitted storage");
-            owner.try_extend(b"hello").expect("initialized output");
+            owner.write_slice(b"hello").expect("initialized output");
             let frozen = owner.freeze();
             let retained = frozen.try_clone().expect("retain resident storage");
             drop((charge, input, frozen));

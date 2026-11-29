@@ -38,23 +38,26 @@ impl<'a> From<&'a links::Hook> for EndpointHook<'a, u32> {
 
 impl<'a> EndpointHook<'a, u32> {
     /// # Safety
-    /// The hook is exclusively linked at `index` in this head's reciprocal lane.
+    /// The hook is exclusively linked in this head's reciprocal lane.
     /// Only `Index::END` marks an endpoint; every other word is a live node
     /// resolved in the same owner without changing topology.
-    pub(in crate::depot) unsafe fn unlink<H: tagged::raw::Head>(
+    pub(in crate::depot) unsafe fn unlink<
+        const PLANE: usize,
+        H: tagged::raw::Head,
+        S: crate::depot::raw::Hooks<PLANE> + ?Sized,
+    >(
         self,
-        index: links::Index,
         head: &'a H,
-        resolve: impl Fn(links::Index) -> Self,
+        hooks: &S,
     ) {
         let before = self.previous.get();
         let after = self.next.get();
         let neighbor = |word| match links::Index::decode(word) {
-            Some(index) => Neighbor::node(word, resolve(index)),
+            Some(index) => Neighbor::node(word, unsafe { hooks.hook_raw(index) }.into()),
             None => Neighbor::head(word, head),
         };
         // SAFETY: both original neighbors remain live through reciprocal repair.
-        unsafe { self.detach(index, neighbor(before), neighbor(after)) };
+        unsafe { Self::detach(neighbor(before), neighbor(after)) };
     }
 }
 
@@ -124,11 +127,9 @@ impl<W: EndpointWord> EndpointHook<'_, W> {
     }
 
     /// # Safety
-    /// The hook is the exclusive live member at `index`; both neighbors
-    /// resolve its unchanged reciprocal links in the same owner and lane.
+    /// Both neighbors resolve one exclusive member's unchanged reciprocal
+    /// links in the same owner and lane.
     pub(in crate::depot) unsafe fn detach<H: tagged::raw::Head>(
-        self,
-        index: links::Index,
         previous: Neighbor<'_, W, H>,
         next: Neighbor<'_, W, H>,
     ) {
@@ -152,8 +153,6 @@ impl<W: EndpointWord> EndpointHook<'_, W> {
                 }
             }
         }
-        // SAFETY: the reciprocal neighbors have been repaired for this exact hook.
-        unsafe { self.clear(index) };
     }
 
     /// # Safety

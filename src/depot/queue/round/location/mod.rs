@@ -115,9 +115,7 @@ impl<'a, T, const G: usize, const N: usize> Location<&'a round::Lanes<T, G, N>, 
         self
     }
 
-    pub(in crate::depot::queue::round) fn take_active(
-        source: crate::depot::raw::Proof<Self, phase::Active>,
-    ) -> &'a T {
+    pub fn take_active(source: crate::depot::raw::Proof<Self, phase::Active>) -> &'a T {
         let entry = source.into_inner();
         // SAFETY: the source retains this admitted lane and both exact fronts
         // without callbacks between admission and removal.

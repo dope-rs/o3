@@ -1,4 +1,4 @@
-use std::{mem, ops::ControlFlow};
+use std::{mem, ops::ControlFlow, ptr};
 
 use node::Node;
 
@@ -15,13 +15,18 @@ pub struct Table<K: crate::depot::raw::Key, V, const N: usize> {
     pub(in crate::depot) queues: [links::Chain; N],
 }
 
-// SAFETY: the retained table admits stable hooks at every initialized index.
+// SAFETY: the retained table keeps each admitted hook initialized independently of its payload.
 unsafe impl<K: crate::depot::raw::Key, V, const N: usize> crate::depot::raw::Hooks
     for direct::Table<K, Node<V, N>>
 {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        // SAFETY: this exact table retains the admitted initialized hook slot.
-        &unsafe { self.value(index) }.hook
+        // SAFETY: this admitted hook remains initialized at its stable address,
+        // independently of the resident payload.
+        unsafe {
+            let row = self.block.as_ptr().add(index.get());
+            let node = ptr::addr_of!((*row).value).cast::<Node<V, N>>();
+            &*ptr::addr_of!((*node).hook)
+        }
     }
 }
 

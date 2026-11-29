@@ -3,7 +3,7 @@ use std::num::NonZero;
 use crate::{base::num::bounded, depot::capacity};
 
 /// A capacity within the shared hash-table index domain.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct Plan {
     pub(in crate::depot::map) capacity: capacity::Count,

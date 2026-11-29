@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, num::NonZero, pin::Pin};
+use std::{cell::Cell, mem::MaybeUninit, num::NonZero, pin::Pin};
 
 use common::{
     alloc::system::Tracker,
@@ -16,8 +16,8 @@ use common::{
     },
 };
 use o3::buffer::{
-    self, Complete as _,
-    hold::{self, scope},
+    self,
+    hold::{self, raw::Retain},
     resident,
     storage::{
         self,
@@ -253,7 +253,7 @@ fn keeps_foreign_charge() {
                 let source = source.expect("buffer transition accepted");
 
                 let source = source.into_shared();
-                let deferred = {
+                let view = {
                     let (result, ops) = Tracker::measure(|| {
                         (source.try_account(&first), source.try_account(&second))
                     });
@@ -267,40 +267,47 @@ fn keeps_foreign_charge() {
                         (&second, 0, false),
                         (&second, 1, true),
                     ] {
-                        let alias = scope::Deferred::all(&owner, budget)
-                            .bind(hold::Policy::share())
-                            .try_retain_with(limit)
-                            .expect("existing edge");
+                        let selected = buffer::View::new(&owner);
+                        let mut alias = MaybeUninit::<hold::Retained<'_>>::uninit();
+                        let alias = if Retain::try_retain_with(selected, budget, limit, &mut alias)
+                            .expect("existing edge")
+                        {
+                            Some(unsafe { alias.assume_init() })
+                        } else {
+                            None
+                        };
                         assert_eq!(
                             alias.as_ref().map(|view| view.as_slice().as_ptr()),
                             accepted.then_some(owner.as_slice().as_ptr())
                         );
                         assert_eq!((first.resident(), second.resident()), (1, 0));
                     }
-                    let bound = scope::Deferred::all(&source, &second).bind(hold::Policy::share());
+                    let view = buffer::View::new(&source);
+                    let mut retained = MaybeUninit::<hold::Retained<'_>>::uninit();
                     {
                         let _charge = second.try_charge(1).expect("foreign budget charge");
                         std::assert_matches!(
-                            bound.try_retain_with(0),
+                            Retain::try_retain_with(view, &second, 0, &mut retained),
                             Err(hold::Error::Account(account::Cause::Foreign))
                         );
                     }
-                    let (result, ops) = Tracker::measure(|| bound.try_retain());
+                    let (result, ops) =
+                        Tracker::measure(|| Retain::try_retain(view, &second, &mut retained));
                     assert_eq!(ops, [0; 4]);
                     let cause = result
                         .expect_err("foreign retention must preserve its exact cause and input");
                     std::assert_matches!(cause, hold::Error::Account(account::Cause::Foreign));
-                    let deferred = bound.defer();
-                    assert_eq!(deferred.as_slice(), &[7]);
+                    assert_eq!(view.as_slice(), &[7]);
                     assert_eq!((first.resident(), second.resident()), (1, 0));
-                    deferred
+                    view
                 };
                 assert_eq!(first.resident(), 0);
+                let mut owner = MaybeUninit::<hold::Retained<'_>>::uninit();
                 let (retry, ops) =
-                    Tracker::measure(|| deferred.bind(hold::Policy::share()).try_retain());
+                    Tracker::measure(|| Retain::try_retain(view, &second, &mut owner));
                 assert_eq!(ops, [0; 4]);
-                let owner =
-                    retry.expect("the retry must retain within the matching resident domain");
+                retry.expect("the retry must retain within the matching resident domain");
+                let owner = unsafe { owner.assume_init() };
                 assert_eq!(owner.as_slice().as_ptr(), source.as_slice().as_ptr());
                 assert_eq!((first.resident(), second.resident()), (0, 1));
                 owner
@@ -322,34 +329,32 @@ fn optional_retention_reuses_registration() {
         let source = bounded::Value::try_new(unique.into_shared())
             .map_err(|rejected| rejected.into_parts().1)
             .expect("bounded registration");
-        let bound = scope::Deferred::all(std::hint::black_box(&source), &budget)
-            .bind(hold::Policy::share());
+        let bound = buffer::View::new(std::hint::black_box(&source));
         let limit = std::hint::black_box(7);
-        assert!(bound.try_retain_with(limit - 1).expect("cap").is_none());
+        let mut first = MaybeUninit::<hold::Retained<'_>>::uninit();
+        assert!(!Retain::try_retain_with(bound, &budget, limit - 1, &mut first).expect("cap"));
         assert_eq!(budget.resident(), 0);
         {
             let _charge = budget.try_charge(1).expect("competing charge");
             assert!(matches!(
-                bound.try_retain_with(limit + 1),
+                Retain::try_retain_with(bound, &budget, limit + 1, &mut first),
                 Err(hold::Error::Account(account::Cause::Budget(error)))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(6), 6)
             ));
         }
-        let first = bound
-            .try_retain_with(limit)
-            .expect("fresh")
-            .expect("admitted");
-        assert_eq!(first.as_slice().as_ptr(), source.as_ref().as_ptr());
         assert!(
-            bound
-                .try_retain_with(limit - 1)
-                .expect("used cap")
-                .is_none()
+            Retain::try_retain_with(bound, &budget, limit, &mut first).expect("fresh"),
+            "admitted"
         );
-        let last = bound
-            .try_retain_with(limit)
-            .expect("reuse")
-            .expect("accounted");
+        let first = unsafe { first.assume_init() };
+        assert_eq!(first.as_slice().as_ptr(), source.as_ref().as_ptr());
+        let mut last = MaybeUninit::<hold::Retained<'_>>::uninit();
+        assert!(!Retain::try_retain_with(bound, &budget, limit - 1, &mut last).expect("used cap"));
+        assert!(
+            Retain::try_retain_with(bound, &budget, limit, &mut last).expect("reuse"),
+            "accounted"
+        );
+        let last = unsafe { last.assume_init() };
         drop(first);
         assert_eq!(budget.resident(), 7);
         assert_eq!(last.as_slice().as_ptr(), source.as_ref().as_ptr());
@@ -366,20 +371,27 @@ fn optional_retention_caps_shared_backing() {
         .try_scope(|budget| {
             let source = storage::Shared::try_copy(b"payload").expect("source backing");
             let _charge = budget.try_charge(1).expect("other backing");
-            let bound = scope::Deferred::all(&source, &budget).bind(hold::Policy::share());
-            assert!(bound.try_retain_with(7).expect("full ceiling").is_none());
-            let held = bound
-                .try_retain_with(8)
-                .expect("legacy")
-                .expect("full ceiling fits");
+            let bound = buffer::View::new(&source);
+            let mut held = MaybeUninit::<hold::Retained<'_>>::uninit();
+            assert!(!Retain::try_retain_with(bound, &budget, 7, &mut held).expect("full ceiling"));
+            assert!(
+                Retain::try_retain_with(bound, &budget, 8, &mut held).expect("legacy"),
+                "full ceiling fits"
+            );
+            let held = unsafe { held.assume_init() };
             assert_eq!(held.as_slice().as_ptr(), source.as_slice().as_ptr());
             assert_eq!(budget.resident(), 1);
-            let compact = bound.defer().bind(hold::Policy::compact());
-            assert!(compact.try_retain_with(8).expect("compact").is_none());
-            let empty = scope::Deferred::try_plan(&source, &budget, 0..0)
-                .expect("empty range")
-                .bind(hold::Policy::share());
-            assert!(empty.try_retain_with(8).expect("empty").is_none());
+            assert!(!hold::Policy::compact().choose(bound.len(), &bound));
+            let empty = bound.try_get(0..0).expect("empty range");
+            assert!(!hold::Policy::share().choose(empty.len(), &empty));
+            let mut output = MaybeUninit::<hold::Retained<'_>>::uninit();
+            let (empty, activity) =
+                Tracker::measure(|| Retain::try_retain_with(empty, &budget, 8, &mut output));
+            assert_eq!(activity, [0; 4]);
+            assert!(empty.expect("empty cap"), "raw empty retention");
+            let empty = unsafe { output.assume_init() };
+            assert!(empty.as_slice().is_empty());
+            assert_eq!(budget.resident(), 1);
         })
         .expect("resident domain");
 }
@@ -441,14 +453,14 @@ fn backing_keeps_charge() {
             let held = resident::Shared::from(held);
             let backing = held.backing().expect("registered owner has backing");
             assert!(source.try_account(&budget).is_ok());
-            assert_eq!(backing.resident(), 7);
+            assert_eq!(buffer::Residency::resident(&held), 7);
             let clone = held.try_clone().expect("registered owner must retain");
             let sibling = clone.backing().expect("registered clone has backing");
             assert!(backing.contains(&sibling) && sibling.contains(&backing));
             held
         };
-        let backing = held.backing().expect("retained owner has backing");
-        assert_eq!(backing.resident(), 7);
+        let _backing = held.backing().expect("retained owner has backing");
+        assert_eq!(buffer::Residency::resident(&held), 7);
         assert_eq!(budget.resident(), 7);
         assert!(!arena.has_returned());
     })
@@ -475,9 +487,11 @@ fn copies_bounded_retention() {
         let source = bounded::Value::try_new(unique.into_shared())
             .map_err(|rejected| rejected.into_parts().1)
             .expect("bounded registration");
-        let bound = scope::Deferred::all(&source, &budget)
-            .bind(std::hint::black_box(hold::Policy::compact()));
-        let held = bound.try_retain().expect("bounded copy");
+        let bound = buffer::View::new(&source);
+        assert!(!std::hint::black_box(hold::Policy::compact()).choose(bound.len(), &bound));
+        let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+        Retain::try_copy(bound, &budget, &mut held).expect("bounded copy");
+        let held = unsafe { held.assume_init() };
         assert_eq!(held.as_slice(), source.as_ref());
         assert_ne!(held.as_slice().as_ptr(), source.as_ref().as_ptr());
         assert_eq!(held.resident(), 7);
@@ -486,7 +500,7 @@ fn copies_bounded_retention() {
 
 #[test]
 fn keeps_registration() {
-    use buffer::{Read as _, Residency as _, bytes::bounded, write::consume::Consume as _};
+    use buffer::{Residency as _, bytes::bounded, write::consume::Consume as _};
     Item::try_scope(|unique, budget, arena| {
         let mut selected = {
             let source = bounded::Value::try_new(unique.into_shared());
@@ -494,14 +508,15 @@ fn keeps_registration() {
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("buffer extent fits the signed count");
             let pointer = source.as_ref().as_ptr();
-            let (head, _) = source.view().try_split::<2>().expect("two-byte header");
+            let (head, _) = buffer::View::new(&source)
+                .try_split::<2>()
+                .expect("two-byte header");
             assert_eq!(head, b"ex");
             assert_eq!(head.as_ptr(), pointer);
-            let held = <bounded::Value<storage::Shared<provided::Owner<'_>>> as hold::raw::Retain<
-                    '_,
-                >>::try_retain(&source.view(), &budget)
-                .expect("registered retention")
-                .into_shared();
+            let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+            Retain::try_retain(buffer::View::new(&source), &budget, &mut held)
+                .expect("registered retention");
+            let held = unsafe { held.assume_init() };
             assert_eq!(held.as_slice().as_ptr(), pointer);
             assert_eq!(held.resident(), 7);
             let clone = held.try_clone().expect("registered edge");
@@ -562,11 +577,10 @@ fn rejects_without_refund() {
             let source = bounded::Value::try_new(unique.into_shared())
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("bounded registration");
-            let held = <bounded::Value<storage::Shared<provided::Owner<'_>>> as hold::raw::Retain<
-                    '_,
-                >>::try_retain(&source.view(), &budget)
-                .expect("registered retention")
-                .into_shared();
+            let mut held = MaybeUninit::<resident::Shared<'_>>::uninit();
+            Retain::try_retain(buffer::View::new(&source), &budget, &mut held)
+                .expect("registered retention");
+            let held = unsafe { held.assume_init() };
             let pointer = held.as_slice().as_ptr();
             (held, pointer)
         };
@@ -635,7 +649,10 @@ fn binds_vector() {
         let views = source.backing().zip(sibling.backing());
         let (left, right) = views.expect("both vector owners have backing");
         assert!(left.contains(&right) && right.contains(&left));
-        assert_eq!(left.resident(), right.resident());
+        assert_eq!(
+            buffer::Residency::resident(&source),
+            buffer::Residency::resident(&sibling)
+        );
         sibling
     };
     let (result, activity) = Tracker::measure(|| sibling.try_detach());
@@ -666,7 +683,7 @@ fn clones_allocation() {
                     let ((left, right), other) = views.expect("all allocation owners have backing");
                     assert!(left.contains(&right) && right.contains(&left));
                     assert!(!left.contains(&other) && !other.contains(&left));
-                    assert_eq!(left.resident(), 7);
+                    assert_eq!(buffer::Residency::resident(&source), 7);
                     sibling
                 };
                 assert_eq!(budget.resident(), 7);

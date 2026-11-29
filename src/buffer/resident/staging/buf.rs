@@ -1,11 +1,8 @@
-use std::{num, ops};
-
-use storage::range;
+use std::num;
 
 use crate::{
     buffer,
     buffer::{
-        Complete as _,
         bytes::window,
         hold, pool,
         pool::owners,
@@ -327,74 +324,38 @@ unsafe impl buffer::raw::Consume for Buf<'_> {
     }
 }
 
-impl<'d> buffer::Source for Buf<'d> {
-    type View<'a>
-        = buffer::View<'a, Self>
-    where
-        Self: 'a;
-
-    fn remaining(&self) -> usize {
-        self.len()
-    }
-}
-
-impl buffer::Cursor for Buf<'_> {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        view
-    }
-
-    fn try_get<'a>(&'a self, range: ops::Range<usize>) -> Result<Self::View<'a>, range::Error> {
-        self.view().try_get(range)
-    }
-}
-
-impl buffer::Complete for Buf<'_> {
-    fn view(&self) -> Self::View<'_> {
-        buffer::View::new(self)
-    }
-}
-
-// SAFETY: The immutable view retains the same backing range or copies those exact bytes.
+// SAFETY: This immutable view retains the same backing range or copies its exact bytes.
+// Successful retention writes the original place once; decline and errors leave it untouched.
 unsafe impl<'d> hold::raw::Retain<'d> for Buf<'d> {
-    fn resident<'a>(plan: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        plan.resident()
-    }
-
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain<T: From<hold::Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-    ) -> Result<hold::Retained<'d>, hold::Error>
-    where
-        Self: 'a,
-    {
-        match Self::try_share(plan, budget, ())? {
-            Some(owner) => Ok(owner),
-            None => Self::try_copy(plan, budget).map(Into::into),
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<(), hold::Error> {
+        if Buf::try_share(&view, budget, (), place)? {
+            return Ok(());
         }
+        Self::try_copy(view, budget, place)
     }
 
-    fn try_retain_with<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain_with<T: From<hold::Retained<'d>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         limit: usize,
-    ) -> Result<Option<hold::Retained<'d>>, hold::Error>
-    where
-        Self: 'a,
-    {
-        Ok(Self::try_share(plan, budget, resident::Cap(limit))?)
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<bool, hold::Error> {
+        Ok(Buf::try_share(&view, budget, resident::Cap(limit), place)?)
     }
 }
 
 impl<'d> Buf<'d> {
     #[inline(always)]
-    fn try_share<A: resident::Admission>(
+    fn try_share<A: resident::Admission, T: From<hold::Retained<'d>>>(
         plan: &buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         admission: A,
-    ) -> Result<Option<hold::Retained<'d>>, resident::AllocError> {
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<bool, resident::AllocError> {
         use buffer::raw::Retain as _;
         use storage::regions::ResidentBacking as _;
 
@@ -403,12 +364,13 @@ impl<'d> Buf<'d> {
         {
             backing
         } else {
-            return Ok(Some(hold::Retained::EMPTY));
+            place.write(T::from(hold::Retained::EMPTY));
+            return Ok(true);
         };
         let owner = match backing {
             Backing::Warm(cursor) | Backing::Accounted(cursor) => {
                 let Some(owner) = owners::Account::try_bind(cursor, budget, admission)? else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 resident::Kind::Accounted(owner)
             }
@@ -417,7 +379,7 @@ impl<'d> Buf<'d> {
                     .buf
                     .additional(*budget, state.capacity().get() as usize);
                 if admission.check(*budget, additional).is_break() {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let owner = state
                     .buf
@@ -428,9 +390,9 @@ impl<'d> Buf<'d> {
         };
         let owner = storage::regions::retained::Owner::shared(owner);
         // SAFETY: the admitted owner retains this exact initialized selection.
-        Ok(Some(unsafe {
-            hold::Retained::assume(plan.as_slice(), owner)
-        }))
+        let owner = unsafe { hold::Retained::assume(plan.as_slice(), owner) };
+        place.write(T::from(owner));
+        Ok(true)
     }
 }
 

@@ -1,36 +1,41 @@
 use std::{num::NonZero, ops::ControlFlow, ptr};
 
-use crate::buffer::{raw::Exclusive as _, resident, segments::Count, storage};
+use crate::{
+    buffer::{
+        raw::Exclusive as _,
+        resident,
+        segments::{Count, key::Occupied},
+        storage,
+    },
+    depot::arena::linked::slots,
+};
 
-use super::{Source, State as Input};
+use super::{Data, State as Input};
 
-enum State<'d> {
-    Input(Source<'d>),
+pub enum Progress {
+    Input,
     Copying {
-        source: Source<'d>,
         offset: usize,
         output: storage::Owned,
     },
 }
 
-pub struct Normalize<'d> {
-    state: State<'d>,
+pub struct Normalize<'d, R: Copy = ()> {
+    source: Option<Data<'d, (), R>>,
+    progress: Progress,
 }
 
-impl<'d> Source<'d> {
-    pub fn normalize(self) -> Normalize<'d> {
-        Normalize {
-            state: State::Input(self),
+impl<'d, R: Copy> Normalize<'d, R> {
+    pub fn new<I: Copy>(source: Option<Data<'d, I, R>>) -> Self {
+        Self {
+            source: source.map(Data::into_inline),
+            progress: Progress::Input,
         }
     }
-}
 
-impl<'d> Normalize<'d> {
-    /// Returns retained input, including the whole partially copied front span.
-    pub fn into_source(self) -> Source<'d> {
-        match self.state {
-            State::Input(source) | State::Copying { source, .. } => source,
-        }
+    /// Returns input, including the whole partially copied front span.
+    pub fn into_source(self) -> Option<Data<'d, (), R>> {
+        self.source
     }
 
     pub fn try_step<const RETAIN: bool>(
@@ -38,110 +43,119 @@ impl<'d> Normalize<'d> {
         budget: NonZero<usize>,
         original_parts: &Count,
     ) -> Result<ControlFlow<resident::Shared<'d>, ()>, storage::AllocError> {
-        let state = ptr::addr_of_mut!(self.state);
-        loop {
-            match &mut self.state {
-                State::Input(source) => {
-                    let input = ptr::addr_of_mut!(source.state);
-                    let len = match &mut source.state {
-                        Input::Empty => return Ok(ControlFlow::Break(resident::Shared::default())),
-                        Input::Contiguous(owner) => {
-                            let len = owner.len().get();
-                            if RETAIN || *original_parts == Count::ONE
-                                || len == crate::buffer::Residency::resident(owner)
-                            {
-                                // SAFETY: exclusive input transfers its only stored owner,
-                                // then replaces that storage before the owner escapes.
-                                let owner = unsafe { ptr::read(owner) };
-                                unsafe {
-                                    ptr::write(state, State::Input(Source { state: Input::Empty }));
+        // SAFETY: these private fields remain one unchanged normalization.
+        unsafe { try_step::<RETAIN>(&mut self.source, &mut self.progress, budget, original_parts) }
+    }
+}
+
+/// # Safety
+/// progress is Input or the continuation issued for this same source by this
+/// function. Neither value was changed independently during Copying.
+pub unsafe fn try_step<'d, const RETAIN: bool>(
+    source: &mut Option<Data<'d, (), impl Copy>>,
+    progress: &mut Progress,
+    budget: NonZero<usize>,
+    original_parts: &Count,
+) -> Result<ControlFlow<resident::Shared<'d>, ()>, storage::AllocError> {
+    loop {
+        match &mut *progress {
+            Progress::Input => {
+                let input = ptr::from_mut(source);
+                let Some(value) = source.as_mut() else {
+                    return Ok(ControlFlow::Break(resident::Shared::default()));
+                };
+                let len = match &mut value.state {
+                    Input::Contiguous { owner, .. } => {
+                        let len = owner.len().get();
+                        if RETAIN
+                            || *original_parts == Count::ONE
+                            || len == crate::buffer::Residency::resident(owner)
+                        {
+                            let owner = unsafe { ptr::read(owner) };
+                            unsafe { ptr::write(input, None) };
+                            return Ok(ControlFlow::Break(owner.into_storage()));
+                        }
+                        len
+                    }
+                    Input::Ranges { owner, .. } => owner.len(),
+                    Input::Plain { root, key } => match unsafe { key.occupied() } {
+                        Occupied::Single(index) => {
+                            let owner = unsafe { root.get().nodes.take::<_, true>(index) };
+                            let original = unsafe { ptr::read(root) };
+                            unsafe { ptr::write(input, None) };
+                            drop(original);
+                            return Ok(ControlFlow::Break(owner.into_storage()));
+                        }
+                        Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }
+                            .totals
+                            .len
+                            .get(),
+                    },
+                    Input::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                        Occupied::Single(index) => {
+                            let metadata = unsafe { &*ptr::from_ref(root.get()) };
+                            match unsafe { &mut *metadata.nodes.value_ptr(index) } {
+                                super::Part::Contiguous(owner) => {
+                                    let owner = unsafe { ptr::read(owner) };
+                                    let original = unsafe { ptr::read(root) };
+                                    unsafe {
+                                        ptr::write(input, None);
+                                        metadata.nodes.set_next(index, index);
+                                    }
+                                    drop(unsafe {
+                                        slots::Vacant::detached(&metadata.nodes, index)
+                                    });
+                                    drop(original);
+                                    return Ok(ControlFlow::Break(owner.into_storage()));
                                 }
-                                return Ok(ControlFlow::Break(owner.into_storage()));
-                            }
-                            len
-                        }
-                        Input::Node(chain) => {
-                            // SAFETY: input is the state exclusively owning this Node.
-                            if let Some(owner) = unsafe { chain.take_contiguous(input) } {
-                                return Ok(ControlFlow::Break(owner));
-                            }
-                            chain.totals().len
-                        }
-                        Input::Prepared(prepared) => {
-                            // SAFETY: input exclusively owns this admitted nonempty partition.
-                            match unsafe { prepared.take_contiguous(input) } {
-                                ControlFlow::Break(owner) => return Ok(ControlFlow::Break(owner)),
-                                ControlFlow::Continue(len) => len,
+                                super::Part::Ranges(owner, _) => owner.len(),
                             }
                         }
-                        Input::Ranges(owner) => owner.len(),
-                        Input::Mixed(chain) => chain.totals().len,
-                    };
-                    let output = storage::Owned::try_with(len)?;
-                    // SAFETY: allocation succeeded; the following transition
-                    // moves this source once and calls no fallible operation.
-                    let source = unsafe { ptr::read(source) };
+                        Occupied::Multi(index) => unsafe { root.get().descriptors.value(index) }
+                            .totals
+                            .len
+                            .get(),
+                    },
+                };
+                let output = storage::Owned::try_with(len)?;
+                *progress = Progress::Copying { offset: 0, output };
+            }
+            Progress::Copying { offset, output } => {
+                let mut left = budget.get();
+                while let Some(value) = source.as_ref() {
+                    let bytes = value.front();
+                    let len = bytes.len().get();
+                    let remaining = len - *offset;
+                    let amount = left.min(remaining);
+                    let (written, spare) = output.spare_parts();
+                    let complete = amount == spare.len();
                     unsafe {
-                        ptr::write(
-                            state,
-                            State::Copying {
-                                source,
-                                offset: 0,
-                                output,
-                            },
+                        ptr::copy_nonoverlapping(
+                            bytes.as_ref().as_ptr().add(*offset),
+                            spare.as_mut_ptr().cast::<u8>(),
+                            amount,
                         );
                     }
-                }
-                State::Copying {
-                    source,
-                    offset,
-                    output,
-                } => {
-                    let mut left = budget.get();
-                    while let Some(bytes) = source.front() {
-                        let len = bytes.len();
-                        let remaining = len - *offset;
-                        let amount = left.min(remaining);
-                        let (written, spare) = output.spare_parts();
-                        let complete = amount == spare.len();
-                        // SAFETY: the initial allocation covers the complete source.
-                        // Offset stays inside this nonempty front; copied bytes plus
-                        // the remaining source fit that same disjoint output extent.
-                        unsafe {
-                            ptr::copy_nonoverlapping(
-                                bytes.as_ptr().add(*offset),
-                                spare.as_mut_ptr().cast::<u8>(),
-                                amount,
-                            );
-                        }
-                        *written += amount as u32;
-                        if complete {
-                            break;
-                        }
-                        if amount < remaining {
-                            *offset += amount;
-                            return Ok(ControlFlow::Continue(()));
-                        }
-                        // SAFETY: this unchanged front has been copied completely;
-                        // no charge is accumulated into an external destination.
-                        unsafe { super::raw::pop_front::<false, 0>(source, len, []) };
-                        *offset = 0;
-                        left -= amount;
-                        if left == 0 {
-                            return Ok(ControlFlow::Continue(()));
-                        }
+                    *written += amount as u32;
+                    if complete {
+                        break;
                     }
-                    // SAFETY: this transition consumes both initialized fields once
-                    // and clears their storage before either owner is finalized.
-                    let source = unsafe { ptr::read(source) };
-                    let output = unsafe { ptr::read(output) };
-                    unsafe {
-                        ptr::write(state, State::Input(Source { state: Input::Empty }));
+                    if amount < remaining {
+                        *offset += amount;
+                        return Ok(ControlFlow::Continue(()));
                     }
-                    let output = output.freeze();
-                    drop(source);
-                    return Ok(ControlFlow::Break(output.into()));
+                    unsafe { super::pop_front::<0>(source, len, []) };
+                    *offset = 0;
+                    left -= amount;
+                    if left == 0 {
+                        return Ok(ControlFlow::Continue(()));
+                    }
                 }
+                let output = unsafe { ptr::read(output) };
+                unsafe { ptr::write(progress, Progress::Input) };
+                let output = output.freeze();
+                drop(source.take());
+                return Ok(ControlFlow::Break(output.into()));
             }
         }
     }

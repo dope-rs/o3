@@ -3,7 +3,7 @@ use crate::depot::arena::linked::slots;
 /// Portable tagged index for Empty, Single, and Multi states.
 #[derive(Debug)]
 #[repr(transparent)]
-pub(in crate::buffer::segments) struct Key(usize);
+pub struct Key(usize);
 
 /// A decoded key whose retained owner is known to be nonempty.
 pub(in crate::buffer::segments) enum Occupied {
@@ -14,9 +14,9 @@ pub(in crate::buffer::segments) enum Occupied {
 impl Key {
     const MULTI: usize = 1usize << (usize::BITS - 1);
 
-    pub(in crate::buffer::segments) const EMPTY: Self = Self(0);
+    pub const EMPTY: Self = Self(0);
 
-    pub(in crate::buffer::segments) const fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.0 == 0
     }
 
@@ -53,11 +53,5 @@ impl Key {
     /// This key is in the multi state.
     pub(in crate::buffer::segments) const unsafe fn multi_index(&self) -> slots::Index {
         slots::Index::new(((self.0 & !Self::MULTI) - 1) as u32)
-    }
-}
-
-impl From<slots::Index> for Key {
-    fn from(index: slots::Index) -> Self {
-        Self(index.raw().wrapping_add(1) as usize)
     }
 }

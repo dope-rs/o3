@@ -50,7 +50,7 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize> Occupied<'a, K, V, N> {
             }
             Some(source) => {
                 let chain = source.get(&self.root.queues);
-                unsafe { chain.detach_hook::<false, _>(hooks, index, &node.hook) }.0
+                unsafe { chain.detach_hook::<false, 0, _>(hooks, index, &node.hook) }.0
             }
             None => unsafe { links::Detached::new(&node.hook, index) },
         };
@@ -81,21 +81,26 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize> Occupied<'a, K, V, N> {
     }
 
     fn detach<const IDLE: bool>(&self) {
-        let node = self.node();
-        if let Some(lane) = node.lane.get() {
+        // SAFETY: this exact row keeps its lane and hook initialized through retirement,
+        // independently of the resident payload.
+        let (current, hook) = unsafe {
+            let node = ptr::addr_of!((*self.row.as_ptr()).value).cast::<lanes::Node<V, N>>();
+            (&*ptr::addr_of!((*node).lane), &*ptr::addr_of!((*node).hook))
+        };
+        if let Some(lane) = current.get() {
             // SAFETY: the key and hook belong to this root's exact occupied row.
             let index = unsafe { links::Index::new_usize(self.key.index()) };
             let detached = unsafe {
-                lane.get(&self.root.queues).detach_hook::<false, _>(
+                lane.get(&self.root.queues).detach_hook::<false, 0, _>(
                     &self.root.values,
                     index,
-                    &node.hook,
+                    hook,
                 )
             }
             .0;
             if IDLE {
                 detached.idle();
-                node.lane.set(None);
+                current.set(None);
             }
         }
     }
@@ -103,7 +108,7 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize> Occupied<'a, K, V, N> {
     /// Retires metadata without reading or dropping the resident payload.
     pub fn into_uninit(self) -> Vacancy<'a, K, V, N> {
         self.detach::<false>();
-        // SAFETY: the original initialized row remains exclusively retained here.
+        // SAFETY: the original key and initialized metadata retain this exact exclusive row.
         unsafe { self.root.values.vacate(self.row) };
         Slot {
             root: self.root,

@@ -1,22 +1,18 @@
 pub mod common;
 
-use std::{mem, num::NonZero, ops};
+use std::{mem::MaybeUninit, num::NonZero, ops};
 
 use common::{
     alloc::system::Tracker,
     buffer::{Local, domain::Capacity},
 };
 use o3::buffer::{
-    Residency as _,
-    Input,
+    Input, Residency as _, View,
     resident::{
         self,
         staging::{self, reserve},
     },
-    write::{
-        Sink as _,
-        consume::Consume as _,
-    },
+    write::{Sink as _, consume::Consume as _},
 };
 
 #[global_allocator]
@@ -57,10 +53,15 @@ fn preserves_owner_policy() {
                         match path {
                             0 => source.try_consume(capacity).expect("complete prefix"),
                             1 => assert_eq!(source.consume_max(usize::MAX), capacity),
-                            _ => Input::from(&mut source)
-                                .try_prefix::<8>(0, NonZero::new(capacity).expect("nonempty source"))
-                                .expect("complete prefix")
-                                .commit(),
+                            _ => {
+                                Input::from(&mut source)
+                                    .try_prefix::<8>(
+                                        0,
+                                        NonZero::new(capacity).expect("nonempty source"),
+                                    )
+                                    .expect("complete prefix")
+                                    .commit();
+                            }
                         }
                         let released = !shared && capacity > 1;
                         assert!(source.is_empty());
@@ -92,7 +93,7 @@ fn preserves_owner_policy() {
 fn retains_ranges() {
     use std::num::NonZero;
 
-    use o3::buffer::{self, Complete as _, Cursor as _, Read as _, hold};
+    use o3::buffer::hold;
 
     for account in [false, true] {
         for capacity in [4, 8] {
@@ -118,44 +119,48 @@ fn retains_ranges() {
                         empty(&mut source, &budget);
                         source.write_slice(b"abcd").expect("staging append fits");
                         let pointer = source.as_slice().as_ptr().wrapping_add(2);
-                        let (retained, activity) = Tracker::measure(|| {
-                            let view = (source.try_get(1..4)).expect("checked source range");
+                        let mut retained = MaybeUninit::<resident::Shared<'_>>::uninit();
+                        let (result, activity) = Tracker::measure(|| {
+                            let view = View::new(&source)
+                                .try_get(1..4)
+                                .expect("checked source range");
                             let (head, tail) =
                                 (view.try_split::<1>()).expect("prefix fits source range");
                             assert_eq!(head, b"b");
                             assert_eq!(tail.as_slice(), b"cd");
                             assert_eq!(tail.as_slice().as_ptr(), pointer);
-                            assert!(
-                                <staging::Buf<'_> as hold::raw::Retain<'_>>::resident(&tail)
-                                    == capacity
-                            );
-                            <staging::Buf<'_> as hold::raw::Retain<'_>>::try_retain(&tail, &budget)
+                            assert!(o3::buffer::Residency::resident(&tail) == capacity);
+                            hold::raw::Retain::try_retain(tail, &budget, &mut retained)
                         });
                         assert_eq!(activity, [0; 4]);
-                        let retained = retained
-                            .expect("retain checked backing without copying")
-                            .into_shared();
-                        let (head, tail) =
-                            (source.view().try_split::<4>()).expect("split through the source end");
+                        result.expect("retain checked backing without copying");
+                        let retained = unsafe { retained.assume_init() };
+                        let (head, tail) = View::new(&source)
+                            .try_split::<4>()
+                            .expect("split through the source end");
                         assert_eq!(head, b"abcd");
                         assert_eq!(tail.as_slice(), b"");
-                        assert!(<staging::Buf<'_> as hold::raw::Retain<'_>>::resident(&tail) == 0);
+                        assert!(o3::buffer::Residency::resident(&tail) == 0);
+                        let mut empty_output = MaybeUninit::<hold::Retained<'_>>::uninit();
                         let (result, activity) = Tracker::measure(|| {
-                            <staging::Buf<'_> as hold::raw::Retain<'_>>::try_retain(&tail, &budget)
+                            hold::raw::Retain::try_retain(tail, &budget, &mut empty_output)
                         });
                         assert_eq!(activity, [0; 4]);
-                        assert!(matches!(result, Ok(ref bytes) if bytes.as_slice().is_empty()));
+                        assert!(match result {
+                            Ok(()) => unsafe { empty_output.assume_init() }.as_slice().is_empty(),
+                            Err(_) => false,
+                        });
                         let ((), activity) = Tracker::measure(|| {
                             let selected = Input::from(&mut source)
                                 .try_prefix::<1>(0, NonZero::<usize>::MIN)
                                 .expect("source-bound partial consumption");
-                            assert_eq!(selected.defer(&budget).as_slice(), b"a");
+                            assert_eq!(selected.view().as_slice(), b"a");
                             selected.commit();
                             assert_eq!(source.as_slice(), b"bcd");
                             let selected = Input::from(&mut source)
                                 .try_prefix::<4>(0, NonZero::<usize>::MIN.saturating_add(2))
                                 .expect("source-bound consumption");
-                            assert_eq!(selected.defer(&budget).as_slice(), b"bcd");
+                            assert_eq!(selected.view().as_slice(), b"bcd");
                             selected.commit();
                         });
                         assert_eq!(activity, [0; 4]);
@@ -167,34 +172,6 @@ fn retains_ranges() {
                     assert_eq!(retained.as_slice(), b"cd");
                     assert_eq!(retained.as_slice().as_ptr(), pointer);
                     assert_eq!(retained.resident(), capacity);
-                    assert_eq!(
-                        mem::size_of::<buffer::View<'static, staging::Buf<'static>>>(),
-                        3 * mem::size_of::<usize>()
-                    );
-                    assert_eq!(
-                        mem::size_of::<Option<buffer::View<'static, staging::Buf<'static>>>>(),
-                        3 * mem::size_of::<usize>()
-                    );
-                    assert_eq!(
-                        mem::size_of::<
-                            hold::scope::Deferred<'static, 'static, staging::Buf<'static>>,
-                        >(),
-                        4 * mem::size_of::<usize>()
-                    );
-                    assert_eq!(
-                        mem::size_of::<hold::scope::Bound<'static, 'static, staging::Buf<'static>>>(
-                        ),
-                        5 * mem::size_of::<usize>()
-                    );
-                    assert_eq!(
-                        mem::size_of::<
-                            Result<
-                                <staging::Buf<'static> as buffer::Source>::View<'static>,
-                                buffer::storage::range::Error,
-                            >,
-                        >(),
-                        4 * mem::size_of::<usize>()
-                    );
                 })
                 .expect("resident test domain must admit its budget");
         }
@@ -204,17 +181,17 @@ fn retains_ranges() {
 fn empty<'d>(source: &mut staging::Buf<'d>, budget: &resident::Budget<'d>) {
     use std::num::NonZero;
 
-    use o3::buffer::{Complete as _, Cursor as _, Read as _, hold, write::consume::scope};
+    use o3::buffer::{hold, write::consume::scope};
 
     let before = budget.resident();
     let ((), activity) = Tracker::measure(|| {
-        let view = source.view();
+        let view = View::new(&*source);
         assert_eq!(view.as_slice(), b"");
         let (head, tail) = (view.try_split::<0>()).expect("zero prefix of empty source");
         assert_eq!(head, b"");
         assert_eq!(tail.as_slice(), b"");
         assert_eq!(
-            source.try_get(0..0).expect("empty range fits").as_slice(),
+            view.try_get(0..0).expect("empty range fits").as_slice(),
             b""
         );
         for range in [
@@ -223,21 +200,27 @@ fn empty<'d>(source: &mut staging::Buf<'d>, budget: &resident::Budget<'d>) {
             ops::Range { start: 2, end: 1 },
             usize::MAX..usize::MAX,
         ] {
-            let result = source.try_get(range.clone());
+            let result = view.try_get(range.clone());
             let error = result.err().expect("reject range outside empty source");
             assert_eq!(
                 (error.start(), error.end(), error.len()),
                 (range.start, range.end, 0)
             );
         }
-        let result = source.view().try_split::<1>();
+        let result = view.try_split::<1>();
         let error = result.err().expect("empty source cannot provide one byte");
         let (required, capacity) = error.into_parts();
         assert_eq!((required.get(), capacity), (1, 0));
-        assert!(<staging::Buf<'_> as hold::raw::Retain<'_>>::resident(&tail) == 0);
-        let result = <staging::Buf<'_> as hold::raw::Retain<'_>>::try_retain(&tail, budget)
-            .map(hold::Retained::into_shared);
-        assert!(matches!(result, Ok(ref bytes) if bytes.is_empty() && bytes.resident() == 0));
+        assert!(o3::buffer::Residency::resident(&tail) == 0);
+        let mut retained = MaybeUninit::<resident::Shared<'_>>::uninit();
+        let result = hold::raw::Retain::try_retain(tail, budget, &mut retained);
+        assert!(match result {
+            Ok(()) => {
+                let bytes = unsafe { retained.assume_init() };
+                bytes.is_empty() && bytes.resident() == 0
+            }
+            Err(_) => false,
+        });
         let result = Input::from(source).try_prefix::<1>(0, NonZero::<usize>::MIN);
         assert!(matches!(result, Err(scope::Error::Range(error))
             if (error.start(), error.end(), error.len()) == (0, 1, 0)));

@@ -145,8 +145,7 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Front<'a, S> {
     }
 
     pub fn remove(self) -> S::Item {
-        // SAFETY: detach retains this sole initialized value in its original backing.
-        unsafe { self.detach().assume_init_read() }
+        self.detach().into_inner()
     }
 
     pub fn take(self) -> (S::Item, ring::Vacant<'a, S>) {
@@ -157,16 +156,22 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Front<'a, S> {
 
     /// Removes and destroys this initialized front in place.
     pub fn discard(self) {
-        // SAFETY: detach publishes removal before running the resident destructor.
-        unsafe { self.detach().assume_init_drop() };
+        drop(self.detach());
     }
 
-    fn detach(self) -> &'a mut mem::MaybeUninit<S::Item> {
+    /// Unlinks the front while retaining its exact initialized backing.
+    pub fn detach(self) -> crate::mem::slot::Occupied<'a, S::Item> {
+        // SAFETY: this Front still owns its initialized payload.
+        unsafe { self.into_uninit().assume_init() }
+    }
+
+    /// Unlinks the front without reading or dropping its payload.
+    pub fn into_uninit(self) -> crate::mem::slot::Vacant<'a, S::Item> {
         // SAFETY: Front carries nonempty admission under the exclusive owner.
         unsafe {
             let (state, entries) = self.source.parts_mut();
             let index = state.pop_front(entries.len());
-            entries.get_unchecked_mut(index)
+            crate::mem::slot::Vacant::new(entries.get_unchecked_mut(index))
         }
     }
 }

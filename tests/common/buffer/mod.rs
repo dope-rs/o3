@@ -1,18 +1,16 @@
 use std::{cell::Cell, marker, ops};
 
-use o3::{
-    buffer::{
+use o3::buffer::{
+    self,
+    bytes::scope,
+    resident::{
         self,
-        bytes::scope,
-        resident::{
-            self,
-            staging::{self, reserve},
-        },
-        storage::{self, range},
-        write::{
-            Sink as _,
-            consume::{self, Consume},
-        },
+        staging::{self, reserve},
+    },
+    storage::{self, range},
+    write::{
+        Sink as _,
+        consume::{self, Consume},
     },
 };
 
@@ -99,30 +97,18 @@ pub struct Counted {
     pub reads: Cell<Option<usize>>,
 }
 
-impl buffer::Source for Counted {
-    type View<'input>
-        = &'input [u8]
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize {
-        self.bytes.len()
-    }
-}
-
 // SAFETY: the counter does not alter the original initialized bytes or their extent.
 unsafe impl buffer::raw::Source for Counted {}
 
-impl buffer::Cursor for Counted {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        view.into_parts().1
-    }
+pub struct Resident<'a> {
+    pub bytes: usize,
+    pub reads: &'a Cell<usize>,
+}
 
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        self.as_ref().try_get(range)
+impl buffer::Residency for Resident<'_> {
+    fn resident(&self) -> usize {
+        self.reads.set(self.reads.get() + 1);
+        self.bytes
     }
 }
 

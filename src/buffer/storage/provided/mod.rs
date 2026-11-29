@@ -16,7 +16,6 @@ use crate::{
 
 pub mod account;
 mod arena;
-pub(in crate::buffer) use arena::entry::Registration;
 pub mod fixed;
 pub use arena::native;
 pub mod view;
@@ -228,8 +227,11 @@ impl<'a, 'd, L: provided::Layout> Frozen<'d> for Prefix<'a, 'd, &'a [u8], L> {
         &self,
         budget: &resident::Budget<'d>,
     ) -> Result<storage::Shared<Option<provided::Account<'d, L>>>, account::Cause> {
-        let ops::ControlFlow::Continue(owner) = self.try_account_with(*budget, ())?;
-        Ok(owner)
+        let mut owner = mem::MaybeUninit::<Self::Account>::uninit();
+        let ops::ControlFlow::Continue(()) =
+            self.try_account_with::<_, Self::Account, Self::Account>(*budget, (), &mut owner)?;
+        // SAFETY: successful accounting initialized this exact original output once.
+        Ok(unsafe { owner.assume_init() })
     }
 }
 

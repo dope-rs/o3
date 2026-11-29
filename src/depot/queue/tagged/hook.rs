@@ -93,8 +93,21 @@ impl Hook {
         }
     }
 
-    pub(in crate::depot) fn is_linked(&self, index: links::Index) -> bool {
+    pub fn is_linked(&self, index: links::Index) -> bool {
         self.previous.get() != Link::node(index)
+    }
+
+    /// Classifies the original detached node without issuing another owner.
+    pub fn check<C>(&self, index: links::Index) -> Result<(), tagged::entry::Error<C>> {
+        let previous = self.previous.get();
+        if previous != Link::node(index) {
+            return Err(tagged::entry::Error::Linked {
+                index,
+                previous: crate::depot::raw::EndpointWord::raw(previous),
+                next: crate::depot::raw::EndpointWord::raw(self.next.get()),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -117,47 +130,86 @@ unsafe impl depot::raw::IndexedHook for Hook {
     }
 }
 
-impl<E: crate::depot::raw::TagEntry> tagged::Linked<E> {
-    pub fn unlink(self) -> tagged::Vacant<E> {
-        let entry = self.entry();
-        let store = entry.store();
-        let hook = entry.hook();
-        let index = entry.index();
-        let previous = hook.previous.get();
-        let next = hook.next.get();
-        let previous = previous.resolve(store);
-        let next = next.resolve(store);
-        // SAFETY: the retained linked entry owns these exact reciprocal neighbors.
-        unsafe { hook.parts().detach(index, previous, next) };
-        // SAFETY: both adjacent edges were repaired and this exact hook was detached.
-        unsafe { tagged::Vacant::new(self.into_inner()) }
+/// # Safety
+/// This exact root retains the represented endpoint and an initialized, detached hook
+/// at index. Its exclusive owner admits mutation of the original reciprocal neighbors.
+pub unsafe fn push<const FRONT: bool, S: TagStore>(
+    store: &S,
+    endpoint: NonZero<u32>,
+    index: links::Index,
+    hook: &Hook,
+) {
+    let lane = (u32::MAX - endpoint.get()) as usize;
+    let head = unsafe { store.heads().as_ref().get_unchecked(lane) };
+    let adjacent = tagged::raw::Head::adjacent::<FRONT>(head)
+        .map(|index| (index, unsafe { store.hook(index) }.parts()));
+    unsafe {
+        hook.parts()
+            .push::<FRONT, _>(head, index, Link::endpoint(endpoint), adjacent);
     }
+}
 
-    /// # Safety
-    /// The entry is the current first node of this endpoint in its retained owner.
-    pub(in crate::depot) unsafe fn unlink_front(self, endpoint: NonZero<u32>) -> tagged::Vacant<E> {
-        let entry = self.entry();
-        let store = entry.store();
-        let hook = entry.hook();
-        let index = entry.index();
-        let next = hook.next.get();
-        // SAFETY: the retained front belongs to this endpoint in its exact owner.
-        let lane = unsafe { tagged::Endpoint::new(store, endpoint) };
-        let head = lane.head();
-        let endpoint = Link::endpoint(lane.endpoint());
-        let previous = depot::raw::Neighbor::head(endpoint, head);
-        let next = if next == endpoint {
-            depot::raw::Neighbor::head(endpoint, head)
-        } else {
-            // SAFETY: the proven head's non-endpoint successor belongs to its same lane.
-            let index = unsafe { links::Index::new_raw(depot::raw::EndpointWord::raw(next)) };
-            depot::raw::Neighbor::node(next, unsafe { store.hook(index) }.parts())
-        };
-        // SAFETY: the retained front fixes its predecessor and both reciprocal neighbors.
-        unsafe { hook.parts().detach(index, previous, next) };
-        // SAFETY: the exact head was detached and both adjacent edges were repaired.
-        unsafe { tagged::Vacant::new(self.into_inner()) }
-    }
+/// # Safety
+/// This initialized hook is linked at index in this exact exclusively held root.
+/// Its stored reciprocal neighbors and endpoint domain remain unchanged.
+pub unsafe fn unlink<S: TagStore>(store: &S, index: links::Index, hook: &Hook) {
+    let previous = hook.previous.get().resolve(store);
+    let next = hook.next.get().resolve(store);
+    unsafe {
+        depot::raw::EndpointHook::detach(previous, next);
+        hook.parts().clear(index);
+    };
+}
+
+/// # Safety
+/// This initialized hook is the represented endpoint's front in this exclusive root.
+pub unsafe fn unlink_front<S: TagStore>(
+    store: &S,
+    endpoint: NonZero<u32>,
+    index: links::Index,
+    hook: &Hook,
+) {
+    let lane = (u32::MAX - endpoint.get()) as usize;
+    let head = unsafe { store.heads().as_ref().get_unchecked(lane) };
+    // SAFETY: the retained input is this exact head's initialized front.
+    unsafe { unlink_front_at(store, endpoint, head, index, hook) };
+}
+
+/// # Safety
+/// This is the represented head in the exclusively held root. Raw removal retains
+/// any payload obligation in that owner; all linked hooks are initialized.
+pub unsafe fn pop_front<S: TagStore>(
+    store: &S,
+    endpoint: NonZero<u32>,
+    head: &S::Head,
+) -> Option<links::Index> {
+    let index = tagged::raw::Head::first(head)?;
+    // SAFETY: first names the initialized front in this same retained head and owner.
+    let hook = unsafe { store.hook(index) };
+    unsafe { unlink_front_at(store, endpoint, head, index, hook) };
+    Some(index)
+}
+
+unsafe fn unlink_front_at<S: TagStore>(
+    store: &S,
+    endpoint: NonZero<u32>,
+    head: &S::Head,
+    index: links::Index,
+    hook: &Hook,
+) {
+    let endpoint = Link::endpoint(endpoint);
+    let previous = depot::raw::Neighbor::head(endpoint, head);
+    let next = hook.next.get();
+    let next = if next == endpoint {
+        depot::raw::Neighbor::head(endpoint, head)
+    } else {
+        let index = unsafe { links::Index::new_raw(depot::raw::EndpointWord::raw(next)) };
+        depot::raw::Neighbor::node(next, unsafe { store.hook(index) }.parts())
+    };
+    unsafe {
+        depot::raw::EndpointHook::detach(previous, next);
+        hook.parts().clear(index);
+    };
 }
 
 const _: () = assert!(mem::size_of::<Hook>() == 2 * mem::size_of::<u32>());

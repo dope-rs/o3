@@ -1,9 +1,30 @@
 use std::num::NonZero;
 
 use crate::depot::{
-    self,
-    queue::{links, tagged},
+    capacity,
+    queue::{indexed::lanes::runtime, links},
+    raw,
 };
+
+pub use super::hook::{pop_front, push, unlink, unlink_front};
+
+/// Projects an already admitted lane of this exact immutable runtime extent.
+pub fn endpoint<T, C: raw::Count, L: raw::Count, H: Head>(
+    source: raw::Proof<(&runtime::Fifo<T, C, L, H>, usize), capacity::Physical>,
+) -> NonZero<u32> {
+    let (_, index) = source.into_inner();
+    // SAFETY: Physical names a lane below this owner's u32 count, so MAX - index is nonzero.
+    unsafe { NonZero::new_unchecked(u32::MAX - index as u32) }
+}
+
+/// Borrows the original head for an already admitted lane of this exact owner.
+pub fn head<'a, T, C: raw::Count, L: raw::Count, H: Head>(
+    source: raw::Proof<(&'a runtime::Fifo<T, C, L, H>, usize), capacity::Physical>,
+) -> &'a H {
+    let (store, index) = source.into_inner();
+    // SAFETY: this same-owner Physical proof retains the head extent for the returned borrow.
+    unsafe { raw::TagStore::heads(store).get_unchecked(index) }
+}
 
 /// # Safety
 /// Default is empty; every projection retains this lane's original first/last cells.
@@ -61,16 +82,5 @@ unsafe impl Head for links::List {
 
     unsafe fn set_first(&self, index: Option<links::Index>) {
         self.set(index);
-    }
-}
-
-// SAFETY: the proof retains this owner's exact represented head below the sentinel.
-unsafe impl<'a, S: depot::raw::TagStore> depot::raw::Project<usize, tagged::Endpoint<&'a S>>
-    for &'a S
-{
-    type Output = tagged::Endpoint<Self>;
-
-    unsafe fn project(self, index: usize) -> Self::Output {
-        unsafe { tagged::Endpoint::new(self, NonZero::new_unchecked(u32::MAX - index as u32)) }
     }
 }

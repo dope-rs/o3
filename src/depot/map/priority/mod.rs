@@ -4,7 +4,7 @@ pub use min::Min;
 pub use plan::Plan;
 
 use crate::depot::{
-    heap::{self, hole},
+    heap::raw,
     map::{
         self,
         priority::store::{Pair, Slot, Store},
@@ -181,37 +181,36 @@ impl<'a, K, V, P: Ord> Occupied<'a, K, P, V> {
     }
 
     pub fn set(&mut self, priority: P) {
-        let (owner, position, index) = self.entry(self.index).into_inner();
-        let len = owner.store.len();
-        let mut hole = heap::raw::Hole {
-            owner,
+        let position = self.position();
+        let index = self.index;
+        let len = self.core.store.len();
+        let mut hole = raw::Hole {
+            owner: &mut *self.core,
             value: index,
             position,
         };
-        hole.repair(len, |entry| {
-            let (owner, position, index) = entry.into_inner();
-            Core::compare(hole::At::new(owner, position, &(*index, &priority)))
-        });
-        // SAFETY: the retained entry owns this same resident after heap movement.
+        unsafe {
+            hole.repair(len, |owner, position, index| {
+                owner.compare(position, *index, &priority)
+            });
+        }
+        // The original row still owns its priority while its indices move.
         let old = mem::replace(
             &mut unsafe { hole.owner.store.pair_mut(index) }.priority,
             priority,
         );
-        hole.commit::<true>();
+        unsafe { hole.commit::<true>() };
         drop(old);
     }
 
-    fn entry<T>(&mut self, next: T) -> heap::Entry<&mut Core<K, V, P>, T> {
-        let position = {
-            let nodes = self.core.store.edit().1;
-            unsafe {
-                nodes
-                    .get_unchecked_mut(self.index as usize)
-                    .assume_init_mut()
-            }
-            .position as usize
-        };
-        unsafe { heap::Entry::new(&mut *self.core, position, next) }
+    fn position(&mut self) -> usize {
+        let nodes = self.core.store.edit().1;
+        unsafe {
+            nodes
+                .get_unchecked_mut(self.index as usize)
+                .assume_init_mut()
+        }
+        .position as usize
     }
 
     pub fn remove(self) -> V {
@@ -219,7 +218,8 @@ impl<'a, K, V, P: Ord> Occupied<'a, K, P, V> {
     }
 
     pub(in crate::depot::map::priority) fn remove_parts(mut self) -> (K, V, P) {
-        self.entry(()).clear();
+        let position = self.position();
+        unsafe { raw::remove(&mut *self.core, position) };
         unsafe { map::raw::Hole::retire(&mut *self.core, self.bucket) };
         let Pair {
             key,
@@ -250,10 +250,9 @@ impl<K, V, P: Ord> Insertion<'_, K, P, V> {
             priority,
         };
         let index = self.core.store.insert(self.slot, pair, &self.bucket);
-        // SAFETY: the reserved slot is initialized and absent from the unchanged heap.
-        let vacancy = unsafe { heap::Vacancy::new(self.core, index) };
-        let owner = heap::raw::Hole::append(vacancy).commit::<true>();
-        unsafe { owner.table.insert(self.bucket, self.hash, index) };
+        // SAFETY: this initialized row is absent from the admitted heap.
+        unsafe { raw::append(self.core, index) };
+        unsafe { self.core.table.insert(self.bucket, self.hash, index) };
     }
 }
 
@@ -272,7 +271,7 @@ impl<K, V, P: Ord> Drop for Core<K, V, P> {
     }
 }
 
-unsafe impl<K, V, P: Ord> hole::raw::Source for &mut Core<K, V, P> {
+unsafe impl<K, V, P: Ord> raw::Source for Core<K, V, P> {
     type Value = u32;
 
     fn len(&self) -> u32 {
@@ -283,49 +282,40 @@ unsafe impl<K, V, P: Ord> hole::raw::Source for &mut Core<K, V, P> {
         self.store.edit().0
     }
 
-    fn compare(entry: hole::At<&Self, &u32>) -> cmp::Ordering {
-        let (owner, position, value) = entry.into_inner();
-        let priority = &unsafe { owner.store.pair(*value) }.priority;
-        Core::compare(hole::At::new(owner, position, &(*value, priority)))
+    unsafe fn compare(&self, position: usize, value: &u32) -> cmp::Ordering {
+        let priority = &unsafe { self.store.pair(*value) }.priority;
+        unsafe { self.compare(position, *value, priority) }
     }
 
-    fn compare_at(left: hole::At<&Self>, right: hole::At<&Self>) -> cmp::Ordering {
-        let (owner, left, ()) = left.into_inner();
-        let (other, right, ()) = right.into_inner();
-        let index = unsafe { owner.indices.as_ptr().add(left).read() };
-        Self::compare(hole::At::new(other, right, &index))
+    unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering {
+        let index = unsafe { self.indices.as_ptr().add(left).read() };
+        unsafe { <Self as raw::Source>::compare(self, right, &index) }
     }
 
-    fn read<const REMOVE: bool>(entry: hole::At<&mut Self>) -> u32 {
-        let (owner, position, ()) = entry.into_inner();
-        unsafe { owner.indices.as_ptr().add(position).read() }
+    unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> u32 {
+        unsafe { self.indices.as_ptr().add(position).read() }
     }
 
-    fn shift(step: hole::Step<'_, Self>) {
-        let (owner, source, target) = step.into_inner();
-        let index = unsafe { owner.indices.as_ptr().add(source).read() };
-        unsafe { owner.indices.as_ptr().add(target).write(index) };
-        unsafe { owner.reindex(index, target as u32) };
+    unsafe fn shift(&mut self, source: usize, target: usize) {
+        let index = unsafe { self.indices.as_ptr().add(source).read() };
+        unsafe { self.indices.as_ptr().add(target).write(index) };
+        unsafe { self.reindex(index, target as u32) };
     }
 
-    fn write<const PLACE: bool>(finish: hole::Finish<Self>) -> Self {
-        let (owner, position, value) = finish.into_inner();
-        unsafe { owner.indices.as_ptr().add(position).write(value) };
+    unsafe fn write<const PLACE: bool>(&mut self, position: usize, value: u32) {
+        unsafe { self.indices.as_ptr().add(position).write(value) };
         if PLACE {
-            unsafe { owner.reindex(value, position as u32) };
+            unsafe { self.reindex(value, position as u32) };
         }
-        owner
     }
 }
 
 impl<K, V, P: Ord> Core<K, V, P> {
-    fn compare(entry: hole::At<&&mut Self, &(u32, &P)>) -> cmp::Ordering {
-        let (owner, position, (index, priority)) = entry.into_inner();
-        // SAFETY: At retains this initialized heap position and its resident.
-        let current = unsafe { owner.indices.as_ptr().add(position).read() };
-        let other = unsafe { owner.store.pair(current) };
+    unsafe fn compare(&self, position: usize, index: u32, priority: &P) -> cmp::Ordering {
+        let current = unsafe { self.indices.as_ptr().add(position).read() };
+        let other = unsafe { self.store.pair(current) };
         priority
-            .cmp(&&other.priority)
+            .cmp(&other.priority)
             .then_with(|| index.cmp(&current))
     }
 

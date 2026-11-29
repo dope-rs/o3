@@ -5,6 +5,7 @@ use crate::{
     buffer::{
         self,
         bytes::{self, bounded},
+        write,
     },
 };
 
@@ -63,5 +64,20 @@ impl Input<&[u8]> {
         // SAFETY: the immutable prefix retains len <= MAX, and the const bound
         // proves MAX <= END, so conversion preserves the exact u32 value.
         unsafe { bounded::raw::u32(len as u32) }
+    }
+}
+
+impl bounded::Value<Vec<u8>> {
+    /// # Safety
+    /// `limit` must fit the current spare capacity.
+    /// The unchanged prefix plus `limit` must fit `bounded::MAX`.
+    pub unsafe fn writer(&mut self, limit: u32) -> write::Spare<'_, 0, Self> {
+        let pointer = std::ptr::NonNull::from(self.0.spare_capacity_mut()).cast();
+        write::Spare {
+            pointer,
+            target: self,
+            capacity: limit,
+            len: 0,
+        }
     }
 }

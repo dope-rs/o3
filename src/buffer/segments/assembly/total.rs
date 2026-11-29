@@ -12,15 +12,6 @@ pub enum Error {
 }
 
 impl Error {
-    pub(in crate::buffer::segments) fn logical(
-        current: usize,
-        added: usize,
-    ) -> Result<usize, Self> {
-        current
-            .checked_add(added)
-            .ok_or(Self::Logical(assembly::Overflow { current, added }))
-    }
-
     pub(in crate::buffer::segments) fn resident(
         current: usize,
         added: usize,

@@ -1,8 +1,11 @@
-use std::pin::Pin;
+use std::{pin::Pin, ptr};
 
 use crate::depot::{
     arena::slab::{self, entries, external, storage},
     capacity,
+    index::Initialized,
+    queue::links,
+    raw::Proof,
 };
 
 pub(in crate::depot) type Inner<T, G, Tag> =
@@ -61,6 +64,28 @@ impl<'a, T, G: external::Generation, Tag> Anchored<'a, T, G, Tag> {
 
     pub fn into_value(self) -> Pin<&'a mut T> {
         self.0.into_value().pinned()
+    }
+
+    /// Returns the pinned value's storage without creating a value reference.
+    /// Raw access must preserve pinning and this guard's exclusive value loan.
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        // SAFETY: the original guard owns this stamped slot's value storage.
+        unsafe { ptr::addr_of_mut!((*self.0.entry.slot.value_ptr()).value) }
+    }
+
+    /// Borrows an initialized neighbor through the original pinned storage loan.
+    pub fn project<Q>(live: Proof<(&Self, links::Index), Initialized<Q>>) -> &T {
+        let (owner, index) = live.into_inner();
+        // SAFETY: the unchanged proof names an initialized row in this exact core.
+        let live = unsafe { Proof::<_, Initialized<Q>>::new((&owner.0.entry, index)) };
+        &entries::Busy::project(live).1.value
+    }
+
+    /// # Safety
+    /// T's destruction is complete and no value borrow or pin obligation remains.
+    pub unsafe fn discard_uninit(self) {
+        // SAFETY: T is destroyed and the remaining generation is Copy.
+        unsafe { self.0.discard_uninit() };
     }
 
     pub fn discard(self) {

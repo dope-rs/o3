@@ -19,12 +19,7 @@ impl<'a, K> Key<'a, K> {
         }
     }
 
-    pub(in crate::depot) fn into_inner(self) -> K {
-        self.key
-    }
-
     pub const fn as_inner(&self) -> &K {
         &self.key
     }
 }
-

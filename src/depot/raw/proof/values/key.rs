@@ -28,3 +28,10 @@ unsafe impl<G: external::Generation, Tag> crate::depot::raw::Address for externa
         self.index() as usize
     }
 }
+
+// SAFETY: copies retain one complete compact identity and its total numeric index.
+unsafe impl crate::depot::raw::Address for crate::depot::queue::links::Index {
+    fn index(self) -> usize {
+        self.get()
+    }
+}

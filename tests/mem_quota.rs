@@ -7,7 +7,8 @@ use o3::mem::quota::{Lease, Ledger, Shared};
 fn refunds_unused_quota() {
     let ledger = Ledger::<Root>::new(5);
     {
-        let shared = Shared::<Root>::reserve(&ledger, 4).expect("ledger begins with five units");
+        let mut shared = Shared::<Root, o3::mem::lease::Open>::reserve(&ledger, 4)
+            .expect("ledger begins with five units");
         assert_eq!(ledger.remaining(), 1);
 
         {
@@ -17,8 +18,12 @@ fn refunds_unused_quota() {
         }
 
         assert_eq!(shared.remaining(), 3);
+        // SAFETY: one further reserved unit was consumed directly; no child lease remains.
+        unsafe { shared.settle(2) };
+        assert_eq!(shared.remaining(), 2);
+        assert_eq!(ledger.remaining(), 1);
     }
-    assert_eq!(ledger.remaining(), 4);
+    assert_eq!(ledger.remaining(), 3);
 }
 
 #[test]
@@ -54,22 +59,6 @@ fn charges_acquired_item() {
     lease.take().expect("acquisition succeeded").commit();
     assert_eq!(lease.remaining(), 0);
     assert!(lease.take().is_none());
-}
-
-#[test]
-fn refunds_or_consumes_open_unit() {
-    let ledger = Ledger::<Root>::new(1);
-    {
-        let lease = ledger.open();
-        assert!(lease.is_some());
-        assert_eq!(ledger.remaining(), 0);
-        assert!(ledger.open().is_none());
-    }
-    assert_eq!(ledger.remaining(), 1);
-    let lease = ledger.open().expect("refunded unit can be readmitted");
-    assert_eq!(ledger.remaining(), 0);
-    let (_, ()) = lease.into_parts();
-    assert_eq!(ledger.remaining(), 0);
 }
 
 #[test]

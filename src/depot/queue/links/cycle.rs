@@ -34,7 +34,10 @@ impl Cycle {
     /// Advances a proven non-empty reciprocal ring without a recoverable path.
     /// # Safety
     /// `index` is this ring's live head and its successor belongs to this exact store.
-    pub(in crate::depot) unsafe fn next_live<H: crate::depot::raw::Hooks + ?Sized>(
+    pub(in crate::depot) unsafe fn next_live<
+        const PLANE: usize,
+        H: crate::depot::raw::Hooks<PLANE> + ?Sized,
+    >(
         &self,
         hooks: &H,
         index: links::Index,
@@ -55,7 +58,8 @@ impl Cycle {
     /// `index` belongs to this reciprocal ring and store, and `first` is its
     /// current front. FRONT additionally proves that index is that front.
     pub(in crate::depot) unsafe fn move_back<
-        H: crate::depot::raw::Hooks + ?Sized,
+        const PLANE: usize,
+        H: crate::depot::raw::Hooks<PLANE> + ?Sized,
         const FRONT: bool,
     >(
         &self,
@@ -64,12 +68,12 @@ impl Cycle {
         first: links::Index,
     ) {
         if FRONT || first == index {
-            unsafe { self.next_live(hooks, first) };
+            unsafe { self.next_live::<PLANE, _>(hooks, first) };
         } else {
             let first = unsafe { hooks.hook_raw(first) };
             if first.prev_index() != Some(index) {
-                unsafe { self.remove(hooks, index, false) };
-                unsafe { self.push(hooks, index) };
+                unsafe { self.remove::<PLANE, _>(hooks, index, false) };
+                unsafe { self.push::<PLANE, _>(hooks, index) };
             }
         }
     }
@@ -77,7 +81,10 @@ impl Cycle {
     /// Appends one proven-vacant hook without erasing its compact key; a singleton uses END endpoints to distinguish parked state.
     /// # Safety
     /// The ring is reciprocal and `index` is vacant in this exact hook store.
-    pub(in crate::depot) unsafe fn push<H: crate::depot::raw::Hooks + ?Sized>(
+    pub(in crate::depot) unsafe fn push<
+        const PLANE: usize,
+        H: crate::depot::raw::Hooks<PLANE> + ?Sized,
+    >(
         &self,
         hooks: &H,
         index: links::Index,
@@ -109,7 +116,10 @@ impl Cycle {
     /// Detaches one proven member without erasing its compact key.
     /// # Safety
     /// The ring is reciprocal and `index` belongs to this exact ring/hook store.
-    pub(in crate::depot) unsafe fn unlink_key<H: crate::depot::raw::Hooks + ?Sized>(
+    pub(in crate::depot) unsafe fn unlink_key<
+        const PLANE: usize,
+        H: crate::depot::raw::Hooks<PLANE> + ?Sized,
+    >(
         &self,
         hooks: &H,
         index: links::Index,
@@ -117,25 +127,28 @@ impl Cycle {
         let advance = self.0.get() == index.raw();
         // SAFETY: caller proves index is a live member in this exact ring/store;
         // `advance` records whether that member is the current head.
-        unsafe { self.remove(hooks, index, advance) };
+        unsafe { self.remove::<PLANE, _>(hooks, index, advance) };
     }
 
     /// Detaches a proven front without erasing its compact key.
     /// # Safety
     /// `index` is the live reciprocal front of this exact ring/hook store.
-    pub(in crate::depot) unsafe fn pop_front<H: crate::depot::raw::Hooks + ?Sized>(
+    pub(in crate::depot) unsafe fn pop_front<
+        const PLANE: usize,
+        H: crate::depot::raw::Hooks<PLANE> + ?Sized,
+    >(
         &self,
         hooks: &H,
         index: links::Index,
     ) {
         // SAFETY: caller proves index is the reciprocal front.
-        unsafe { self.remove(hooks, index, true) };
+        unsafe { self.remove::<PLANE, _>(hooks, index, true) };
     }
 
     /// # Safety
     /// `index` belongs to this reciprocal ring and store. If it has neighbors,
     /// `advance` states whether it is the head.
-    unsafe fn remove<H: crate::depot::raw::Hooks + ?Sized>(
+    unsafe fn remove<const PLANE: usize, H: crate::depot::raw::Hooks<PLANE> + ?Sized>(
         &self,
         hooks: &H,
         index: links::Index,

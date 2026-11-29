@@ -48,21 +48,26 @@ impl<V, const LANES: usize> Drop for Drain<'_, V, LANES> {
     }
 }
 
-impl<V, const LANES: usize> Item<'_, '_, V, LANES> {
+impl<'a, V, const LANES: usize> Item<'a, '_, V, LANES> {
     pub fn get(&self) -> &V {
         &self.entry.bind(&self.drain.ledger.entries).value
     }
 
-    pub fn remove(self) -> V {
+    pub fn remove(self) -> crate::mem::slot::Occupied<'a, V> {
         let drain = self.drain;
-        let entry = self.entry.bind(&mut drain.ledger.entries).remove();
+        let slot = self.entry.bind(&mut drain.ledger.entries).detach();
+        // SAFETY: the whole record is still initialized before the payload is lent.
+        let next = unsafe { (&mut *slot.value()).assume_init_mut() }
+            .owner_next
+            .take();
+        let value = group::Entry::take(slot);
         drain
             .ledger
             .map
             .get_mut(&drain.owner)
-            .detach(drain.lane, entry.owner_next);
+            .detach(drain.lane, next);
         *drain.lane.get_mut(&mut drain.ledger.lane_lengths) -= 1;
-        entry.value
+        value
     }
 }
 

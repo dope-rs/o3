@@ -10,7 +10,6 @@ use o3::{
     alloc,
     base::num::bounded::U32,
     buffer::{
-        self,
         bytes::{Prefix, Source, TryRetain, bounded, bounded::raw::Input, window::reserve},
         hold::ranges,
         resident::{self, copy},
@@ -22,8 +21,10 @@ use o3::{
 
 #[test]
 fn retains_copy_charge() {
-    let observed = Capacity(4)
-        .try_bytes(*b"body", |source, budget| {
+    Capacity(4)
+        .try_scope(|budget| {
+            let source = bounded::Value::new(*b"body");
+            let source = source.view();
             let count: U32<0, { bounded::MAX as u32 }> = (&source).into();
             assert_eq!(count.get(), 4);
             {
@@ -59,14 +60,15 @@ fn retains_copy_charge() {
             assert!(selected.is_empty());
             assert_eq!(budget.resident(), 0);
         })
-        .expect("provided byte fixture");
-    assert_eq!(observed, (0, Some(*b"body")));
+        .expect("resident domain");
 }
 
 #[test]
 fn copy_failure() {
-    let observed = Capacity(4)
-        .try_bytes(*b"body", |source, budget| {
+    Capacity(4)
+        .try_scope(|budget| {
+            let source = bounded::Value::new(*b"body");
+            let source = source.view();
             let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
             assert!(matches!(
                 result,
@@ -83,22 +85,22 @@ fn copy_failure() {
             }
             assert_eq!(budget.resident(), 0);
         })
-        .expect("provided byte fixture");
-    assert_eq!(observed, (0, Some(*b"body")));
+        .expect("resident domain");
 }
 
 #[test]
 fn empty_copy() {
-    let observed = Capacity(0)
-        .try_bytes(*b"", |source, budget| {
+    Capacity(0)
+        .try_scope(|budget| {
+            let source = bounded::Value::new(*b"");
+            let source = source.view();
             let (copied, activity) = Tracker::measure(|| budget.try_copy(&source));
             let copied = copied.expect("empty copy needs no credit");
             assert!(copied.is_empty());
             assert_eq!(activity, [0; 4]);
             assert_eq!(budget.resident(), 0);
         })
-        .expect("provided byte fixture");
-    assert_eq!(observed, (0, Some(*b"")));
+        .expect("resident domain");
 }
 
 #[test]
@@ -183,10 +185,10 @@ fn retain_costs_match() {
 fn retains_selected_backing() {
     let source = Shared::try_copy(b"_abcdef_").expect("source allocation");
     let start = source.as_slice().as_ptr();
-    let plain = buffer::Cursor::try_get(&source, 1..7)
-        .expect("outer range")
-        .try_retain()
-        .expect("plain owner");
+    let plain = source
+        .try_get(1..7)
+        .expect("plain owner")
+        .expect("outer range");
     assert_eq!(Tracker::counts(|| drop(source)).1, [0, 0]);
     assert_eq!(plain.as_slice(), b"abcdef");
     assert_eq!(plain.as_slice().as_ptr(), start.wrapping_add(1));
@@ -195,13 +197,15 @@ fn retains_selected_backing() {
     let scoped = source
         .get(1..5)
         .expect("inner range")
-        .try_retain()
-        .expect("scoped owner");
+        .try_own()
+        .expect("retained owner")
+        .expect("independent backing");
     let empty = source
         .get(2..2)
         .expect("empty range")
-        .try_retain()
-        .expect("empty owner");
+        .try_own()
+        .expect("empty owner")
+        .expect("independent empty");
     assert_eq!(Tracker::counts(|| drop(source)).1, [0, 0]);
     assert_eq!(scoped.as_slice(), b"bcde");
     assert_eq!(scoped.as_slice().as_ptr(), start.wrapping_add(2));

@@ -1,4 +1,4 @@
-use std::{num::NonZero, ptr};
+use std::{num::NonZero, ops::ControlFlow, ptr};
 
 use resident::copy;
 use storage::alloc;
@@ -129,6 +129,63 @@ impl<const N: usize> Slices<'_, N> {
     ) -> Result<resident::Exact<'d>, copy::Error> {
         let init = self.try_init::<resident::Budget<'d>>(*budget)?;
         Ok(resident::Exact::from_init(init))
+    }
+}
+
+impl<S: buffer::raw::Source, N: buffer::raw::Length> SliceExt
+    for buffer::hold::ranges::Set<'_, S, N>
+{
+    unsafe fn copy_to(&self, target: *mut u8) {
+        // SAFETY: Set retains every admitted range; the destination covers their exact sum.
+        unsafe { buffer::raw::copy_slices(self.iter().map(|view| view.as_slice()), target) };
+    }
+}
+
+impl<S: buffer::raw::Source, N: buffer::raw::Length> buffer::hold::ranges::Set<'_, S, N> {
+    fn try_copy_nonempty(
+        &self,
+        len: NonZero<usize>,
+    ) -> Result<storage::NonEmpty<storage::Shared>, storage::AllocError> {
+        let capacity = NonZero::<u32>::try_from(len).map_err(|_| {
+            storage::AllocError::Capacity(consume::Error::new(len, u32::MAX as usize))
+        })?;
+        // SAFETY: both callers derive len from this same Set after its existing
+        // empty/count classification; its immutable ranges retain that exact sum.
+        let init = unsafe { storage::regions::try_init(capacity, self, ()) }?;
+        Ok(storage::NonEmpty::from(init))
+    }
+
+    pub fn try_copy(
+        &self,
+    ) -> Result<Option<storage::NonEmpty<storage::Shared>>, storage::AllocError> {
+        let Some(len) = NonZero::new(self.len()) else {
+            return Ok(None);
+        };
+        self.try_copy_nonempty(len).map(Some)
+    }
+}
+
+impl<'frame, N: buffer::raw::Length> buffer::hold::ranges::Set<'_, &'frame [u8], N> {
+    pub fn try_contiguous<T: From<storage::Shared>>(
+        self,
+    ) -> Result<ControlFlow<T, &'frame [u8]>, storage::AllocError> {
+        match self.count().into_raw() {
+            0 => Ok(ControlFlow::Continue(&[])),
+            1 => {
+                let (source, ranges, _) = self.into_parts();
+                // SAFETY: Set admitted this sole range against the unchanged source.
+                let &(start, end) = unsafe { ranges.get_unchecked(0) };
+                // SAFETY: the original source retains this admitted range for 'frame.
+                let bytes = unsafe { source.get_unchecked(start.into_usize()..end.into_usize()) };
+                Ok(ControlFlow::Continue(bytes))
+            }
+            _ => {
+                // SAFETY: at least two admitted nonempty ranges give a positive exact sum.
+                let len = unsafe { NonZero::new_unchecked(self.len()) };
+                let owner = self.try_copy_nonempty(len)?;
+                Ok(ControlFlow::Break(T::from(owner.into_storage())))
+            }
+        }
     }
 }
 

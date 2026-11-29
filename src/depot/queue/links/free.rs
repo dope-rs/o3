@@ -11,19 +11,30 @@ impl Free {
         ))
     }
 
-    pub(in crate::depot) fn front(&self) -> Option<links::Index> {
+    pub fn front(&self) -> Option<links::Index> {
         self.0.get()
     }
 
     /// # Safety
     /// `index` is this head, preserved by its owner's exclusive reservation.
-    pub(in crate::depot) unsafe fn acquire_at<H: crate::depot::raw::Hooks + ?Sized>(
+    pub unsafe fn acquire_at<const PLANE: usize, H: crate::depot::raw::Hooks<PLANE> + ?Sized>(
         &self,
         hooks: &H,
         index: links::Index,
     ) {
         let hook = unsafe { hooks.hook_raw(index) };
-        let next = hook.next.replace(links::Index::END);
+        unsafe { self.acquire_hook::<true>(hook) };
+    }
+
+    /// # Safety
+    /// This is the exclusively retained free head. Without CLEAR, publication
+    /// overwrites its link before any observation or fallible operation.
+    pub(in crate::depot) unsafe fn acquire_hook<const CLEAR: bool>(&self, hook: &links::Hook) {
+        let next = if CLEAR {
+            hook.next.replace(links::Index::END)
+        } else {
+            hook.next.get()
+        };
         self.0.set(links::Index::decode(next));
     }
 

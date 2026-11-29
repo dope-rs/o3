@@ -69,6 +69,12 @@ impl<'d, L: provided::Layout> From<Value<provided::Unique<'d, L>>>
     }
 }
 
+impl<T> std::borrow::Borrow<T> for Value<T> {
+    fn borrow(&self) -> &T {
+        &self.0
+    }
+}
+
 impl<T> Value<T> {
     /// Transfers storage while preserving its admitted extent.
     pub fn into_storage<U>(self) -> Value<U>
@@ -129,20 +135,6 @@ impl<'d, L: provided::Layout> Value<storage::Shared<provided::Owner<'d, L>>> {
     }
 }
 
-impl<'a, T: buffer::Read<'a>> buffer::Read<'a> for Value<T>
-where
-    Self: bounded::Source,
-{
-    fn as_slice(&self) -> &'a [u8] {
-        self.0.as_slice()
-    }
-
-    fn try_split<const N: usize>(self) -> Result<(&'a [u8; N], Self), consume::Error> {
-        let (head, tail) = self.0.try_split()?;
-        Ok((head, Self(tail)))
-    }
-}
-
 impl<T: buffer::raw::Store + buffer::raw::Source> consume::Consume for Value<T> {
     fn remaining(&self) -> usize {
         self.0.as_ref().len()
@@ -181,8 +173,11 @@ impl<'d, L: provided::Layout> Value<storage::Shared<Option<provided::Account<'d,
 
 impl Value<&[u8]> {
     pub fn try_get(&self, range: ops::Range<usize>) -> Result<Self, range::Error> {
-        use buffer::Cursor as _;
-        Ok(Value(self.0.try_get(range)?))
+        Ok(Value(
+            self.0
+                .get(range.clone())
+                .ok_or_else(|| range::Error::new(range, self.0.len()))?,
+        ))
     }
 }
 
@@ -200,64 +195,63 @@ const _: () = {
     );
 };
 
-impl<O: Unpin> buffer::Source for Value<storage::Shared<O>> {
-    type View<'input>
-        = Value<buffer::View<'input, storage::Shared<O>>>
-    where
-        Self: 'input;
-
-    fn remaining(&self) -> usize {
-        self.0.as_ref().len()
+// SAFETY: this selected bounded slice copies its bytes without retaining a source edge.
+// Its original copy initializer writes the same destination once after successful admission.
+unsafe impl<'d> hold::raw::Retain<'d> for Value<&[u8]> {
+    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
+        budget: &resident::Budget<'d>,
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<(), hold::Error> {
+        Ok(storage::Owned::try_copy(&view, budget, place)?)
     }
 }
 
-// SAFETY: The bounded view delegates its exact immutable range to the provided owner.
-unsafe impl<'d, L: provided::Layout> hold::raw::Retain<'d>
-    for Value<storage::Shared<provided::Owner<'d, L>>>
+// SAFETY: the transparent bound preserves its original immutable owner and exact selection.
+// The same destination loan is delegated unchanged to the original initializer.
+unsafe impl<'d, O> hold::raw::Retain<'d> for Value<storage::Shared<O>>
 where
-    resident::Kind<'d>: From<provided::Account<'d, L>>,
+    storage::Shared<O>: hold::raw::Retain<'d>,
 {
-    fn resident<'a>(plan: &Self::View<'a>) -> usize
-    where
-        Self: 'a,
-    {
-        <storage::Shared<provided::Owner<'d, L>> as hold::raw::Retain<'d>>::resident(&plan.0)
+    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
+        budget: &resident::Budget<'d>,
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<(), hold::Error> {
+        Ok(storage::Owned::try_copy(&view, budget, place)?)
     }
 
-    #[inline]
-    fn try_copy<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain<T: From<hold::Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-    ) -> Result<storage::Owned<resident::Budget<'d>>, hold::Error>
-    where
-        Self: 'a,
-    {
-        Ok(storage::Owned::try_copy(plan, budget)?)
-    }
-
-    /// Retains this admitted extent with its original account and borrow domain.
-    fn try_retain<'a>(
-        plan: &Self::View<'a>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<hold::Retained<'d>, hold::Error>
-    where
-        Self: 'a,
-    {
-        <storage::Shared<provided::Owner<'d, L>> as hold::raw::Retain<'d>>::try_retain(
-            &plan.0, budget,
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<(), hold::Error> {
+        let (source, proof) = view.into_parts();
+        <storage::Shared<O> as hold::raw::Retain<'d>>::try_retain(
+            buffer::View {
+                source: &source.0,
+                proof,
+            },
+            budget,
+            place,
         )
     }
 
-    fn try_retain_with<'a>(
-        plan: &Self::View<'a>,
+    fn try_retain_with<T: From<hold::Retained<'d>>>(
+        view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         limit: usize,
-    ) -> Result<Option<hold::Retained<'d>>, hold::Error>
-    where
-        Self: 'a,
-    {
-        <storage::Shared<provided::Owner<'d, L>> as hold::raw::Retain<'d>>::try_retain_with(
-            &plan.0, budget, limit,
+        place: &mut std::mem::MaybeUninit<T>,
+    ) -> Result<bool, hold::Error> {
+        let (source, proof) = view.into_parts();
+        <storage::Shared<O> as hold::raw::Retain<'d>>::try_retain_with(
+            buffer::View {
+                source: &source.0,
+                proof,
+            },
+            budget,
+            limit,
+            place,
         )
     }
 }
@@ -313,90 +307,37 @@ impl<'a, 'd, L: provided::Layout> From<Value<provided::Prefix<'a, 'd, &'a mut [u
     }
 }
 
-impl<'a, S: ?Sized> Value<buffer::View<'a, S>> {
-    pub fn try_get(&self, range: ops::Range<usize>) -> Result<Self, range::Error> {
-        Ok(Self(self.0.try_get(range)?))
+impl<T: AsRef<[u8]>> Value<T> {
+    pub fn view(&self) -> Value<&[u8]> {
+        Value(self.0.as_ref())
     }
 }
 
-impl<S: ?Sized> bounded::Source for Value<buffer::View<'_, S>> {}
-
-impl<S: ?Sized> Clone for Value<buffer::View<'_, S>> {
-    fn clone(&self) -> Self {
-        Self(self.0)
-    }
-}
+impl<T> bounded::Source for buffer::View<'_, Value<T>> {}
 
 impl<'d, L: provided::Layout>
-    Value<buffer::View<'_, storage::Shared<Option<provided::Account<'d, L>>>>>
+    buffer::View<'_, Value<storage::Shared<Option<provided::Account<'d, L>>>>>
 {
     pub fn try_retain(
         self,
-    ) -> Result<bounded::Value<storage::Shared<Option<provided::Account<'d, L>>>>, rc::Error> {
-        Ok(bounded::Value(self.0.try_retain()?))
+    ) -> Result<Value<storage::Shared<Option<provided::Account<'d, L>>>>, rc::Error> {
+        let (source, proof) = self.into_parts();
+        Ok(Value(
+            buffer::View {
+                source: &source.0,
+                proof,
+            }
+            .try_retain()?,
+        ))
     }
 }
 
 const _: () = {
     assert!(
-        size_of::<Value<buffer::View<'static, storage::Shared<provided::Owner<'static>>>>>()
+        size_of::<buffer::View<'static, Value<storage::Shared<provided::Owner<'static>>>>>()
             == 3 * size_of::<usize>()
     );
-    assert!(
-        size_of::<Option<Value<buffer::View<'static, storage::Shared<provided::Owner<'static>>>>>>(
-        ) == 3 * size_of::<usize>()
-    );
 };
-
-impl<'d, L: provided::Layout> buffer::Source for Value<provided::Unique<'d, L>> {
-    type View<'input>
-        = Value<&'input [u8]>
-    where
-        Self: 'input;
-    fn remaining(&self) -> usize {
-        self.0.as_ref().len()
-    }
-}
-
-impl<'d, L: provided::Layout> buffer::Cursor for Value<provided::Unique<'d, L>> {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        Value(view.into_parts().1)
-    }
-
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        Ok(Value(buffer::Cursor::try_get(self.0.as_ref(), range)?))
-    }
-}
-impl<'d, L: provided::Layout> buffer::Complete for Value<provided::Unique<'d, L>> {
-    fn view(&self) -> Self::View<'_> {
-        Value(self.0.as_ref())
-    }
-}
-
-impl<O: Unpin> buffer::Cursor for Value<storage::Shared<O>> {
-    fn select<'input>(view: buffer::View<'input, Self>) -> Self::View<'input> {
-        let (source, bytes) = view.into_parts();
-        Value(buffer::View {
-            source: &source.0,
-            proof: bytes,
-        })
-    }
-
-    fn try_get<'input>(
-        &'input self,
-        range: ops::Range<usize>,
-    ) -> Result<Self::View<'input>, range::Error> {
-        Ok(Value(buffer::View::new(&self.0).try_get(range)?))
-    }
-}
-impl<O: Unpin> buffer::Complete for Value<storage::Shared<O>> {
-    fn view(&self) -> Self::View<'_> {
-        Value(buffer::View::new(&self.0))
-    }
-}
 
 // SAFETY: consuming an exact prefix cannot enlarge the admitted range.
 unsafe impl<T: buffer::raw::Consume> buffer::raw::Consume for Value<T> {

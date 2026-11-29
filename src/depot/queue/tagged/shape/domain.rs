@@ -65,7 +65,7 @@ impl<H, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<[H], C,
 }
 
 impl<H, const N: usize, C: crate::depot::raw::Count> Domain<[H; N], C> {
-    pub(in crate::depot) fn new(capacity: C) -> Self {
+    pub fn new(capacity: C) -> Self {
         const {
             assert!(N <= u32::MAX as usize);
             assert!(C::MAX as u64 + N as u64 <= u32::MAX as u64 + 1);

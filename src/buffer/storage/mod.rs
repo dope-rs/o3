@@ -17,9 +17,19 @@ pub mod regions;
 
 /// Failure to represent or allocate one storage owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AllocError {
+pub enum AllocError<E = std::convert::Infallible> {
     Capacity(consume::Error),
     Exhausted(crate::alloc::Exhausted),
+    Budget(E),
+}
+
+impl<E> From<alloc::Error<E>> for AllocError<E> {
+    fn from(error: alloc::Error<E>) -> Self {
+        match error {
+            alloc::Error::Budget(error) => Self::Budget(error),
+            alloc::Error::Allocation(error) => Self::Exhausted(error),
+        }
+    }
 }
 
 /// Failure to construct an [`Owned`] buffer within a caller-supplied capacity.

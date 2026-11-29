@@ -94,8 +94,8 @@ pub unsafe trait Word: Copy + Eq {
 
 pub(in crate::depot) use hooks::{EndpointHook, EndpointWord, Neighbor};
 mod arena;
-pub use arena::Arena;
 pub(in crate::depot) use arena::RawSlot;
+pub use arena::{Arena, StagedNode, StagedPhase};
 mod words;
 pub use words::Words;
 mod hooks;
@@ -185,15 +185,6 @@ pub unsafe trait TagStore {
     /// The index names an initialized node in this exact owner.
     unsafe fn hook(&self, index: Index) -> &tagged::Hook;
 }
-/// An entry whose destination belongs to its own store.
-/// # Safety
-/// The lane belongs to TagEntry::store; its projection returns normally without topology reentry or mutation.
-pub unsafe trait TagTarget: TagEntry {
-    fn lane(&self) -> tagged::Endpoint<&Self::Store>;
-}
-mod tagentry;
-pub use tagentry::TagEntry;
-
 /// The exact backing and initialized logical range of one ring.
 /// # Safety
 /// State and backing agree: capacity fits Word, head is bounded, and `0..len` is initialized.
@@ -373,9 +364,9 @@ pub unsafe trait PoolInsert<'a, const TRACK: bool = true>: Sized {
 pub use arena::EndsPop;
 pub(in crate::depot) use arena::{
     IndexedBlock, IndexedHook, IndexedMeta, IndexedState, PoolMutable, PoolPolicy, QueueBlock,
-    QueueSlot, SlabCapacity, SlabLinks, SlabSlot, StagedNode, StagedPhase, StagedState,
+    QueueSlot, SlabCapacity, SlabLinks, SlabSlot,
 };
-pub(in crate::depot) use hooks::{LaneStore, LaneUndo};
+pub(in crate::depot) use hooks::LaneStore;
 
 mod entry;
 mod links;
