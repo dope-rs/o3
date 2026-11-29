@@ -33,6 +33,12 @@ impl<T, M> Storage<T, M> {
         }
     }
 
+    pub fn insert(&mut self, value: T) -> mem::raw::Occupied<'_, T> {
+        self.value = Some(value);
+        // SAFETY: this assignment initialized the same exclusively borrowed cell.
+        unsafe { mem::raw::occupy(self) }
+    }
+
     pub const fn metadata(&self) -> &M {
         &self.metadata
     }
