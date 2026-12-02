@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     buffer,
-    buffer::{pool::owners, storage::regions},
+    buffer::{pool::owners, storage, storage::regions},
     mem,
     mem::rc,
 };
@@ -24,7 +24,7 @@ enum Kind {
 }
 
 impl Tag {
-    pub(in crate::buffer) fn allocation(owner: crate::buffer::raw::Rc) -> Self {
+    pub(in crate::buffer) fn allocation(owner: mem::raw::Owner<buffer::raw::Header<()>>) -> Self {
         Self {
             pointer: owner.into_raw().cast(),
         }
@@ -35,16 +35,15 @@ impl Tag {
             pointer: owner.into_raw().cast().map_addr(|address| address | 0b010),
         }
     }
-    pub(in crate::buffer) fn pool<L, M>(owner: owners::Edge<owners::Plain<L>, M>) -> Option<Self>
+    pub(in crate::buffer) fn pool<L, M>(owner: owners::Edge<owners::Plain<L>, M>) -> Self
     where
         owners::Plain<L>: buffer::raw::Backing,
     {
-        owner.map(|owner| Self {
+        Self {
             pointer: owner.into_raw().cast().map_addr(|address| address | 0b100),
-        })
+        }
     }
 
-    #[inline]
     pub(in crate::buffer) fn bytes(&self) -> usize {
         let pointer = self.untag();
         match self.kind() {
@@ -69,14 +68,12 @@ impl Tag {
         }
     }
 
-    #[inline]
     pub(in crate::buffer) fn untag(&self) -> ptr::NonNull<()> {
         // SAFETY: every constructor retains an aligned, non-null backing address.
         self.pointer
             .map_addr(|address| unsafe { num::NonZero::new_unchecked(address.get() & !7) })
     }
 
-    #[inline]
     pub(in crate::buffer) fn try_clone(&self) -> Result<Self, rc::Error> {
         // SAFETY: this owner keeps its exact count live during admission.
         unsafe { mem::raw::Edge::try_retain(self) }?;
@@ -87,7 +84,6 @@ impl Tag {
 }
 
 impl Drop for Tag {
-    #[inline]
     fn drop(&mut self) {
         use mem::raw::{Edge, Target};
 
@@ -115,7 +111,6 @@ const _: () = {
 };
 
 impl buffer::Residency for Option<regions::Tag> {
-    #[inline]
     fn resident(&self) -> usize {
         self.as_ref().map_or(0, regions::Tag::bytes)
     }
@@ -128,22 +123,12 @@ pub(in crate::buffer) struct Header {
 }
 
 impl Header {
-    pub(in crate::buffer) fn try_new<T: AsRef<[u8]> + Default + Into<vec::Vec<u8>>>(
-        source: &mut T,
-    ) -> Result<regions::Shared<Option<regions::Tag>>, crate::alloc::Exhausted> {
-        if source.as_ref().is_empty() {
-            *source = T::default();
-            return Ok(regions::Shared::empty(None));
-        }
-        Self::try_allocated(source)
-    }
-
-    pub(in crate::buffer) fn try_allocated<T: Default + Into<vec::Vec<u8>>>(
-        source: &mut T,
-    ) -> Result<regions::Shared<Option<regions::Tag>>, crate::alloc::Exhausted> {
-        let allocation = crate::alloc::BoxExt::try_new(MaybeUninit::uninit())?;
-        let (bytes, len, capacity) = take(source).into().into_raw_parts();
-        let pointer = ptr::NonNull::from(Box::leak(allocation).write(Header {
+    pub(in crate::buffer) fn try_allocate(
+        source: &mut vec::Vec<u8>,
+    ) -> Result<storage::Shared<Option<regions::Tag>>, crate::alloc::Exhausted> {
+        let slot = crate::alloc::BoxExt::try_new(MaybeUninit::uninit())?;
+        let (bytes, len, capacity) = take(source).into_raw_parts();
+        let pointer = ptr::NonNull::from(Box::leak(slot).write(Header {
             refs: mem::raw::Count::one(),
             // SAFETY: this control block owns the exact Header layout. The full
             // vector capacity has the same allocation layout as these uninitialized bytes.
@@ -158,7 +143,7 @@ impl Header {
             mem::raw::Owner::from_raw(pointer)
         }));
         // SAFETY: the vector owner retains this exact initialized extent.
-        Ok(unsafe { regions::Shared::from_extent(owner, extent) })
+        Ok(unsafe { extent.bind(owner) })
     }
 
     pub(in crate::buffer) fn capacity(&self) -> usize {

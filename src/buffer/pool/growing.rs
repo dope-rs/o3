@@ -13,7 +13,7 @@ use crate::{
 /// Groups stay at stable addresses, preserving both owned and borrowed slots
 /// across later growth.
 pub struct Growing {
-    groups: array::Block<cell::Cell<mem::MaybeUninit<pool::Pool>>, usize>,
+    groups: array::raw::Block<cell::Cell<mem::MaybeUninit<pool::Pool>>, usize>,
     plan: pool::Layout,
     allocated: cell::Cell<u32>,
     initialized: cell::Cell<u8>,
@@ -74,32 +74,28 @@ impl Growing {
             && self.initialized().iter().all(|pool| pool.available() == 0)
     }
 
-    /// Acquires an owned lease, growing only when existing groups are full.
-    pub fn try_acquire(&mut self) -> Result<Option<pool::Span>, alloc::Exhausted> {
-        self.try_take()
-    }
-
     /// Acquires a slot tied to this pool borrow, retaining it through growth.
     pub fn try_borrow(
         &self,
     ) -> Result<Option<pool::Span<owners::Plain, pool::Borrowed<'_>>>, alloc::Exhausted> {
         Ok(self
-            .try_take()?
+            .try_acquire()?
             .map(|span| span.with_root(pool::Borrowed(marker::PhantomData))))
     }
 
-    fn try_take(&self) -> Result<Option<pool::Span>, alloc::Exhausted> {
+    /// Acquires an owned lease, growing only when existing groups are full.
+    pub fn try_acquire(&self) -> Result<Option<pool::Span>, alloc::Exhausted> {
         loop {
             let groups = self.initialized();
             let hint = usize::from(self.hint.get());
             if let Some(group) = groups.get(hint)
-                && let Some(span) = pool::Span::acquire(group.core)
+                && let Some(span) = group.core.acquire()
             {
                 return Ok(Some(span));
             }
             for (index, group) in groups.iter().enumerate() {
                 if index != hint
-                    && let Some(span) = pool::Span::acquire(group.core)
+                    && let Some(span) = group.core.acquire()
                 {
                     self.hint.set(index as u8);
                     return Ok(Some(span));
@@ -145,7 +141,7 @@ impl Growing {
         let index = self.initialized.get();
         // SAFETY: the nonempty first group and subsequent Layout::next steps
         // at least double the allocated count until its last bounded group.
-        // count reserves the exact bound of at most 33 groups; try_take also checks
+        // count reserves the exact bound of at most 33 groups; try_acquire also checks
         // its admission survived allocator reentry. Each insertion owns the
         // next vacant cell without relocating readers.
         unsafe {

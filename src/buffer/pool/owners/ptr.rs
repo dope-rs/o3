@@ -1,4 +1,4 @@
-use std::{marker, num, ptr};
+use std::{marker, mem, num, ptr};
 
 use crate::{
     alloc,
@@ -66,7 +66,6 @@ impl<'d> Base<super::Resident<'d>> {
 }
 
 impl<K, S: state::State> Block<K, S> {
-    #[inline(always)]
     pub(super) fn allocate(shape: super::Shape<K>) -> Result<Self, alloc::Exhausted> {
         let layout = shape.allocation();
         // SAFETY: Shape proves a valid nonzero allocation including its Header.
@@ -135,7 +134,6 @@ impl<S: state::State> Block<Accounted, S> {
 
     /// # Safety
     /// `limit` is this shape's account count; `charge` covers its payload capacity.
-    #[inline]
     pub(super) unsafe fn account<'d>(
         self,
         charge: resident::Charge<'d>,
@@ -183,6 +181,15 @@ impl<'d, S> Ptr<super::Resident<'d>, S> {
     pub(super) const fn base(self) -> Base<super::Resident<'d>> {
         Base(self.raw)
     }
+
+    /// # Safety
+    /// The consumed core is the terminal edge of this exact resident allocation.
+    pub(in crate::buffer) unsafe fn uncharge(self) {
+        // SAFETY: the accounted header owns one initialized Accounts table.
+        let table = unsafe { super::Accounts::ptr(self).as_mut() };
+        // SAFETY: terminal allocation ownership returns its retained charge once.
+        unsafe { mem::ManuallyDrop::drop(&mut table.root) };
+    }
 }
 
 impl<K, S> Clone for Ptr<K, S> {
@@ -213,10 +220,43 @@ const _: () = {
     assert!(size_of::<Ptr<Accounted>>() == size_of::<usize>());
 };
 
-/// Reconstructed pool and slot identity carried by one live storage owner.
-pub(super) type Binding<K> = (super::Ptr<K, super::Any>, super::Key);
-
 impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
+    pub(in crate::buffer::pool) fn acquire(self) -> Option<pool::Span<K, pool::Owned, S>> {
+        let key = self.header().free.head()?;
+        // SAFETY: this exact vacant head is consumed without intervening reentry.
+        Some(unsafe { self.take(key) })
+    }
+
+    /// # Safety
+    /// `key` is this pool's exclusively claimed, initialized free-list head.
+    pub(super) unsafe fn take(self, key: super::Key) -> pool::Span<K, pool::Owned, S> {
+        use crate::mem::raw::Edge;
+
+        let slot = self.slot(key);
+        let header = self.header();
+        // SAFETY: the caller owns this exact vacant head. Any resident association
+        // is empty; only counted spans can issue an alias before publication.
+        unsafe {
+            key.occupy(&header.free, &slot.prefix);
+            if K::COUNTED {
+                slot.activate();
+            }
+        }
+        header.available.set(header.available.get() - 1);
+        pool::Span {
+            slots: self,
+            key,
+            len: 0,
+            root: pool::Owned,
+        }
+    }
+
+    pub(in crate::buffer::pool) fn data(self, key: super::Key) -> *mut u8 {
+        let offset = self.data_offset().get() + key.get() as usize * self.capacity().get() as usize;
+        // SAFETY: this published pool retains the allocation and key's admitted slot range.
+        unsafe { self.raw.as_ptr().cast::<u8>().add(offset) }
+    }
+
     pub(in crate::buffer) unsafe fn deallocate(self) {
         let layout = super::Shape::from_ptr(self).allocation();
         // SAFETY: terminal ownership retains this allocation's admitted geometry
@@ -256,7 +296,7 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
         }
     }
 
-    pub(super) fn slot(&self, key: super::Key) -> &super::Slot<K> {
+    pub(in crate::buffer::pool) fn slot(&self, key: super::Key) -> &super::Slot<K> {
         // SAFETY: Key retains the exact list proof and tying the reference to
         // `self` prevents it from escaping the capability borrow.
         unsafe { self.ptr(key).as_ref() }
@@ -264,7 +304,7 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
 }
 
 impl<K: crate::buffer::raw::Backing> Ptr<K, Any> {
-    pub(super) unsafe fn from_owner(owner: ptr::NonNull<()>) -> Binding<K> {
+    pub(super) unsafe fn from_owner(owner: ptr::NonNull<()>) -> (Self, super::Key) {
         let slot = owner.cast::<super::Slot<K>>();
         // SAFETY: storage owners are created only from Slot::prefix addresses.
         let key = unsafe { slot.as_ref().key() };

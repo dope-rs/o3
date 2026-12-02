@@ -2,7 +2,6 @@
 
 use std::num;
 
-use backing::Backing;
 pub use buf::Buf;
 pub(in crate::buffer) use buf::Reserve;
 pub use layout::Layout;
@@ -11,7 +10,6 @@ pub use pool::Pool;
 
 use crate::buffer::pool::LayoutError;
 
-mod backing;
 mod layout;
 mod plan;
 pub mod reserve;

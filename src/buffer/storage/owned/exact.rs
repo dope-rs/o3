@@ -33,10 +33,6 @@ impl Exact {
             None => storage::Shared::new(),
         }
     }
-
-    pub fn as_slice(&self) -> &[u8] {
-        self.inner.as_ref().map_or(&[], regions::Init::as_slice)
-    }
 }
 
 impl TryFrom<storage::Owned> for Exact {
@@ -55,7 +51,7 @@ impl TryFrom<storage::Owned> for Exact {
 
 impl AsRef<[u8]> for Exact {
     fn as_ref(&self) -> &[u8] {
-        self.as_slice()
+        self.inner.as_ref().map_or(&[], regions::Init::as_slice)
     }
 }
 

@@ -1,15 +1,9 @@
-//! Initialized foreign-output fixtures.
-
 use std::{
     alloc::{GlobalAlloc, Layout},
     cell::{BorrowError, Cell, RefCell},
-    num::NonZero,
 };
 
-use o3::{
-    alloc, buffer,
-    buffer::{pool, write::consume},
-};
+use o3::{alloc, buffer::pool};
 
 use crate::common::alloc::system::Tracker;
 
@@ -68,21 +62,4 @@ unsafe impl GlobalAlloc for Reentrant {
         Self::before();
         unsafe { Tracker.realloc(pointer, layout, size) }
     }
-}
-
-/// Fills and completes the admitted nonzero prefix of the same initialized output.
-pub fn try_fill<const N: usize, L>(
-    mut output: buffer::raw::Output<'_, L>,
-    fill: impl FnOnce(&mut [u8]),
-) -> Result<(), consume::Error>
-where
-    pool::owners::Plain<L>: buffer::raw::Backing,
-{
-    const { assert!(N > 0) };
-    consume::Error::check(N, output.len())?;
-    fill(&mut output.as_mut_slice()[..N]);
-    // SAFETY: N is nonzero and the same exclusive initialized output retains
-    // the checked N-byte prefix throughout the fixture's write.
-    unsafe { output.complete(NonZero::new_unchecked(N)) };
-    Ok(())
 }

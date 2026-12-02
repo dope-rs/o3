@@ -14,12 +14,12 @@ use crate::{
 
 #[repr(C, align(8))]
 pub(in crate::buffer) struct Accounts<'d> {
-    root: mem::ManuallyDrop<resident::Charge<'d>>,
+    pub(super) root: mem::ManuallyDrop<resident::Charge<'d>>,
     free: Free<true>,
 }
 
 impl<'d> Accounts<'d> {
-    pub(in crate::buffer) fn try_grow<I: buffer::raw::SliceExt>(
+    pub(in crate::buffer) fn try_grow<I: buffer::raw::Transfer>(
         reserve: staging::Reserve<
             (&mut pool::Span<super::Resident<'d>>, &mut u32),
             &super::Measured<I>,
@@ -29,7 +29,10 @@ impl<'d> Accounts<'d> {
         let core = span.slots;
         let header = core.header();
         let previous = header.capacity();
-        if capacity <= previous || header.slots() != 1 || !header.is_detached() || !span.is_unique()
+        if capacity <= previous
+            || header.slots() != 1
+            || !header.is_detached()
+            || !crate::mem::raw::Edge::is_unique(span.slots.slot(span.key))
         {
             return Ok(false);
         }
@@ -58,8 +61,9 @@ impl<'d> Accounts<'d> {
         let seed = unsafe { super::Seed::from_ptr(next) };
         // SAFETY: Slot retains this span's initialized suffix and admitted target.
         let bytes = unsafe { span.as_slice().get_unchecked(*head as usize..) };
-        let next =
-            pool::Span::from_seed(seed).copy_in((bytes, input.input()), bytes.len() + input.len());
+        let next = seed
+            .into_span()
+            .copy_in((bytes, input.input()), bytes.len() + input.len());
         // SAFETY: the copy ended every payload borrow. The sole old edge and
         // its transferred root must not run Drop after deallocation.
         unsafe {
@@ -70,7 +74,6 @@ impl<'d> Accounts<'d> {
         Ok(true)
     }
 
-    #[inline(always)]
     pub(super) unsafe fn initialize(
         base: super::Base<super::Accounted>,
         slots: u32,
@@ -109,7 +112,7 @@ impl<'d> Accounts<'d> {
         base
     }
 
-    fn ptr<S>(core: super::Ptr<super::Resident<'d>, S>) -> ptr::NonNull<Self> {
+    pub(super) fn ptr<S>(core: super::Ptr<super::Resident<'d>, S>) -> ptr::NonNull<Self> {
         let header = core.header();
         // SAFETY: a published accounted core was initialized from the matching
         // typed layout and carries its immutable Slot count.
@@ -132,17 +135,6 @@ impl<'d> Accounts<'d> {
     }
 }
 
-impl<'d, S> super::Ptr<super::Resident<'d>, S> {
-    /// # Safety
-    /// The consumed core is the terminal edge of this exact resident allocation.
-    pub(in crate::buffer) unsafe fn uncharge(self) {
-        // SAFETY: the accounted header owns one initialized Accounts table.
-        let table = unsafe { Accounts::ptr(self).as_mut() };
-        // SAFETY: terminal allocation ownership returns its retained charge once.
-        unsafe { mem::ManuallyDrop::drop(&mut table.root) };
-    }
-}
-
 #[repr(C, align(8))]
 #[derive(Debug)]
 pub(in crate::buffer) struct Account<'d> {
@@ -162,10 +154,8 @@ impl<'d> Account<'d> {
     pub(in crate::buffer) fn try_bind<M, A: resident::Admission>(
         span: &pool::Span<super::Resident<'d>, M>,
         budget: &resident::Budget<'d>,
-        admission: A,
-    ) -> Result<Option<Registered<'d>>, resident::AllocError> {
-        use crate::mem::raw::Edge;
-
+        admit: A,
+    ) -> Result<Option<crate::mem::raw::Owner<Self>>, resident::AllocError> {
         let slot = span.slots.slot(span.key);
         // SAFETY: the borrowed live span retains this exact initialized accounting table.
         let table = unsafe { Accounts::ptr(span.slots).as_ref() };
@@ -179,14 +169,15 @@ impl<'d> Account<'d> {
             if !ptr::eq(budget.core(), charge.budget().core()) {
                 return Ok(None);
             }
-            if admission.check(*budget, 0).is_break() {
+            if admit.check(*budget, 0).is_break() {
                 return Ok(None);
             }
             // SAFETY: this active account can issue one additional external edge.
-            unsafe { account.prefix.try_retain() }.map_err(resident::AllocError::Retain)?;
+            unsafe { crate::mem::raw::Edge::try_retain(&account.prefix) }
+                .map_err(resident::AllocError::Retain)?;
             // SAFETY: the retained edge is branded by the checked budget domain.
             return Ok(Some(unsafe {
-                Registered::from_raw(ptr::NonNull::from(account))
+                crate::mem::raw::Owner::from_raw(ptr::NonNull::from(account))
             }));
         }
         let Some(key) = table.free.head() else {
@@ -195,7 +186,7 @@ impl<'d> Account<'d> {
         // SAFETY: this key comes from the free list of the entry's exact table.
         let account = unsafe { table.entry(key) };
         let resident = span.capacity().get() as usize;
-        if admission.check(*budget, resident).is_break() {
+        if admit.check(*budget, resident).is_break() {
             return Ok(None);
         }
         let charge = budget
@@ -209,18 +200,18 @@ impl<'d> Account<'d> {
         // through empty ownership into the Span/account pair before publication.
         // No allocation, callback or fallible operation intervenes.
         unsafe {
-            slot.retire();
-            slot.start_pair();
-            account.prefix.activate();
+            crate::mem::raw::Edge::retire(slot);
+            crate::mem::raw::Edge::start_pair(slot);
+            crate::mem::raw::Edge::activate(&account.prefix);
         }
         // SAFETY: activation created the first external account edge.
-        let owner = unsafe { Registered::from_raw(ptr::NonNull::from(account)) };
+        let owner = unsafe { crate::mem::raw::Owner::from_raw(ptr::NonNull::from(account)) };
         link.set(key.get());
         Ok(Some(owner))
     }
 
     pub(in crate::buffer) fn bytes(&self) -> usize {
-        // SAFETY: Registered lends this account while retaining its initialized charge.
+        // SAFETY: the borrowed account retains its initialized charge.
         unsafe { (*self.resident.get()).assume_init_ref() }.capacity()
     }
 }
@@ -263,12 +254,9 @@ unsafe impl crate::mem::raw::Target for Account<'_> {
     }
 }
 
-/// One registered pool edge carrying its resident-domain lifetime.
-pub(in crate::buffer) type Registered<'d> = crate::mem::raw::Owner<Account<'d>>;
-
 const _: () = {
     assert!(size_of::<Accounts<'static>>() == 24);
     assert!(size_of::<Account<'static>>() == 32);
-    assert!(size_of::<Registered<'static>>() == size_of::<usize>());
-    assert!(size_of::<Option<Registered<'static>>>() == size_of::<usize>());
+    assert!(size_of::<crate::mem::raw::Owner<Account<'_>>>() == size_of::<usize>());
+    assert!(size_of::<Option<crate::mem::raw::Owner<Account<'_>>>>() == size_of::<usize>());
 };

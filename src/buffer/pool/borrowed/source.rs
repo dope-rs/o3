@@ -46,9 +46,9 @@ impl<'pool, const SUFFIX: usize> Source<'pool, SUFFIX> {
     }
 
     pub fn acquire(&self) -> Option<borrowed::Slice<'pool>> {
-        let mut span = pool::Span::borrow(&self.pool.core)?;
+        let mut span = self.pool.borrow()?;
         // SAFETY: this source retains the admitted range in this initialized slot.
-        let data = unsafe { span.data().add(self.start as usize) };
+        let data = unsafe { span.slots.data(span.key).add(self.start as usize) };
         span.len = self.end - self.start;
         Some(borrowed::Slice { span, data })
     }

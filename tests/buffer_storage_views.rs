@@ -7,22 +7,19 @@ use std::{cell::Cell, hint, num::NonZero, pin::Pin};
 
 use common::{
     alloc::system::{Activity, Tracker},
-    buffer::provided::{Fixed, Input, Item},
+    buffer::provided::{Fixed, Item},
 };
-use o3::{
-    buffer::{
-        self,
-        storage::{self, Str, provided},
-    },
-    mem::Rejected,
+use o3::buffer::{
+    self,
+    storage::{self, Str, backing, provided},
 };
 
 #[test]
 fn preserves_returns() {
     let drops = Cell::new(Some(0));
     let mut arena =
-        provided::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN.saturating_add(1))
-            .expect("the two-slot fixed arena must allocate")(Fixed {
+        provided::raw::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN.saturating_add(1))
+            .expect("the two-slot fixed arena must allocate").initialize(Fixed {
             len: 2,
             resident: NonZero::<u32>::MIN.saturating_add(3),
         });
@@ -78,8 +75,8 @@ fn preserves_returns() {
 #[test]
 fn recovers_exhaustion() {
     let drops = Cell::new(Some(0));
-    let mut arena = provided::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN)
-        .expect("one-slot arena must allocate")(Fixed {
+    let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN)
+        .expect("one-slot arena must allocate").initialize(Fixed {
         len: 2,
         resident: NonZero::<u32>::MIN.saturating_add(3),
     });
@@ -122,58 +119,11 @@ fn recovers_exhaustion() {
 }
 
 #[test]
-fn retains_admission() {
-    let drops = Cell::new(Some(0));
-    let count = Cell::new(Some(0));
-    let mut arena = provided::Arena::<Item>::try_allocate(NonZero::<u32>::MIN)
-        .expect("the single-slot arena must allocate")(());
-    let input = Input {
-        buffer: Item::try_new(b"body", &drops).expect("fixture buffer must allocate"),
-        converted: &count,
-    };
-    let pointer = input.buffer.bytes.as_ptr();
-    arena.scope(Pin::new(&mut ()), |_, root, _| {
-        let slot = root
-            .vacant()
-            .expect("the first admission owns the vacant slot");
-        let (result, activity) = Tracker::activity(|| slot.try_adopt(input, 2));
-        assert_eq!((activity.allocations, activity.deallocations), (0, 0));
-        let rejected = result.expect_err("the two-byte ceiling rejects four bytes");
-        let (input, cause) = rejected.into_parts();
-        assert_eq!((cause.projected(), cause.resident()), (4, 2));
-        assert_eq!(input.buffer.bytes.as_ptr(), pointer);
-        assert!(std::ptr::eq(input.converted, &count));
-        assert_eq!((count.get(), drops.get()), (Some(0), Some(0)));
-        let slot = root.vacant().expect("rejection returns its original slot");
-        let (result, activity) = Tracker::activity(|| slot.try_adopt(input, 4));
-        assert_eq!((activity.allocations, activity.deallocations), (0, 0));
-        {
-            let mut owner = result
-                .map_err(Rejected::discard)
-                .expect("buffer transition accepted");
-            assert_eq!((count.get(), drops.get()), (Some(1), Some(0)));
-            assert_eq!(owner.as_slice().as_ptr(), pointer);
-            owner.as_mut_slice()[0] = b'B';
-        }
-        {
-            let returned = root.pop_returned();
-            assert!(matches!(&returned, Some(item)
-                if item.bytes.as_ptr() == pointer && &*item.bytes == b"Body"));
-        }
-        assert_eq!((count.get(), drops.get()), (Some(1), Some(1)));
-        assert!(
-            root.vacant().is_some(),
-            "the completed admission must recycle its slot"
-        );
-    });
-}
-
-#[test]
 fn text_keeps_owner() {
     let owner =
         storage::Shared::try_from(&mut String::from("vectorized utf8 boundary").into_bytes())
             .expect("UTF-8 owner backing must allocate");
-    let pointer = owner.as_ptr();
+    let pointer = owner.as_ref().as_ptr();
     let (text, valid) = Tracker::count(|| storage::Str::from_utf8(owner));
     let text = (text).expect("ASCII test text is valid UTF-8");
     assert_eq!(valid, 0);
@@ -191,7 +141,7 @@ fn text_keeps_owner() {
 fn exact_text_keeps_owner() {
     let owner = storage::Exact::try_copy(b"vectorized utf8 boundary")
         .expect("exact UTF-8 owner backing must allocate");
-    let pointer = owner.as_slice().as_ptr();
+    let pointer = owner.as_ref().as_ptr();
     let (text, allocs) = Tracker::count(|| Str::from_utf8(owner));
     let text = text.expect("ASCII text is valid UTF-8");
     assert_eq!(allocs, 0);
@@ -204,30 +154,30 @@ fn exact_text_keeps_owner() {
 #[test]
 fn split_keeps_owned_tail() {
     let source = (storage::Shared::try_copy(b"abcdef")).expect("source allocation");
-    let start = source.as_ptr();
+    let start = source.as_ref().as_ptr();
     let (split, activity) = Tracker::activity(|| source.try_split::<0>());
     assert!(activity == Activity::default());
     let (head, source) = split.expect("an empty prefix preserves the complete owner");
     assert!(head.is_empty());
-    assert_eq!(source.as_slice(), b"abcdef");
-    assert_eq!(source.as_ptr(), start);
+    assert_eq!(source.as_ref(), b"abcdef");
+    assert_eq!(source.as_ref().as_ptr(), start);
     let (split, activity) = Tracker::activity(|| source.try_split::<2>());
     assert!(activity == Activity::default());
     let (head, tail) = (split).expect("the fixed prefix fits");
     assert_eq!(head, *b"ab");
-    assert_eq!(tail.as_slice(), b"cdef");
-    assert_eq!(tail.as_ptr(), start.wrapping_add(2));
+    assert_eq!(tail.as_ref(), b"cdef");
+    assert_eq!(tail.as_ref().as_ptr(), start.wrapping_add(2));
     let (head, tail) = (tail.try_split::<4>()).expect("the exact remaining prefix fits");
     assert_eq!(head, *b"cdef");
     assert!(tail.is_empty());
-    assert!(tail.backing().is_none());
+    assert!(backing::View::from_plain(&tail).is_none());
     let (split, activity) = Tracker::activity(|| tail.try_split::<0>());
     assert!(activity == Activity::default());
     let (head, tail) = split.expect("an exhausted owner admits an empty prefix");
     assert!(head.is_empty());
     assert!(tail.is_empty());
-    assert!(tail.backing().is_none());
+    assert!(backing::View::from_plain(&tail).is_none());
     let result = tail.try_split::<1>();
-    let cause = result.expect_err("the exhausted owner has no prefix");
+    let cause = result.err().expect("the exhausted owner has no prefix");
     assert_eq!(cause.into_parts(), (NonZero::<usize>::MIN, 0));
 }

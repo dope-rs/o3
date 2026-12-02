@@ -6,10 +6,12 @@ static ALLOCATOR: Tracker = Tracker;
 use std::num::NonZero;
 
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
+use o3::buffer::write::Commit;
 use o3::buffer::{
     self,
     bytes::{TryRetain, scope},
-    pool, resident, storage,
+    pool, resident,
+    storage::{self, backing},
     write::consume::{self, Consume as _},
 };
 
@@ -22,23 +24,23 @@ fn promotes_scoped_pool() {
         {
             let mut spare = cursor.spare();
             assert_eq!(spare.write(b"abcdef"), b"abcdef".len());
-            spare.commit();
+            Commit::commit(spare);
         }
         let source = cursor.as_ref()[1..5].as_ptr();
         let result = cursor.freeze().project(1..5);
         let pooled = result.expect("the pooled range must project");
 
-        assert_eq!(pooled.as_slice(), b"bcde");
-        assert_eq!(pooled.as_slice().as_ptr(), source);
+        assert_eq!(pooled.as_ref(), b"bcde");
+        assert_eq!(pooled.as_ref().as_ptr(), source);
         assert_eq!(pool.available(), 0);
 
         let retained = TryRetain::try_retain(pooled);
         let held = retained.expect("pooled bytes must retain in place");
-        assert_eq!(held.as_slice().as_ptr(), source);
+        assert_eq!(held.as_ref().as_ptr(), source);
         held
     };
 
-    assert_eq!(held.as_slice(), b"bcde");
+    assert_eq!(held.as_ref(), b"bcde");
 }
 
 #[test]
@@ -54,9 +56,13 @@ fn normalizes_frozen_range() {
             let result = (frozen).project(1..5);
             let held = result.expect("the frozen range must project");
             let shared = held.try_clone().expect("asserted retained edge");
-            assert_eq!(shared.as_slice(), b"bcde");
-            assert_eq!(shared.as_slice().as_ptr(), source);
-            assert!(shared.backing().zip(held.backing()).is_some_and(|(left, right)| left.contains(&right) && left.len() == right.len()));
+            assert_eq!(shared.as_ref(), b"bcde");
+            assert_eq!(shared.as_ref().as_ptr(), source);
+            assert!(
+                backing::View::from_plain(&shared)
+                    .zip(backing::View::from_plain(&held))
+                    .is_some_and(|(left, right)| left.contains(&right) && left.len() == right.len())
+            );
         }
         assert_eq!(pool.available(), 0, "independent frozen sibling remains");
         assert_eq!(peer.as_ref(), b"abcdef");
@@ -89,7 +95,7 @@ fn releases_empty_borrow() {
     {
         let mut spare = cursor.spare();
         assert_eq!(spare.write(b"abcdef"), b"abcdef".len());
-        spare.commit();
+        Commit::commit(spare);
     }
 
     assert_eq!(pool.available(), 0);
@@ -112,14 +118,14 @@ fn slices_without_copying() {
         let source = lease.as_slice().as_ptr();
         let result = lease.freeze().into_shared().project(1..5);
         let mut held = result.expect("the retained pool range must project");
-        assert_eq!(held.as_slice(), b"bcde");
-        assert_eq!(held.as_slice().as_ptr(), source.wrapping_add(1));
+        assert_eq!(held.as_ref(), b"bcde");
+        assert_eq!(held.as_ref().as_ptr(), source.wrapping_add(1));
         assert_eq!(pool.available(), 0);
         consume::Consume::try_consume(&mut held, 1)
             .as_ref()
             .expect("required fixture outcome");
-        assert_eq!(held.as_slice(), b"cde");
-        assert_eq!(held.as_slice().as_ptr(), source.wrapping_add(2));
+        assert_eq!(held.as_ref(), b"cde");
+        assert_eq!(held.as_ref().as_ptr(), source.wrapping_add(2));
     }
     assert_eq!(pool.available(), 1);
 }
@@ -132,15 +138,15 @@ fn pooled_retains_in_place() {
     {
         let mut spare = cursor.spare();
         assert_eq!(spare.write(b"pooled"), b"pooled".len());
-        spare.commit();
+        Commit::commit(spare);
     }
     let pooled = cursor.freeze();
-    let pointer = pooled.as_slice().as_ptr();
+    let pointer = pooled.as_ref().as_ptr();
 
     let allocs = {
         let (result, allocs) = Tracker::count(|| pooled.try_retain());
         let retained = result.expect("pooled bytes must retain in place");
-        assert_eq!(retained.as_slice().as_ptr(), pointer);
+        assert_eq!(retained.as_ref().as_ptr(), pointer);
         assert_eq!(pool.available(), 0);
         allocs
     };
@@ -157,7 +163,7 @@ fn retains_live_charge() {
                     let source = resident::Exact::try_copy(&budget, bytes)
                         .expect("source allocation succeeds")
                         .into_shared();
-                    let pointer = source.as_ptr();
+                    let pointer = source.as_ref().as_ptr();
                     let charge = budget.resident();
                     let (result, count) = Tracker::count(|| {
                         scope::Owner::with(source, |owner| {
@@ -168,13 +174,13 @@ fn retains_live_charge() {
                     assert_eq!(count, 0);
                     let (header, payload) = result.expect("trailer fits");
                     assert_eq!(header, b'T');
-                    assert_eq!(payload.as_slice(), &bytes[..bytes.len() - 7]);
+                    assert_eq!(payload.as_ref(), &bytes[..bytes.len() - 7]);
                     assert_eq!(
                         budget.resident(),
                         if payload.is_empty() { 0 } else { charge }
                     );
                     if !payload.is_empty() {
-                        assert_eq!(payload.as_ptr(), pointer);
+                        assert_eq!(payload.as_ref().as_ptr(), pointer);
                     }
                 }
                 assert_eq!(budget.resident(), 0);
@@ -199,7 +205,7 @@ fn failure_releases_charge() {
             });
             assert_eq!(count, 0);
 
-            let error = result.expect_err("trailer exceeds the source");
+            let error = result.err().expect("trailer exceeds the source");
             assert_eq!(
                 error.into_parts(),
                 (NonZero::<usize>::MIN.saturating_add(11), 11)
@@ -216,9 +222,9 @@ fn clamps_owned_prefix() {
         let clone = source.try_clone().expect("shared edge");
         let (selected, hot) = Tracker::measure(|| buffer::raw::Segment::prefix(clone, max));
         assert_eq!(hot, [0; 4]);
-        assert_eq!(selected.as_slice(), &b"body"[..max.min(4)]);
+        assert_eq!(selected.as_ref(), &b"body"[..max.min(4)]);
         if max != 0 {
-            assert_eq!(selected.as_ptr(), source.as_ptr());
+            assert_eq!(selected.as_ref().as_ptr(), source.as_ref().as_ptr());
         }
     }
 }
@@ -232,14 +238,14 @@ fn clamps_resident_prefix() {
                     let source = resident::Exact::try_copy(&budget, b"body")
                         .expect("resident allocation")
                         .into_shared();
-                    let pointer = source.as_ptr();
+                    let pointer = source.as_ref().as_ptr();
                     let (selected, count) =
                         Tracker::count(|| buffer::raw::Segment::prefix(source, max));
                     assert_eq!(count, 0);
-                    assert_eq!(selected.as_slice(), &b"body"[..max.min(4)]);
+                    assert_eq!(selected.as_ref(), &b"body"[..max.min(4)]);
                     assert_eq!(budget.resident(), if max == 0 { 0 } else { 4 });
                     if max != 0 {
-                        assert_eq!(selected.as_ptr(), pointer);
+                        assert_eq!(selected.as_ref().as_ptr(), pointer);
                     }
                 }
                 assert_eq!(budget.resident(), 0);
@@ -251,11 +257,11 @@ fn clamps_resident_prefix() {
 #[test]
 fn keeps_empty_contracts() {
     for mut source in [
-        resident::Shared::new(),
-        resident::Shared::from(b"".as_slice()),
-        resident::Shared::from(<storage::Shared>::default()),
+        storage::Shared::<resident::State<'_>>::new(),
+        storage::Shared::<resident::State<'_>>::from(b"".as_slice()),
+        storage::Shared::<resident::State<'_>>::from(<storage::Shared>::default()),
     ] {
-        let error = source.try_consume(1).expect_err("empty source");
+        let error = source.try_consume(1).err().expect("empty source");
         assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
         source.try_consume(0).expect("empty prefix fits");
         for max in [0, 1, usize::MAX] {
@@ -267,7 +273,7 @@ fn keeps_empty_contracts() {
             assert!(matches!(prefix.try_detach(), Ok(owner) if owner.is_empty()));
         }
         scope::Owner::with(source, |owner| {
-            let error = owner.view().try_rsplit::<1>().expect_err("empty source");
+            let error = owner.view().try_rsplit::<1>().err().expect("empty source");
             assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
             let (_, range) = owner
                 .view()
@@ -285,25 +291,25 @@ fn consumes_resident_range() {
             let mut source = resident::Exact::try_copy(&budget, b"body")
                 .expect("resident allocation")
                 .into_shared();
-            let pointer = source.as_ptr();
+            let pointer = source.as_ref().as_ptr();
             for amount in [5, usize::MAX] {
                 let (result, hot) = Tracker::measure(|| source.try_consume(amount));
 
-                let error = result.expect_err("prefix exceeds the source");
+                let error = result.err().expect("prefix exceeds the source");
                 assert_eq!(
                     error.into_parts(),
                     (NonZero::new(amount).expect("positive request"), 4)
                 );
                 assert_eq!(hot, [0; 4]);
-                assert_eq!(source.as_slice(), b"body");
-                assert_eq!(source.as_ptr(), pointer);
+                assert_eq!(source.as_ref(), b"body");
+                assert_eq!(source.as_ref().as_ptr(), pointer);
                 assert_eq!(budget.resident(), 4);
             }
             let (result, hot) = Tracker::measure(|| source.try_consume(2));
             result.expect("two byte prefix fits");
             assert_eq!(hot, [0; 4]);
-            assert_eq!(source.as_slice(), b"dy");
-            assert_eq!(source.as_ptr(), pointer.wrapping_add(2));
+            assert_eq!(source.as_ref(), b"dy");
+            assert_eq!(source.as_ref().as_ptr(), pointer.wrapping_add(2));
             assert_eq!(budget.resident(), 4);
             assert_eq!(source.consume_max(usize::MAX), 2);
             assert!(source.is_empty());

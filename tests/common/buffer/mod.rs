@@ -49,7 +49,7 @@ pub struct Selected<'id> {
 
 impl<'id> Selected<'id> {
     pub fn try_new(
-        source: &scope::Owner<'id, resident::Shared<'_>>,
+        source: &scope::Owner<'id, storage::Shared<resident::State<'_>>>,
         range: ops::Range<usize>,
     ) -> Result<Self, range::Error> {
         source.view().try_get(range.clone())?;

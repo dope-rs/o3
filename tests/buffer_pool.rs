@@ -33,7 +33,9 @@ fn recycles_pool_leases() {
             .as_ref()
             .expect("required fixture outcome");
         let pushed = buffer.write_byte(b'e');
-        let error = pushed.expect_err("full fixed buffer must reject another byte");
+        let error = pushed
+            .err()
+            .expect("full fixed buffer must reject another byte");
         assert_eq!(buffer.as_ref(), block);
         assert_eq!(
             {
@@ -203,7 +205,7 @@ fn rejects_short_tail() {
         .expect("nonempty copy source");
     let (admitted, activity) = Tracker::usage(|| target.try_copy(source));
     let result = admitted;
-    let error = result.expect_err("copy exceeds remaining capacity");
+    let error = result.err().expect("copy exceeds remaining capacity");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (7, 6));
     assert_eq!(activity, (0, 0));

@@ -35,7 +35,9 @@ impl<'a, const LEFT: usize, L: crate::buffer::raw::Length> Fill<'a, LEFT, L> {
         // SAFETY: Prefix bounds input by MAX, and the consuming transition
         // retains at least LEFT bytes of this owner's disjoint remaining storage.
         let (copied, output) = unsafe { self.output.split_at_mut_unchecked(source.len()) };
-        inline::Append::new(copied, self.len).write(|output| output.copy_from_slice(source));
+        let mut append = inline::Append::new(copied, self.len);
+        append.as_mut().copy_from_slice(source);
+        append.commit();
         (
             Fill {
                 // SAFETY: NEXT <= LEFT - source.len() admits this disjoint initialized suffix.
@@ -107,14 +109,14 @@ impl<const CAP: usize, L: crate::buffer::raw::Length> Bytes<CAP, L> {
         // SAFETY: admission bounds every disjoint source within this owner's
         // backing; only the complete copy publishes the initialized end.
         unsafe {
-            buffer::raw::SliceExt::copy_to(&slices, self.bytes.as_mut_ptr().add(start));
+            buffer::raw::Transfer::copy_to(&slices, self.bytes.as_mut_ptr().add(start));
         }
         self.len = L::from_usize(end);
         Ok(())
     }
 
     pub fn truncate(&mut self, len: usize) {
-        buffer::raw::truncate(&mut self.len, len);
+        buffer::raw::Length::truncate(&mut self.len, len);
     }
 
     pub fn clear(&mut self) {
@@ -161,7 +163,7 @@ impl<const CAP: usize, L: crate::buffer::raw::Length> From<bytes::Prefix<'_, CAP
         let mut prefix = Self::new();
         let source = source.as_slice();
         // SAFETY: Prefix bounds the source by CAP and this fresh owner is disjoint.
-        unsafe { buffer::raw::SliceExt::copy_to(source, prefix.bytes.as_mut_ptr()) };
+        unsafe { buffer::raw::Transfer::copy_to(source, prefix.bytes.as_mut_ptr()) };
         prefix.len = L::from_usize(source.len());
         prefix
     }
@@ -200,8 +202,9 @@ impl<const CAP: usize, L: crate::buffer::raw::Length> write::Sink for Bytes<CAP,
     type Error = Error;
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.try_reserve(bytes.len())?
-            .write(|output| output.copy_from_slice(bytes));
+        let mut append = self.try_reserve(bytes.len())?;
+        append.as_mut().copy_from_slice(bytes);
+        append.commit();
         Ok(())
     }
 

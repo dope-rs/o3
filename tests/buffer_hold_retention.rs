@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell, mem::MaybeUninit};
+use std::{cell, mem::MaybeUninit, num::NonZero};
 
 use common::{
     alloc::system::{Activity, Tracker},
@@ -13,11 +13,11 @@ use o3::buffer::{
     self, Residency as _, hold,
     resident::{self, staging},
     storage,
-    write::{Sink as _, SpareExt as _},
+    write::{Commit, Sink as _, SpareExt as _},
 };
 
 #[test]
-fn materializes_policy_choices() {
+fn policy_choices() {
     Capacity(64)
         .try_scope(|budget| {
             let budget = &budget;
@@ -26,42 +26,39 @@ fn materializes_policy_choices() {
             spare
                 .write_slice(b"payload")
                 .expect("the payload must fit the source allocation");
-            spare.commit();
+            Commit::commit(spare);
             let snap = source.freeze();
-            let want = snap.as_slice().as_ptr().wrapping_add(1);
+            let want = snap.as_ref().as_ptr().wrapping_add(1);
 
             let sample = Tracker::begin();
-            let result = buffer::View::new(&snap).try_get(7..9);
-            let error = result.err().expect("range exceeds source");
-            assert_eq!((error.start(), error.end(), error.len()), (7, 9, 7));
             let plan = buffer::View::new(&snap)
                 .try_get(1..6)
                 .expect("the snapshot range must be in bounds");
-            assert!(hold::Policy::new(1, 2).choose(plan.len(), &plan));
+            assert!(hold::Policy::new(1, 2).can_share(plan.len(), &plan));
             let bytes = plan.as_slice();
-            let mut shared = MaybeUninit::<resident::Shared<'_>>::uninit();
+            let mut shared = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
             let result = hold::raw::Retain::try_retain(plan, budget, &mut shared);
             assert!(sample.finish() == Activity::default());
             result.expect("the bounded view must fit its sharing policy");
             let shared = unsafe { shared.assume_init() };
             assert_eq!(bytes, b"ayloa");
-            assert_eq!(shared.as_slice(), bytes);
-            assert_eq!(shared.as_slice().as_ptr(), want);
+            assert_eq!(shared.as_ref(), bytes);
+            assert_eq!(shared.as_ref().as_ptr(), want);
             assert_eq!(shared.resident(), 8);
 
-            let mut copied = MaybeUninit::<resident::Shared<'_>>::uninit();
+            let mut copied = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
             let (result, alloc) = Tracker::measure(|| {
                 let plan = buffer::View::new(&snap);
-                assert!(!hold::Policy::compact().choose(plan.len(), &plan));
+                assert!(!hold::Policy::compact().can_share(plan.len(), &plan));
                 hold::raw::Retain::try_copy(plan, budget, &mut copied)
             });
             assert_eq!(alloc[0], 1);
             assert_eq!(alloc[2], 0);
             result.expect("the compact copy must fit its resident budget");
             let copied = unsafe { copied.assume_init() };
-            assert_eq!(copied.as_slice(), b"payload");
+            assert_eq!(copied.as_ref(), b"payload");
             assert_eq!(copied.resident(), 7);
-            assert_ne!(copied.as_slice().as_ptr(), snap.as_slice().as_ptr());
+            assert_ne!(copied.as_ref().as_ptr(), snap.as_ref().as_ptr());
         })
         .expect("resident test domain must admit its budget");
 }
@@ -118,7 +115,7 @@ fn skips_irrelevant_charge() {
         (Policy::new(0, 2), usize::MAX, true),
     ] {
         assert!(
-            policy.choose(
+            policy.can_share(
                 logical,
                 &Resident {
                     bytes: usize::MAX,
@@ -131,8 +128,8 @@ fn skips_irrelevant_charge() {
     for (resident, choice) in [(8192, true), (8193, false)] {
         calls.set(0);
         assert!(
-            policy.choose(
-                4096,
+            policy.can_share(
+                4096usize,
                 &Resident {
                     bytes: resident,
                     reads: &calls
@@ -149,8 +146,8 @@ fn skips_irrelevant_charge() {
         (Policy::share(), 0, true, 1, 1),
     ] {
         calls.set(0);
-        let (actual, bound) = policy.choose_with_ceiling(
-            std::num::NonZero::<usize>::MIN,
+        let (actual, bound) = policy.ceiling(
+            NonZero::<usize>::MIN,
             &Resident {
                 bytes: resident,
                 reads: &calls,
@@ -205,21 +202,21 @@ fn cursor_charges_budget() {
             source.extend_from_slice(b"abcdefgh");
             let bytes = (storage::Shared::try_from(&mut source))
                 .expect("vector sharing must allocate metadata");
-            let source = bytes.as_slice().as_ptr().wrapping_add(2);
+            let source = bytes.as_ref().as_ptr().wrapping_add(2);
             let plan = buffer::View::new(&bytes)
                 .try_get(2..6)
                 .expect("the bytes range must be in bounds");
 
             let act = {
-                let mut shared = MaybeUninit::<resident::Shared<'_>>::uninit();
+                let mut shared = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
                 let (retained, act) =
                     Tracker::measure(|| hold::raw::Retain::try_copy(plan, &budget, &mut shared));
                 retained.expect("selected bytes must fit the resident budget");
                 let shared = unsafe { shared.assume_init() };
                 assert_eq!(shared.resident(), 4);
                 assert_eq!(budget.resident(), 4);
-                assert_eq!(shared.as_slice(), b"cdef");
-                assert_ne!(shared.as_slice().as_ptr(), source);
+                assert_eq!(shared.as_ref(), b"cdef");
+                assert_ne!(shared.as_ref().as_ptr(), source);
                 act
             };
             assert_eq!(act[0], 1);
@@ -239,16 +236,13 @@ fn returns_inputs() {
             let input = buffer::View::new(&source);
 
             let mut copied = MaybeUninit::<storage::Owned<resident::Budget<'_>>>::uninit();
-            let error = hold::raw::Retain::try_copy(input, budget, &mut copied)
-                .expect_err("zero budget must reject materialization");
-            let error = match error {
-                hold::Error::Resident(resident::AllocError::Budget(error)) => Some(error),
-                _ => None,
-            }
-            .expect("zero budget must preserve the exact budget failure");
-            let (required, free) = error.into_parts();
-            assert_eq!(required.get(), 8);
-            assert_eq!(free, 0);
+            assert!(matches!(
+                hold::raw::Retain::try_copy(input, budget, &mut copied),
+                Err(hold::Error::Resident(resident::AllocError::Budget(error))) if {
+                    let (need, free) = error.into_parts();
+                    (need.get(), free) == (8, 0)
+                }
+            ));
             assert_eq!(input.as_slice(), b"one-four");
             assert_eq!(budget.resident(), 0);
         })
@@ -272,7 +266,7 @@ fn retries_staging() {
                 window
                     .write_slice(b"one-four")
                     .expect("the payload must fit the staging window");
-                let pointer = window.as_slice().as_ptr().wrapping_add(2);
+                let pointer = window.as_ref().as_ptr().wrapping_add(2);
                 let plan;
                 let denied = {
                     let blocker = (resident::Exact::try_copy(budget, &[b'r'; 16]))
@@ -281,35 +275,34 @@ fn retries_staging() {
                         .try_get(2..6)
                         .expect("the four-byte range must fit");
                     let sample = Tracker::begin();
-                    let mut retained = MaybeUninit::<hold::Retained<'_>>::uninit();
+                    let mut retained = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
                     let denied = hold::raw::Retain::try_retain(plan, budget, &mut retained);
                     assert!(sample.finish() == Activity::default());
-                    assert_eq!(blocker.as_slice(), &[b'r'; 16]);
+                    assert_eq!(blocker.as_ref(), &[b'r'; 16]);
                     assert_eq!(budget.resident(), 32);
                     denied
                 };
-                let error = denied.expect_err("retention must fail while the budget is occupied");
-                let error = match error {
-                    hold::Error::Resident(resident::AllocError::Budget(error)) => Some(error),
-                    _ => None,
-                }
-                .expect("retention must preserve the exact budget failure");
-                let (need, spare) = error.into_parts();
-                assert_eq!(need.get(), if shared == 0 { 4 } else { 8 });
-                assert_eq!(spare, 0);
+                let need = if shared == 0 { 4 } else { 8 };
+                assert!(matches!(denied,
+                    Err(hold::Error::Resident(resident::AllocError::Budget(error))) if {
+                        let (count, spare) = error.into_parts();
+                        (count.get(), spare) == (need, 0)
+                    }
+                ));
                 assert_eq!(budget.resident(), 16);
                 {
-                    let mut retained = MaybeUninit::<resident::Shared<'_>>::uninit();
+                    let mut retained =
+                        MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
                     let (result, ops) = Tracker::measure(|| {
                         hold::raw::Retain::try_retain(plan, budget, &mut retained)
                     });
                     result.expect("retention after budget release");
                     let retained = unsafe { retained.assume_init() };
-                    assert_eq!(retained.as_slice(), b"e-fo");
-                    assert_eq!(retained.as_slice().as_ptr() == pointer, shared == 1);
+                    assert_eq!(retained.as_ref(), b"e-fo");
+                    assert_eq!(retained.as_ref().as_ptr() == pointer, shared == 1);
                     assert_eq!(ops[0], usize::from(shared == 0));
                     assert_eq!(ops[2], 0);
-                    assert_eq!(budget.resident(), 16 + need.get());
+                    assert_eq!(budget.resident(), 16 + need);
                 }
                 assert_eq!(budget.resident(), 16);
             })

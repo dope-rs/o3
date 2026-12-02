@@ -10,7 +10,6 @@ pub struct Plan {
 }
 
 impl Plan {
-    #[inline]
     pub fn new(warm: usize, limit: usize) -> Result<Self, Error> {
         let Some(warm) = num::NonZero::<usize>::new(warm) else {
             return Err(Error::ZeroWarm);

@@ -13,18 +13,6 @@ impl<'a, L: crate::buffer::raw::Length> Append<'a, L> {
         Self { output, len }
     }
 
-    pub fn write<R>(self, write: impl FnOnce(&mut [u8]) -> R) -> R {
-        let value = write(self.output);
-        self.commit();
-        value
-    }
-
-    pub fn try_write<R, E>(self, write: impl FnOnce(&mut [u8]) -> Result<R, E>) -> Result<R, E> {
-        let value = write(self.output)?;
-        self.commit();
-        Ok(value)
-    }
-
     /// Publishes the complete reserved region and consumes its exclusive borrow.
     pub fn commit(self) {
         *self.len = L::from_usize(self.len.into_usize() + self.output.len());

@@ -13,11 +13,12 @@ unsafe impl buffer::raw::Initializer for &Source<'_> {
         self.0.len()
     }
 
-    unsafe fn initialize(self, target: *mut MaybeUninit<u8>) {
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
         crate::common::bump(self.1);
         // SAFETY: the caller admits this exact length in a disjoint destination.
         unsafe {
             target
+                .as_mut_ptr()
                 .cast::<u8>()
                 .copy_from_nonoverlapping(self.0.as_ptr(), self.0.len())
         };

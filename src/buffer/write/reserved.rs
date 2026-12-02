@@ -39,15 +39,6 @@ impl<'a, L: buffer::raw::Length> Reserved<'a, L> {
         })
     }
 
-    pub fn stage<S: buffer::raw::Length>(&mut self, limit: S) -> write::Staged<&mut Vec<u8>, S> {
-        let capacity = limit.into_usize().min(self.end - self.out.len());
-        write::Staged {
-            out: &mut *self.out,
-            len: S::ZERO,
-            capacity: S::from_usize(capacity),
-        }
-    }
-
     /// Transfers the same exclusive suffix without repeating capacity admission.
     pub fn into_staged(self) -> write::Staged<&'a mut Vec<u8>, L> {
         let capacity = L::from_usize(self.end - self.out.len());
@@ -56,18 +47,6 @@ impl<'a, L: buffer::raw::Length> Reserved<'a, L> {
             len: L::ZERO,
             capacity,
         }
-    }
-
-    pub fn into_inner(self) -> &'a mut Vec<u8> {
-        self.out
-    }
-
-    pub fn len(&self) -> usize {
-        self.out.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.out.is_empty()
     }
 }
 

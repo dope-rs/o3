@@ -1,17 +1,16 @@
 use std::ops;
 
 use crate::{
-    base::num::bounded::U32,
+    base::num::bounded,
     buffer::{
         self,
-        bytes::{self, bounded},
-        write,
+        bytes::{self, bounded::Value},
     },
 };
 
 /// An unchecked value awaiting its caller-owned extent proof.
 #[repr(transparent)]
-pub struct Input<T, const MAX: usize = { bounded::MAX }>(T);
+pub struct Input<T, const MAX: usize = { super::MAX }>(T);
 
 impl<T, const MAX: usize> Input<T, MAX> {
     pub(in crate::buffer) fn into_inner(self) -> T {
@@ -43,41 +42,24 @@ impl<S: ?Sized> Input<buffer::View<'_, S>> {
 }
 
 impl<T: AsRef<[u8]>> Input<T> {
-    pub(in crate::buffer) fn count(value: &bounded::Value<T>) -> U32<0, { bounded::MAX as u32 }> {
-        use crate::base::num::bounded;
-
+    pub(in crate::buffer) fn count(
+        value: &Value<T>,
+    ) -> bounded::raw::U32<0, { super::MAX as u32 }> {
         let len = value.as_ref().len();
         // SAFETY: admission proves this stable extent fits the signed byte count
         // domain, so conversion preserves the exact u32 value.
-        unsafe { bounded::raw::u32(len as u32) }
+        unsafe { bounded::raw::U32::from_proven(len as u32) }
     }
 }
 
 impl Input<&[u8]> {
     pub(in crate::buffer) const fn prefix<const MAX: usize, const END: u32>(
         prefix: &bytes::Prefix<'_, MAX>,
-    ) -> U32<0, END> {
-        use crate::base::num::bounded;
-
+    ) -> bounded::raw::U32<0, END> {
         const { assert!(MAX <= END as usize) };
         let len = prefix.as_slice().len();
         // SAFETY: the immutable prefix retains len <= MAX, and the const bound
         // proves MAX <= END, so conversion preserves the exact u32 value.
-        unsafe { bounded::raw::u32(len as u32) }
-    }
-}
-
-impl bounded::Value<Vec<u8>> {
-    /// # Safety
-    /// `limit` must fit the current spare capacity.
-    /// The unchanged prefix plus `limit` must fit `bounded::MAX`.
-    pub unsafe fn writer(&mut self, limit: u32) -> write::Spare<'_, 0, Self> {
-        let pointer = std::ptr::NonNull::from(self.0.spare_capacity_mut()).cast();
-        write::Spare {
-            pointer,
-            target: self,
-            capacity: limit,
-            len: 0,
-        }
+        unsafe { bounded::raw::U32::from_proven(len as u32) }
     }
 }

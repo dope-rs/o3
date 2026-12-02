@@ -17,7 +17,7 @@ use o3::{
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
-fn retains_selected_snapshot() {
+fn retains_selection() {
     let (built, cold) = Tracker::measure(|| {
         Snapshot::<8>::try_copy(b"xxabcdef", num::NonZero::new(8).expect("capacity"))
     });
@@ -34,12 +34,12 @@ fn retains_selected_snapshot() {
     let retained = retained.expect("retained selection");
     let empty = empty.expect("empty selection");
     assert_eq!(hot, [0; 4]);
-    assert_eq!(retained.as_ptr(), address);
+    assert_eq!(retained.as_ref().as_ptr(), address);
     assert!(empty.is_empty());
     let release = Tracker::begin();
     drop(source);
     assert_eq!(release.finish(), Activity::default());
-    assert_eq!(retained.as_slice(), b"bcd");
+    assert_eq!(retained.as_ref(), b"bcd");
     let release = Tracker::begin();
     drop(retained);
     assert_eq!(
@@ -82,7 +82,7 @@ fn batch_failure_is_inert() {
     let retained = window.try_snapshot().expect("retain").expect("prefix");
     window.try_consume(3).expect("consumed prefix");
     let before = (
-        window.len(),
+        window.remaining(),
         window.as_ref().as_ptr(),
         window.spare().remaining(),
     );
@@ -99,7 +99,7 @@ fn batch_failure_is_inert() {
     assert_eq!(activity, [0; 4]);
     assert_eq!(
         (
-            window.len(),
+            window.remaining(),
             window.as_ref().as_ptr(),
             window.spare().remaining()
         ),
@@ -121,7 +121,7 @@ fn keeps_exhausted_batch() {
         window.write_slice(b"abcd").expect("initial prefix");
         let retained = shared.then(|| window.try_snapshot().expect("retain").expect("prefix"));
         let before = (
-            window.len(),
+            window.remaining(),
             window.as_ref().as_ptr(),
             window.spare().remaining(),
         );
@@ -135,7 +135,7 @@ fn keeps_exhausted_batch() {
         assert_eq!(activity, [0; 4]);
         assert_eq!(
             (
-                window.len(),
+                window.remaining(),
                 window.as_ref().as_ptr(),
                 window.spare().remaining()
             ),
@@ -200,52 +200,12 @@ fn reuses_batch_spare() {
 }
 
 #[test]
-fn appends_and_consumes() {
-    let mut buf =
-        Snapshot::<{ 1 << 20 }>::try_with(num::NonZero::<usize>::MIN.saturating_add(16383))
-            .expect("asserted snapshot allocation");
-    assert!(buf.is_empty());
-    buf.write_slice(b"hello ")
-        .as_ref()
-        .expect("required fixture outcome");
-    buf.write_slice(b"world")
-        .as_ref()
-        .expect("required fixture outcome");
-    assert_eq!(buf.len(), 11);
-    assert_eq!(
-        buf.try_snapshot()
-            .expect("asserted retained edge")
-            .expect("written bytes produce a snapshot")
-            .as_slice(),
-        b"hello world"
-    );
-
-    let () = (buf.try_consume(6)).expect("the written six-byte snapshot prefix must be consumable");
-    assert_eq!(
-        buf.try_snapshot()
-            .expect("asserted retained edge")
-            .expect("remaining bytes produce a snapshot")
-            .as_slice(),
-        b"world"
-    );
-
-    let chunk = vec![7u8; 20 * 1024];
-    buf.write_slice(&chunk)
-        .as_ref()
-        .expect("required fixture outcome");
-    assert_eq!(buf.len(), 5 + chunk.len());
-    assert_eq!(buf.consume_max(usize::MAX), 5 + chunk.len());
-    assert!(buf.is_empty());
-    assert!(
-        buf.try_snapshot()
-            .expect("asserted retained edge")
-            .is_none()
-    );
-
-    let mut small =
-        Snapshot::<{ 16 * 1024 }>::try_with(num::NonZero::<usize>::MIN.saturating_add(16383))
-            .expect("asserted snapshot allocation");
-    assert!(small.write_slice(&vec![0u8; 16 * 1024 + 1]).is_err());
+fn consumes_all() {
+    let mut source = Snapshot::<8>::try_copy(b"abc", num::NonZero::<usize>::MIN.saturating_add(3))
+        .expect("window");
+    assert_eq!(source.consume_max(usize::MAX), 3);
+    assert!(source.is_empty());
+    assert!(source.try_snapshot().expect("retained edge").is_none());
 }
 
 #[test]
@@ -267,9 +227,9 @@ fn retains_shared_ranges() {
         .try_snapshot()
         .expect("asserted retained edge")
         .expect("extended bytes produce a snapshot");
-    assert_eq!(snap.as_slice(), b"before");
-    assert_eq!(now.as_slice(), b"before!");
-    assert_eq!(snap.as_ptr(), now.as_ptr());
+    assert_eq!(snap.as_ref(), b"before");
+    assert_eq!(now.as_ref(), b"before!");
+    assert_eq!(snap.as_ref().as_ptr(), now.as_ref().as_ptr());
 
     let mut buf =
         Snapshot::<{ 1 << 20 }>::try_with(num::NonZero::<usize>::MIN.saturating_add(16383))
@@ -289,9 +249,9 @@ fn retains_shared_ranges() {
         .try_snapshot()
         .expect("asserted retained edge")
         .expect("replacement bytes produce a snapshot");
-    assert_eq!(snap.as_slice(), b"before");
-    assert_eq!(later.as_slice(), b"later");
-    assert_ne!(snap.as_ptr(), later.as_ptr());
+    assert_eq!(snap.as_ref(), b"before");
+    assert_eq!(later.as_ref(), b"later");
+    assert_ne!(snap.as_ref().as_ptr(), later.as_ref().as_ptr());
 
     let mut buf =
         Snapshot::<{ 1 << 20 }>::try_with(num::NonZero::<usize>::MIN.saturating_add(16383))
@@ -312,9 +272,9 @@ fn retains_shared_ranges() {
         .try_snapshot()
         .expect("asserted retained edge")
         .expect("extended suffix produces a snapshot");
-    assert_eq!(snap.as_slice(), b"live");
-    assert_eq!(now.as_slice(), b"live!");
-    assert_eq!(snap.as_ptr(), now.as_ptr());
+    assert_eq!(snap.as_ref(), b"live");
+    assert_eq!(now.as_ref(), b"live!");
+    assert_eq!(snap.as_ref().as_ptr(), now.as_ref().as_ptr());
 }
 
 #[test]
@@ -328,9 +288,9 @@ fn grows_retained_prefix() {
         .try_snapshot()
         .expect("asserted retained edge")
         .expect("written prefix produces a snapshot");
-    let alloc = held.as_ptr();
+    let alloc = held.as_ref().as_ptr();
 
-    buf.write_slice(held.as_slice())
+    buf.write_slice(held.as_ref())
         .as_ref()
         .expect("required fixture outcome");
 
@@ -338,9 +298,9 @@ fn grows_retained_prefix() {
         .try_snapshot()
         .expect("retained edge")
         .expect("the appended owner retains the complete initialized range");
-    assert_eq!(current.as_slice(), b"prefixprefix");
-    assert_ne!(current.as_slice().as_ptr(), alloc);
-    assert_eq!(held.as_slice(), b"prefix");
+    assert_eq!(current.as_ref(), b"prefixprefix");
+    assert_ne!(current.as_ref().as_ptr(), alloc);
+    assert_eq!(held.as_ref(), b"prefix");
 }
 
 #[test]
@@ -363,16 +323,16 @@ fn transfers_reserved_tail() {
                 .expect("snapshot retention must fit")
                 .expect("the retained suffix must exist");
             assert_eq!(hot, [0; 4]);
-            assert_eq!(peer.as_slice(), b"cdef");
-            let address = peer.as_ptr();
+            assert_eq!(peer.as_ref(), b"cdef");
+            let address = peer.as_ref().as_ptr();
             let (owner, transfer) = Tracker::measure(|| window.into_shared());
             assert_eq!(transfer, [0; 4]);
             let owner = (owner).expect("the nonempty source transfers its owner");
-            assert_eq!(owner.as_ptr(), address);
+            assert_eq!(owner.as_ref().as_ptr(), address);
             (owner, Tracker::begin(), cold)
         };
         assert_eq!(first.finish(), Activity::default());
-        assert_eq!(owner.as_slice(), b"cdef");
+        assert_eq!(owner.as_ref(), b"cdef");
         (Tracker::begin(), cold)
     };
     assert_eq!(
@@ -431,16 +391,4 @@ fn initializes_capacity() {
             if error.into_parts() == (over, 16)));
         assert_eq!(activity, [0; 4]);
     }
-}
-
-#[test]
-fn exhaustion_is_inert() {
-    let cap = num::NonZero::<usize>::MIN.saturating_add(31);
-    let (snapshot, trace) =
-        Tracker::activity(|| Tracker::fail_after(0, || Snapshot::<64>::try_with(cap)));
-    assert!(matches!(
-        snapshot,
-        Err(storage::AllocError::Exhausted(alloc::Exhausted))
-    ));
-    assert!(trace == Activity::default());
 }

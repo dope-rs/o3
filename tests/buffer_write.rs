@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::cell::Cell;
+use std::{cell::Cell, mem::forget};
 
 use common::{alloc::system::Tracker, buffer::scatter::Source};
 use o3::buffer::{
@@ -18,16 +18,13 @@ fn commits_bounded_edit() {
     let mut spare = lease.spare();
     assert_eq!(spare.write(b"ab"), 2);
     assert_eq!(spare.as_mut_slice(), b"ab");
-    spare.commit();
+    write::Commit::commit(spare);
 
     let mut edit = lease.try_prefix::<2>(0).expect("initialized prefix");
     *edit.prefix() = *b"AB";
     edit.write_byte(b'c').expect("first byte");
-    let error = edit
-        .write_slices([b"de", b"fgh"])
-        .expect_err("second fragment exceeds remaining space");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (3, 2));
+    assert!(matches!(edit.write_slices([b"de", b"fgh"]), Err(error)
+        if { let (required, room) = error.into_parts(); (required.get(), room) == (3, 2) }));
     edit.write_slices([b"de", b"", b"fg"]).expect("exact fit");
     edit.commit();
     assert_eq!(lease.as_slice(), b"ABcdefg");
@@ -41,13 +38,13 @@ fn nests_prefix_edits() {
         let mut inner = edit::Edit::try_new(outer.spare(), b"??").expect("inner prefix");
         let (prefix, mut suffix) = inner.parts();
         suffix.write_slice(b"tail").expect("nested body");
-        suffix.commit();
+        write::Commit::commit(suffix);
         *prefix = *b"IN";
         inner.commit();
     }
     *outer.prefix() = *b"OU";
     outer.commit();
-    assert_eq!(owner.as_slice(), b"OUINtail");
+    assert_eq!(owner.as_ref(), b"OUINtail");
 }
 
 #[test]
@@ -75,9 +72,9 @@ fn keeps_prefixed_edit() {
     assert_eq!(output.len(), 7);
     *output.prefix() = *b"CD";
     output.commit();
-    assert_eq!(owner.as_slice(), b"abCDefg");
+    assert_eq!(owner.as_ref(), b"abCDefg");
 
-    let mut empty = Owned::new();
+    let mut empty = Owned::<()>::default();
     let mut output = edit::Edit::try_new(empty.spare(), &[]).expect("empty prefix");
     assert!(output.prefix().is_empty());
     assert!(output.is_empty());
@@ -133,29 +130,26 @@ fn admission_then_init() {
     let calls = Cell::new(Some(0));
     let mut owner = storage::Owned::try_with(6).expect("admitted");
     owner.write_slice(b"hi").expect("admitted");
-    let error = owner
-        .try_init(&Source(b"large", &calls))
-        .expect_err("shortfall")
-        .into_parts();
-    assert_eq!((error.0.get(), error.1), (5, 4));
-    assert_eq!((owner.as_slice(), calls.get()), (&b"hi"[..], Some(0)));
+    assert!(
+        matches!(owner.try_init(&Source(b"large", &calls)), Err(error)
+        if { let (required, room) = error.into_parts(); (required.get(), room) == (5, 4) })
+    );
+    assert_eq!((owner.as_ref(), calls.get()), (&b"hi"[..], Some(0)));
     owner.try_init(&Source(b"body", &calls)).expect("admitted");
     assert_eq!(calls.get(), Some(1));
-    assert_eq!(owner.as_slice(), b"hibody");
+    assert_eq!(owner.as_ref(), b"hibody");
 }
 
 #[test]
 fn initializes_slice_prefix() {
     let calls = Cell::new(Some(0));
     let mut bytes = [0; 6];
-    let mut out = write::Slice::new(&mut bytes);
+    let mut out = write::raw::Slice::new(&mut bytes);
     out.write_slice(b"hi").expect("prefix");
-    let error = out
-        .reborrow()
-        .try_init(&Source(b"large", &calls))
-        .expect_err("shortfall")
-        .into_parts();
-    assert_eq!((error.0.get(), error.1), (5, 4));
+    assert!(
+        matches!(out.reborrow().try_init(&Source(b"large", &calls)), Err(error)
+        if { let (required, room) = error.into_parts(); (required.get(), room) == (5, 4) })
+    );
     assert_eq!((out.len(), calls.get()), (2, Some(0)));
     out.try_init(&Source(b"body", &calls)).expect("admitted");
     out.reborrow()
@@ -166,7 +160,7 @@ fn initializes_slice_prefix() {
 }
 
 #[test]
-fn publishes_initialized_tail() -> Result<(), &'static str> {
+fn publishes_tail() -> Result<(), &'static str> {
     let mut bytes = Vec::with_capacity(8);
     bytes.extend_from_slice(b"old");
     let pointer = bytes.as_ptr();
@@ -186,15 +180,15 @@ fn publishes_initialized_tail() -> Result<(), &'static str> {
         {
             let mut child = spare.spare();
             assert_eq!(child.write(b"ab"), 2);
-            child.commit();
+            write::Commit::commit(child);
         }
         assert_eq!(spare.as_ref(), b"ab");
         if publish {
             let mut spare = spare.tail(b"xy");
             spare.as_mut_slice().make_ascii_uppercase();
-            spare.commit();
+            write::Commit::commit(spare);
         } else {
-            std::mem::forget(spare);
+            forget(spare);
         }
         assert_eq!(stage.len(), if publish { 4 } else { 0 });
     }

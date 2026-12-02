@@ -1,17 +1,17 @@
-use std::{mem::MaybeUninit, num::NonZero, ops};
+use std::{borrow::Borrow, mem::MaybeUninit, num::NonZero, ops};
 
 use provided::account;
 
 use crate::{
-    base::num::bounded::U32,
+    base::num::bounded,
     buffer,
     buffer::{
-        bytes::bounded,
+        bytes::bounded::{MAX, Rejected, Source},
         hold, resident, storage,
         storage::{provided, range},
-        write::consume,
+        write::consume::{self, scope},
     },
-    mem::rc,
+    mem::{self, rc},
 };
 
 /// Value whose stable extent fits a signed 32-bit count.
@@ -23,34 +23,39 @@ pub struct Value<T>(pub(in crate::buffer) T);
 
 impl<const N: usize> Value<[u8; N]> {
     pub const fn new(value: [u8; N]) -> Self {
-        const { assert!(N <= bounded::MAX) };
+        const { assert!(N <= MAX) };
         Self(value)
     }
 }
 
 impl<T: buffer::raw::Source> Value<T> {
-    pub fn try_new(value: T) -> Result<Self, bounded::Rejected<T>> {
-        if U32::<0, { bounded::MAX as u32 }>::try_usize(value.as_ref().len()).is_err() {
-            return Err(bounded::Rejected::new(value));
+    pub fn try_new(value: T) -> Result<Self, Rejected<T>> {
+        if bounded::raw::U32::<0, { MAX as u32 }>::try_usize(value.as_ref().len()).is_err() {
+            return Err(Rejected::new(value));
         }
         Ok(Self(value))
     }
 }
 
 impl<'a> TryFrom<&'a mut [MaybeUninit<u8>]> for Value<&'a mut [MaybeUninit<u8>]> {
-    type Error = bounded::Overflow;
+    type Error = bounded::Overflow<{ MAX as u32 }>;
 
     fn try_from(value: &'a mut [MaybeUninit<u8>]) -> Result<Self, Self::Error> {
-        U32::<0, { bounded::MAX as u32 }>::try_usize(value.len())?;
+        bounded::raw::U32::<0, { MAX as u32 }>::try_usize(value.len())?;
         Ok(Self(value))
     }
 }
 
-impl<'d, L: provided::Layout> Value<provided::Unique<'d, L>> {
+impl<'d, L: provided::raw::Layout>
+    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
+{
     pub fn try_take(
         &mut self,
         amount: NonZero<usize>,
-    ) -> Result<Value<provided::Prefix<'_, 'd, &'_ mut [u8], L>>, consume::Error> {
+    ) -> Result<
+        Value<provided::raw::Slice<&'_ mut [u8], &'_ provided::raw::Owner<'d, L>>>,
+        consume::Error,
+    > {
         Ok(Value(self.0.try_take(amount)?))
     }
 }
@@ -61,15 +66,16 @@ impl<T: buffer::raw::Mutable> AsMut<[u8]> for Value<T> {
     }
 }
 
-impl<'d, L: provided::Layout> From<Value<provided::Unique<'d, L>>>
-    for Value<storage::Shared<provided::Owner<'d, L>>>
+impl<'d, L: provided::raw::Layout>
+    From<Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>>
+    for Value<storage::Shared<provided::raw::Owner<'d, L>>>
 {
-    fn from(bytes: Value<provided::Unique<'d, L>>) -> Self {
+    fn from(bytes: Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>) -> Self {
         Value(bytes.0.into_shared())
     }
 }
 
-impl<T> std::borrow::Borrow<T> for Value<T> {
+impl<T> Borrow<T> for Value<T> {
     fn borrow(&self) -> &T {
         &self.0
     }
@@ -79,13 +85,13 @@ impl<T> Value<T> {
     /// Transfers storage while preserving its admitted extent.
     pub fn into_storage<U>(self) -> Value<U>
     where
-        T: buffer::raw::Convert<U>,
+        T: mem::raw::Convert<U>,
     {
-        Value(buffer::raw::Convert::into(self.0))
+        Value(mem::raw::Convert::into(self.0))
     }
 
     /// Seals the original producer's extent proof into its bytes.
-    pub fn from_raw(proof: bounded::raw::Input<T>) -> Self {
+    pub fn from_raw(proof: super::raw::Input<T>) -> Self {
         Self(proof.into_inner())
     }
 
@@ -103,9 +109,9 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for Value<T> {
     }
 }
 
-impl<T: AsRef<[u8]>> From<&Value<T>> for U32<0, { bounded::MAX as u32 }> {
+impl<T: AsRef<[u8]>> From<&Value<T>> for bounded::raw::U32<0, { MAX as u32 }> {
     fn from(bytes: &Value<T>) -> Self {
-        bounded::raw::Input::count(bytes)
+        super::raw::Input::count(bytes)
     }
 }
 
@@ -115,47 +121,43 @@ impl<T: buffer::Residency> buffer::Residency for Value<T> {
     }
 }
 
-impl<'d, L: provided::Layout> provided::Frozen<'d>
-    for Value<storage::Shared<provided::Owner<'d, L>>>
+impl<'d, L: provided::raw::Layout> provided::Frozen<'d>
+    for Value<storage::Shared<provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<storage::Shared<Option<provided::Account<'d, L>>>>;
+    type Account =
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
     }
 }
 
-impl<'d, L: provided::Layout> Value<storage::Shared<provided::Owner<'d, L>>> {
+impl<'d, L: provided::raw::Layout> Value<storage::Shared<provided::raw::Owner<'d, L>>> {
     pub fn try_get(
         &self,
         range: ops::Range<usize>,
         budget: &resident::Budget<'d>,
-    ) -> Result<Value<storage::Shared<Option<provided::Account<'d, L>>>>, account::Error> {
+    ) -> Result<
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
+        account::Error,
+    > {
         Ok(Value(self.0.try_get(range, budget)?))
     }
 }
 
-impl<T: buffer::raw::Store + buffer::raw::Source> consume::Consume for Value<T> {
-    fn remaining(&self) -> usize {
-        self.0.as_ref().len()
-    }
-
-    fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::bytes::scope::Range::try_consume(&mut self.0, amount)
-    }
-
-    fn consume_max(&mut self, max: usize) -> usize {
-        buffer::raw::Store::advance_max(&mut self.0, max)
-    }
-}
-
-impl<L: provided::Layout> Default for Value<storage::Shared<Option<provided::Account<'_, L>>>> {
+impl<L: provided::raw::Layout> Default
+    for Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'_, L>>>>>
+{
     fn default() -> Self {
-        Value(storage::Shared::<Option<provided::Account<'_, L>>>::new())
+        Value(storage::Shared::<
+            Option<mem::raw::Owner<provided::raw::Registration<'_, L>>>,
+        >::new())
     }
 }
 
-impl<'d, L: provided::Layout> Value<storage::Shared<Option<provided::Account<'d, L>>>> {
+impl<'d, L: provided::raw::Layout>
+    Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>
+{
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Value(self.0.try_clone()?))
     }
@@ -163,10 +165,13 @@ impl<'d, L: provided::Layout> Value<storage::Shared<Option<provided::Account<'d,
     pub fn project(
         self,
         range: ops::Range<usize>,
-    ) -> Result<Self, crate::mem::Rejected<Self, range::Error>> {
+    ) -> Result<Self, mem::Rejected<Self, range::Error>> {
         match self.0.project(range) {
             Ok(value) => Ok(Value(value)),
-            Err(error) => Err(error.map(Value)),
+            Err(rejected) => {
+                let (value, error) = rejected.into_parts();
+                Err(mem::Rejected::new(Value(value), error))
+            }
         }
     }
 }
@@ -181,17 +186,23 @@ impl Value<&[u8]> {
     }
 }
 
-impl bounded::Source for Value<&[u8]> {}
+impl Source for Value<&[u8]> {}
 
 const _: () = {
     assert!(size_of::<Value<&[u8]>>() == 2 * size_of::<usize>());
     assert!(
-        size_of::<Value<storage::Shared<Option<provided::Account<'static>>>>>()
-            == 3 * size_of::<usize>()
+        size_of::<
+            Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'static>>>>>,
+        >() == 3 * size_of::<usize>()
     );
     assert!(
-        size_of::<Option<Value<storage::Shared<Option<provided::Account<'static>>>>>>()
-            == 3 * size_of::<usize>()
+        size_of::<
+            Option<
+                Value<
+                    storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'static>>>>,
+                >,
+            >,
+        >() == 3 * size_of::<usize>()
     );
 };
 
@@ -201,7 +212,7 @@ unsafe impl<'d> hold::raw::Retain<'d> for Value<&[u8]> {
     fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
         view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-        place: &mut std::mem::MaybeUninit<T>,
+        place: &mut MaybeUninit<T>,
     ) -> Result<(), hold::Error> {
         Ok(storage::Owned::try_copy(&view, budget, place)?)
     }
@@ -216,38 +227,38 @@ where
     fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
         view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-        place: &mut std::mem::MaybeUninit<T>,
+        place: &mut MaybeUninit<T>,
     ) -> Result<(), hold::Error> {
         Ok(storage::Owned::try_copy(&view, budget, place)?)
     }
 
-    fn try_retain<T: From<hold::Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+    fn try_retain<
+        T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>,
+    >(
         view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-        place: &mut std::mem::MaybeUninit<T>,
+        place: &mut MaybeUninit<T>,
     ) -> Result<(), hold::Error> {
-        let (source, proof) = view.into_parts();
         <storage::Shared<O> as hold::raw::Retain<'d>>::try_retain(
             buffer::View {
-                source: &source.0,
-                proof,
+                source: &view.source.0,
+                proof: view.proof,
             },
             budget,
             place,
         )
     }
 
-    fn try_retain_with<T: From<hold::Retained<'d>>>(
+    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
         view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         limit: usize,
-        place: &mut std::mem::MaybeUninit<T>,
+        place: &mut MaybeUninit<T>,
     ) -> Result<bool, hold::Error> {
-        let (source, proof) = view.into_parts();
-        <storage::Shared<O> as hold::raw::Retain<'d>>::try_retain_with(
+        <storage::Shared<O> as hold::raw::Retain<'d>>::try_share(
             buffer::View {
-                source: &source.0,
-                proof,
+                source: &view.source.0,
+                proof: view.proof,
             },
             budget,
             limit,
@@ -256,13 +267,14 @@ where
     }
 }
 
-impl<'a, 'd, L: provided::Layout> provided::Mutable<'d>
-    for Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>
+impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
+    for Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<storage::Shared<Option<provided::Account<'d, L>>>>;
-    type Frozen = Value<provided::Prefix<'a, 'd, &'a [u8], L>>;
+    type Account =
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
+    type Frozen = Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>;
     type Prefix<'b>
-        = Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>
+        = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
     where
         Self: 'b;
 
@@ -271,38 +283,55 @@ impl<'a, 'd, L: provided::Layout> provided::Mutable<'d>
     }
 }
 
-impl<'a, 'd, L: provided::Layout> provided::Frozen<'d>
-    for Value<provided::Prefix<'a, 'd, &'a [u8], L>>
+impl<'a, 'd, L: provided::raw::Layout> provided::Frozen<'d>
+    for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<storage::Shared<Option<provided::Account<'d, L>>>>;
+    type Account =
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
 
-    fn try_account(
-        &self,
-        budget: &resident::Budget<'d>,
-    ) -> Result<bounded::Value<storage::Shared<Option<provided::Account<'d, L>>>>, account::Cause>
-    {
-        Ok(bounded::Value(self.0.try_account(budget)?))
+    fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
+        Ok(Value(self.0.try_account(budget)?))
     }
 }
 
 const _: () = {
-    assert!(size_of::<Value<provided::Prefix<'static, 'static>>>() == 3 * size_of::<usize>());
     assert!(
-        size_of::<Option<Value<provided::Prefix<'static, 'static>>>>() == 3 * size_of::<usize>()
+        size_of::<
+            Value<provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static>>>,
+        >() == 3 * size_of::<usize>()
     );
     assert!(
-        size_of::<Value<provided::Prefix<'static, 'static, &[u8]>>>() == 3 * size_of::<usize>()
+        size_of::<
+            Option<
+                Value<
+                    provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static>>,
+                >,
+            >,
+        >() == 3 * size_of::<usize>()
     );
     assert!(
-        size_of::<Result<Value<provided::Prefix<'static, 'static>>, consume::Error>>()
+        size_of::<Value<provided::raw::Slice<&[u8], &'static provided::raw::Owner<'static>>>>()
             == 3 * size_of::<usize>()
+    );
+    assert!(
+        size_of::<
+            Result<
+                Value<
+                    provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static>>,
+                >,
+                consume::Error,
+            >,
+        >() == 3 * size_of::<usize>()
     );
 };
 
-impl<'a, 'd, L: provided::Layout> From<Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>>
-    for Value<provided::Prefix<'a, 'd, &'a [u8], L>>
+impl<'a, 'd, L: provided::raw::Layout>
+    From<Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>>
+    for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    fn from(prefix: Value<provided::Prefix<'a, 'd, &'a mut [u8], L>>) -> Self {
+    fn from(
+        prefix: Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>,
+    ) -> Self {
         Value(prefix.0.into())
     }
 }
@@ -313,19 +342,24 @@ impl<T: AsRef<[u8]>> Value<T> {
     }
 }
 
-impl<T> bounded::Source for buffer::View<'_, Value<T>> {}
+impl<T> Source for buffer::View<'_, Value<T>> {}
 
-impl<'d, L: provided::Layout>
-    buffer::View<'_, Value<storage::Shared<Option<provided::Account<'d, L>>>>>
+impl<'d, L: provided::raw::Layout>
+    buffer::View<
+        '_,
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
+    >
 {
     pub fn try_retain(
         self,
-    ) -> Result<Value<storage::Shared<Option<provided::Account<'d, L>>>>, rc::Error> {
-        let (source, proof) = self.into_parts();
+    ) -> Result<
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
+        rc::Error,
+    > {
         Ok(Value(
             buffer::View {
-                source: &source.0,
-                proof,
+                source: &self.source.0,
+                proof: self.proof,
             }
             .try_retain()?,
         ))
@@ -334,17 +368,17 @@ impl<'d, L: provided::Layout>
 
 const _: () = {
     assert!(
-        size_of::<buffer::View<'static, Value<storage::Shared<provided::Owner<'static>>>>>()
+        size_of::<buffer::View<'static, Value<storage::Shared<provided::raw::Owner<'static>>>>>()
             == 3 * size_of::<usize>()
     );
 };
 
 // SAFETY: consuming an exact prefix cannot enlarge the admitted range.
 unsafe impl<T: buffer::raw::Consume> buffer::raw::Consume for Value<T> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (source, proof) = prefix.into_parts();
         // SAFETY: the transparent bound retains its exact inner owner's byte extent.
-        T::consume(unsafe { buffer::raw::Consumed::from_parts(&mut source.0, proof) });
+        T::consume(unsafe { buffer::raw::Input::from_parts(&mut source.0, proof) });
     }
 }
 
@@ -354,9 +388,9 @@ unsafe impl<T: buffer::raw::Store> buffer::raw::Store for Value<T> {
         T::empty().map(Self)
     }
 
-    fn restrict(slice: buffer::raw::Slice<'_, '_, Self>) {
+    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
         let (target, range) = slice.into_parts();
         // SAFETY: the transparent bound preserves this owner's admitted extent.
-        T::restrict(unsafe { buffer::raw::Slice::from_parts(&mut target.0, range) });
+        T::restrict(unsafe { buffer::raw::Input::from_parts(&mut target.0, range) });
     }
 }

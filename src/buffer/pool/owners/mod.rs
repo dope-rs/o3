@@ -1,15 +1,15 @@
 use std::{marker, num::NonZero, ptr::NonNull};
 
-pub(in crate::buffer) use account::{Account, Accounts, Registered};
+pub(in crate::buffer) use account::{Account, Accounts};
 pub use edge::Edge;
-pub(in crate::buffer) use edge::{Measured, Owner};
 pub(in crate::buffer::pool) use header::Header;
 use header::Shape;
 use key::Free;
 pub(in crate::buffer::pool) use key::Key;
+pub(in crate::buffer) use measured::Measured;
+use ptr::Base;
 pub(in crate::buffer) use ptr::Ptr;
 pub(in crate::buffer::pool) use ptr::{Accounted, Any, Block};
-use ptr::{Base, Binding};
 pub(in crate::buffer::pool) use slot::Seed;
 pub(in crate::buffer) use slot::Slot;
 
@@ -29,6 +29,7 @@ mod account;
 mod edge;
 mod header;
 mod key;
+mod measured;
 
 mod ptr;
 mod slot;

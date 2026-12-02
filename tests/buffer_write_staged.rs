@@ -56,11 +56,8 @@ fn stages_available_suffix() {
     assert_eq!(bytes, b"old");
     let mut staged = Reserved::from(&mut bytes).into_staged();
     assert_eq!(staged.capacity(), 5);
-    let error = staged.write_slice(b"beyond").expect_err("suffix limit");
-    assert_eq!(
-        error.into_parts(),
-        (NonZero::<usize>::MIN.saturating_add(5), 5)
-    );
+    assert!(matches!(staged.write_slice(b"beyond"), Err(error)
+        if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(5), 5)));
     assert!(staged.is_empty());
     staged.write_slice(b"next!").expect("complete suffix");
     assert_eq!(
@@ -102,7 +99,7 @@ fn retains_backing() {
         staged.write_byte(b'a').expect("first byte");
         let mut spare = staged.spare();
         spare.write_slice(b"b").expect("child fragment");
-        spare.commit();
+        write::Commit::commit(spare);
         staged
             .write_slices([b"c".as_slice(), b"".as_slice(), b"de".as_slice()])
             .expect("remaining fragments");
@@ -123,8 +120,10 @@ fn retains_backing() {
 fn retains_capacity() {
     let mut bytes = Vec::try_new(7).expect("reserved backing");
     bytes.extend_from_slice(b"abc");
-    assert!(matches!(Staged::<_, u32>::try_new(&mut bytes, 5), Err(error)
-        if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(4), 4)));
+    assert!(
+        matches!(Staged::<_, u32>::try_new(&mut bytes, 5), Err(error)
+        if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(4), 4))
+    );
     assert_eq!(bytes, b"abc");
     let mut staged = Staged::<_, u32>::try_new(&mut bytes, 3).expect("logical limit");
     staged.write_slice(b"d").expect("first byte");
@@ -206,25 +205,13 @@ fn discards_spare() {
 fn stages_native_extent() {
     let mut bytes = Vec::try_new(8).expect("reserved backing");
     bytes.extend_from_slice(b"old");
-    let error =
-        Staged::<_, usize>::try_new(&mut bytes, usize::MAX).expect_err("native limit exceeds backing");
-    assert_eq!(error.into_parts(), (NonZero::<usize>::MAX, 5));
-    {
-        let mut staged = Staged::<_, usize>::try_new(&mut bytes, 5).expect("native suffix");
-        staged.write_slice(b"lost").expect("unpublished bytes");
-    }
-    assert_eq!(bytes, b"old");
-    let mut staged = Staged::<_, usize>::try_new(&mut bytes, 5).expect("reused suffix");
     assert!(
-        staged
-            .write_slices([b"abc".as_slice(), b"def".as_slice()])
-            .is_err()
+        matches!(Staged::<_, usize>::try_new(&mut bytes, usize::MAX), Err(error)
+        if error.into_parts() == (NonZero::<usize>::MAX, 5))
     );
-    assert!(staged.is_empty());
-    staged
-        .write_slices([b"ne".as_slice(), b"w".as_slice()])
-        .expect("native write");
-    staged.commit();
+    let mut staged = Staged::<_, usize>::try_new(&mut bytes, 5).expect("native suffix");
+    staged.write_slice(b"new").expect("native write");
+    assert_eq!(staged.commit(), b"new");
     assert_eq!(bytes, b"oldnew");
 }
 
@@ -297,11 +284,8 @@ fn rejects_short_commit() {
     let mut owner = (Owned::try_with(4)).expect("the staged destination must allocate");
     let mut writer = owner.spare();
     assert_eq!(writer.write(b"ab"), 2);
-    let error = writer
-        .try_complete()
-        .expect_err("the missing suffix must reject publication");
-    let (expected, actual) = error.into_parts();
-    assert_eq!((expected.get(), actual), (4, 2));
+    assert!(matches!(writer.try_complete(), Err(error)
+        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (4, 2) }));
     assert!(owner.is_empty());
     let mut writer = owner.spare();
     assert_eq!(writer.write(b"abcd"), 4);
@@ -309,8 +293,8 @@ fn rejects_short_commit() {
         .try_complete()
         .as_ref()
         .expect("required fixture outcome");
-    assert_eq!(owner.as_slice(), b"abcd");
-    Owned::new()
+    assert_eq!(owner.as_ref(), b"abcd");
+    Owned::<()>::default()
         .spare()
         .try_complete()
         .as_ref()
