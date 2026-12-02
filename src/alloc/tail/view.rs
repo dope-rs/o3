@@ -10,6 +10,10 @@ pub struct View<'a, H, T, N: alloc::raw::TailExtent = usize> {
 }
 
 impl<'a, H, T, N: alloc::raw::TailExtent> View<'a, H, T, N> {
+    pub(crate) const fn as_ptr(&self) -> ptr::NonNull<u8> {
+        self.pointer.cast()
+    }
+
     pub(in crate::alloc) fn data(&self) -> ptr::NonNull<T> {
         let offset = tail::Plan::<H, T, N>::tail_offset();
         // SAFETY: this view retains the complete allocation provenance and the

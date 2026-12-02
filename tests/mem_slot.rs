@@ -2,19 +2,20 @@ pub mod common;
 
 use std::{
     cell::Cell,
+    hint,
     marker,
     mem::{self, MaybeUninit},
     ptr,
 };
 
 use common::{Counted, Owner, mem::Pinned};
-use o3::mem::slot::Vacant;
+use o3::mem::slot;
 
 #[test]
 fn retains_or_forgets_owner() {
     let drops = Cell::new(Some(0));
     let mut backing = MaybeUninit::<Owner<'_>>::uninit();
-    let mut vacant = Vacant::new(&mut backing);
+    let mut vacant = slot::raw::Vacant::new(&mut backing);
     let pointer = vacant.get_mut().as_mut_ptr();
     unsafe {
         ptr::addr_of_mut!((*pointer).drops).write(Counted(&drops));
@@ -37,7 +38,7 @@ fn retains_or_forgets_owner() {
     let restored = unsafe { vacant.assume_init() };
     assert_eq!(restored.value, 1);
     mem::forget(restored);
-    let replaced = Vacant::new(&mut backing).insert(Owner {
+    let replaced = slot::raw::Vacant::new(&mut backing).insert(Owner {
         drops: Counted(&drops),
         value: 2,
     });
@@ -58,7 +59,7 @@ fn pins_until_drop() {
         value: 42,
     };
     let mut backing = MaybeUninit::uninit();
-    let result = Vacant::new(&mut backing)
+    let result = slot::raw::Vacant::new(&mut backing)
         .insert(Pinned {
             address: Cell::new(ptr::null()),
             drops: Counted(&drops),
@@ -77,7 +78,7 @@ fn pins_until_drop() {
 
 #[test]
 fn storage_retains_value() {
-    use o3::mem::slot::Storage;
+    use o3::mem::raw::Storage;
 
     let drops = Cell::new(Some(0));
     let mut storage = Storage::new(7_u8);
@@ -108,7 +109,7 @@ fn storage_retains_value() {
         .take();
     let slot = vacant.insert(value);
     assert_eq!(drops.get(), Some(1));
-    std::hint::black_box(slot).clear();
+    hint::black_box(slot).clear();
     assert_eq!(*storage.metadata(), 7);
     assert!(storage.get().is_none());
     assert_eq!(drops.get(), Some(2));

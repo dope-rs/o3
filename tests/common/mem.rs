@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker, ptr};
+use std::{cell::Cell, hint, marker, ptr};
 
 use o3::{
     alloc,
@@ -60,7 +60,7 @@ impl<'a, W: mem::raw::Counter> Target<'a, W> {
             value: 17,
             finished,
         })?;
-        let target = std::hint::black_box(target);
+        let target = hint::black_box(target);
         // SAFETY: the allocation transfers its one initialized counted edge.
         Ok(unsafe { mem::raw::Owner::from_raw(ptr::NonNull::from(Box::leak(target))) })
     }

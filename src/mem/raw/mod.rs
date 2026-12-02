@@ -1,16 +1,63 @@
-use std::{array, cell, fmt::Debug, mem::MaybeUninit, num::NonZero, ops, ptr};
+use std::{
+    array, cell, convert::Infallible, fmt::Debug, hint, marker, mem::MaybeUninit, num::NonZero,
+    ops, ptr,
+};
 
 pub(crate) use account::Account;
 
 use crate::{
     base::marker::ThreadBound,
-    mem::{rc, slot},
+    mem::{credit::fair, lease, quota, rc},
 };
 mod account;
-mod balance;
-pub use balance::{acquire_raw, demand, release_raw, try_acquire};
 mod owner;
 pub use owner::Owner;
+
+/// # Safety
+/// Preserve the owner, visible range, resident capacity, and owner lifetimes.
+/// Allocate, copy, and clone nothing; do not introduce sharing.
+pub unsafe trait Convert<T, const BRANCH: u8 = 0> {
+    fn into(self) -> T;
+
+    /// # Safety
+    /// `source` owns one initialized, unpinned Self without loans; `place` is disjoint uninitialized storage.
+    /// Consume source once with `into`'s value and destruction effects; never access or drop source again.
+    unsafe fn take_into(source: *mut Self, place: &mut MaybeUninit<T>)
+    where
+        Self: Sized,
+    {
+        place.write(<Self as Convert<T, BRANCH>>::into(unsafe { source.read() }));
+    }
+}
+
+// SAFETY: identity retains the complete original value and its byte storage.
+unsafe impl<T> Convert<T> for T {
+    fn into(self) -> T {
+        self
+    }
+}
+
+// SAFETY: Infallible has no values, so conversion cannot move owners or bytes,
+// alter ranges or residency, or allocate, copy, clone or introduce sharing.
+unsafe impl Convert<()> for Infallible {
+    fn into(self) {
+        match self {}
+    }
+}
+
+// SAFETY: the selected variant owns this unchanged value and its complete storage.
+unsafe impl<L, R> Convert<crate::base::Either<L, R>, 1> for L {
+    fn into(self) -> crate::base::Either<L, R> {
+        crate::base::Either::Left(self)
+    }
+}
+
+// SAFETY: the selected variant owns this unchanged value and its complete storage.
+unsafe impl<L, R> Convert<crate::base::Either<L, R>, 2> for R {
+    fn into(self) -> crate::base::Either<L, R> {
+        crate::base::Either::Right(self)
+    }
+}
 
 /// Reborrows uninitialized storage for the same number of fitting values.
 /// This view does not reinterpret initialized values or own their destruction.
@@ -25,6 +72,97 @@ pub(crate) fn cast_uninit<T, U, const N: usize>(
     // Its elements use U's stride; MaybeUninit permits the untouched contents.
     // The exclusive view retains the original borrow and allocation owner.
     unsafe { &mut *ptr::from_mut(source).cast::<[MaybeUninit<U>; N]>() }
+}
+
+/// Owns an optional value and its lifecycle metadata.
+#[derive(Debug)]
+#[repr(C)]
+pub struct Storage<T, M = ()> {
+    pub(in crate::mem) value: Option<T>,
+    metadata: M,
+    bound: ThreadBound,
+}
+
+impl<T, M> Storage<T, M> {
+    /// # Safety
+    /// This exact cell is initialized and its lifecycle is frozen for the loan.
+    pub unsafe fn project(&self) -> &T {
+        unsafe { initialized(&self.value) }
+    }
+
+    /// # Safety
+    /// This exact cell is initialized and remains initialized for the returned loan.
+    pub unsafe fn project_mut(&mut self) -> &mut T {
+        unsafe { initialized_mut(&mut self.value) }
+    }
+
+    /// # Safety
+    /// This exact cell is initialized. End every authority depending on that
+    /// initialization before transferring this exclusive take capability.
+    pub unsafe fn occupy(&mut self) -> Occupied<'_, T> {
+        Occupied {
+            source: &mut self.value,
+            bound: ThreadBound::NEW,
+        }
+    }
+
+    /// # Safety
+    /// This exact cell is vacant and exclusively borrowed until initialization.
+    pub unsafe fn vacancy(&mut self) -> Vacant<'_, T> {
+        Vacant {
+            source: &mut self.value,
+            bound: ThreadBound::NEW,
+        }
+    }
+
+    pub const fn new(metadata: M) -> Self {
+        Self {
+            value: None,
+            metadata,
+            bound: ThreadBound::NEW,
+        }
+    }
+
+    pub const fn filled(value: T, metadata: M) -> Self {
+        Self {
+            value: Some(value),
+            metadata,
+            bound: ThreadBound::NEW,
+        }
+    }
+
+    pub fn insert(&mut self, value: T) -> Occupied<'_, T> {
+        self.value = Some(value);
+        unsafe { self.occupy() }
+    }
+
+    pub const fn metadata(&self) -> &M {
+        &self.metadata
+    }
+
+    pub fn metadata_mut(&mut self) -> &mut M {
+        &mut self.metadata
+    }
+
+    pub const fn get(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.value.as_mut()
+    }
+
+    pub fn occupied(&mut self) -> Option<Occupied<'_, T>> {
+        self.value.as_ref()?;
+        Some(unsafe { self.occupy() })
+    }
+
+    pub fn vacant(&mut self) -> Option<Vacant<'_, T>> {
+        if self.value.is_some() {
+            return None;
+        }
+        Some(unsafe { self.vacancy() })
+    }
 }
 
 /// Exclusive access to an initialized value whose storage retains destruction.
@@ -46,18 +184,6 @@ pub struct Vacant<'a, T> {
 }
 
 /// # Safety
-/// This exact cell is initialized and its lifecycle is frozen for the loan.
-pub unsafe fn project<T, M>(source: &slot::Storage<T, M>) -> &T {
-    unsafe { initialized(&source.value) }
-}
-
-/// # Safety
-/// This exact cell is initialized and remains initialized for the returned loan.
-pub unsafe fn project_mut<T, M>(source: &mut slot::Storage<T, M>) -> &mut T {
-    unsafe { initialized_mut(&mut source.value) }
-}
-
-/// # Safety
 /// `source` is `Some` and remains initialized for the returned loan.
 pub(crate) unsafe fn initialized<T>(source: &Option<T>) -> &T {
     unsafe { source.as_slice().get_unchecked(0) }
@@ -67,25 +193,6 @@ pub(crate) unsafe fn initialized<T>(source: &Option<T>) -> &T {
 /// `source` is `Some` and remains initialized for the returned loan.
 unsafe fn initialized_mut<T>(source: &mut Option<T>) -> &mut T {
     unsafe { &mut *source.as_mut_slice().as_mut_ptr() }
-}
-
-/// # Safety
-/// This exact cell is initialized. End every authority depending on that
-/// initialization before transferring this exclusive take capability.
-pub unsafe fn occupy<T, M>(storage: &mut slot::Storage<T, M>) -> Occupied<'_, T> {
-    Occupied {
-        source: &mut storage.value,
-        bound: ThreadBound::NEW,
-    }
-}
-
-/// # Safety
-/// This exact cell is vacant and exclusively borrowed until initialization.
-pub unsafe fn vacancy<T, M>(storage: &mut slot::Storage<T, M>) -> Vacant<'_, T> {
-    Vacant {
-        source: &mut storage.value,
-        bound: ThreadBound::NEW,
-    }
 }
 
 impl<'a, T> Occupied<'a, T> {
@@ -174,17 +281,6 @@ impl<W: Counter> Count<W> {
             thread: ThreadBound::NEW,
         }
     }
-
-    /// # Safety
-    /// Retain a live domain. On success the caller owns exactly `amount` new edges.
-    #[inline]
-    pub(crate) unsafe fn try_add(&self, amount: W::NonZero) -> Result<(), W> {
-        // SAFETY: the caller retains a live edge throughout this operation.
-        let current: W = unsafe { self.value.get().nonzero() }.into();
-        self.value
-            .set(current.checked_add(amount.into()).ok_or(current)?);
-        Ok(())
-    }
 }
 
 const _: () = assert!(size_of::<Count>() == size_of::<u32>());
@@ -227,14 +323,18 @@ pub unsafe trait Edge<W: Counter = u32> {
         self.count().value.set(W::ZERO);
     }
 
-    /// Adds one owner or leaves the exhausted domain unchanged.
     /// # Safety
-    /// Retain this exact initialized domain with a nonzero count throughout the call.
-    /// No edge may be released meanwhile; success transfers one new edge to the caller.
+    /// Retain this initialized nonzero domain without releasing edges during the call.
+    /// Success transfers one new edge; exhaustion leaves the count unchanged.
     #[inline]
     unsafe fn try_retain(&self) -> Result<(), rc::Error> {
-        // SAFETY: one is nonzero and the caller retains this live domain.
-        unsafe { self.count().try_add(W::ONE.nonzero()) }.map_err(|_| rc::Error::Exhausted)
+        let count = self.count();
+        // SAFETY: the caller retains this exact live domain.
+        let current: W = Into::into(unsafe { count.value.get().nonzero() });
+        count
+            .value
+            .set(current.checked_add(W::ONE).ok_or(rc::Error::Exhausted)?);
+        Ok(())
     }
 
     /// Consumes exactly one live owner edge and stores the resulting count.
@@ -244,7 +344,7 @@ pub unsafe trait Edge<W: Counter = u32> {
     unsafe fn release(&self) -> rc::Release {
         let count = self.count();
         // SAFETY: the caller transfers one live edge from this exact domain.
-        let current: W = unsafe { count.value.get().nonzero() }.into();
+        let current: W = Into::into(unsafe { count.value.get().nonzero() });
         let next = current - W::ONE;
         let release = if next == W::ZERO {
             rc::Release::Last
@@ -266,13 +366,106 @@ pub unsafe trait Target<W: Counter = u32>: crate::mem::raw::Edge<W> + Sized {
     unsafe fn destroy(pointer: ptr::NonNull<Self>);
 }
 
-/// Compact representation of one exact fair-credit amount.
 /// # Safety
 /// `get` returns the immutable component vector; AXES is within 0..N and omitted axes are zero.
+/// Every operation preserves exact admission, all-or-nothing commit and conserved refunds.
 pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
     const AXES: ops::Range<usize> = 0..N;
 
     fn get(self) -> [W; N];
+
+    fn try_acquire<const COMMIT: bool>(
+        self,
+        held: &cell::Cell<[W; N]>,
+        shared: &cell::Cell<[W; N]>,
+        reserve: &[W; N],
+    ) -> Result<(), fair::Cause<W, N>> {
+        let amount = self.get();
+        let held = held.as_array_of_cells();
+        let shared = shared.as_array_of_cells();
+        let mut next = [const { MaybeUninit::<(W, W)>::uninit() }; N];
+        for index in Self::AXES {
+            let current = held[index].get();
+            let request = amount[index];
+            let Some(total) = current.checked_add(request) else {
+                hint::cold_path();
+                return Err(fair::Cause::Overflow {
+                    axis: fair::Axis::<N>::ALL[index],
+                    held: current,
+                    requested: request,
+                });
+            };
+            let required = required(current, reserve[index], request);
+            let spare = shared[index].get();
+            if required > spare {
+                return Err(fair::Cause::Exhausted {
+                    axis: fair::Axis::<N>::ALL[index],
+                    required,
+                    available: spare,
+                });
+            }
+            if COMMIT {
+                next[index].write((total, spare - required));
+            }
+        }
+        if COMMIT {
+            for index in Self::AXES {
+                // SAFETY: the completed first loop initialized every active-axis pair.
+                let (owned, spare) = unsafe { next[index].assume_init() };
+                held[index].set(owned);
+                shared[index].set(spare);
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Exact held-plus-amount sums fit W and all shared demand remains available.
+    unsafe fn acquire(
+        self,
+        held: &cell::Cell<[W; N]>,
+        shared: &cell::Cell<[W; N]>,
+        reserve: &[W; N],
+    ) {
+        let amount = self.get();
+        let held = held.as_array_of_cells();
+        let shared = shared.as_array_of_cells();
+        for axis in Self::AXES {
+            let current = held[axis].get();
+            let required = required(current, reserve[axis], amount[axis]);
+            held[axis].set(current + amount[axis]);
+            shared[axis].set(shared[axis].get() - required);
+        }
+    }
+
+    fn demand(self, held: &cell::Cell<[W; N]>, reserve: &[W; N]) -> [W; N] {
+        let amount = self.get();
+        let held = held.as_array_of_cells();
+        array::from_fn(|axis| required(held[axis].get(), reserve[axis], amount[axis]))
+    }
+
+    /// # Safety
+    /// These exact accounts hold this acquisition; conserved capacity bounds its refund.
+    unsafe fn release(
+        self,
+        held: &cell::Cell<[W; N]>,
+        shared: &cell::Cell<[W; N]>,
+        reserve: &[W; N],
+    ) {
+        let amount = self.get();
+        let held = held.as_array_of_cells();
+        let shared = shared.as_array_of_cells();
+        for axis in Self::AXES {
+            let current = held[axis].get();
+            let returned = current.sub_or_zero(reserve[axis]).min(amount[axis]);
+            held[axis].set(current - amount[axis]);
+            shared[axis].set(shared[axis].get() + returned);
+        }
+    }
+}
+
+fn required<W: Word>(held: W, reserve: W, amount: W) -> W {
+    amount.sub_or_zero(reserve.sub_or_zero(held))
 }
 
 // SAFETY: the array is its own immutable component vector.
@@ -371,5 +564,63 @@ impl Counter for usize {
     unsafe fn nonzero(self) -> Self::NonZero {
         // SAFETY: the caller proves the count is nonzero.
         unsafe { NonZero::new_unchecked(self) }
+    }
+}
+
+/// A reservation which can split exclusive child leases through shared access.
+#[must_use = "unused quota is returned when the shared reservation is dropped"]
+#[repr(C)]
+pub struct Shared<'source, Tag = (), M = lease::Sealed> {
+    source: &'source Account,
+    remaining: quota::Ledger<Tag>,
+    mode: marker::PhantomData<M>,
+}
+
+impl<'source, Tag, M> Shared<'source, Tag, M> {
+    pub fn reserve<SourceTag>(
+        source: &'source quota::Ledger<SourceTag>,
+        count: usize,
+    ) -> Option<Self> {
+        let source = &source.remaining;
+        source.reserve(count).ok()?;
+        Some(Self {
+            source,
+            remaining: quota::Ledger::new(count),
+            mode: marker::PhantomData,
+        })
+    }
+
+    pub fn reserve_up<SourceTag>(source: &'source quota::Ledger<SourceTag>, limit: usize) -> Self {
+        Self {
+            source: &source.remaining,
+            remaining: quota::Ledger::new(source.remaining.reserve_up(limit)),
+            mode: marker::PhantomData,
+        }
+    }
+
+    pub fn reserve_all<SourceTag>(source: &'source quota::Ledger<SourceTag>) -> Self {
+        Self::reserve_up(source, usize::MAX)
+    }
+
+    pub fn lease_up_to<ChildTag>(&self, limit: usize) -> quota::Lease<'_, ChildTag> {
+        quota::Lease::reserve_up(&self.remaining, limit)
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining.remaining()
+    }
+}
+
+impl<Tag> Shared<'_, Tag, lease::Open> {
+    /// # Safety
+    /// `unused` is this reservation's exact unused quota, excluding outstanding debits.
+    pub unsafe fn settle(&mut self, unused: usize) {
+        self.remaining.reset(unused);
+    }
+}
+
+impl<Tag, M> Drop for Shared<'_, Tag, M> {
+    fn drop(&mut self) {
+        self.source.refund_spare(self.remaining.remaining());
     }
 }

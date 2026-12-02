@@ -42,7 +42,7 @@ impl<H, T, N: alloc::raw::TailExtent> Plan<H, T, N> {
     }
 
     const fn fits(len: usize) -> bool {
-        alloc::raw::Layout::<T>::fits_after(Layout::new::<Prefix<H, T, N>>(), len)
+        alloc::raw::Layout::<T>::try_extend(Layout::new::<Prefix<H, T, N>>(), len).is_ok()
     }
 
     /// The exact admitted allocation layout, including its retained extent and padding.

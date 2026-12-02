@@ -3,6 +3,16 @@ use std::{mem, num::NonZero};
 use crate::base::marker::ThreadBound;
 
 pub mod bounded;
+pub(crate) mod sealed;
+
+/// A closed non-wrapping logical generation; `None` permanently exhausts identity.
+/// Issuance and comparison cannot invoke caller-provided code.
+pub trait Step: Copy + Eq + sealed::Sealed {
+    const INITIAL: Self;
+
+    #[must_use]
+    fn next(self) -> Option<Self>;
+}
 
 /// A non-wrapping nonzero identity confined to its constructing thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -33,6 +43,16 @@ impl Epoch {
     }
 }
 
+impl sealed::Sealed for Epoch {}
+
+impl Step for Epoch {
+    const INITIAL: Self = Self::INITIAL;
+
+    fn next(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+}
+
 /// Monotonic generation bounded by `MAX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
@@ -44,9 +64,14 @@ impl<const MAX: u32> Generation<MAX> {
     pub const fn get(self) -> u32 {
         self.0
     }
+}
 
-    #[must_use]
-    pub const fn next(self) -> Option<Self> {
+impl<const MAX: u32> sealed::Sealed for Generation<MAX> {}
+
+impl<const MAX: u32> Step for Generation<MAX> {
+    const INITIAL: Self = Self::INITIAL;
+
+    fn next(self) -> Option<Self> {
         if self.0 < MAX {
             Some(Self(self.0 + 1))
         } else {
