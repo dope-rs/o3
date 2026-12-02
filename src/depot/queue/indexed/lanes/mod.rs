@@ -12,14 +12,14 @@ pub mod runtime;
 mod table;
 
 pub struct Value<T> {
-    pub hook: tagged::Hook,
+    pub hook: tagged::raw::Hook,
     pub value: UnsafeCell<mem::MaybeUninit<T>>,
 }
 
 impl<T> Value<T> {
     pub fn vacant(index: links::Index) -> Self {
         Self {
-            hook: tagged::Hook::new(index),
+            hook: tagged::raw::Hook::new(index),
             value: UnsafeCell::new(mem::MaybeUninit::uninit()),
         }
     }

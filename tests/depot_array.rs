@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, mem, ops, ptr};
+use std::{cell::Cell, hint, mem, ops, ptr};
 
 use common::{Counted, Order, alloc::system::Tracker, depot::CompactBytes};
 use o3::depot::array::{self, Len, copy, init, sorted};
@@ -11,7 +11,7 @@ static ALLOCATOR: Tracker = Tracker;
 #[test]
 fn copy_shape() {
     let copied = copy::Vec::from([3_u64, 5, 11, 13]);
-    assert_eq!(copied.clone().as_slice(), [3, 5, 11, 13]);
+    assert_eq!(&*copied.clone(), [3, 5, 11, 13]);
     assert!(copied.extent().is_full());
     assert!(copy::Vec::<u64, 0>::new().is_empty());
     assert!(copy::Vec::from([(), ()]).extent().is_full());
@@ -30,7 +30,7 @@ fn copy_shape() {
 #[test]
 fn length_overflow() {
     for actual in [3, usize::MAX] {
-        let error = Len::<2>::try_from(actual).expect_err("oversized length");
+        let error = Len::<2>::try_from(actual).err().expect("oversized length");
         assert_eq!(
             error,
             array::Error {
@@ -49,15 +49,15 @@ fn copy_mutation_bounds() {
     values.vacancy().expect("first position").insert(3);
     values.vacancy().expect("second position").insert(5);
     values.vacancy().expect("third position").insert(7);
-    assert_eq!(values.as_slice(), [3, 5, 7]);
+    assert_eq!(&*values, [3, 5, 7]);
     values.vacancy().expect("last position").insert(9);
     assert!(values.extent().is_full());
     assert!(values.vacancy().is_none());
-    assert_eq!(values.as_slice(), [3, 5, 7, 9]);
+    assert_eq!(&*values, [3, 5, 7, 9]);
 
-    values.as_mut_slice()[1] = 6;
+    values[1] = 6;
     assert_eq!(values.pop(), Some(9));
-    assert_eq!(values.as_slice(), [3, 6, 7]);
+    assert_eq!(&*values, [3, 6, 7]);
     assert_eq!(values.pop(), Some(7));
     assert_eq!(values.pop(), Some(6));
     assert_eq!(values.pop(), Some(3));
@@ -106,7 +106,7 @@ fn sorted_membership() {
 
 #[test]
 fn retains_original_slots() {
-    let mut values = std::hint::black_box(copy::Vec::from([[2_u64; 6], [7; 6], [4; 6], [5; 6]]));
+    let mut values = hint::black_box(copy::Vec::from([[2_u64; 6], [7; 6], [4; 6], [5; 6]]));
     let base = values.as_ptr();
     let mut calls = 0;
     let ((), allocs) = Tracker::measure(|| {
@@ -117,10 +117,10 @@ fn retains_original_slots() {
         });
     });
     assert_eq!(calls, 4);
-    assert_eq!(values.as_slice(), [[2; 6], [4; 6]]);
+    assert_eq!(&*values, [[2; 6], [4; 6]]);
     assert_eq!(allocs, [0; 4]);
     values.retain(|_| true);
-    assert_eq!(values.as_slice(), [[2; 6], [4; 6]]);
+    assert_eq!(&*values, [[2; 6], [4; 6]]);
     values.retain(|_| false);
     values.retain(|_| unreachable!("empty"));
     assert!(values.is_empty());
@@ -222,7 +222,7 @@ fn front_restores_owner() {
     let removed = values.remove_front().expect("front");
     assert_eq!(removed.sink().index(), 0);
     drop(removed);
-    assert_eq!(o3::depot::raw::Exact::remaining(&values).get(), 2);
+    assert_eq!(values.remaining().get(), 2);
     let (slot, value) = values.remove_front().expect("restored front").into_parts();
     assert_eq!((slot.index(), value.0), (0, 0));
     drop(values);
@@ -230,9 +230,7 @@ fn front_restores_owner() {
     let borrowed = &mut source;
     let value = borrowed.next().expect("borrowed retained item");
     assert!(borrowed.next().is_none());
-    assert_eq!(o3::depot::raw::Exact::remaining(&borrowed).get(), 0);
-    // SAFETY: this exact loan just reached None without an intervening mutation.
-    unsafe { o3::depot::raw::Exact::finish(borrowed) };
+    assert_eq!(borrowed.remaining().get(), 0);
     assert!(source.next().is_none());
     drop(source);
     assert_eq!(counts.each_ref().map(Cell::get), [0, 1].map(Some));

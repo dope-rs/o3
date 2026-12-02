@@ -1,8 +1,8 @@
 //! Fixed-capacity arrays specialized for [`Copy`] elements.
 
-use std::{mem, num, ops, slice};
+use std::{mem, num, ops};
 
-use crate::depot::array::{self, Len, Vacancy};
+use crate::depot::array::{self, Len, Vacancy, init};
 
 /// An inline vector without drop glue.
 #[repr(C)]
@@ -13,21 +13,6 @@ pub struct Vec<T, const N: usize> {
 }
 
 impl<T, const N: usize> Vec<T, N> {
-    pub(super) const fn empty() -> Self {
-        Self {
-            entries: [const { mem::MaybeUninit::uninit() }; N],
-            len: Len::ZERO,
-        }
-    }
-
-    pub(super) fn single(value: T) -> Self {
-        let len = Len::ONE;
-        let mut entries = [const { mem::MaybeUninit::uninit() }; N];
-        // SAFETY: Len::ONE proves N is nonzero at monomorphization.
-        entries[0].write(value);
-        Self { entries, len }
-    }
-
     pub(super) fn init(&mut self, len: Len<N>, mut f: impl FnMut(Vacancy<N>) -> T) {
         for (index, entry) in len.prefix_mut(&mut self.entries).iter_mut().enumerate() {
             // SAFETY: this position is below the bounded nonempty prefix end.
@@ -43,8 +28,8 @@ impl<T, const N: usize> Vec<T, N> {
         source: &'a Vec<U, N>,
         mut make: impl FnMut(Vacancy<N>, &'a U) -> T,
     ) {
-        drop(array::init::IntoIter::drain(self));
-        let values = source.as_slice();
+        drop(init::IntoIter::drain(self));
+        let values: &'a [U] = source;
         self.init(source.extent(), |slot| {
             // SAFETY: init issues exactly the positions in this initialized source prefix.
             let value = unsafe { values.get_unchecked(slot.index()) };
@@ -60,21 +45,6 @@ impl<T, const N: usize> Vec<T, N> {
     /// Returns the initialized-prefix length with its fixed capacity attached.
     pub const fn extent(&self) -> Len<N> {
         self.len
-    }
-
-    pub fn as_slice(&self) -> &[T] {
-        unsafe { self.len.prefix(&self.entries).assume_init_ref() }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        unsafe { self.len.prefix_mut(&mut self.entries).assume_init_mut() }
-    }
-
-    pub(super) fn from_array(values: [T; N]) -> Self {
-        Self {
-            entries: values.map(mem::MaybeUninit::new),
-            len: Len::MAX,
-        }
     }
 }
 
@@ -99,23 +69,24 @@ const _: () = {
     assert!(mem::align_of::<IntoIter<u64, 4>>() == 8);
 };
 
-impl<T: Copy, const N: usize> Default for Vec<T, N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<T: Copy, const N: usize> Vec<T, N> {
     pub const fn new() -> Self {
-        Self::empty()
+        Self {
+            entries: [const { mem::MaybeUninit::uninit() }; N],
+            len: Len::ZERO,
+        }
     }
 
     pub fn from_one(value: T) -> Self {
-        Self::single(value)
+        let len = Len::ONE;
+        let mut entries = [const { mem::MaybeUninit::uninit() }; N];
+        // SAFETY: Len::ONE proves N is nonzero at monomorphization.
+        entries[0].write(value);
+        Self { entries, len }
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let values = self.as_mut_slice();
+        let values: &mut [T] = self;
         let Some(mut written) = values.iter().position(|value| !keep(value)) else {
             return;
         };
@@ -139,36 +110,24 @@ impl<T: Copy, const N: usize> Vec<T, N> {
 
 impl<T: Copy, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
-        Self::from_array(values)
+        Self {
+            entries: values.map(mem::MaybeUninit::new),
+            len: Len::MAX,
+        }
     }
 }
 
-impl<T: Copy, const N: usize> AsRef<[T]> for Vec<T, N> {
-    fn as_ref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T: Copy, const N: usize> ops::Deref for Vec<T, N> {
+impl<T, const N: usize> ops::Deref for Vec<T, N> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
-        self.as_slice()
+        unsafe { self.len.prefix(&self.entries).assume_init_ref() }
     }
 }
 
-impl<T: Copy, const N: usize> ops::DerefMut for Vec<T, N> {
+impl<T, const N: usize> ops::DerefMut for Vec<T, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.as_mut_slice()
-    }
-}
-
-impl<'a, T: Copy, const N: usize> IntoIterator for &'a Vec<T, N> {
-    type IntoIter = slice::Iter<'a, T>;
-    type Item = &'a T;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
+        unsafe { self.len.prefix_mut(&mut self.entries).assume_init_mut() }
     }
 }
 

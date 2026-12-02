@@ -1,12 +1,12 @@
 use std::{marker, mem};
 
-use crate::depot::{index::Initialized, queue::links};
+use crate::depot::{arena::slab::key, index::Initialized, queue::links};
 
 /// One allocation-free, generation-checked intrusive FIFO.
 /// It stores two `u32` endpoints; an invariant marker prevents widening branded keys.
 #[repr(transparent)]
 pub struct Fifo<K: crate::depot::raw::Address, P = ()> {
-    pub(super) raw: links::Chain,
+    pub(super) raw: links::raw::Chain,
     invariant: Domain<K, P>,
 }
 
@@ -29,7 +29,7 @@ impl<K: crate::depot::raw::Address, P> Fifo<K, P> {
 
     pub const fn new() -> Self {
         Self {
-            raw: links::Chain::new(),
+            raw: links::raw::Chain::new(),
             invariant: marker::PhantomData,
         }
     }
@@ -40,9 +40,7 @@ impl<K: crate::depot::raw::Address, P> Fifo<K, P> {
 }
 
 const _: () = {
-    assert!(
-        mem::size_of::<Fifo<crate::depot::arena::slab::key::Handle>>() == 2 * mem::size_of::<u32>()
-    );
+    assert!(mem::size_of::<Fifo<key::Handle>>() == 2 * mem::size_of::<u32>());
 };
 
 impl<K: crate::depot::raw::Address, P> Fifo<K, P> {

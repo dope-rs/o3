@@ -1,6 +1,6 @@
-use std::{cell::Cell, collections, num::NonZero};
+use std::{cell::Cell, collections};
 
-use o3::depot::{self, arena::slab::key as slab, index::bitmap};
+use o3::depot::{self, index::bitmap};
 
 pub mod capacity;
 pub mod key;
@@ -21,15 +21,6 @@ unsafe impl depot::raw::Compact for Zero {
     unsafe fn from_raw(_: u32) -> Self {
         Self
     }
-}
-
-pub type Id = slab::Handle;
-
-pub fn id(index: u32, epoch: NonZero<u32>) -> Id {
-    let generation = slab::Generation::MIN
-        .checked_add(epoch.get() - 1)
-        .expect("fixture epoch");
-    Id::from_parts(slab::Parts::new(index, generation))
 }
 
 /// Exact owned planes for bitmap ownership and hierarchy contracts.
@@ -72,6 +63,7 @@ pub struct Borrowed<'a> {
     cells: &'a [Cell<usize>],
 }
 
+// SAFETY: construction retains this exact initialized hierarchy for the borrowed cells.
 unsafe impl depot::raw::Words for Borrowed<'_> {
     type Plane = ();
     type Size = u32;

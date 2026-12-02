@@ -19,7 +19,7 @@ pub struct Fifo<
     T,
     C: depot::raw::Count = capacity::Count,
     L: depot::raw::Count = capacity::Count,
-    H: tagged::raw::Head = links::Chain,
+    H: tagged::raw::Head = links::raw::Chain,
 > {
     pub(in crate::depot) block: alloc::raw::Block<Capacity<T, C, L, H>, (), (), lanes::Value<T>>,
 }
@@ -38,7 +38,7 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Fifo<T
     pub fn try_new(shape: tagged::Domain<[H], C, L>) -> Result<Self, alloc::Error> {
         let extent = Capacity::try_new(shape)?;
         Ok(Self {
-            block: alloc::raw::Block::try_from_fn(
+            block: alloc::raw::Uninit::try_from_fn(
                 extent,
                 (),
                 |index| {
@@ -48,6 +48,24 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Fifo<T
                 |_| H::default(),
             )?,
         })
+    }
+
+    /// Projects an already admitted lane of this exact immutable runtime extent.
+    pub fn endpoint_of(
+        source: depot::raw::Proof<(&Self, usize), capacity::Physical>,
+    ) -> NonZero<u32> {
+        let (_, index) = source.into_inner();
+        // SAFETY: Physical names a lane below this owner's u32 count, so MAX - index is nonzero.
+        unsafe { NonZero::new_unchecked(u32::MAX - index as u32) }
+    }
+
+    /// Borrows the original head for an already admitted lane of this exact owner.
+    pub fn head_from<'a>(
+        source: depot::raw::Proof<(&'a Self, usize), capacity::Physical>,
+    ) -> &'a H {
+        let (store, index) = source.into_inner();
+        // SAFETY: this same-owner Physical proof retains the head extent for the returned borrow.
+        unsafe { depot::raw::TagStore::heads(store).get_unchecked(index) }
     }
 
     pub fn endpoint(&self, hash: u64) -> NonZero<u32> {

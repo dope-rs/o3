@@ -1,16 +1,11 @@
-//! Bounded payloads with owner-bound lanes and linear FIFO registrations.
-
-use std::{convert::Infallible, marker, mem, num};
+use std::{marker, mem, num};
 
 use crate::depot::queue::resident;
 
-/// Bounded FIFO value slots with a constructor-proved lane extent.
-pub type Fifo<W, L = num::NonZero<usize>> = resident::Lanes<W, Infallible, Infallible, L>;
-
 /// The invariant identity of one FIFO's immutable lane extent.
 pub struct Scope<'scope> {
-    lanes: num::NonZero<usize>,
-    brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
+    pub(super) lanes: num::NonZero<usize>,
+    pub(super) brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
 }
 
 impl resident::Extent for Scope<'_> {
@@ -22,8 +17,8 @@ impl resident::Extent for Scope<'_> {
 /// A lane admitted by the only FIFO in its scope.
 #[derive(Clone, Copy)]
 pub struct Index<'scope> {
-    position: num::NonZero<u32>,
-    brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
+    pub(super) position: num::NonZero<u32>,
+    pub(super) brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
 }
 
 /// A positive u16 lane retaining its FIFO's invariant scope and prefix extent.
@@ -72,88 +67,8 @@ impl<'scope> TryFrom<Index<'scope>> for Compact<'scope> {
     }
 }
 
-/// Linear ownership of one slot, including after its value has been taken.
-pub type Registration<'target, W, L = num::NonZero<usize>> =
-    resident::Lease<'target, W, Infallible, Infallible, L>;
-
-pub type Reject = resident::Reject<Infallible>;
-
-impl<W, L> Fifo<W, L> {
-    /// Borrows lane zero, retained by every constructor's nonzero extent.
-    pub fn first(&self) -> resident::Lane<'_, Self> {
-        self.at(resident::Position::new::<1, 0>())
-    }
-
-    pub fn take_next(&self) -> Option<W> {
-        if self.is_draining() {
-            return None;
-        }
-        self.take::<true>()
-    }
-}
-
-impl<W> Fifo<W> {
-    pub fn try_lane(
-        &self,
-        index: usize,
-    ) -> Result<resident::Lane<'_, Self>, resident::Bounds<num::NonZero<u32>>> {
-        Ok(self.at(self.try_at(index)?))
-    }
-
-    /// Creates one FIFO and borrows its source under a fresh invariant scope.
-    pub fn try_with<S, R>(
-        capacity: usize,
-        lanes: num::NonZero<usize>,
-        source: S,
-        run: impl for<'scope> FnOnce(&'scope S, Fifo<W, Scope<'scope>>) -> R,
-    ) -> Result<R, resident::Error> {
-        let scope = Scope {
-            lanes,
-            brand: marker::PhantomData,
-        };
-        let fifo = Fifo::try_new(capacity, scope)?;
-        Ok(run(&source, fifo))
-    }
-}
-
-impl<'scope, W> Fifo<W, Scope<'scope>> {
-    pub fn try_index(
-        &self,
-        index: usize,
-    ) -> Result<Index<'scope>, resident::Bounds<num::NonZero<u32>>> {
-        Ok(Index {
-            position: self.try_at(index)?.index().position(),
-            brand: marker::PhantomData,
-        })
-    }
-
-    /// Borrows a lane admitted by this scope's only FIFO.
-    pub fn lane(&self, index: Index<'scope>) -> resident::Lane<'_, Self> {
-        self.at(resident::Position::from_pos(index.position))
-    }
-}
-
-impl<W, L> Registration<'_, W, L> {
-    pub fn is_active(&self) -> bool {
-        self.active.is_some()
-    }
-
-    /// Retires this slot. If its value was taken, returns the next value in its lane.
-    /// During draining, retires without taking a successor.
-    pub fn cancel(&mut self) -> Option<W> {
-        let (fifo, key) = self.active.take()?;
-        if matches!(fifo.remove(key), resident::handoff::Cancel::Empty) && !fifo.is_draining() {
-            return fifo.at(key.lane).take_one();
-        }
-        None
-    }
-}
-
 const _: () = {
-    assert!(mem::size_of::<Registration<'static, usize>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::align_of::<Registration<'static, usize>>() == mem::align_of::<usize>());
     assert!(mem::size_of::<Index<'static>>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Compact<'static>>() == mem::size_of::<u16>());
     assert!(mem::size_of::<Option<Compact<'static>>>() == mem::size_of::<u16>());
-    assert!(mem::size_of::<Fifo<usize, Scope<'static>>>() == mem::size_of::<Fifo<usize>>());
 };

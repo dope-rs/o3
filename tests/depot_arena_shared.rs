@@ -5,12 +5,14 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{
     cell::{self, Cell},
+    ptr,
     rc::Rc,
 };
 
 use common::{Counted, alloc::system::Tracker, depot::arena::pool::Reused};
 use o3::depot::{
     arena::pool::{
+        self,
         recycle::{self, release},
         shared,
     },
@@ -19,7 +21,7 @@ use o3::depot::{
 
 #[test]
 fn shares_and_recycles() {
-    let result = shared::Store::try_new(Count::new(1));
+    let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
     let pool = result.expect("one shared lease slot must allocate");
     let second = {
         let vacancy = (pool.vacancy()).expect("a new one-slot store has one vacancy");
@@ -45,18 +47,14 @@ fn shares_and_recycles() {
 
 #[test]
 fn recycles_reservation() {
-    let result = shared::Store::<String>::try_new(Count::new(1));
+    let result = recycle::Store::<shared::Resident<String>>::try_new(Count::new(1));
     let pool = result.expect("one shared lease slot must allocate");
     assert!(
-        pool.vacancy()
-            .map(o3::depot::arena::pool::Vacant::reserve)
-            .is_some(),
+        pool.vacancy().map(pool::raw::Vacant::reserve).is_some(),
         "a new one-slot store has one reservation"
     );
     assert!(
-        pool.vacancy()
-            .map(o3::depot::arena::pool::Vacant::reserve)
-            .is_some(),
+        pool.vacancy().map(pool::raw::Vacant::reserve).is_some(),
         "discarding a reservation recycles the only slot"
     );
     let vacancy = (pool.vacancy()).expect("dropping the reservation recycles the only slot");
@@ -68,7 +66,7 @@ fn recycles_reservation() {
 
 #[test]
 fn freezes_in_place() {
-    let result = shared::Store::try_new(Count::new(1));
+    let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
     let pool = result.expect("one string shared lease slot must allocate");
     let vacancy = (pool.vacancy()).expect("a new one-slot store has one vacancy");
     let mut unique = vacancy.reserve().begin(String::from("exact"));
@@ -94,7 +92,7 @@ fn freezes_in_place() {
 
 #[test]
 fn recovers_unique_owner() {
-    let result = shared::Store::try_new(Count::new(1));
+    let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
     let pool = result.expect("one string shared lease slot must allocate");
     let vacancy = (pool.vacancy()).expect("a new one-slot store has one vacancy");
     let lease = vacancy.reserve().commit(String::from("old"));
@@ -102,11 +100,11 @@ fn recovers_unique_owner() {
     let second = lease.try_clone().expect("the second lease must fit");
     let raw = lease.into_raw();
     // SAFETY: raw retains this initialized value in the same live pool.
-    let value = unsafe { o3::depot::arena::pool::Shared::value_ptr(raw) };
+    let value = unsafe { pool::raw::Shared::value_ptr(raw) };
     assert_eq!(value.as_ptr().cast_const(), ptr);
     assert!(pool.vacancy().is_none());
     // SAFETY: this exact unreleased edge and its original pool remain live.
-    let lease = unsafe { o3::depot::arena::pool::Shared::from_raw(raw) };
+    let lease = unsafe { pool::raw::Shared::from_raw(raw) };
     assert!(lease.into_unique().is_none());
     assert_eq!(second.as_str(), "old");
     assert!(pool.vacancy().is_none());
@@ -128,7 +126,7 @@ fn recovers_unique_owner() {
 #[test]
 fn recycles_dropped_unique() {
     let drops = Rc::new(Cell::new(Some(0)));
-    let result = shared::Store::try_new(Count::new(1));
+    let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
     let pool = result.expect("one counted shared lease slot must allocate");
     {
         let vacancy = (pool.vacancy()).expect("a new one-slot store has one vacancy");
@@ -143,7 +141,8 @@ fn recycles_dropped_unique() {
 #[test]
 fn publishes_pair() {
     let drops = Cell::new(Some(0));
-    let store = (shared::Store::try_new(Count::new(1))).expect("one shared slot must allocate");
+    let store = (recycle::Store::<shared::Resident<_>>::try_new(Count::new(1)))
+        .expect("one shared slot must allocate");
     let first = {
         let vacancy = (store.vacancy()).expect("fresh slot must be vacant");
         let unique = vacancy.reserve().begin(Counted(&drops));
@@ -173,7 +172,9 @@ fn publishes_pair() {
 
 #[test]
 fn shared_is_cold() {
-    let (created, build) = Tracker::measure(|| shared::Store::try_new(capacity::Count::new(2)));
+    let (created, build) = Tracker::measure(|| {
+        recycle::Store::<shared::Resident<_>>::try_new(capacity::Count::new(2))
+    });
     assert_eq!(build[0], 1);
     assert_eq!(build[2], 0);
     let pool = (created).expect("the measured two-slot shared pool must allocate");
@@ -212,7 +213,13 @@ fn recycle_is_cold() {
 
     let ((), hot) = Tracker::measure(|| {
         {
-            let mut lease = (pool.take()).expect("a fresh recyclable pool has a slot");
+            let lease = pool.take().expect("a fresh recyclable pool has a slot");
+            let address = ptr::from_ref(lease.get().get_ref());
+            let raw = lease.into_raw();
+            let value = raw.cast::<u64>();
+            assert_eq!(value.as_ptr().cast_const(), address);
+            // SAFETY: this is the same unrecycled first-field pointer in the live pool.
+            let mut lease = unsafe { pool::raw::Unique::from_raw(value.cast()) };
             *lease.get_mut().get_mut() = 11;
             assert_eq!(*lease.get(), 11);
         }

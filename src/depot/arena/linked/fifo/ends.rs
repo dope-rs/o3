@@ -4,8 +4,7 @@ use std::{cell, mem};
 
 use crate::depot::{
     self,
-    arena::linked::{fifo, fifo::ends, slots},
-    raw::EndsPop,
+    arena::linked::{self, fifo, fifo::ends},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -88,7 +87,7 @@ impl<L: depot::raw::Link, O: crate::depot::raw::EndsPop<L>> Front<O, L> {
     ) -> R {
         let (front, input, pop) = proof.into_inner();
         let (next, result) = pop(front.present, input);
-        unsafe { front.owner.advance(next) };
+        unsafe { depot::raw::EndsPop::advance(front.owner, next) };
         result
     }
 }
@@ -100,7 +99,7 @@ impl<L: depot::raw::Link> Front<&Cell<L>, L> {
     ) -> (R, Option<Self>) {
         let (front, input, pop) = proof.into_inner();
         let (next, result) = pop(front.present, input);
-        unsafe { front.owner.advance(next) };
+        unsafe { depot::raw::EndsPop::advance(front.owner, next) };
         let next = next.item().map(|present| Self {
             owner: front.owner,
             present,
@@ -197,7 +196,7 @@ impl<L: crate::depot::raw::Link> Cell<L> {
         let (owner, input, pop) = proof.into_inner();
         let front = owner.head()?;
         let (next, result) = pop(front, input);
-        unsafe { owner.advance(next) };
+        unsafe { depot::raw::EndsPop::advance(owner, next) };
         Some(result)
     }
 
@@ -220,13 +219,13 @@ impl<L: crate::depot::raw::Link> Cell<L> {
     }
 }
 
-unsafe impl<L: depot::raw::Link> EndsPop<L> for &mut Exclusive<L> {
+unsafe impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &mut Exclusive<L> {
     unsafe fn advance(self, next: L) {
         State::advance(cell::Cell::from_mut(&mut self.0), next);
     }
 }
 
-unsafe impl<L: depot::raw::Link> EndsPop<L> for &Cell<L> {
+unsafe impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &Cell<L> {
     unsafe fn advance(self, next: L) {
         State::advance(&self.0, next);
     }
@@ -244,15 +243,17 @@ const _: () = {
         [(); mem::size_of::<Option<State<u16>>>()];
     let _: [(); mem::size_of::<Option<Exclusive<u32>>>()] =
         [(); mem::size_of::<Option<State<u32>>>()];
-    let _: [(); mem::size_of::<Front<&'static mut Exclusive>>()] =
-        [(); 2 * mem::size_of::<usize>()];
-    let _: [(); mem::size_of::<Front<&'static Cell>>()] = [(); 2 * mem::size_of::<usize>()];
+    let _: [(); mem::size_of::<Front<&mut Exclusive>>()] = [(); 2 * mem::size_of::<usize>()];
+    let _: [(); mem::size_of::<Front<&Cell>>()] = [(); 2 * mem::size_of::<usize>()];
 };
 
-impl<Tag> ends::Exclusive<slots::Index<Tag>> {
+impl<Tag> ends::Exclusive<linked::raw::Index<Tag>> {
     /// # Safety
     /// Both ends delimit the same exclusive partition, or both are absent.
-    pub(crate) const unsafe fn from_ends(head: slots::Index<Tag>, tail: slots::Index<Tag>) -> Self {
+    pub(crate) const unsafe fn from_ends(
+        head: linked::raw::Index<Tag>,
+        tail: linked::raw::Index<Tag>,
+    ) -> Self {
         Self(State { head, tail })
     }
 
@@ -260,8 +261,8 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
     /// This sole detached live slot belongs to the store and has no successor.
     pub(crate) unsafe fn append_end<T>(
         &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
     ) {
         let previous = self.back();
         unsafe {
@@ -274,10 +275,10 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
 
     pub(crate) unsafe fn prepend_link<T>(
         &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
     ) {
-        if self.0.head == slots::Index::NONE {
+        if self.0.head == linked::raw::Index::NONE {
             self.0.tail = index;
         }
         // SAFETY: the outer tail now belongs to the resulting partition even for an empty input.
@@ -288,8 +289,8 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
     /// The detached singleton belongs to the same store and the tail already names the resulting tail.
     pub(crate) unsafe fn link_front<T>(
         &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
     ) {
         unsafe { store.set_next(index, self.0.head) };
         self.0.head = index;
@@ -297,16 +298,21 @@ impl<Tag> ends::Exclusive<slots::Index<Tag>> {
 
     /// # Safety
     /// Both partitions are nonempty, disjoint, and belong to `store`.
-    pub(crate) unsafe fn append_chain<T>(&mut self, store: &slots::Store<T>, source: Self) {
+    pub(crate) unsafe fn append_chain<T>(&mut self, store: &linked::raw::Store<T>, source: Self) {
         unsafe { store.set_next(self.0.tail, source.0.head) };
         self.0.tail = source.0.tail;
     }
 
     /// # Safety
     /// The index is the unchanged front of this partition in its exact store.
-    pub(crate) unsafe fn unlink<T>(&mut self, store: &slots::Store<T>, index: slots::Index<Tag>) {
-        unsafe { self.advance(store.next(index)) };
+    pub(crate) unsafe fn unlink<T>(
+        &mut self,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
+    ) {
+        unsafe { depot::raw::EndsPop::advance(self, store.next(index)) };
     }
 }
 
-const _: [(); mem::size_of::<ends::Exclusive<slots::Index>>()] = [(); 2 * mem::size_of::<u32>()];
+const _: [(); mem::size_of::<ends::Exclusive<linked::raw::Index>>()] =
+    [(); 2 * mem::size_of::<u32>()];

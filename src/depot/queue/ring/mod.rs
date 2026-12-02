@@ -4,24 +4,25 @@ use std::{iter, mem, num::NonZero, slice};
 
 pub use full::Full;
 pub use lease::Lease;
-pub use pool::{Cell, Pool};
+pub use pool::Pool;
 
 use crate::{
     alloc::array,
     depot::{capacity, queue::ring},
+    mem::slot,
 };
 
 mod full;
 pub mod inline;
 
 mod lease;
-pub(in crate::depot) mod pool;
+mod pool;
 mod state;
 pub use state::State;
 
 /// An exclusive FIFO with one exact, fixed backing allocation.
 pub struct Fifo<T> {
-    pub(in crate::depot) block: array::Block<mem::MaybeUninit<T>, capacity::Count>,
+    pub(in crate::depot) block: array::raw::Block<mem::MaybeUninit<T>, capacity::Count>,
     pub(in crate::depot) state: ring::State<u32>,
 }
 
@@ -41,7 +42,7 @@ impl<T> Fifo<T> {
     /// Allocates exactly `capacity` entries.
     pub fn try_new(capacity: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            block: array::Block::try_new(capacity, ())?,
+            block: array::raw::Block::try_new(capacity, ())?,
             state: ring::State::EMPTY,
         })
     }
@@ -92,7 +93,7 @@ impl<T> Fifo<T> {
     pub fn clear(&mut self) {
         if !self.state.is_empty() {
             // SAFETY: the exclusive owner destroys both initialized runs once.
-            unsafe { crate::depot::raw::drop_ring(self) };
+            unsafe { crate::depot::raw::RingEdit::drop_values(self) };
             self.state = ring::State::EMPTY;
         }
     }
@@ -115,6 +116,36 @@ impl<T> Fifo<T> {
 
     pub fn is_full(&self) -> bool {
         self.state.is_full(self.capacity())
+    }
+
+    pub fn front(&self) -> Option<&T> {
+        if self.state.is_empty() {
+            return None;
+        }
+        // SAFETY: this nonempty FIFO's shared borrow retains its initialized head.
+        Some(unsafe { &*self.block.as_ptr().add(self.state.head()).cast::<T>() })
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.state.len() {
+            return None;
+        }
+        let position = unsafe { self.state.position(self.capacity(), index) };
+        // SAFETY: the bounds check admits this initialized logical offset.
+        Some(unsafe { &*self.block.as_ptr().add(position).cast::<T>() })
+    }
+
+    pub fn as_slices(&self) -> (&[T], &[T]) {
+        let state = self.state;
+        let (start, [front, back]) = state.prefix(self.capacity(), state.len());
+        let entries = self.block.as_ptr().cast::<T>();
+        // SAFETY: this FIFO retains the two exact initialized runs for this borrow.
+        unsafe {
+            (
+                slice::from_raw_parts(entries.add(start), front),
+                slice::from_raw_parts(entries, back),
+            )
+        }
     }
 }
 
@@ -160,18 +191,18 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Front<'a, S> {
     }
 
     /// Unlinks the front while retaining its exact initialized backing.
-    pub fn detach(self) -> crate::mem::slot::Occupied<'a, S::Item> {
+    pub fn detach(self) -> slot::Occupied<'a, S::Item> {
         // SAFETY: this Front still owns its initialized payload.
         unsafe { self.into_uninit().assume_init() }
     }
 
     /// Unlinks the front without reading or dropping its payload.
-    pub fn into_uninit(self) -> crate::mem::slot::Vacant<'a, S::Item> {
+    pub fn into_uninit(self) -> slot::raw::Vacant<'a, S::Item> {
         // SAFETY: Front carries nonempty admission under the exclusive owner.
         unsafe {
             let (state, entries) = self.source.parts_mut();
             let index = state.pop_front(entries.len());
-            crate::mem::slot::Vacant::new(entries.get_unchecked_mut(index))
+            slot::raw::Vacant::new(entries.get_unchecked_mut(index))
         }
     }
 }
@@ -199,13 +230,12 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Vacant<'a, S> {
 impl<T> Drop for Fifo<T> {
     fn drop(&mut self) {
         // SAFETY: Drop is the terminal exclusive owner of both resident runs.
-        unsafe { crate::depot::raw::drop_ring(self) };
+        unsafe { crate::depot::raw::RingEdit::drop_values(self) };
     }
 }
 
 const _: () = {
     assert!(mem::size_of::<Fifo<u64>>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Cell<u64>>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Front<'static, Fifo<u64>>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Front<'static, Fifo<u64>>>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Vacant<'static, Fifo<u64>>>() == mem::size_of::<usize>());

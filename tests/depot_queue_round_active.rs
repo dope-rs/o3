@@ -8,7 +8,7 @@ fn preserves_rotation() {
     let keys = [0, 1, 2].map(|index| links::Index::try_new(index).expect("index"));
     let hooks = keys.map(|index| raw::Node::vacant((), index.raw(), u32::MAX));
     let lanes = [keys[0], keys[1]].map(|index| raw::Node::vacant((), index.raw(), u32::MAX));
-    let entries = [links::Chain::new(), links::Chain::new()];
+    let entries = [links::raw::Chain::new(), links::raw::Chain::new()];
     let active = links::Cycle::new();
     for (key, lane) in [(keys[0], 0), (keys[1], 0), (keys[2], 1)] {
         let join = round::Join {

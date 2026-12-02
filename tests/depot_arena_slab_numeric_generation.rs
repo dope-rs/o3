@@ -1,23 +1,25 @@
 pub mod common;
 
-use common::depot::arena::slab::external::Generation;
 use o3::{
     base::num,
     depot::{
-        arena::slab::external::{Exclusive, errors::Lookup, shared::Storage},
+        arena::slab::{
+            external::{Exclusive, errors::Lookup, shared::Storage},
+            key::Generation,
+        },
         capacity::Count,
     },
 };
 
 #[test]
 fn wraps_physical_epoch() {
-    let slab = Storage::<u32, Generation>::try_new(Count::new(1))
+    let slab = Storage::<u32, Generation<3>>::try_new(Count::new(1))
         .expect("one physical generation remains recyclable");
     let mut key = slab.vacancy().expect("initial vacancy").insert(1);
     for epoch in 2..=3 {
         let old = key;
         let entry = slab.try_entry(key).expect("current logical identity");
-        let value = entry.take();
+        let value = entry.remove();
         let vacant = slab
             .vacancy()
             .expect("next logical identity survives physical wrap");
@@ -30,7 +32,7 @@ fn wraps_physical_epoch() {
                 if stale == old && actual.get() == epoch
         ));
     }
-    let value = slab.try_entry(key).expect("last identity").take();
+    let value = slab.try_entry(key).expect("last identity").remove();
     assert_eq!(value, 3);
     assert!(slab.is_empty());
     assert!(matches!(
@@ -78,7 +80,7 @@ fn retains_epoch_floor() {
             let vacant = slab.try_grant().expect("initial grant").reserve();
             vacant.key()
         };
-        (aborted, slab.next_generation())
+        (aborted, slab.next())
     };
     assert_eq!(floor, aborted.generation().checked_add(1));
 
@@ -86,7 +88,7 @@ fn retains_epoch_floor() {
         Exclusive::<u32, num::Epoch>::try_new(Count::new(1)).expect("replacement physical slot");
     slab.advance_to(floor);
     slab.advance_to(Some(num::Epoch::INITIAL));
-    assert_eq!(slab.next_generation(), floor);
+    assert_eq!(slab.next(), floor);
     let current = {
         let vacant = slab.try_grant().expect("continued grant").reserve();
         let key = vacant.key();
@@ -111,17 +113,17 @@ fn retains_epoch_floor() {
         last
     );
     slab.advance_to(Some(num::Epoch::INITIAL));
-    assert_eq!(slab.next_generation(), None);
+    assert_eq!(slab.next(), None);
     assert!(matches!(
         slab.try_grant(),
         Err(o3::depot::arena::slab::Vacancy::IdentityExhausted)
     ));
 
-    let mut replacement =
+    let mut next =
         Exclusive::<u32, num::Epoch>::try_new(Count::new(1)).expect("exhausted replacement slot");
-    replacement.advance_to(slab.next_generation());
+    next.advance_to(slab.next());
     assert!(matches!(
-        replacement.try_grant(),
+        next.try_grant(),
         Err(o3::depot::arena::slab::Vacancy::IdentityExhausted)
     ));
 }

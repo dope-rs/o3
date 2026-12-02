@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use o3::depot::{
     self,
     arena::{
@@ -15,8 +17,8 @@ pub enum Tag {}
 pub struct Borrowed<'a>(pub &'a u8);
 
 pub struct Resident<'a> {
-    pub name: &'static str,
-    pub drops: &'a std::cell::Cell<usize>,
+    pub name: &'a str,
+    pub drops: &'a Cell<usize>,
 }
 
 impl AsRef<str> for Resident<'_> {

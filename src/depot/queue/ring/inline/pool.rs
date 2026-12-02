@@ -54,19 +54,11 @@ impl<T, const N: usize, P: Copy> Pool<T, N, P> {
 
     fn pop<const PENDING: bool>(&self) -> Option<inline::Lease<'_, T, N, P>> {
         let list = if PENDING { &self.pending } else { &self.free };
-        // SAFETY: this exact list owns its front; the callback returns its stored
-        // successor and transfers the detached slot to one original-owner lease.
-        ends::Cell::pop_front(unsafe {
-            depot::raw::Proof::new((list, (), |head: index::Index<N>, ()| {
-                (
-                    head.get(&self.entries).next.get(),
-                    inline::Lease {
-                        pool: self,
-                        index: head,
-                    },
-                )
-            }))
-        })
+        let index = list.head()?;
+        let next = index.get(&self.entries).next.get();
+        // SAFETY: this list owns its unchanged front and the stored successor.
+        unsafe { depot::raw::EndsPop::advance(list, next) };
+        Some(inline::Lease { pool: self, index })
     }
 
     pub fn is_empty(&self) -> bool {

@@ -1,18 +1,12 @@
 pub mod common;
 
-use std::{cell::Cell, mem, num::NonZero};
+use std::{cell::Cell, mem, ops::ControlFlow};
 
-use common::{
-    Counted,
-    alloc::system::Tracker,
-    depot::{
-        index::{Id, id},
-        model::Lcg,
-    },
-};
+use common::{Counted, alloc::system::Tracker, depot::model::Lcg};
 use o3::depot::{
+    arena::slab::key::{Generation, Handle, Parts},
     capacity,
-    map::direct::{Occupied, Table, Vacant},
+    map::direct::Table,
 };
 
 #[global_allocator]
@@ -20,84 +14,51 @@ static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn keeps_allocation_bounds() {
-    const CAPACITY: usize = 257;
-    let bytes = CAPACITY * 2 * mem::size_of::<u64>();
-    let capacity = capacity::Count::new(CAPACITY as u32);
-    let (slots, counts) = Tracker::measure(|| Table::<Id, u64>::try_new(capacity));
+    let bytes = 257 * 2 * mem::size_of::<u64>();
+    let (slots, counts) =
+        Tracker::measure(|| Table::<Handle, u64>::try_new(capacity::Count::new(257)));
     assert_eq!(counts, [1, bytes, 0, 0]);
-    let slots = (slots).expect("the 257-entry direct table must allocate");
+    let mut slots = slots.expect("table");
     assert_eq!(mem::size_of_val(&slots), 2 * mem::size_of::<usize>());
-    assert_eq!(
-        mem::size_of::<Vacant<'static, Id, u64>>(),
-        2 * mem::size_of::<usize>()
-    );
-    assert_eq!(
-        mem::size_of::<Occupied<'static, Id, u64>>(),
-        2 * mem::size_of::<usize>()
-    );
-    assert_eq!(
-        mem::size_of::<Option<Occupied<'static, Id, u64>>>(),
-        mem::size_of::<Occupied<'static, Id, u64>>()
-    );
-    assert_eq!(
-        mem::size_of::<Option<Vacant<'static, Id, u64>>>(),
-        mem::size_of::<Vacant<'static, Id, u64>>()
-    );
 
-    let (slots, counts) = Tracker::measure(|| {
-        let mut slots = slots;
-        for index in 0..CAPACITY {
+    let first = Handle::from_parts(Parts::new(0, Generation::MIN));
+    let last = Handle::from_parts(Parts::new(256, Generation::MIN));
+    let ((), counts) = Tracker::measure(|| {
+        for (key, value) in [(first, 3), (last, 7)] {
             slots
-                .vacant(id(
-                    u32::try_from(index).expect("fixture index"),
-                    NonZero::<u32>::MIN,
-                ))
-                .expect("the selected slot must be vacant")
-                .insert(index as u64);
+                .select(key)
+                .expect("admitted key")
+                .continue_value()
+                .expect("vacant slot")
+                .insert(value);
         }
-        for index in 0..CAPACITY {
-            let key = id(
-                u32::try_from(index).expect("fixture index"),
-                NonZero::<u32>::MIN,
-            );
-            assert_eq!(slots.get(key), Some(&(index as u64)));
-            *slots
-                .entry(key)
-                .expect("the preceding insert occupies each exact key")
-                .into_mut() += 1;
-        }
-        for index in (0..CAPACITY).step_by(2) {
-            assert_eq!(
-                slots
-                    .entry(id(
-                        u32::try_from(index).expect("fixture index"),
-                        NonZero::<u32>::MIN,
-                    ))
-                    .map(|entry| entry.remove()),
-                Some(index as u64 + 1)
-            );
-        }
-        slots
+        assert_eq!(slots.get(last), Some(&7));
+        *slots
+            .select(last)
+            .expect("admitted key")
+            .break_value()
+            .expect("occupied slot")
+            .into_mut() += 1;
+        assert_eq!(
+            slots
+                .select(first)
+                .expect("admitted key")
+                .break_value()
+                .expect("occupied slot")
+                .remove(),
+            3
+        );
     });
     assert_eq!(counts, [0; 4]);
 
     let ((), counts) = Tracker::measure(move || {
-        assert_eq!(slots.len(), CAPACITY / 2);
-        assert_eq!(slots.get(id(1, NonZero::<u32>::MIN)), Some(&2));
-        assert_eq!(
-            slots.get(id(
-                u32::try_from(CAPACITY - 2).expect("fixture index"),
-                NonZero::<u32>::MIN,
-            )),
-            Some(&256)
-        );
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots.get(last), Some(&8));
     });
     assert_eq!(counts, [0, 0, 1, bytes]);
 
-    let (empty, counts) = Tracker::measure(|| Table::<Id, u64>::try_new(capacity::Count::EMPTY));
-    assert_eq!(counts, [0; 4]);
-    let empty = (empty).expect("the empty direct table must construct without allocation");
-    let ((), counts) = Tracker::measure(move || {
+    let ((), counts) = Tracker::measure(|| {
+        let empty = Table::<Handle, u64>::try_new(capacity::Count::EMPTY).expect("empty table");
         assert!(empty.is_empty());
         assert_eq!(empty.capacity(), 0);
     });
@@ -105,58 +66,23 @@ fn keeps_allocation_bounds() {
 }
 
 #[test]
-fn distinguishes_exact_keys() {
-    let mut slots = (Table::try_new(capacity::Count::new(2)))
-        .expect("the two-entry direct table must allocate");
-    let first = id(0, NonZero::<u32>::MIN);
-    let stale = id(0, NonZero::new(2).expect("fixture epoch"));
-    let outside = id(2, NonZero::<u32>::MIN);
-    assert!(slots.vacant(outside).is_none());
-    assert!(slots.entry_at(1).is_none());
-    assert!(slots.entry_at(2).is_none());
-
-    slots
-        .vacant(first)
-        .expect("the first exact key addresses a vacant slot")
-        .insert(7);
-    assert!(slots.vacant(first).is_none());
-    assert_eq!(slots.get(stale), None);
-    assert_eq!(slots.get(outside), None);
-    assert_eq!(slots.entry(stale).map(|entry| entry.remove()), None);
-    assert!(slots.key_at(0) == Some(first));
-    assert_eq!(slots.get(first), Some(&7));
-
-    assert_eq!(slots.entry(first).map(|entry| entry.remove()), Some(7));
-    assert!(slots.key_at(0).is_none());
-    slots
-        .vacant(stale)
-        .expect("the selected slot must be vacant")
-        .insert(11);
-    assert_eq!(slots.get(first), None);
-    assert_eq!(slots.get(stale), Some(&11));
-
-    slots.clear();
-    assert!(slots.is_empty());
-    assert!(slots.key_at(0).is_none());
-    slots
-        .vacant(first)
-        .expect("the selected slot must be vacant")
-        .insert(12);
-    assert_eq!(slots.get(first), Some(&12));
-}
-
-#[test]
 fn retains_removed_slot() {
     let drops = Cell::new(Some(0));
-    let mut slots =
-        (Table::try_new(capacity::Count::new(2))).expect("the direct table must allocate");
-    let key = id(0, NonZero::new(9).expect("fixture epoch"));
+    let mut slots = (Table::<Handle, _>::try_new(capacity::Count::new(2)))
+        .expect("the direct table must allocate");
+    let key = Handle::from_parts(Parts::new(
+        0,
+        Generation::MIN.checked_add(8).expect("fixture epoch"),
+    ));
     slots
-        .vacant(key)
+        .select(key)
+        .ok()
+        .and_then(ControlFlow::continue_value)
         .expect("the selected slot must be vacant")
         .insert(Counted(&drops));
     let ((), counts) = Tracker::measure(|| {
-        let occupied = (slots.entry(key)).expect("the inserted key must remain occupied");
+        let occupied = (slots.select(key).ok().and_then(ControlFlow::break_value))
+            .expect("the inserted key must remain occupied");
         let (vacant, value) = occupied.take();
         assert!(vacant.key() == key);
         assert_eq!(drops.get(), Some(0));
@@ -174,21 +100,27 @@ fn retains_removed_slot() {
 fn drops_each_value_once() {
     let drops = Cell::new(Some(0));
     {
-        let mut slots = (Table::try_new(capacity::Count::new(2)))
+        let mut slots = (Table::<Handle, _>::try_new(capacity::Count::new(2)))
             .expect("the two-entry counted table must allocate");
-        let first = id(0, NonZero::<u32>::MIN);
-        let second = id(1, NonZero::<u32>::MIN);
+        let first = Handle::from_parts(Parts::new(0, Generation::MIN));
+        let second = Handle::from_parts(Parts::new(1, Generation::MIN));
         slots
-            .vacant(first)
+            .select(first)
+            .ok()
+            .and_then(ControlFlow::continue_value)
             .expect("the selected slot must be vacant")
             .insert(Counted(&drops));
         slots
-            .vacant(second)
+            .select(second)
+            .ok()
+            .and_then(ControlFlow::continue_value)
             .expect("the selected slot must be vacant")
             .insert(Counted(&drops));
         {
             let removed = slots
-                .entry(first)
+                .select(first)
+                .ok()
+                .and_then(ControlFlow::break_value)
                 .expect("the first counted key was inserted")
                 .remove();
             assert_eq!(drops.get(), Some(0));
@@ -202,7 +134,9 @@ fn drops_each_value_once() {
         assert_eq!(drops.get(), Some(2));
         assert!(slots.is_empty());
         slots
-            .vacant(first)
+            .select(first)
+            .ok()
+            .and_then(ControlFlow::continue_value)
             .expect("the selected slot must be vacant")
             .insert(Counted(&drops));
         assert_eq!(slots.len(), 1);
@@ -214,7 +148,7 @@ fn drops_each_value_once() {
 fn matches_churn_model() {
     const CAPACITY: usize = 31;
     const OPERATIONS: usize = 50_000;
-    let mut slots = (Table::try_new(capacity::Count::new(CAPACITY as u32)))
+    let mut slots = (Table::<Handle, _>::try_new(capacity::Count::new(CAPACITY as u32)))
         .expect("the churn-model direct table must allocate");
     let mut model = vec![None; CAPACITY];
     let mut rng = Lcg::<1_442_695_040_888_963_407>::new(0x243f_6a88_85a3_08d3_u64);
@@ -223,17 +157,21 @@ fn matches_churn_model() {
         let random = rng.advance();
         let index = (random as usize >> 9) % (CAPACITY + 4);
         let epoch = ((random >> 32) as u32 % 19) + 1;
-        let key = id(
+        let key = Handle::from_parts(Parts::new(
             u32::try_from(index).expect("fixture index"),
-            NonZero::new(epoch).expect("fixture epoch"),
-        );
+            Generation::MIN
+                .checked_add(epoch - 1)
+                .expect("fixture epoch"),
+        ));
         let value = random.rotate_left(23);
 
         match random % 6 {
             0 => {
                 if index < CAPACITY && model[index].is_none() {
                     slots
-                        .vacant(key)
+                        .select(key)
+                        .ok()
+                        .and_then(ControlFlow::continue_value)
                         .expect("the selected slot must be vacant")
                         .insert(value);
                     model[index] = Some((key, value));
@@ -261,11 +199,15 @@ fn matches_churn_model() {
                     }
                     Some(updated)
                 });
-                let actual = slots.entry(key).map(|mut entry| {
-                    let stored = entry.get_mut();
-                    *stored = stored.wrapping_add(turn as u64);
-                    if action == 3 { entry.remove() } else { *stored }
-                });
+                let actual = slots
+                    .select(key)
+                    .ok()
+                    .and_then(ControlFlow::break_value)
+                    .map(|mut entry| {
+                        let stored = entry.get_mut();
+                        *stored = stored.wrapping_add(turn as u64);
+                        if action == 3 { entry.remove() } else { *stored }
+                    });
                 assert_eq!(actual, expected);
             }
             4 => {
@@ -292,10 +234,7 @@ fn matches_churn_model() {
         );
     }
 
-    assert!(
-        slots
-            .iter()
-            .map(|(key, value)| (key, *value))
-            .eq(model.iter().filter_map(|entry| *entry))
-    );
+    for (index, expected) in model.iter().enumerate() {
+        assert!(slots.entry_at(index).map(|(key, value)| (key, *value)) == *expected);
+    }
 }

@@ -3,11 +3,11 @@ use std::{cell::Cell, marker, num::NonZero};
 use crate::{
     alloc,
     base::cell::region,
-    depot::{capacity, queue::pool::fair, raw::QueueBlock},
+    depot::{self, capacity, queue::pool::fair},
 };
 
 pub struct Lanes<'d, T, S = ()> {
-    pub(super) inner: QueueBlock<T, fair::State<S>, NonZero<u32>>,
+    pub(super) inner: depot::raw::QueueBlock<T, fair::State<S>, NonZero<u32>>,
     domain: marker::PhantomData<*mut &'d region::Token<region::Identity<'d>>>,
 }
 
@@ -19,11 +19,12 @@ impl<'d, T, S> Lanes<'d, T, S> {
     where
         S: Default,
     {
-        let inner = QueueBlock::try_with(plan.slots, plan.lanes, |index| fair::State {
-            index: capacity::Count::new(index.raw()),
-            value: S::default(),
-            held: Cell::new(capacity::Count::EMPTY),
-        })?;
+        let inner =
+            depot::raw::QueueBlock::try_with(plan.slots, plan.lanes, |index| fair::State {
+                index: capacity::Count::new(index.raw()),
+                value: S::default(),
+                held: Cell::new(capacity::Count::EMPTY),
+            })?;
         inner
             .store
             .available
@@ -39,12 +40,12 @@ impl<'d, T, S> Lanes<'d, T, S> {
         self.inner.count()
     }
 
-    pub fn bind(&self, lane: usize) -> Option<fair::Binding<'_, 'd, T, S>> {
+    pub fn bind(&self, lane: usize) -> Option<fair::raw::Binding<'_, 'd, T, S>> {
         if lane >= self.capacity().get() as usize {
             return None;
         }
         // SAFETY: admission bounds this lane in its exact immutable owner.
-        Some(fair::Binding::from_source(unsafe {
+        Some(fair::raw::Binding::from_source(unsafe {
             crate::depot::raw::Proof::new((self, lane))
         }))
     }

@@ -3,7 +3,6 @@ use std::marker;
 use crate::depot::{
     index::Initialized,
     queue::{indexed::keyed, links},
-    raw,
 };
 
 /// One FIFO member retaining its exclusive slot owner.
@@ -84,20 +83,26 @@ impl<
         unsafe {
             let before = match before {
                 Some(index) => {
-                    let link = O::link(raw::Proof::new((&self.owner, index)));
-                    raw::Neighbor::node(index.raw(), raw::EndpointHook::from(&link.raw))
+                    let link = O::link(crate::depot::raw::Proof::new((&self.owner, index)));
+                    crate::depot::raw::Neighbor::node(
+                        index.raw(),
+                        crate::depot::raw::EndpointHook::from(&link.raw),
+                    )
                 }
-                None => raw::Neighbor::head(links::Index::END, head),
+                None => crate::depot::raw::Neighbor::head(links::Index::END, head),
             };
             let after = match after {
                 Some(index) => {
-                    let link = O::link(raw::Proof::new((&self.owner, index)));
-                    raw::Neighbor::node(index.raw(), raw::EndpointHook::from(&link.raw))
+                    let link = O::link(crate::depot::raw::Proof::new((&self.owner, index)));
+                    crate::depot::raw::Neighbor::node(
+                        index.raw(),
+                        crate::depot::raw::EndpointHook::from(&link.raw),
+                    )
                 }
-                None => raw::Neighbor::head(links::Index::END, head),
+                None => crate::depot::raw::Neighbor::head(links::Index::END, head),
             };
-            raw::EndpointHook::detach(before, after);
-            raw::EndpointHook::from(&link.raw).clear(index);
+            crate::depot::raw::EndpointHook::detach(before, after);
+            crate::depot::raw::EndpointHook::from(&link.raw).clear(index);
         }
         // SAFETY: the consuming detach committed vacancy in this exact owner.
         Slot::from_source(unsafe { crate::depot::raw::Proof::new(self.owner) })
@@ -154,12 +159,12 @@ impl<
         let end = if FRONT { fifo.first() } else { fifo.last() };
         let adjacent = end.map(|index| {
             // SAFETY: the owner's FIFO retains this initialized endpoint.
-            let link = O::link(unsafe { raw::Proof::new((&self.owner, index)) });
-            (index, raw::EndpointHook::from(&link.raw))
+            let link = O::link(unsafe { crate::depot::raw::Proof::new((&self.owner, index)) });
+            (index, crate::depot::raw::EndpointHook::from(&link.raw))
         });
         // SAFETY: the retained owner supplies this exact plane and membership phase.
         unsafe {
-            raw::EndpointHook::from(&link.raw).push::<FRONT, _>(
+            crate::depot::raw::EndpointHook::from(&link.raw).push::<FRONT, _>(
                 fifo,
                 index,
                 links::Index::END,

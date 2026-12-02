@@ -7,6 +7,7 @@ pub use batch::Batch;
 use crate::{
     alloc,
     depot::{
+        arena::slab::key,
         array::Index,
         capacity::Shortage,
         queue::{
@@ -14,12 +15,13 @@ use crate::{
             links, tagged,
         },
     },
+    mem::slot,
 };
 
 pub mod capacity;
 pub mod drain;
 mod map;
-pub mod vacant;
+pub mod raw;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryTag {}
@@ -103,7 +105,7 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
         let owner = map::Node::new(entry.owner.index());
         let next = entry.owner_next.take();
         let (_, index) = slot.into_owner();
-        ledger.map.remove_member(owner, front.lane, next);
+        ledger.map.detach(owner, front.lane, next);
         *front.lane.get_mut(&mut ledger.lane_lengths) -= 1;
         Front {
             ledger,
@@ -158,7 +160,6 @@ impl<V, const LANES: usize> Front<'_, V, LANES, true> {
         slab::Slot {
             core: &mut ledger.entries,
             index: front.entry.index(),
-            phase: phase::Detached,
         }
         .read()
         .value
@@ -172,7 +173,6 @@ impl<V, const LANES: usize> Front<'_, V, LANES, true> {
         slab::Slot {
             core: &mut ledger.entries,
             index: front.entry.index(),
-            phase: phase::Detached,
         }
         .forget();
     }
@@ -184,7 +184,6 @@ impl<V, const LANES: usize, const OWNED: bool> Drop for Front<'_, V, LANES, OWNE
             slab::Slot {
                 core: &mut self.ledger.entries,
                 index: self.entry.index(),
-                phase: phase::Detached,
             }
             .discard();
         }
@@ -204,20 +203,18 @@ impl<V> Entry<V> {
             Self,
             EntryTag,
             { u32::MAX },
-            tagged::Hook,
+            tagged::raw::Hook,
             LANES,
             capacity::Count<LANES>,
-            phase::Detached,
+            false,
         >,
-    ) -> crate::mem::slot::Occupied<'a, V> {
+    ) -> slot::Occupied<'a, V> {
         // SAFETY: the detached slot retains this exact initialized payload field.
         let value = unsafe { ptr::addr_of_mut!((*slot.value().cast::<Self>()).value) };
         slot.forget();
         // SAFETY: metadata has retired, and the original exclusive slot loan
         // prevents reuse until this final payload's owner is consumed.
-        unsafe {
-            crate::mem::slot::Vacant::new(&mut *value.cast::<mem::MaybeUninit<V>>()).assume_init()
-        }
+        unsafe { slot::raw::Vacant::new(&mut *value.cast::<mem::MaybeUninit<V>>()).assume_init() }
     }
 }
 
@@ -284,23 +281,36 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
         Some(&key.bind(&self.entries).value)
     }
 
-    pub fn visit_owner(&self, owner: u64, lane: Index<LANES>, mut visit: impl FnMut(&V)) {
-        let Some(owner) = self.map.find(owner) else {
-            return;
-        };
-        let mut next = lane.get(&owner.heads).as_ref();
-        while let Some(key) = next {
-            let entry = key.bind(&self.entries);
-            visit(&entry.value);
-            next = entry.owner_next.as_ref();
+    pub fn iter_owner(&self, owner: u64, lane: Index<LANES>) -> Iter<'_, V, LANES> {
+        Iter {
+            entries: &self.entries,
+            next: self
+                .map
+                .find(owner)
+                .and_then(|owner| lane.get(&owner.heads).as_ref()),
         }
+    }
+}
+
+/// Borrows one owner's unchanged lane in publication order.
+pub struct Iter<'a, V, const LANES: usize> {
+    entries: &'a Entries<V, LANES>,
+    next: Option<&'a map::Node<EntryTag>>,
+}
+
+impl<'a, V, const LANES: usize> Iterator for Iter<'a, V, LANES> {
+    type Item = &'a V;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.next?.bind(self.entries);
+        self.next = entry.owner_next.as_ref();
+        Some(&entry.value)
     }
 }
 
 /// Bounded wire lanes and per-owner chains over one canonical value store.
 pub struct Ledger<V, const LANES: usize> {
-    entries:
-        slab::Slab<Entry<V>, EntryTag, { u32::MAX }, tagged::Hook, LANES, capacity::Count<LANES>>,
+    entries: Entries<V, LANES>,
     map: map::Tree<LANES>,
     lane_lengths: [u32; LANES],
 }
@@ -308,7 +318,7 @@ pub struct Ledger<V, const LANES: usize> {
 impl<V, const LANES: usize> Ledger<V, LANES> {
     pub const fn record_bytes() -> usize {
         mem::size_of::<Entry<V>>()
-            + mem::size_of::<slab::Handle<EntryTag>>()
+            + mem::size_of::<key::Handle<EntryTag, { u32::MAX }, true>>()
             + mem::size_of::<links::Hook>()
             + map::Tree::<LANES>::record_bytes()
     }
@@ -377,7 +387,7 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
 }
 
 impl<V> Ledger<V, 1> {
-    pub fn clear(&mut self, mut release: impl for<'a> FnMut(crate::mem::slot::Occupied<'a, V>)) {
+    pub fn clear(&mut self, mut release: impl for<'a> FnMut(slot::Occupied<'a, V>)) {
         while let Some(((), entry)) = self.entries.select([(Index::at::<0>(), ())]) {
             release(Entry::take(entry.detach()));
         }
@@ -398,4 +408,18 @@ mod batch;
 
 /// One reserved slot retaining its admission or restoration phase.
 type Vacant<'a, V, const N: usize, P> =
-    slab::Vacant<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::Hook, N, capacity::Count<N>, P>;
+    slab::Vacant<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, P>;
+
+type Entries<V, const N: usize> =
+    slab::Slab<Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>>;
+type Slots<'a, V, const LANES: usize, const N: usize> = slab::Reserved<
+    'a,
+    Entry<V>,
+    EntryTag,
+    { u32::MAX },
+    tagged::raw::Hook,
+    LANES,
+    N,
+    capacity::Count<LANES>,
+>;
+type Place = (links::Index, Option<links::Index>);

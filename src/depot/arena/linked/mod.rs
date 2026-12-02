@@ -6,19 +6,20 @@ use crate::depot;
 
 pub mod chain;
 pub mod fifo;
+pub mod fixed;
 pub mod head;
-pub mod slots;
+pub mod raw;
 
 /// Immutable forward traversal retaining the linked store lifetime.
 ///
 /// The traversal also retains the borrow of its exact topology owner.
 pub struct Iter<'a, T, Tag = ()> {
-    store: &'a slots::Store<T>,
-    current: slots::Index<Tag>,
+    store: &'a raw::Store<T>,
+    current: raw::Index<Tag>,
 }
 
 impl<'a, T, Tag> Iter<'a, T, Tag> {
-    pub fn next_with_index(&mut self) -> Option<(slots::Index<Tag>, &'a T)> {
+    pub fn next_entry(&mut self) -> Option<(raw::Index<Tag>, &'a T)> {
         let index = self.current;
         self.next().map(|value| (index, value))
     }
@@ -26,7 +27,10 @@ impl<'a, T, Tag> Iter<'a, T, Tag> {
     /// # Safety
     /// Reachable nodes form one acyclic live partition of `store`; values remain
     /// shared and initialized and links unchanged for `'a`, even if the store outlives it.
-    pub(crate) unsafe fn new(store: &'a slots::Store<T>, current: slots::Index<Tag>) -> Self {
+    pub(crate) unsafe fn new(
+        store: &'a raw::Store<T>,
+        current: raw::Index<Tag>,
+    ) -> Self {
         Self { store, current }
     }
 
@@ -43,7 +47,7 @@ impl<'a, T: 'a, Tag> Iterator for Iter<'a, T, Tag> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current == slots::Index::NONE {
+        if self.current == raw::Index::NONE {
             return None;
         }
         // SAFETY: construction retains the exact immutable live partition,
@@ -67,13 +71,11 @@ const _: () = assert!(mem::size_of::<Iter<'static, u64, ()>>() == 2 * mem::size_
 /// A closed owner retaining the exact store, accounting policy, and return rights.
 pub trait Source<T>: Sealed<T> {
     const TRACK: bool = true;
-    fn store(&self) -> &slots::Store<T>;
+    fn store(&self) -> &raw::Store<T>;
 }
 
 pub(in crate::depot) use sealed::Sealed;
-mod sealed {
-    pub trait Sealed<T> {}
-}
+mod sealed;
 
 /// Both retained capabilities belong to the same exact linked Store and slot namespace.
 /// Their native phases, lifetimes, and sole return rights remain unchanged until consumption.

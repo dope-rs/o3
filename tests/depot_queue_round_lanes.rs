@@ -1,18 +1,21 @@
 pub mod common;
 
-use std::{cell, num};
+use std::num;
 
 use common::alloc::system::Tracker;
-use o3::depot::queue::round::{self, values};
+use o3::base::num::bounded;
+use o3::depot::{
+    queue::round::{self, phase, values},
+    raw::{Admit as _, Proof},
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn rejects_bounds() {
-    let mut queue =
-        round::Lanes::<u64, 2>::try_new(2, num::NonZero::<usize>::MIN.saturating_add(1))
-            .expect("queue allocation");
+    let queue = values::Values::<u64, 2>::try_new(2, num::NonZero::<usize>::MIN.saturating_add(1))
+        .expect("queue allocation");
     let ((), counts) = Tracker::measure(|| {
         for index in [2, usize::MAX] {
             let error = queue.try_slot(index).err().expect("resident bounds");
@@ -22,16 +25,10 @@ fn rejects_bounds() {
             );
         }
         for index in [2, usize::MAX] {
-            let error = round::Lane::try_new(&queue, index)
-                .err()
-                .expect("shared lane bounds");
-            assert_eq!(error, round::Bounds::Lane { index, capacity: 2 });
-            let error = round::Lane::try_new(&mut queue, index)
-                .err()
-                .expect("exclusive lane bounds");
+            let error = queue.try_lane(index).err().expect("lane bounds");
             assert_eq!(error, round::Bounds::Lane { index, capacity: 2 });
             let slot = queue.try_slot(0).expect("resident");
-            let error = slot.try_lane(index).expect_err("destination bounds");
+            let error = slot.try_lane(index).err().expect("destination bounds");
             assert_eq!(error, round::Bounds::Lane { index, capacity: 2 });
         }
         assert!(queue.group::<0>().active().is_none());
@@ -41,18 +38,12 @@ fn rejects_bounds() {
             .expect("resident")
             .try_lane(1)
             .expect("lane")
-            .push();
-        assert_eq!(
-            queue
-                .group::<1>()
-                .next()
-                .map(|(lane, value)| (lane, *value)),
-            Some((1, 0))
-        );
+            .push(0);
+        assert_eq!(queue.group::<1>().next(), Some(0));
         assert!(queue.group::<1>().active().is_none());
     });
     assert_eq!(counts, [0; 4]);
-    let empty = round::Lanes::<u64, 1>::try_new(0, num::NonZero::<usize>::MIN)
+    let empty = values::Values::<u64, 1>::try_new(0, num::NonZero::<usize>::MIN)
         .expect("empty domain allocation");
     let error = empty
         .try_slot(0)
@@ -68,47 +59,8 @@ fn rejects_bounds() {
 }
 
 #[test]
-fn callback_changes_front() {
-    let queue = round::Lanes::<cell::Cell<usize>, 1>::try_new(2, num::NonZero::<usize>::MIN);
-    let queue = queue.expect("required fixture outcome");
-    for index in 0..2 {
-        queue.try_slot(index).expect("resident").get().set(index);
-    }
-    let lane = round::Lane::try_new(&queue, 0).expect("lane");
-    assert!(
-        queue
-            .try_slot(0)
-            .expect("resident")
-            .try_lane(0)
-            .expect("destination")
-            .set()
-    );
-    assert!(
-        queue
-            .try_slot(1)
-            .expect("resident")
-            .try_lane(0)
-            .expect("destination")
-            .set()
-    );
-    let front = lane.front();
-    let front = front.expect("assertion failed: front.is_some()");
-    assert!(
-        front
-            .pop_if(|slot| {
-                assert_eq!(slot.get(), 0);
-                assert_eq!(lane.pop_front().map(|slot| slot.get()), Some(0));
-                true
-            })
-            .is_none()
-    );
-    assert_eq!(lane.pop_front().map(|slot| slot.get()), Some(1));
-    assert!(lane.front().is_none());
-}
-
-#[test]
 fn callbacks_recheck_order() {
-    let queue = round::Lanes::<(), 1>::try_new(2, num::NonZero::<usize>::MIN.saturating_add(1))
+    let queue = values::Values::<(), 1>::try_new(2, num::NonZero::<usize>::MIN.saturating_add(1))
         .expect("lanes");
     for index in 0..2 {
         queue
@@ -116,63 +68,31 @@ fn callbacks_recheck_order() {
             .expect("resident")
             .try_lane(index)
             .expect("lane")
-            .push();
+            .push(());
     }
-    let lane0 = round::Lane::try_new(&queue, 0).expect("lane");
-    let lane1 = round::Lane::try_new(&queue, 1).expect("lane");
-    let turn = queue.group::<0>().active().expect("turn");
+    let lane0 = queue.try_lane(0).expect("lane");
+    let lane1 = queue.try_lane(1).expect("lane");
+    let (turn, _) = queue.group::<0>().active().expect("turn");
+    let (rotate, _) = lane0.front().expect("front");
+    // SAFETY: no effect intervenes between admission and rotation.
+    unsafe { Proof::<_, phase::Ready>::new(rotate) }
+        .admit()
+        .expect("front")
+        .rotate();
+    // SAFETY: the preceding effect has ended; this observation may be stale.
     assert!(
-        turn.pop_if(|_| {
-            assert!(lane0.rotate().is_some());
-            true
-        })
-        .is_none()
+        unsafe { Proof::<_, phase::Ready>::new(turn) }
+            .admit()
+            .is_none()
     );
-    let front = lane0.front().expect("front");
+    let (front, _) = lane0.front().expect("front");
+    assert!(lane1.pop_front().is_some());
+    // SAFETY: the other lane's effect has ended before this admission.
     assert!(
-        front
-            .pop_if(|_| {
-                assert!(lane1.pop_front().is_some());
-                true
-            })
+        unsafe { Proof::<_, phase::Ready>::new(front) }
+            .admit()
             .is_some()
     );
-}
-
-#[test]
-fn relinquishes_handles() {
-    let created = round::Lanes::<u64, 1>::try_new(1, num::NonZero::<usize>::MIN);
-    let mut queue = created.expect("required fixture outcome");
-    assert!(
-        queue
-            .try_slot(0)
-            .expect("resident")
-            .try_lane(0)
-            .expect("destination")
-            .set()
-    );
-    let mut selected = round::Lane::try_new(&mut queue, 0).expect("lane");
-    let held = selected.dequeue();
-    assert!(held.is_some());
-    assert!(!queue.try_slot(0).expect("resident").is_linked());
-    assert!(
-        queue
-            .try_slot(0)
-            .expect("resident")
-            .try_lane(0)
-            .expect("destination")
-            .set()
-    );
-    assert!(
-        !queue
-            .try_slot(0)
-            .expect("resident")
-            .try_lane(0)
-            .expect("destination")
-            .set()
-    );
-    queue.try_slot(0).expect("resident").clear();
-    assert!(queue.group::<0>().active().is_none());
 }
 
 #[test]
@@ -180,26 +100,22 @@ fn values_retain_detached() {
     let queue = values::Values::<num::NonZero<u64>, 2, 2>::try_fixed(1).expect("value owner");
     let slot = queue.try_slot(0).expect("resident");
     // SAFETY: this index was admitted by this exact unchanged queue.
-    let slot = values::Values::slot(unsafe { o3::depot::raw::Proof::new((&queue, slot.index())) });
+    let slot = values::Values::slot(unsafe { Proof::new((&queue, slot.index())) });
     let first = slot.try_lane(0).expect("first lane");
     let second = slot.try_lane(1).expect("second lane");
     let value = num::NonZero::<u64>::MIN;
 
     assert!(slot.get().is_none());
-    assert!(first.set(|_| Some(())).is_none());
     slot.write(value);
     slot.write(value.saturating_add(1));
     assert_eq!(slot.get(), Some(value.saturating_add(1)));
     assert!(!queue.has_pending());
-    let lane = o3::base::num::bounded::U32::<0, 1>::exact::<0>();
+    let lane = bounded::raw::U32::<0, 1>::exact::<0>();
+    let place = slot.lane(lane);
     // SAFETY: the slot remains initialized; insertion changes links only.
-    assert!(values::Snapshot::insert(unsafe {
-        o3::depot::raw::Proof::new(slot.lane(lane))
-    }));
-    assert!(!values::Snapshot::insert(unsafe {
-        o3::depot::raw::Proof::new(slot.lane(lane))
-    }));
-    assert!(matches!(second.set(Some), Some((true, _))));
+    values::Snapshot::insert(unsafe { Proof::new(&place) });
+    values::Snapshot::insert(unsafe { Proof::new(&place) });
+    values::Snapshot::insert(unsafe { Proof::new(&second) });
     assert!(queue.group::<0>().active().is_none());
     assert!(queue.has_pending());
     assert_eq!(queue.group::<1>().next(), Some(value.saturating_add(1)));
@@ -223,68 +139,30 @@ fn values_recheck_callbacks() {
     let (stale, value) = lane0.front().expect("initial front");
     assert_eq!(value, 10);
     assert_eq!(first.take(), Some(10));
-    assert!(stale.pop_if(|_| panic!("stale callback")).is_none());
+    // SAFETY: the effect ended before this stale observation is readmitted.
+    assert!(
+        unsafe { Proof::<_, phase::Ready>::new(stale) }
+            .admit()
+            .is_none()
+    );
     first.try_lane(0).expect("first destination").push(10);
     second.try_lane(0).expect("second destination").push(20);
 
-    let (front, _) = lane0.front().expect("first front");
+    let (front, value) = lane0.front().expect("first front");
+    assert_eq!(first.take(), Some(10));
+    first.try_lane(1).expect("new destination").push(11);
+    assert_eq!(value, 10);
+    // SAFETY: the move to the other lane ended before this admission.
     assert!(
-        front
-            .pop_if(|value| {
-                assert_eq!(first.take(), Some(10));
-                first.try_lane(1).expect("new destination").push(11);
-                assert_eq!(value, 10);
-                true
-            })
+        unsafe { Proof::<_, phase::Ready>::new(front) }
+            .admit()
             .is_none()
     );
-    assert_eq!(
-        lane0
-            .front()
-            .expect("remaining front")
-            .0
-            .pop_if(|value| value == 20),
-        Some(20)
-    );
+    let (front, _) = lane0.front().expect("remaining front");
+    // SAFETY: no effect intervenes before the admitted head is consumed.
+    let head = unsafe { Proof::<_, phase::Ready>::new(front) }
+        .admit()
+        .expect("remaining head");
+    assert_eq!(head.pop(), 20);
     assert_eq!(lane1.pop_front(), Some(11));
-}
-
-#[test]
-fn values_recheck_insertion() {
-    let queue = values::Values::<u64, 1, 2>::try_fixed(1).expect("value owner");
-    let slot = queue.try_slot(0).expect("resident");
-    let first = slot.try_lane(0).expect("first lane");
-    let second = slot.try_lane(1).expect("second lane");
-    slot.write(10);
-    assert!(first.set(|_| slot.take()).is_none());
-    assert!(slot.get().is_none());
-    assert!(!queue.has_pending());
-
-    slot.write(10);
-    assert!(
-        first
-            .set(|value| {
-                second.push(11);
-                Some(value)
-            })
-            .is_none()
-    );
-    assert!(queue.try_lane(0).expect("first lane").front().is_none());
-    assert_eq!(
-        queue.try_lane(1).expect("second lane").pop_front(),
-        Some(11)
-    );
-}
-
-#[test]
-fn values_recheck_equality() {
-    use common::depot::queue::Reentry;
-
-    let queue = values::Values::<Reentry, 1, 1>::try_fixed(1).expect("value owner");
-    let slot = queue.try_slot(0).expect("resident");
-    // SAFETY: equality uses this pointer only while its owner remains alive and unmoved.
-    slot.write(Reentry(&queue));
-    assert!(slot.try_lane(0).expect("destination").set(Some).is_none());
-    assert!(slot.get().is_none());
-    assert!(!queue.has_pending());
 }

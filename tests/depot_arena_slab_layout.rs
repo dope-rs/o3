@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::mem;
+use std::{mem, ptr};
 
 use common::{
     alloc::system::Tracker,
@@ -22,58 +22,47 @@ fn identity_follows_insert() {
     let result = slab::Store::<u8, Tag, 3>::try_new(capacity::Count::new(1));
     let mut table = result.expect("the one-slot exclusive table must allocate");
     {
-        let vacant = table.try_vacant();
+        let vacant = slab::raw::Vacant::try_new(&mut table);
         assert!(vacant.is_ok());
     }
     let first = (table.insert(1)).expect("vacant exclusive slot");
     assert_eq!(first.generation().get(), 1);
     assert_eq!(table.remove(first), Some(1));
 
-    let vacant = (table.try_vacant()).expect("the removed slot must be reusable");
+    let vacant = (slab::raw::Vacant::try_new(&mut table)).expect("the removed slot must be reusable");
     let epoch =
         (first.generation().checked_add(1)).expect("the discarded staging generation must exist");
     let stale = key::Handle::from_parts(key::Parts::new(first.index(), epoch));
     {
-        let staged = vacant.stage_with(|index| {
-            assert_eq!(index.raw(), stale.index());
-            0
-        });
+        assert_eq!(vacant.index().raw(), stale.index());
+        let staged = vacant.stage(0);
         assert_eq!(*staged.get(), 0);
     }
     assert_eq!(stale.generation().get(), 2);
     let live = (table.insert(2)).expect("vacant slot after discarded staging");
     assert_eq!(stale.index(), live.index());
     assert_eq!(live.generation().get(), 3);
-    assert_eq!(table.try_get(stale).ok(), None);
-    assert_eq!(table.try_get(live).ok(), Some(&2));
+    assert!(slab::Occupied::try_new(&mut table, stale).is_err());
+    assert!(matches!(slab::Occupied::try_new(&mut table, live), Ok(entry) if *entry.get() == 2));
 }
 
 #[test]
 fn keeps_allocation_layout() {
     assert_eq!(mem::size_of::<slab::Store<u64>>(), 32);
     assert_eq!(mem::size_of::<Option<slab::Store<u64>>>(), 32);
+    assert_eq!(mem::size_of::<slab::raw::Vacant<'static, u64>>(), 16);
+    assert_eq!(mem::size_of::<Option<slab::raw::Vacant<'static, u64>>>(), 16);
     assert_eq!(
-        mem::size_of::<slab::Vacant<entries::Pending<'static, u64>>>(),
+        mem::size_of::<slab::raw::Vacant<'static, u64, (), { u32::MAX }, entries::Interior>>(),
         16
     );
     assert_eq!(
-        mem::size_of::<Option<slab::Vacant<entries::Pending<'static, u64>>>>(),
-        16
-    );
-    assert_eq!(
-        mem::size_of::<slab::Vacant<entries::Pending<'static, u64, { u32::MAX }, entries::Interior>>>(
-        ),
-        16
-    );
-    assert_eq!(
-        mem::size_of::<
-            Option<slab::Vacant<entries::Pending<'static, u64, { u32::MAX }, entries::Interior>>>,
-        >(),
+        mem::size_of::<Option<slab::raw::Vacant<'static, u64, (), { u32::MAX }, entries::Interior>>>(),
         16
     );
     assert_eq!(
         mem::size_of::<
-            slab::Staged<o3::mem::Lease<entries::Busy<'static, u64>, o3::mem::lease::Open>>,
+            slab::Occupied<'static, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>,
         >(),
         16
     );
@@ -190,8 +179,8 @@ fn keeps_disjoint_slots() {
         next
     });
     assert_eq!(hot, [0; 4]);
-    assert_eq!(table.try_get(old).ok(), Some(&22));
-    assert_eq!(table.try_get(next).ok(), Some(&33));
+    assert!(matches!(slab::Occupied::try_new(&mut table, old), Ok(entry) if *entry.get() == 22));
+    assert!(matches!(slab::Occupied::try_new(&mut table, next), Ok(entry) if *entry.get() == 33));
     table.insert(44).expect("returned reservation");
     table.insert(55).expect("returned reservation");
     assert_eq!(table.insert(66), Err(66));
@@ -199,59 +188,19 @@ fn keeps_disjoint_slots() {
 
 #[test]
 fn remove_sees_busy_slot() {
-    let slab = (slab::Cell::<u32, (), { u32::MAX }, false>::try_new(capacity::Count::new(1)))
-        .expect("the single-slot remove reentry slab must allocate");
-    let key =
-        (slab.vacancy().map(|vacant| vacant.insert(42))).expect("empty slab accepts one value");
-    let value = slab.update(key, |value| {
-        assert_eq!(
-            slab.entry(key.parts()).map(|entry| {
-                let value = *entry.value();
-                entry.discard();
-                value
-            }),
-            None
-        );
-        *value
-    });
-    assert_eq!(value, Some(42));
-    assert_eq!(
-        slab.entry(key.parts()).map(|entry| {
-            let value = *entry.value();
-            entry.discard();
-            value
-        }),
-        Some(42)
-    );
-}
-
-#[test]
-fn update_keeps_slot() {
-    let slab = (slab::Cell::<u32, (), { u32::MAX }, false>::try_new(capacity::Count::new(1)))
-        .expect("the single-slot update reentry slab must allocate");
-    let key =
-        (slab.vacancy().map(|vacant| vacant.insert(42))).expect("empty slab accepts one value");
-    let first = slab.update(key, |value| value as *mut u32);
-    assert!(first.is_some(), "inserted key remains occupied");
-    let second = slab.update(key, |value| value as *mut u32);
-    assert_eq!(first, second);
-}
-
-#[test]
-fn keep_restores_slot() {
-    let slab = (slab::Cell::<u32, (), { u32::MAX }, false>::try_new(capacity::Count::new(1)))
-        .expect("the single-slot keep reentry slab must allocate");
-    let key =
-        (slab.vacancy().map(|vacant| vacant.insert(5))).expect("empty slab accepts one value");
-    {
-        let mut entry = slab.entry_at(key.index()).expect("inserted slot");
-        *entry.value_mut() = 999;
-    }
-    assert!((slab.len()) == (capacity::Count::new(1)));
-    assert_eq!(
-        slab.entry_at(key.index()).map(|entry| entry.remove()),
-        Some(999)
-    );
+    let slab = slab::Cell::<u32, (), { u32::MAX }, false>::try_new(capacity::Count::new(1))
+        .expect("one slot");
+    let key = slab.vacancy().expect("empty slab").insert(42);
+    let address = {
+        let mut entry = slab.entry(key.parts()).expect("inserted slot");
+        assert!(slab.entry(key.parts()).is_none());
+        *entry.get_mut() = 999;
+        ptr::from_mut(entry.get_mut())
+    };
+    assert_eq!(slab.len(), capacity::Count::new(1));
+    let mut entry = slab.entry_at(key.index()).expect("released borrow");
+    assert_eq!(ptr::from_mut(entry.get_mut()), address);
+    assert_eq!(entry.remove(), 999);
     assert_eq!(slab.len(), capacity::Count::EMPTY);
 }
 
@@ -267,52 +216,45 @@ fn retains_owner_and_plane() {
         let live = unsafe { Slot::new(&mut table, key) }.into_live();
         // SAFETY: this shared view retains the original slab and the same initialized slot and plane.
         let read = unsafe {
-            live.as_ref().map(|(slot, key)| {
-                (
-                    slot.owner(),
-                    <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
-                )
-            })
+            let (slot, key) = live.as_ref().into_inner();
+            depot::raw::Proof::new((
+                slot.owner(),
+                <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
+            ))
         };
-        let read = slab::Store::<_>::value(read);
-        assert_eq!(**read.source(), 17);
+        let read = slab::Store::<_>::value::<Sent>(read);
+        assert_eq!(*read, 17);
         // SAFETY: this splits the retained root without changing its slot or plane.
         let live = unsafe {
-            live.map(|(slot, key)| {
-                (
-                    (slot.into_owner(), &mut context),
-                    <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
-                )
-            })
+            let (slot, key) = live.into_inner();
+            depot::raw::Proof::new((
+                slot.into_owner(),
+                <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
+            ))
         };
-        let (mut slot, context): (
-            slab::Occupied<entries::Busy<'_, u64, { u32::MAX }, entries::Exclusive, 1, Sent>>,
-            _,
-        ) = slab::Occupied::from_live(live);
+        let mut slot: slab::Occupied<'_, u64> = slab::Occupied::from_live::<Sent>(live);
         assert_eq!(*slot.get(), 17);
         *slot.get_mut() = 43;
-        *context += 1;
+        context += 1;
         let observed = slot.key();
         let (vacant, value) = slot.take();
-        let slot: slab::Occupied<
-            entries::Busy<'_, u64, { u32::MAX }, entries::Exclusive, 1, Sent>,
-        > = vacant.insert(value);
+        let slot: slab::Occupied<'_, u64> = vacant.occupy(value);
         (slot.remove(), observed)
     });
     assert_eq!((value, context), (43, 30));
     assert!((observed) == (key));
     assert_eq!(delta, [0, 0, 0, 0]);
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
-    assert_eq!(table.try_get(key).ok(), None);
+    assert!(slab::Occupied::try_new(&mut table, key).is_err());
     let reused = (table.insert(71)).expect("removal must release the slot");
     assert_eq!(reused.index(), key.index());
     assert!((reused.generation()) != (key.generation()));
-    assert_eq!(table.try_get(reused).ok(), Some(&71));
+    assert!(matches!(slab::Occupied::try_new(&mut table, reused), Ok(entry) if *entry.get() == 71));
 }
 
 fn into_occupied<T>(
     entry: slab::Entry<'_, T>,
-) -> Option<slab::Occupied<entries::Busy<'_, T>, (), false>> {
+) -> Option<slab::Occupied<'_, T, (), { u32::MAX }, entries::Exclusive, 1, false>> {
     match entry {
         slab::Entry::Occupied(entry) => Some(entry),
         _ => None,

@@ -3,17 +3,20 @@ pub mod common;
 use std::{mem, num::NonZero};
 
 use common::alloc::system::Tracker;
-use o3::depot::queue::resident::{self, Fixed, fifo};
+use o3::depot::{
+    queue::resident::{self, Fixed, fifo},
+    raw,
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn retains_owner_and_slot() {
-    let owner = fifo::Fifo::try_new(1, Fixed::<2>).expect("resident owner");
-    let other = fifo::Fifo::try_new(1, Fixed::<2>).expect("other owner");
-    let mut active = fifo::Registration::new();
-    let mut spare = fifo::Registration::new();
+    let owner = resident::Lanes::try_new(1, Fixed::<2>).expect("resident owner");
+    let other = resident::Lanes::try_new(1, Fixed::<2>).expect("other owner");
+    let mut active = resident::Lease::new();
+    let mut spare = resident::Lease::new();
 
     owner
         .first()
@@ -21,7 +24,7 @@ fn retains_owner_and_slot() {
         .expect("first value");
     assert_eq!(
         other.lane::<1>().try_keep(&mut active, 22),
-        Err(fifo::Reject::Active { index: 1 }),
+        Err(resident::Reject::Active { index: 1 }),
     );
     owner
         .lane::<1>()
@@ -31,7 +34,7 @@ fn retains_owner_and_slot() {
     assert!(owner.lane::<1>().take_one() == Some(33));
     assert_eq!(
         owner.lane::<0>().try_keep(&mut spare, 44),
-        Err(fifo::Reject::Full { index: 0 }),
+        Err(resident::Reject::Full { index: 0 }),
     );
     owner
         .lane::<0>()
@@ -44,7 +47,7 @@ fn retains_owner_and_slot() {
         .expect("returned slot");
     assert!(owner.take_next() == Some(66));
     drop(spare);
-    let mut next = fifo::Registration::new();
+    let mut next = resident::Lease::new();
     owner
         .lane::<0>()
         .try_keep(&mut next, 77)
@@ -55,10 +58,10 @@ fn retains_owner_and_slot() {
 
 #[test]
 fn scope_retains_admission() {
-    fifo::Fifo::try_with(1, NonZero::<usize>::MIN, 91, |source, fifo| {
+    resident::Lanes::try_with(1, NonZero::<usize>::MIN, 91, |source, fifo| {
         let index = fifo.try_index(0).expect("only lane");
         assert!(fifo.try_index(1).is_err());
-        let mut slot = fifo::Registration::new();
+        let mut slot = resident::Lease::new();
         fifo.lane(index)
             .try_keep(&mut slot, *source)
             .expect("scoped value");
@@ -71,7 +74,7 @@ fn scope_retains_admission() {
 fn compacts_scoped_indices() {
     let max = usize::from(u16::MAX);
     let lanes = NonZero::new(max + 2).expect("lane extent");
-    fifo::Fifo::<()>::try_with(0, lanes, (), |_, fifo| {
+    resident::Lanes::<()>::try_with(0, lanes, (), |_, fifo| {
         for index in [0, max + 1] {
             let index = fifo.try_index(index).expect("admitted lane");
             assert!(fifo::Compact::try_from(index).is_err());
@@ -101,14 +104,15 @@ fn compacts_scoped_indices() {
 
 #[test]
 fn drains_and_reuses() {
-    let queue = fifo::Fifo::try_new(3, NonZero::<usize>::MIN.saturating_add(1)).expect("lanes");
+    let queue =
+        resident::Lanes::try_new(3, NonZero::<usize>::MIN.saturating_add(1)).expect("lanes");
     let ((), hot) = Tracker::measure(|| {
         let lane0 = queue.first();
         // SAFETY: this exact queue was created with two immutable lanes.
-        let lane1 = fifo::Fifo::<_>::lane(unsafe { o3::depot::raw::Proof::new((&queue, 1)) });
-        let mut first = fifo::Registration::new();
-        let mut second = fifo::Registration::new();
-        let mut third = fifo::Registration::new();
+        let lane1 = resident::Lanes::<_>::lane(unsafe { raw::Proof::new((&queue, 1)) });
+        let mut first = resident::Lease::new();
+        let mut second = resident::Lease::new();
+        let mut third = resident::Lease::new();
         lane0.try_keep(&mut first, 10).expect("first");
         lane0.try_keep(&mut second, 11).expect("second");
         lane1.try_keep(&mut third, 20).expect("third");
@@ -126,7 +130,7 @@ fn drains_and_reuses() {
         queue.begin_drain();
         assert_eq!(
             lane0.try_keep(&mut first, 99),
-            Err(fifo::Reject::Draining { index: 0 })
+            Err(resident::Reject::Draining { index: 0 })
         );
         assert!(queue.take_next().is_none());
         for value in [40, 41, 50] {
@@ -138,7 +142,7 @@ fn drains_and_reuses() {
     });
     assert_eq!(hot, [0; 4]);
     assert!(!queue.has_waiters());
-    let mut next = fifo::Registration::new();
+    let mut next = resident::Lease::new();
     queue
         .try_lane(0)
         .expect("first lane")
@@ -148,12 +152,12 @@ fn drains_and_reuses() {
 }
 
 #[test]
-fn cancellation_hands_off_only_taken_lane() {
-    let queue = fifo::Fifo::try_new(4, Fixed::<2>).expect("resident lanes");
-    let mut first = fifo::Registration::new();
-    let mut second = fifo::Registration::new();
-    let mut third = fifo::Registration::new();
-    let mut peer = fifo::Registration::new();
+fn cancel_taken_lane() {
+    let queue = resident::Lanes::try_new(4, Fixed::<2>).expect("resident lanes");
+    let mut first = resident::Lease::new();
+    let mut second = resident::Lease::new();
+    let mut third = resident::Lease::new();
+    let mut peer = resident::Lease::new();
     let ((), hot) = Tracker::measure(|| {
         queue.lane::<1>().try_keep(&mut first, 10).expect("first");
         queue.lane::<1>().try_keep(&mut second, 20).expect("second");
@@ -177,16 +181,16 @@ fn cancellation_hands_off_only_taken_lane() {
 }
 
 #[test]
-fn cancellation_preserves_drain_and_rearm() {
-    fifo::Fifo::try_with(
+fn cancel_drain_rearm() {
+    resident::Lanes::try_with(
         3,
         NonZero::<usize>::MIN.saturating_add(1),
         (),
         |_, queue| {
             let lane = queue.try_index(1).expect("second lane");
-            let mut first = fifo::Registration::new();
-            let mut second = fifo::Registration::new();
-            let mut peer = fifo::Registration::new();
+            let mut first = resident::Lease::new();
+            let mut second = resident::Lease::new();
+            let mut peer = resident::Lease::new();
             queue
                 .first()
                 .try_keep(&mut first, 10)
@@ -234,24 +238,25 @@ fn storage_is_exact() {
     let word = mem::size_of::<usize>();
     assert_eq!(
         [
-            mem::size_of::<fifo::Fifo<usize>>(),
-            mem::size_of::<Option<fifo::Fifo<usize>>>(),
-            mem::size_of::<fifo::Fifo<usize, Fixed<1>>>(),
-            mem::size_of::<Option<fifo::Fifo<usize, Fixed<1>>>>(),
+            mem::size_of::<resident::Lanes<usize>>(),
+            mem::size_of::<Option<resident::Lanes<usize>>>(),
+            mem::size_of::<resident::Lanes<usize, Fixed<1>>>(),
+            mem::size_of::<Option<resident::Lanes<usize, Fixed<1>>>>(),
         ],
         [5 * word; 4]
     );
     assert_eq!(
-        mem::size_of::<fifo::Registration<'static, usize, Fixed<1>>>(),
+        mem::size_of::<resident::Lease<'static, usize, Fixed<1>>>(),
         2 * word
     );
     assert_eq!(
-        mem::size_of::<Option<fifo::Registration<'static, usize>>>(),
+        mem::size_of::<Option<resident::Lease<'static, usize>>>(),
         3 * word
     );
     for (capacity, lanes, bytes) in [(0, 3, 48), (1, 3, 64), (3, 2, 80), (5, 1, 96)] {
         let lanes = NonZero::new(lanes).expect("positive extent");
-        let (result, cold) = Tracker::measure(|| fifo::Fifo::<usize>::try_new(capacity, lanes));
+        let (result, cold) =
+            Tracker::measure(|| resident::Lanes::<usize>::try_new(capacity, lanes));
         assert_eq!(cold, [1, bytes, 0, 0]);
         let queue = result.expect("resident allocation");
         assert!(queue.first().take_one().is_none());
@@ -274,13 +279,15 @@ fn storage_is_exact() {
         let ((), freed) = Tracker::measure(move || assert!(!queue.has_waiters()));
         assert_eq!(freed, [0, 0, 1, bytes]);
     }
-    let (result, cold) = Tracker::measure(|| fifo::Fifo::<usize, _>::try_new(5, Fixed::<1>));
+    let (result, cold) = Tracker::measure(|| resident::Lanes::<usize, _>::try_new(5, Fixed::<1>));
     assert_eq!(cold, [1, 96, 0, 0]);
     let queue = result.expect("fixed allocation");
     let ((), freed) = Tracker::measure(move || assert!(!queue.has_waiters()));
     assert_eq!(freed, [0, 0, 1, 96]);
     let (result, activity) = Tracker::measure(|| {
-        Tracker::fail_after(0, || fifo::Fifo::<usize>::try_new(3, NonZero::<usize>::MIN))
+        Tracker::fail_after(0, || {
+            resident::Lanes::<usize>::try_new(3, NonZero::<usize>::MIN)
+        })
     });
     assert!(matches!(result, Err(resident::Error::Exhausted(_))));
     assert_eq!(activity, [0; 4]);

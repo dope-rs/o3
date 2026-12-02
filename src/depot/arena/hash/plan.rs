@@ -7,7 +7,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 pub struct Plan {
-    pub(super) table: map::raw::Shape<bounded::U32<0, { u32::MAX - 1 }>>,
+    pub(super) table: map::raw::Shape<bounded::raw::U32<0, { u32::MAX - 1 }>>,
 }
 
 impl Plan {

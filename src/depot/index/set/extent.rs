@@ -54,9 +54,9 @@ impl<Tag, Raw, const N: usize> Extent<Tag, Raw, N> {
     pub(in crate::depot::index::set) fn try_allocate(
         self,
         fill: [bitmap::Fill; N],
-    ) -> Result<array::Block<cell::Cell<usize>, Self>, alloc::Error> {
+    ) -> Result<array::raw::Block<cell::Cell<usize>, Self>, alloc::Error> {
         let shape = self.shape();
-        let mut block = array::Block::try_new(self, ())?;
+        let mut block = array::raw::Block::try_new(self, ())?;
         if shape.bits() != 0 {
             for cursor in &mut block[..N] {
                 cursor.write(cell::Cell::new(0));

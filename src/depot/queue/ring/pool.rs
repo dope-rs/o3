@@ -5,37 +5,18 @@ use crate::{
     depot::{capacity, queue::ring},
 };
 
-/// A thread-confined exact FIFO whose operations use a shared borrow.
-pub type Cell<T> = Shared<T, ()>;
-
 /// Exact slots partitioned between available capacity, leases, and queued values.
-pub type Pool<T> = Shared<T, cell::Cell<u32>>;
-
-pub struct Shared<T, S> {
-    pub(in crate::depot) block: array::Block<mem::MaybeUninit<T>, capacity::Count, S>,
+pub struct Pool<T> {
+    pub(in crate::depot) block:
+        array::raw::Block<mem::MaybeUninit<T>, capacity::Count, cell::Cell<u32>>,
     pub(in crate::depot) state: cell::Cell<ring::State<u32>>,
     invariant: marker::PhantomData<cell::Cell<T>>,
-}
-
-impl<T> Cell<T> {
-    /// Allocates exactly `capacity` entries.
-    pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            block: array::Block::try_new(capacity, ())?,
-            state: cell::Cell::new(ring::State::EMPTY),
-            invariant: marker::PhantomData,
-        })
-    }
-
-    pub fn pop_front(&self) -> Option<T> {
-        crate::depot::raw::RingCell::take_front(self)
-    }
 }
 
 impl<T> Pool<T> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            block: array::Block::try_new(capacity, cell::Cell::new(capacity.raw()))?,
+            block: array::raw::Block::try_new(capacity, cell::Cell::new(capacity.raw()))?,
             state: cell::Cell::new(ring::State::EMPTY),
             invariant: marker::PhantomData,
         })
@@ -65,9 +46,6 @@ impl<T> Pool<T> {
     pub fn count(&self) -> capacity::Count {
         self.state.get().count()
     }
-}
-
-impl<T, S> Shared<T, S> {
     pub fn is_empty(&self) -> bool {
         self.state.get().is_empty()
     }
@@ -77,10 +55,10 @@ impl<T, S> Shared<T, S> {
     }
 }
 
-impl<T, S> Drop for Shared<T, S> {
+impl<T> Drop for Pool<T> {
     fn drop(&mut self) {
         // SAFETY: no lease or shared operation survives terminal exclusive ownership.
-        unsafe { crate::depot::raw::drop_ring(self) };
+        unsafe { crate::depot::raw::RingEdit::drop_values(self) };
     }
 }
 

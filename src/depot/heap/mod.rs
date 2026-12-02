@@ -1,10 +1,7 @@
 use std::{alloc::Layout, num::NonZero};
 
-pub use capacity::Capacity;
-
 use crate::{alloc, depot::capacity::Count};
 
-mod capacity;
 pub mod raw;
 
 /// The plane whose layout extension exceeded the allocation bound.

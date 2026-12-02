@@ -54,17 +54,13 @@ impl Index {
         self.0.cast_signed().wrapping_neg().cast_unsigned()
     }
 
-    pub(crate) const fn from_pos(position: NonZero<u32>) -> Self {
-        Self(position.cast_signed().wrapping_neg().cast_unsigned())
-    }
-
     pub fn is_linked(self, hook: &links::Hook) -> bool {
         hook.previous.get() != self.raw()
     }
 }
 
-impl<const MAX: u32> From<bounded::U32<0, MAX>> for Index {
-    fn from(index: bounded::U32<0, MAX>) -> Self {
+impl<const MAX: u32> From<bounded::raw::U32<0, MAX>> for Index {
+    fn from(index: bounded::raw::U32<0, MAX>) -> Self {
         const { assert!(MAX < u32::MAX) };
         // SAFETY: the bounded index excludes Index::END, so its complement is nonzero.
         unsafe { Self::new_raw(index.get()) }
@@ -74,7 +70,7 @@ impl<const MAX: u32> From<bounded::U32<0, MAX>> for Index {
 /// Converts a one-based position into its non-sentinel slot index.
 impl From<NonZero<u32>> for Index {
     fn from(position: NonZero<u32>) -> Self {
-        Self::from_pos(position)
+        Self(position.cast_signed().wrapping_neg().cast_unsigned())
     }
 }
 

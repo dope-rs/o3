@@ -2,7 +2,10 @@
 
 use std::{mem, num, ops, ptr};
 
-use crate::mem::{Lease, lease};
+use crate::{
+    depot::capacity,
+    mem::{Lease, lease},
+};
 
 pub mod bits;
 pub mod copy;
@@ -153,7 +156,7 @@ pub struct Vacant<'a, T, const N: usize> {
 impl<T, const N: usize> Vacant<'_, T, N> {
     /// Inspects the initialized prefix while this vacancy remains borrowed.
     pub fn as_slice(&self) -> &[T] {
-        self.raw.as_slice()
+        self.raw
     }
 
     /// Fills this exact vacancy and commits the vector's next length.
@@ -210,13 +213,20 @@ impl<T, const N: usize> crate::mem::Return for Withdrawn<'_, T, N> {
 impl<T, const N: usize> Vec<T, N> {
     pub const fn new() -> Self {
         Self {
-            raw: copy::Vec::empty(),
+            raw: copy::Vec {
+                entries: [const { mem::MaybeUninit::uninit() }; N],
+                len: Len::ZERO,
+            },
         }
     }
 
     pub fn from_one(value: T) -> Self {
+        let len = Len::ONE;
+        let mut entries = [const { mem::MaybeUninit::uninit() }; N];
+        // SAFETY: Len::ONE proves N is nonzero at monomorphization.
+        entries[0].write(value);
         Self {
-            raw: copy::Vec::single(value),
+            raw: copy::Vec { entries, len },
         }
     }
 
@@ -259,7 +269,7 @@ impl<T, const N: usize> Vec<T, N> {
     }
 
     pub fn as_slice(&self) -> &[T] {
-        self.raw.as_slice()
+        &self.raw
     }
 }
 
@@ -272,7 +282,10 @@ impl<T, const N: usize> Default for Vec<T, N> {
 impl<T, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
         Self {
-            raw: copy::Vec::from_array(values),
+            raw: copy::Vec {
+                entries: values.map(mem::MaybeUninit::new),
+                len: Len::MAX,
+            },
         }
     }
 }
@@ -281,13 +294,13 @@ impl<T, const N: usize> ops::Deref for Vec<T, N> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
-        self.raw.as_slice()
+        &self.raw
     }
 }
 
 impl<T, const N: usize> ops::DerefMut for Vec<T, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.raw.as_mut_slice()
+        &mut self.raw
     }
 }
 
@@ -313,6 +326,10 @@ impl<T, const N: usize> Drop for Vec<T, N> {
 }
 
 impl<T, const N: usize> IntoIter<T, N> {
+    pub fn remaining(&self) -> capacity::Count {
+        capacity::Count::new(self.raw.back.0.wrapping_sub(self.raw.front.0))
+    }
+
     /// Removes the next value under its exact return entitlement.
     /// Dropping the lease restores it; disarming the lease retains advancement.
     pub fn remove_front(&mut self) -> Option<Lease<Withdrawn<'_, T, N>, lease::Open>> {

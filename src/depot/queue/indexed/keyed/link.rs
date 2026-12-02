@@ -1,6 +1,6 @@
 use std::{marker, mem};
 
-use crate::depot::queue::links;
+use crate::depot::{arena::slab::key, queue::links};
 
 /// One independently linkable hook tied to a complete generation-bearing key.
 #[repr(transparent)]
@@ -26,9 +26,7 @@ impl<K: crate::depot::raw::Address, P> From<links::Index> for Link<K, P> {
 }
 
 const _: () = {
-    assert!(
-        mem::size_of::<Link<crate::depot::arena::slab::key::Handle>>() == 2 * mem::size_of::<u32>()
-    );
+    assert!(mem::size_of::<Link<key::Handle>>() == 2 * mem::size_of::<u32>());
 };
 
 type Domain<K, P> = marker::PhantomData<fn(K, P) -> (K, P)>;

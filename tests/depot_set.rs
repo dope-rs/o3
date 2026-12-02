@@ -106,15 +106,15 @@ fn transfers_membership() {
     assert_eq!(counts, [1, 112, 0, 0]);
     let ((), counts) = Tracker::measure(|| {
         for expected in 0..257 {
-            let member =
-                (sets.take(Id::at::<1>())).expect("every initialized membership must be available");
+            let member = (Entry::take_front(&sets, Id::at::<1>()))
+                .expect("every initialized membership must be available");
             assert_eq!(member.index().raw(), expected);
             member.insert(Id::at::<0>());
         }
         assert!(sets.is_empty(Id::at::<1>()));
         for expected in 0..257 {
-            let member =
-                (sets.take(Id::at::<0>())).expect("every transferred membership must be retained");
+            let member = (Entry::take_front(&sets, Id::at::<0>()))
+                .expect("every transferred membership must be retained");
             assert_eq!(member.index().raw(), expected);
             member.insert(Id::at::<1>());
         }
@@ -226,22 +226,22 @@ fn matches_partition() {
 fn keeps_unique() {
     let domain = Domain::<(), u16>::try_new(2).expect("domain");
     let pool = State::try_disjoint(domain, Id::<2>::at::<0>()).expect("pool");
-    let first = pool.take(Id::at::<0>()).expect("first member");
-    let second = pool.take(Id::at::<0>()).expect("second member");
+    let first = Entry::take_front(&pool, Id::at::<0>()).expect("first member");
+    let second = Entry::take_front(&pool, Id::at::<0>()).expect("second member");
     assert_ne!(first.index().raw(), second.index().raw());
-    assert!(pool.take(Id::at::<0>()).is_none());
-    assert!(pool.take(Id::at::<1>()).is_none());
+    assert!(Entry::take_front(&pool, Id::at::<0>()).is_none());
+    assert!(Entry::take_front(&pool, Id::at::<1>()).is_none());
     second.insert(Id::at::<1>());
     first.insert(Id::at::<1>());
     assert_eq!(
-        pool.take(Id::at::<1>())
+        Entry::take_front(&pool, Id::at::<1>())
             .expect("first returned")
             .index()
             .raw(),
         0
     );
     assert_eq!(
-        pool.take(Id::at::<1>())
+        Entry::take_front(&pool, Id::at::<1>())
             .expect("second returned")
             .index()
             .raw(),
@@ -261,7 +261,7 @@ fn observes_membership() {
     assert!(sets.contains(Id::at::<1>(), last));
     assert!(!sets.contains(Id::at::<1>(), Ordinal::new(65)));
     assert_eq!(
-        sets.take(Id::at::<1>())
+        Entry::take_front(&sets, Id::at::<1>())
             .expect("retained member")
             .index()
             .raw(),

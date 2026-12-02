@@ -1,28 +1,25 @@
-use std::{marker, mem};
+use std::mem;
 
 use crate::depot::{
     arena::slab::{
-        self, entries,
-        key::{self, cycle::Policy},
-        storage::{self, Plane},
+        self, Plane, entries,
+        key::{self, cycle, cycle::Policy},
     },
     queue::links,
 };
 
-pub struct Entry<
+pub(in crate::depot) struct Entry<
     'a,
     T,
     const MAX: u32,
     M: entries::Mode,
     const N: usize,
-    P,
-    S: storage::Storage,
+    S: slab::Storage,
     const LIVE: bool,
     const ISSUED: bool,
 > {
     pub(in crate::depot) core: &'a entries::Core<T, MAX, M, N, S>,
-    pub(in crate::depot) slot: &'a storage::Slot<T, MAX, M>,
-    pub(in crate::depot) plane: marker::PhantomData<fn(P) -> P>,
+    pub(in crate::depot) slot: &'a slab::Slot<T, MAX, M>,
 }
 
 impl<
@@ -31,13 +28,12 @@ impl<
     const MAX: u32,
     M: entries::Mode,
     const N: usize,
-    P,
-    S: storage::Storage,
+    S: slab::Storage,
     const LIVE: bool,
     const ISSUED: bool,
-> Entry<'a, T, MAX, M, N, P, S, LIVE, ISSUED>
+> Entry<'a, T, MAX, M, N, S, LIVE, ISSUED>
 {
-    pub(in crate::depot) fn slot_index(&self) -> links::Index {
+    pub(in crate::depot) fn index(&self) -> links::Index {
         // SAFETY: this entry retains its exact slot in the original allocation.
         unsafe { self.slot.index(self.core.slots.as_ref()) }
     }
@@ -48,14 +44,16 @@ impl<
 
     /// # Safety
     /// The caller completes this exact slot's initialization or consuming transition.
-    pub(super) unsafe fn phase<const NEXT_LIVE: bool, const NEXT_ISSUED: bool>(
+    pub(in crate::depot::arena::slab) unsafe fn phase<
+        const NEXT_LIVE: bool,
+        const NEXT_ISSUED: bool,
+    >(
         self,
-    ) -> Entry<'a, T, MAX, M, N, P, S, NEXT_LIVE, NEXT_ISSUED> {
+    ) -> Entry<'a, T, MAX, M, N, S, NEXT_LIVE, NEXT_ISSUED> {
         let this = mem::ManuallyDrop::new(self);
         Entry {
             core: this.core,
             slot: this.slot,
-            plane: this.plane,
         }
     }
 
@@ -87,7 +85,7 @@ impl<
     }
 
     fn release(&mut self) {
-        let index = self.slot_index().raw();
+        let index = self.index().raw();
         let head = self.core.partition(index).replace(index);
         // SAFETY: the entry owns this non-value slot and the original free partition.
         unsafe {
@@ -125,21 +123,9 @@ impl<
     }
 }
 
-impl<
-    'a,
-    T,
-    const MAX: u32,
-    M: entries::Mode,
-    const N: usize,
-    P,
-    S: storage::Storage,
-    const ISSUED: bool,
-> Entry<'a, T, MAX, M, N, P, S, true, ISSUED>
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const ISSUED: bool>
+    Entry<'a, T, MAX, M, N, S, true, ISSUED>
 {
-    pub(in crate::depot) fn index(&self) -> u32 {
-        self.slot_index().raw()
-    }
-
     pub(in crate::depot) fn value(&self) -> &T {
         // SAFETY: this entry's live phase retains the initialized value.
         unsafe { self.slot.value() }
@@ -151,23 +137,25 @@ impl<
     }
 }
 
-impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, P, S: storage::Storage>
-    Entry<'a, T, MAX, M, N, P, S, true, false>
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
+    Entry<'a, T, MAX, M, N, S, true, false>
 {
-    pub(in crate::depot::arena::slab) fn detach(self) -> entries::Pending<'a, T, MAX, M, N, P, S> {
+    pub(in crate::depot::arena::slab) fn detach(
+        self,
+    ) -> entries::Entry<'a, T, MAX, M, N, S, false, false> {
         let mut this = mem::ManuallyDrop::new(self);
         this.unlink_live();
         Entry {
             core: this.core,
             slot: this.slot,
-            plane: this.plane,
         }
     }
 
     pub(in crate::depot) fn remove(self) -> T {
         // SAFETY: the consuming live entry owns the value and immediately retires its slot.
         let value = unsafe { self.slot.take_value() };
-        self.detach().reject();
+        // SAFETY: consuming the detached slot retires this already-issued identity.
+        drop(unsafe { self.detach().phase::<false, true>() });
         value
     }
 
@@ -175,30 +163,62 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, P, S: storage::Sto
         // SAFETY: ownership of this initialized value passes to the terminal phase.
         drop(unsafe { self.phase::<true, true>() });
     }
-
-    pub(super) fn own(self) -> Entry<'a, T, MAX, M, N, P, S, true, true> {
-        // SAFETY: the unchanged initialized entry transfers destruction responsibility.
-        unsafe { self.phase() }
-    }
 }
 
-impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, P, S: storage::Storage>
-    Entry<'a, T, MAX, M, N, P, S, false, true>
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
+    Entry<'a, T, MAX, M, N, S, false, false>
 {
-    pub(in crate::depot::arena::slab) fn unissued(
+    pub(in crate::depot) fn uninit(&mut self) -> &mut mem::MaybeUninit<T> {
+        // SAFETY: this reservation owns the inactive value storage exclusively.
+        unsafe { &mut *self.slot.value_ptr().cast::<mem::MaybeUninit<T>>() }
+    }
+
+    pub(in crate::depot) fn install(
+        mut self,
+        value: T,
+    ) -> entries::Entry<'a, T, MAX, M, N, S, true, false> {
+        self.uninit().write(value);
+        let index = self.index();
+        // SAFETY: this exact reserved value is initialized without outstanding loans.
+        unsafe { self.publish(index) }
+    }
+
+    /// # Safety
+    /// The exact value is initialized without loans, and index names this reservation.
+    pub(in crate::depot::arena::slab) unsafe fn publish(
         self,
-    ) -> entries::Pending<'a, T, MAX, M, N, P, S> {
-        // SAFETY: the caller continues the same reservation without releasing its identity.
-        unsafe { self.phase() }
+        index: links::Index,
+    ) -> entries::Entry<'a, T, MAX, M, N, S, true, false> {
+        let hold = mem::ManuallyDrop::new(self);
+        let pos = hold.core.live.get();
+        // SAFETY: this reservation proves the next dense position is below capacity.
+        unsafe {
+            hold.core
+                .slots
+                .tail()
+                .get_unchecked(pos as usize)
+                .set(mem::MaybeUninit::new(index.raw()));
+        }
+        hold.core.live.set(pos + 1);
+        hold.slot.metadata.position.set(pos);
+        hold.slot.metadata.state.set(M::TAKEN);
+        Entry {
+            core: hold.core,
+            slot: hold.slot,
+        }
     }
 }
 
-impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, P, S: storage::Storage>
-    Entry<'a, T, MAX, M, N, P, S, true, true>
+impl<'a, T, const MAX: u32, const RECYCLE: bool, const N: usize, S>
+    Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>
+where
+    cycle::Mode<RECYCLE>: Policy,
+    S: slab::Storage,
 {
-    pub(in crate::depot::arena::slab) fn publish(self) -> entries::Busy<'a, T, MAX, M, N, P, S> {
-        // SAFETY: publication transfers the same live slot back to its physical owner.
-        unsafe { self.phase() }
+    pub(in crate::depot) fn into_mut(self) -> &'a mut T {
+        // SAFETY: this exclusive initialized loan transfers to the returned value.
+        // Exclusive Drop does not access the slot.
+        unsafe { &mut *self.slot.value_ptr() }
     }
 }
 
@@ -207,11 +227,10 @@ impl<
     const MAX: u32,
     M: entries::Mode,
     const N: usize,
-    P,
-    S: storage::Storage,
+    S: slab::Storage,
     const LIVE: bool,
     const ISSUED: bool,
-> Drop for Entry<'_, T, MAX, M, N, P, S, LIVE, ISSUED>
+> Drop for Entry<'_, T, MAX, M, N, S, LIVE, ISSUED>
 {
     fn drop(&mut self) {
         if ISSUED {
@@ -226,5 +245,15 @@ impl<
         } else if M::REENTRANT {
             self.slot.metadata.state.set(slab::State::Occupied);
         }
+    }
+}
+
+impl<'a, T, const MAX: u32, const N: usize, S: slab::Storage>
+    Entry<'a, T, MAX, entries::Exclusive, N, S, true, false>
+{
+    pub(in crate::depot) fn replace(&mut self, next: key::Generation<MAX>, value: T) -> T {
+        let prior = mem::replace(self.value_mut(), value);
+        self.slot.metadata.generation.set(next);
+        prior
     }
 }

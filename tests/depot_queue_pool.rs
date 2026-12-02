@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell, mem, pin::Pin, ptr, rc::Rc};
+use std::{cell, hint, mem, pin::Pin, ptr, rc::Rc};
 
 use common::{
     alloc::system::Tracker,
@@ -10,7 +10,13 @@ use common::{
     },
 };
 use o3::{
-    depot::{self, arena::linked::fifo, queue::pool, raw::Proof},
+    depot::{
+        self,
+        arena::linked::{self, fifo, fifo::ends},
+        capacity, index,
+        queue::pool,
+        raw::Proof,
+    },
     mem::Return as _,
 };
 
@@ -18,25 +24,25 @@ use o3::{
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
-fn resumes_surviving_lane_suffix() {
+fn resumes_surviving_suffix() {
     let mut lanes = pool::Lanes::<u32>::try_new(pool::Plan::new(3, 1).expect("one lane"))
         .expect("node storage");
-    let mut lane = std::hint::black_box(lanes.try_bind_mut(0).expect("allocated lane"));
+    let mut lane = hint::black_box(lanes.try_bind_mut(0).expect("allocated lane"));
     for value in [10, 20, 30] {
-        lane.push_back(value).expect("available node");
+        lane.vacant().expect("free node").push_back(value);
     }
     let index = {
         let mut iter = pool::View::from(&lane).iter();
         let _ = iter.next();
-        let (index, value) = iter.next_with_index().expect("second node");
+        let (index, value) = iter.next_entry().expect("second node");
         assert_eq!(*value, 20);
         index
     };
     assert_eq!(lane.pop_front(), Some(10));
-    lane.push_back(40).expect("recycled head slot");
+    lane.vacant().expect("free node").push_back(40);
     // SAFETY: the selected node survives in this exact lane; its fresh borrow retains the suffix.
     let proof =
-        unsafe { Proof::<_, depot::index::Initialized<()>>::new((pool::View::from(&lane), index)) };
+        unsafe { Proof::<_, index::Initialized<()>>::new((pool::View::from(&lane), index)) };
     assert!(proof.into().copied().eq([20, 30, 40]));
 }
 
@@ -44,13 +50,12 @@ fn resumes_surviving_lane_suffix() {
 fn move_keeps_address() {
     let plan = pool::Plan::new(1, 1).expect("one lane and slot");
     let mut lanes = pool::Lanes::<Pinned>::try_new(plan).expect("one resident allocation");
-    assert!(
-        lanes
-            .get_mut(0)
-            .expect("lane zero")
-            .push_back(Pinned::default())
-            .is_ok()
-    );
+    lanes
+        .get_mut(0)
+        .expect("lane zero")
+        .vacant()
+        .expect("free node")
+        .push_back(Pinned::default());
     let address = {
         let resident = lanes
             .get(0)
@@ -90,12 +95,12 @@ fn admission_is_atomic() {
         let mut second = lanes.next().expect("second lane");
         let reserved = first
             .borrow_mut()
-            .try_reserve(depot::capacity::Count::new(3))
+            .try_reserve(capacity::Count::new(3))
             .expect("first flight fits");
         let input = [20, 21];
         let cause = second
             .borrow_mut()
-            .try_reserve(depot::capacity::Count::new(2))
+            .try_reserve(capacity::Count::new(2))
             .err()
             .expect("whole flight must remain blocked");
         assert_eq!(cause.requested.get(), 2);
@@ -104,11 +109,11 @@ fn admission_is_atomic() {
         drop(reserved);
         let reserved = first
             .borrow_mut()
-            .try_reserve(depot::capacity::Count::new(3))
+            .try_reserve(capacity::Count::new(3))
             .expect("cancellation refunded the first flight");
         let mut reserved = mem::ManuallyDrop::new(reserved);
         for value in [10, 11, 12] {
-            depot::arena::linked::slots::Reserve::append(
+            linked::raw::Reserve::append(
                 // SAFETY: each original item consumes one of the three admitted debits.
                 unsafe { Proof::new(&mut reserved) },
                 value,
@@ -117,11 +122,11 @@ fn admission_is_atomic() {
         assert_eq!(first.pop_front(), Some(10));
         let reserved = second
             .borrow_mut()
-            .try_reserve(depot::capacity::Count::new(2))
+            .try_reserve(capacity::Count::new(2))
             .expect("released slot admits the flight");
         let mut reserved = mem::ManuallyDrop::new(reserved);
         for value in input {
-            depot::arena::linked::slots::Reserve::append(
+            linked::raw::Reserve::append(
                 // SAFETY: this unchanged input consumes the two original admitted debits.
                 unsafe { Proof::new(&mut reserved) },
                 value,
@@ -169,10 +174,9 @@ fn skips_forgotten_removal() {
         let mut lanes =
             (pool::Lanes::<Tracked<'_>>::try_new(plan)).expect("the lane must allocate");
         let mut lane = lanes.try_bind_mut(0).expect("allocated lane");
-        assert!(
-            lane.push_back(Tracked::try_new(0, &drops).expect("drop counter exists"))
-                .is_ok()
-        );
+        lane.vacant()
+            .expect("free node")
+            .push_back(Tracked::try_new(0, &drops).expect("drop counter exists"));
         let removed = lane.front_entry().expect("initialized front").remove();
         let (vacant, value) = removed.into_parts();
         drop(value);
@@ -189,8 +193,9 @@ fn rejects_missing_lanes() {
     lanes
         .try_bind_mut(1)
         .expect("last lane")
-        .push_back(7)
-        .expect("free node");
+        .vacant()
+        .expect("free node")
+        .push_back(7);
     for index in [2, usize::MAX] {
         let error = lanes.try_bind(index).err().expect("outside lane domain");
         assert_eq!(error, pool::Missing { index, lanes: 2 });
@@ -211,21 +216,13 @@ fn reuses_bound_lane() {
     let mut lanes = pool::Lanes::<u64, u64>::try_new(plan).expect("allocated lanes");
     let ((), delta) = Tracker::measure(|| {
         let mut lane = lanes.try_bind_mut(1).expect("last lane");
-        let (vacant, state) = lane.borrow_mut().reserve();
-        *state = 10;
-        let mut reserved = vacant.expect("free node");
-        reserved.vacant().expect("empty reservation").insert(3);
-        reserved
-            .finish()
-            .expect("initialized node")
-            .publish::<false>();
+        *lane.state_mut() = 10;
+        lane.vacant().expect("free node").push_back(3);
         for value in [5, 7] {
-            lane.push_back(value).expect("free node");
+            lane.vacant().expect("free node").push_back(value);
         }
-        let (vacant, state) = lane.borrow_mut().reserve();
-        assert!(vacant.is_none());
-        *state += 1;
-        drop(vacant);
+        assert!(lane.vacant().is_none());
+        *lane.state_mut() += 1;
         let mut front = lane.borrow_mut().front_entry().expect("nonempty lane");
         let (value, state) = front.parts_mut();
         *value += *state;
@@ -249,7 +246,8 @@ fn borrowed_lane_indices() {
     let mut lanes =
         pool::Lanes::<usize, _>::try_from_fn(plan, |index| index).expect("allocated lanes");
     for mut lane in lanes.iter_mut() {
-        lane.push_back(lane.state().get()).expect("free node");
+        let index = lane.state().get();
+        lane.vacant().expect("free node").push_back(index);
     }
     assert_eq!(
         lanes
@@ -265,8 +263,8 @@ fn retains_head_transition() {
     let plan = pool::Plan::new(2, 1).expect("one lane");
     let mut lanes = pool::Lanes::<u64>::try_new(plan).expect("lane allocation");
     let mut lane = lanes.try_bind_mut(0).expect("only lane");
-    lane.push_back(3).expect("first slot");
-    lane.push_back(5).expect("second slot");
+    lane.vacant().expect("free node").push_back(3);
+    lane.vacant().expect("free node").push_back(5);
     let (_, head) = lane.front_mut().expect("nonempty lane").into_parts();
     // SAFETY: this exact lane and its current head remain borrowed and unchanged.
     let front = pool::Front::from_source(unsafe { Proof::new((lane.borrow_mut(), head)) });
@@ -284,17 +282,17 @@ fn mutate_front_in_place() {
         (pool::Lanes::<String>::try_new(plan)).expect("the three-slot lane pool must allocate");
     {
         let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
-        lane.push_back(String::from("head"))
-            .as_ref()
-            .expect("required fixture outcome");
-        lane.push_back(String::from("tail"))
-            .as_ref()
-            .expect("required fixture outcome");
+        lane.vacant()
+            .expect("free node")
+            .push_back(String::from("head"));
+        lane.vacant()
+            .expect("free node")
+            .push_back(String::from("tail"));
     }
     let mut lane = (pool.get_mut(1)).expect("the plan contains lane one");
-    lane.push_back(String::from("other"))
-        .as_ref()
-        .expect("required fixture outcome");
+    lane.vacant()
+        .expect("free node")
+        .push_back(String::from("other"));
 
     let head = pool.get(0).and_then(|lane| lane.front());
     assert_eq!(head.map(String::as_str), Some("head"));
@@ -302,7 +300,7 @@ fn mutate_front_in_place() {
     let lane = (pool.get_mut(0)).expect("the plan retains lane zero");
     let mut front = (lane.front_entry()).expect("lane zero retains its head");
     front.get_mut().push_str("-mutated");
-    assert_eq!(Some(std::ptr::from_ref(front.get())), pointer);
+    assert_eq!(Some(ptr::from_ref(front.get())), pointer);
 
     let lane = (pool.get(0)).expect("the plan retains lane zero");
     assert_eq!(lane.front().map(String::as_str), Some("head-mutated"));
@@ -318,12 +316,8 @@ fn borrow_front_before_pop() {
     let mut pool =
         (pool::Lanes::<i32>::try_new(plan)).expect("the two-slot lane pool must allocate");
     let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
-    lane.push_back(1)
-        .as_ref()
-        .expect("required fixture outcome");
-    lane.push_back(2)
-        .as_ref()
-        .expect("required fixture outcome");
+    lane.vacant().expect("free node").push_back(1);
+    lane.vacant().expect("free node").push_back(2);
 
     assert_eq!(pool::View::from(&lane).front(), Some(&1));
     let tail = pool::View::from(&lane).back();
@@ -340,12 +334,8 @@ fn consume_front() {
     let mut pool =
         (pool::Lanes::<u8>::try_new(plan)).expect("the two-slot lane pool must allocate");
     let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
-    lane.push_back(1)
-        .as_ref()
-        .expect("required fixture outcome");
-    lane.push_back(2)
-        .as_ref()
-        .expect("required fixture outcome");
+    lane.vacant().expect("free node").push_back(1);
+    lane.vacant().expect("free node").push_back(2);
 
     let mut front = (lane.front_entry()).expect("the lane contains its first value");
     *front.get_mut() = 3;
@@ -364,12 +354,12 @@ fn restore_or_discard_front() {
     let mut pool =
         (pool::Lanes::<String>::try_new(plan)).expect("the two-slot lane pool must allocate");
     let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
-    lane.push_back(String::from("first"))
-        .as_ref()
-        .expect("required fixture outcome");
-    lane.push_back(String::from("second"))
-        .as_ref()
-        .expect("required fixture outcome");
+    lane.vacant()
+        .expect("free node")
+        .push_back(String::from("first"));
+    lane.vacant()
+        .expect("free node")
+        .push_back(String::from("second"));
 
     {
         let removed = lane
@@ -423,16 +413,18 @@ fn zero_lanes_are_inert() {
 }
 
 #[test]
-fn reports_node_allocation_layout() {
+fn reports_layout() {
     for count in [0, 3] {
-        let count = std::hint::black_box(count);
-        let ((layout, _arena), allocated) = Tracker::measure(|| {
-            let layout = depot::raw::Arena::<Aligned<'_>>::try_layout(count)
-                .expect("representable node layout");
+        let count = hint::black_box(count);
+        let ((layout, _arena), activity) = Tracker::measure(|| {
+            let layout = linked::raw::Capacity::<Aligned<'_>>::new(count)
+                .expect("representable node layout")
+                .bundle()
+                .layout();
             let arena = depot::raw::Arena::<Aligned<'_>>::try_new(count).expect("node allocation");
             (layout, arena)
         });
-        assert_eq!(allocated, [usize::from(count != 0), layout.size(), 0, 0]);
+        assert_eq!(activity, [usize::from(count != 0), layout.size(), 0, 0]);
         assert_eq!(layout.align(), mem::align_of::<Aligned<'_>>());
     }
 }
@@ -448,9 +440,9 @@ fn fifos_share_nodes() {
 
     let ((), hot) = Tracker::measure(|| {
         {
-            let mut second = arena.fifo();
+            let mut second = pool::Fifo::new(&arena);
             {
-                let mut first = arena.fifo();
+                let mut first = pool::Fifo::new(&arena);
                 first
                     .vacant()
                     .expect("planned FIFO vacancy")
@@ -474,7 +466,7 @@ fn fifos_share_nodes() {
 
         let free = CAPACITY;
         {
-            let mut reserved = arena.fifo();
+            let mut reserved = pool::Fifo::new(&arena);
             {
                 let entry = reserved.vacant();
                 assert!(entry.is_some(), "one vacant node");
@@ -491,7 +483,7 @@ fn fifos_share_nodes() {
         }
         assert_eq!(arena.available(), free);
 
-        let mut reused = arena.fifo();
+        let mut reused = pool::Fifo::new(&arena);
         for value in 0..free {
             reused
                 .vacant()
@@ -517,7 +509,7 @@ fn lanes_pack_states() {
 
     let ((), hot) = Tracker::measure(|| {
         let mut first = (lanes.get_mut(0)).expect("the first lane must exist");
-        assert!(first.push_back([1, 0, 0]) == Ok(()));
+        first.vacant().expect("free node").push_back([1, 0, 0]);
         let vacant = (first.vacant()).expect("the first lane has a spare slot");
         vacant.return_item([0, 0, 0]);
         let mut front = (first.front_entry()).expect("the returned value must occupy the front");
@@ -535,29 +527,27 @@ fn lanes_pack_states() {
 }
 
 #[test]
-fn detached_front_keeps_address_and_credit() {
-    use depot::arena::linked::slots;
-
+fn retains_detached_front() {
     let room = [cell::Cell::new(None), cell::Cell::new(None)];
     let arena = Rc::new(depot::raw::Arena::try_new(2usize).expect("two nodes"));
     let (retained, address) = {
-        let mut ends = fifo::ends::Exclusive::empty();
+        let mut ends = ends::Exclusive::empty();
         for observed in &room {
             // SAFETY: these two iterations consume this arena's two admitted nodes.
             let node =
                 unsafe { arena.reserve() }.insert(RoomAtDrop(Rc::downgrade(&arena), observed));
-            slots::Live::append_ends(unsafe { Proof::new((node, &mut ends)) });
+            linked::raw::Live::append_ends(unsafe { Proof::new((node, &mut ends)) });
         }
         let (index, front) =
-            std::hint::black_box(unsafe { arena.fifo_front(&ends) }).expect("nonempty queue");
+            hint::black_box(unsafe { arena.fifo_front(&ends) }).expect("nonempty queue");
         let address = ptr::from_ref(front);
         let retained =
             depot::raw::Arena::fifo_detach(unsafe { Proof::new(((&*arena, &mut ends), index)) });
         assert_eq!(arena.available(), 0);
         let index = ends.head().expect("remaining node");
-        let remaining =
+        let rest =
             depot::raw::Arena::fifo_detach(unsafe { Proof::new(((&*arena, &mut ends), index)) });
-        drop(remaining.into_inner());
+        drop(rest.into_inner());
         (retained, address)
     };
     assert_eq!(ptr::from_ref(retained.get()), address);
@@ -573,7 +563,7 @@ fn forgotten_fifo_reclaimed() {
     {
         let arena = depot::raw::Arena::<Tracked<'_>>::try_new(2usize).expect("two nodes");
         {
-            let mut queue = arena.fifo();
+            let mut queue = pool::Fifo::new(&arena);
             for index in 0..2 {
                 queue
                     .vacant()

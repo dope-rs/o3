@@ -32,7 +32,7 @@ impl<T: Copy + Ord, const N: usize> Set<T, N> {
 
     /// Searches once and consumes the resulting position in this same owner.
     pub fn try_insert(&mut self, value: T) -> Result<(), Error<T>> {
-        let values = self.prefix.as_slice();
+        let values: &[T] = &self.prefix;
         let index = match values.binary_search(&value) {
             Ok(index) => {
                 // SAFETY: binary_search selected an element of this exact slice.

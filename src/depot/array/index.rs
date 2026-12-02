@@ -106,10 +106,10 @@ impl<const N: usize> Index<N> {
     }
 
     /// Converts this position without checking its retained bound again.
-    pub const fn into_u32<const MAX: u32>(self) -> bounded::U32<0, MAX> {
+    pub const fn into_u32<const MAX: u32>(self) -> bounded::raw::U32<0, MAX> {
         const { assert!(N <= u8::MAX as usize && N <= MAX as usize + 1) };
         // SAFETY: Index retains a value below N, and const admission bounds it by MAX.
-        unsafe { bounded::raw::u32(self.index() as u32) }
+        unsafe { bounded::raw::U32::from_proven(self.index() as u32) }
     }
 
     pub fn get<T>(self, values: &[T; N]) -> &T {

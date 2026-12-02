@@ -7,7 +7,7 @@ use o3::depot::{
 fn transfer_fifo() {
     let source = Index::at::<0>();
     let target = Index::at::<1>();
-    let mut entries = slab::Slab::<u8, (), 1, tagged::Hook, 2, _>::try_from(
+    let mut entries = slab::Slab::<u8, (), 1, tagged::raw::Hook, 2, _>::try_from(
         capacity::Count::<2>::try_from(2).expect("capacity"),
     )
     .expect("entries");

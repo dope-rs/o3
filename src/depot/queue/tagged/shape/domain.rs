@@ -1,17 +1,21 @@
 use std::{marker, mem, num::NonZero};
 
 use crate::{
-    alloc,
+    alloc::{self, array},
     depot::{
         capacity,
-        queue::{links, tagged::shape::Error},
+        queue::{
+            indexed::lanes,
+            links,
+            tagged::{self, shape::Error},
+        },
     },
 };
 
 /// Immutable, disjoint compact node and endpoint domains.
 #[repr(C)]
 pub struct Domain<
-    H: ?Sized = [links::Chain],
+    H: ?Sized = [links::raw::Chain],
     C: crate::depot::raw::Count = capacity::Count,
     L: crate::depot::raw::Count = capacity::Count,
 > {
@@ -99,13 +103,33 @@ unsafe impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count>
 
 const _: () = {
     assert!(mem::size_of::<Domain>() == 2 * mem::size_of::<u32>());
-    assert!(mem::size_of::<Domain<[links::Chain; 2]>>() == mem::size_of::<Domain>());
+    assert!(mem::size_of::<Domain<[links::raw::Chain; 2]>>() == mem::size_of::<Domain>());
     assert!(
-        mem::size_of::<Domain<[links::Chain], NonZero<u32>, NonZero<u32>>>()
+        mem::size_of::<Domain<[links::raw::Chain], NonZero<u32>, NonZero<u32>>>()
             == mem::size_of::<Domain>()
     );
     assert!(
-        mem::size_of::<Option<Domain<[links::Chain], NonZero<u32>, NonZero<u32>>>>()
+        mem::size_of::<Option<Domain<[links::raw::Chain], NonZero<u32>, NonZero<u32>>>>()
             == mem::size_of::<Domain>()
     );
 };
+
+impl<C: crate::depot::raw::Count, const N: usize> Domain<[links::raw::Chain; N], C> {
+    /// Allocates detached hooks at their final addresses; payloads remain uninitialized.
+    pub fn allocate<T>(
+        self,
+    ) -> Result<array::raw::Block<lanes::Value<T>, Self, [links::raw::Chain; N]>, alloc::Error> {
+        let mut block = array::raw::Block::<mem::MaybeUninit<lanes::Value<T>>, _, _>::try_new(
+            self,
+            [const { links::raw::Chain::new() }; N],
+        )?;
+        for (offset, node) in block.iter_mut().enumerate() {
+            // SAFETY: the admitted u32 extent excludes Index::END at every allocated offset.
+            let index = unsafe { links::Index::new_usize(offset) };
+            // SAFETY: this unpublished final row owns its hook; its payload is MaybeUninit<T>.
+            unsafe { (&raw mut (*node.as_mut_ptr()).hook).write(tagged::raw::Hook::new(index)) };
+        }
+        // SAFETY: every hook is initialized; UnsafeCell<MaybeUninit<T>> needs no payload writes.
+        Ok(unsafe { block.assume_init() })
+    }
+}

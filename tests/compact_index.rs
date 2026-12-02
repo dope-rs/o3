@@ -147,7 +147,7 @@ fn entry_retains_owner() {
     for capacity in [0, 28, 224, 1792] {
         let store = Store::try_new(capacity).expect("fixture layout must fit");
         let original = ptr::from_ref(&store);
-        let entry = Read(&store).entry(31, &0);
+        let entry = Read(&store).entry(31, &(0, 31));
         let owner = Read::vacant(entry).expect("a missing query must retain its owner");
         assert!(ptr::eq(owner.0, original));
     }
@@ -164,7 +164,7 @@ fn entry_selects_collision() {
                 .insert();
         }
         let original = ptr::from_ref(&store);
-        let entry = Read(&store).entry(31, &(capacity - 1));
+        let entry = Read(&store).entry(31, &(capacity - 1, 31));
         let occupied = match entry {
             compact::Entry::Occupied(occupied) => Some(occupied),
             compact::Entry::Vacant(_) => None,
@@ -172,12 +172,12 @@ fn entry_selects_collision() {
         .expect("the key must select the exact colliding record");
         assert_eq!(occupied.value().index(), capacity - 1);
         assert!(ptr::eq(occupied.into_owner().0, original));
-        let entry = Read(&store).entry(31, &2);
+        let entry = Read(&store).entry(31, &(2, 31));
         let owner = Read::vacant(entry)
             .expect("exhausting colliding candidates must return the original owner");
         assert!(ptr::eq(owner.0, original));
         let occupied = Remove(&mut store)
-            .find(31, &1)
+            .find(31, &(1, 31))
             .expect("the mutable query must retain its removal capability");
         assert_eq!(occupied.remove(), Ok(31));
         assert_eq!(
@@ -205,7 +205,9 @@ fn searches_wrapped_groups() {
                     .expect("distinct slot")
                     .insert();
             }
-            let expected: Vec<_> = (first..48).map(|offset| capacity - 1 - offset).collect();
+            let expected: Vec<_> = (first..48)
+                .map(|offset| (capacity - 1 - offset, query))
+                .collect();
             let mut scan = Read(&store).scan(query);
             let visited: Vec<_> = scan.by_ref().collect();
             let owner = scan.into_owner();
@@ -219,8 +221,8 @@ fn searches_wrapped_groups() {
                     expected.len()
                 }
             );
-            for payload in expected {
-                let occupied = match Read(&store).entry(query, &payload) {
+            for (payload, hash) in expected {
+                let occupied = match Read(&store).entry(query, &(payload, hash)) {
                     compact::Entry::Occupied(occupied) => Some(occupied),
                     compact::Entry::Vacant(_) => None,
                 }
@@ -228,7 +230,7 @@ fn searches_wrapped_groups() {
                 assert_eq!(occupied.value().index(), payload);
                 assert!(ptr::eq(occupied.into_owner().0, &store));
             }
-            let owner = Read::vacant(Read(&store).entry(query, &(capacity - 1)))
+            let owner = Read::vacant(Read(&store).entry(query, &(capacity - 1, query)))
                 .expect("a tag collision must not match a different full hash");
             assert!(ptr::eq(owner.0, &store));
         }

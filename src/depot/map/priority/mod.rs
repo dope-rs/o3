@@ -4,7 +4,7 @@ pub use min::Min;
 pub use plan::Plan;
 
 use crate::depot::{
-    heap::raw,
+    heap,
     map::{
         self,
         priority::store::{Pair, Slot, Store},
@@ -184,7 +184,7 @@ impl<'a, K, V, P: Ord> Occupied<'a, K, P, V> {
         let position = self.position();
         let index = self.index;
         let len = self.core.store.len();
-        let mut hole = raw::Hole {
+        let mut hole = heap::raw::Hole {
             owner: &mut *self.core,
             value: index,
             position,
@@ -194,7 +194,6 @@ impl<'a, K, V, P: Ord> Occupied<'a, K, P, V> {
                 owner.compare(position, *index, &priority)
             });
         }
-        // The original row still owns its priority while its indices move.
         let old = mem::replace(
             &mut unsafe { hole.owner.store.pair_mut(index) }.priority,
             priority,
@@ -217,9 +216,9 @@ impl<'a, K, V, P: Ord> Occupied<'a, K, P, V> {
         self.remove_parts().1
     }
 
-    pub(in crate::depot::map::priority) fn remove_parts(mut self) -> (K, V, P) {
+    pub fn remove_parts(mut self) -> (K, V, P) {
         let position = self.position();
-        unsafe { raw::remove(&mut *self.core, position) };
+        unsafe { heap::raw::Source::remove(&mut *self.core, position) };
         unsafe { map::raw::Hole::retire(&mut *self.core, self.bucket) };
         let Pair {
             key,
@@ -251,7 +250,7 @@ impl<K, V, P: Ord> Insertion<'_, K, P, V> {
         };
         let index = self.core.store.insert(self.slot, pair, &self.bucket);
         // SAFETY: this initialized row is absent from the admitted heap.
-        unsafe { raw::append(self.core, index) };
+        unsafe { heap::raw::Source::append(self.core, index) };
         unsafe { self.core.table.insert(self.bucket, self.hash, index) };
     }
 }
@@ -271,7 +270,7 @@ impl<K, V, P: Ord> Drop for Core<K, V, P> {
     }
 }
 
-unsafe impl<K, V, P: Ord> raw::Source for Core<K, V, P> {
+unsafe impl<K, V, P: Ord> heap::raw::Source for Core<K, V, P> {
     type Value = u32;
 
     fn len(&self) -> u32 {
@@ -289,7 +288,7 @@ unsafe impl<K, V, P: Ord> raw::Source for Core<K, V, P> {
 
     unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering {
         let index = unsafe { self.indices.as_ptr().add(left).read() };
-        unsafe { <Self as raw::Source>::compare(self, right, &index) }
+        unsafe { <Self as heap::raw::Source>::compare(self, right, &index) }
     }
 
     unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> u32 {

@@ -1,35 +1,11 @@
 use crate::depot::{
-    array, capacity,
+    capacity,
     map::priority,
     queue::{
         indexed::{exact, fifo},
         links,
     },
 };
-
-// SAFETY: the iterator owns its exact initialized suffix within one u32-sized array domain.
-unsafe impl<T, const N: usize> crate::depot::raw::Exact for array::IntoIter<T, N> {
-    type Output = ();
-
-    fn remaining(&self) -> capacity::Count {
-        capacity::Count::new(self.len() as u32)
-    }
-
-    unsafe fn finish(self) {
-        drop(self);
-    }
-}
-
-// SAFETY: the exclusive loan retains the owner's exact suffix until traversal finishes.
-unsafe impl<T, const N: usize> crate::depot::raw::Exact for &mut array::IntoIter<T, N> {
-    type Output = ();
-
-    fn remaining(&self) -> capacity::Count {
-        crate::depot::raw::Exact::remaining(&**self)
-    }
-
-    unsafe fn finish(self) {}
-}
 
 unsafe impl<'a, T: Copy + Eq, I: crate::depot::raw::Compact> crate::depot::raw::Project<I>
     for &'a mut fifo::List<T, I>

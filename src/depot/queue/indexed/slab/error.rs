@@ -1,26 +1,26 @@
-use crate::depot::{arena::slab::key, capacity, queue::indexed::slab};
+use crate::depot::{arena::slab::key, capacity};
 
 /// The rejected handle and exact slot observation from its first lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<Tag = (), const MAX: u32 = { u32::MAX }, C = capacity::Count> {
     Index {
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
         capacity: C,
     },
     Uninitialized {
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
         initialized: u32,
     },
     Free {
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
         actual: key::Generation<MAX>,
     },
     Retired {
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
         actual: key::Generation<MAX>,
     },
     Generation {
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
         actual: key::Generation<MAX>,
     },
 }
