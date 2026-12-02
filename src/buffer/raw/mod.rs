@@ -1,57 +1,49 @@
 use std::{
-    marker, mem,
+    cell::Cell,
+    convert, marker,
+    mem::{MaybeUninit, size_of, take},
     num::NonZero,
-    ops,
+    ops, ptr,
     slice::{from_raw_parts, from_raw_parts_mut},
 };
 
 use crate::{
-    base::num,
+    base::{Either, num::bounded},
     buffer,
     buffer::{
+        bytes::scope::Range,
         pool::{self, owners, state},
-        resident, segments,
-        storage::provided,
+        resident,
+        segments::{self, queue, scatter::Take},
+        storage::{self, provided, range::Error, regions},
+        write::consume::{self, scope},
     },
-    mem::rc,
+    mem::{self, Rejected, rc},
 };
-mod output;
-pub use output::Target;
+mod seal;
+pub(in crate::buffer) use seal::Seal;
+mod sealed;
+pub(in crate::buffer) use sealed::Sealed;
+mod transfer;
+pub(in crate::buffer) use transfer::Transfer;
 mod slices;
 pub use slices::Slices;
 mod store;
-pub use store::Store;
-mod segment;
-pub(in crate::buffer) use segment::Seal;
-pub use segment::Segment;
-mod scatter;
-pub use scatter::Scatter;
-pub(in crate::buffer) use slices::{Exclusive, Prefix, SliceExt};
 
 /// # Safety
-/// The `buffer::raw::Source` contract must hold. `buffer::Source` must expose that same range.
+/// The Source contract holds and `AsRef` exposes that exact initialized range.
 /// Consumption must advance exactly the proved prefix and preserve the remaining bytes.
 pub unsafe trait Consume: AsRef<[u8]> {
-    fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>);
+    fn consume<const MAX: u32>(prefix: Input<&mut Self, scope::Prefix<MAX>>);
 }
 
 // SAFETY: admission retains this exact initialized slice exclusively.
 unsafe impl Consume for &mut [u8] {
-    fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>) {
+    fn consume<const MAX: u32>(prefix: Input<&mut Self, scope::Prefix<MAX>>) {
         let (target, end) = prefix.into_parts();
-        let bytes = mem::take(target);
+        let bytes = take(target);
         // SAFETY: the source-bound end is within this unchanged slice.
         *target = unsafe { bytes.get_unchecked_mut(end.count().get() as usize..) };
-    }
-}
-
-// SAFETY: the view retains its immutable byte borrow and original source;
-// consumption only selects the admitted suffix of that same borrow.
-unsafe impl<S: ?Sized> Consume for buffer::View<'_, S> {
-    fn consume<const MAX: u32>(prefix: Consumed<'_, Self, MAX>) {
-        let (view, end) = prefix.into_parts();
-        // SAFETY: the prefix owns the exact view and its validated bound.
-        view.proof = unsafe { view.proof.get_unchecked(end.count().get() as usize..) };
     }
 }
 
@@ -63,7 +55,7 @@ pub unsafe trait Retain: Sized {
 }
 
 // SAFETY: cloning this counted edge preserves its target, access, and lifetime.
-unsafe impl<T: crate::mem::raw::Target> Retain for crate::mem::raw::Owner<T> {
+unsafe impl<T: mem::raw::Target> Retain for mem::raw::Owner<T> {
     fn try_retain(&self) -> Result<Self, rc::Error> {
         self.try_clone()
     }
@@ -73,57 +65,6 @@ unsafe impl<T: crate::mem::raw::Target> Retain for crate::mem::raw::Owner<T> {
 unsafe impl<T: Retain> Retain for Option<T> {
     fn try_retain(&self) -> Result<Self, rc::Error> {
         self.as_ref().map(T::try_retain).transpose()
-    }
-}
-
-/// Retains a complete source whose UTF-8 was already validated.
-/// # Safety
-/// The source's entire unchanged visible range is valid UTF-8.
-pub unsafe fn utf8<O: Source>(owner: O) -> buffer::storage::Str<O> {
-    // SAFETY: the caller proves UTF-8 for this complete immutable source.
-    unsafe { buffer::storage::Str::new(owner) }
-}
-
-/// # Safety
-/// `owner` must expose a nonempty initialized extent retained by its Source contract.
-pub unsafe fn nonempty<O: Source>(owner: O) -> buffer::storage::NonEmpty<O> {
-    // SAFETY: the caller proves nonemptiness on this unchanged stable source.
-    unsafe { buffer::storage::NonEmpty::assume(owner) }
-}
-
-/// # Safety
-/// Preserve the owner, visible range, resident capacity, and owner lifetimes.
-/// Allocate, copy, and clone nothing; do not introduce sharing.
-pub unsafe trait Convert<T, const BRANCH: u8 = 0> {
-    fn into(self) -> T;
-}
-
-// SAFETY: identity retains the complete original value and its byte storage.
-unsafe impl<T> Convert<T> for T {
-    fn into(self) -> T {
-        self
-    }
-}
-
-// SAFETY: Infallible has no values, so conversion cannot move owners or bytes,
-// alter ranges or residency, or allocate, copy, clone or introduce sharing.
-unsafe impl Convert<()> for std::convert::Infallible {
-    fn into(self) {
-        match self {}
-    }
-}
-
-// SAFETY: the selected variant owns this unchanged value and its complete storage.
-unsafe impl<L, R> Convert<crate::base::Either<L, R>, 1> for L {
-    fn into(self) -> crate::base::Either<L, R> {
-        crate::base::Either::Left(self)
-    }
-}
-
-// SAFETY: the selected variant owns this unchanged value and its complete storage.
-unsafe impl<L, R> Convert<crate::base::Either<L, R>, 2> for R {
-    fn into(self) -> crate::base::Either<L, R> {
-        crate::base::Either::Right(self)
     }
 }
 
@@ -149,25 +90,17 @@ pub unsafe trait Chunks {
     /// Copies an exact array-sized suffix without changing the retained source.
     fn suffix<const N: usize>(&self) -> Option<[u8; N]> {
         let mut cursor = self.chunks();
-        let skipped = buffer::raw::Scatter::remaining(&cursor).checked_sub(N)?;
-        segments::scatter::Take::new(&mut cursor, skipped).finish();
+        let skipped = Scatter::remaining(&cursor).checked_sub(N)?;
+        Take::<_>::new(&mut cursor, skipped).finish();
         let mut output = [0; N];
-        let source = segments::scatter::Take::new(&mut cursor, usize::MAX);
+        let source = Take::<_>::new(&mut cursor, usize::MAX);
         // SAFETY: admission and exact traversal leave N bytes in the retained
         // source, disjoint from this exclusive array of the same length.
         unsafe {
-            buffer::raw::copy_slices(source.map(|chunk| chunk.bytes()), output.as_mut_ptr());
+            IteratorExt::copy_to(source.map(|chunk| chunk.bytes()), output.as_mut_ptr());
         }
         Some(output)
     }
-}
-
-/// An owned admission retaining its operation proof until storage accepts it.
-/// # Safety
-/// Move only the original owner; the projection must retain its lifetime and exactly `bytes()`.
-pub unsafe trait Input<T> {
-    fn bytes(&self) -> &[u8];
-    fn into_item(self) -> (T, impl for<'a> FnOnce(&'a mut T) -> &'a mut [u8]);
 }
 
 /// Projects fixed-residency items admitted by their original native context.
@@ -184,45 +117,14 @@ pub trait Fixed<T> {
     /// Own its context's unique initialized item; full backing fits `resident()` and lives for `'d`.
     /// Its layout and `resident()` match this arena's unchanged layout and resident ceiling.
     unsafe fn insert<'d>(
-        vacant: provided::Vacant<'d, T, (), &'d Self>,
+        vacant: provided::raw::Vacant<'d, T, (), &'d Self>,
         item: T,
-    ) -> provided::Unique<'d, ()>
+    ) -> provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>
     where
         Self: Sized,
     {
         // SAFETY: the caller admitted this unique item for the vacancy's fixed context.
         unsafe { vacant.insert_fixed(item) }
-    }
-}
-
-/// Exact arenas entered together with their external accounting generation.
-/// # Safety
-/// Roots must borrow their original arenas. The terminal must reclaim every item and charge.
-pub unsafe trait Arenas: Unpin {
-    type Roots<'d>: 'd
-    where
-        Self: 'd;
-
-    /// # Safety
-    /// Invoke the terminal once after all issued access ends, while every charged budget lives.
-    unsafe fn enter(&mut self) -> (Self::Roots<'_>, impl FnOnce() + '_);
-}
-
-// SAFETY: disjoint owners retain their exact roots and terminate in reverse order.
-unsafe impl<A: Arenas, B: Arenas> Arenas for (A, B) {
-    type Roots<'d>
-        = (A::Roots<'d>, B::Roots<'d>)
-    where
-        Self: 'd;
-
-    unsafe fn enter(&mut self) -> (Self::Roots<'_>, impl FnOnce() + '_) {
-        // SAFETY: the caller supplies the same generation and terminal ordering for both owners.
-        let (first, finish) = unsafe { self.0.enter() };
-        let (second, end) = unsafe { self.1.enter() };
-        ((first, second), move || {
-            end();
-            finish();
-        })
     }
 }
 
@@ -239,9 +141,6 @@ impl<'a> Projection<'a, '_> {
     }
 }
 
-/// Immutable UTF-8 in one exact allocation bound to its paying domain.
-pub type Text<'d> = buffer::storage::Str<resident::Exact<'d>>;
-
 /// Exclusive initialized suffix retained through its output operation.
 pub struct Output<'a, L = pool::Layout>
 where
@@ -250,12 +149,13 @@ where
     target: &'a mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>,
 }
 
-impl<L> pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>
+impl<'a, L> From<&'a mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>>
+    for Output<'a, L>
 where
-    owners::Plain<L>: crate::buffer::raw::Backing,
+    owners::Plain<L>: Backing,
 {
-    pub fn output(&mut self) -> Output<'_, L> {
-        Output { target: self }
+    fn from(target: &'a mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>) -> Self {
+        Self { target }
     }
 }
 
@@ -289,19 +189,35 @@ const _: () = assert!(size_of::<Output<'_>>() == size_of::<usize>());
 /// # Safety
 /// Shared access preserves its exact backing, range, and contents until exclusive mutation.
 /// Writes preserve the initialized prefix; successful writes append their complete input.
-pub unsafe trait Source: AsRef<[u8]> {}
+pub unsafe trait Source: AsRef<[u8]> {
+    /// # Safety
+    /// The bounds lie within this unchanged source's initialized bytes.
+    unsafe fn view(&self, bounds: ops::Range<usize>) -> buffer::View<'_, Self> {
+        buffer::View {
+            source: self,
+            // SAFETY: the caller admits this range of the retained source.
+            proof: unsafe { self.as_ref().get_unchecked(bounds) },
+        }
+    }
 
-/// Borrows an admitted range while retaining its original source.
-/// # Safety
-/// `range.start <= range.end <= source.as_ref().len()` at this unchanged origin.
-pub unsafe fn view<S: Source + ?Sized>(
-    source: &S,
-    range: ops::Range<usize>,
-) -> buffer::View<'_, S> {
-    buffer::View {
-        source,
-        // SAFETY: the caller admits this subrange; Source preserves its borrow.
-        proof: unsafe { source.as_ref().get_unchecked(range) },
+    /// # Safety
+    /// This source's complete unchanged visible range is valid UTF-8.
+    unsafe fn into_str(self) -> storage::Str<Self>
+    where
+        Self: Sized,
+    {
+        // SAFETY: the caller proved UTF-8 for this complete immutable source.
+        unsafe { storage::Str::new(self) }
+    }
+
+    /// # Safety
+    /// This source's unchanged initialized extent is nonempty.
+    unsafe fn nonempty(self) -> storage::NonEmpty<Self>
+    where
+        Self: Sized,
+    {
+        // SAFETY: the caller proved nonemptiness on this retained source.
+        unsafe { storage::NonEmpty::assume(self) }
     }
 }
 
@@ -309,10 +225,10 @@ pub unsafe fn view<S: Source + ?Sized>(
 unsafe impl<T: buffer::raw::Consume> Source for T {}
 
 // SAFETY: this immutable borrow preserves the owner's visible range and contents.
-unsafe impl Source for &buffer::storage::Shared {}
+unsafe impl Source for &storage::Shared {}
 
 // SAFETY: shared access through this exclusive loan preserves the owner's range and contents.
-unsafe impl Source for &mut buffer::resident::Shared<'_> {}
+unsafe impl Source for &mut storage::Shared<resident::State<'_>> {}
 
 /// # Safety
 /// `AsMut::as_mut` returns the full Source range with its pre-call pointer and length, unchanged after the loan.
@@ -334,7 +250,7 @@ pub unsafe trait Freeze: Source + Sized {
 }
 
 /// # Safety
-/// Retain source borrows and stable `len`; initialize exactly that prefix once.
+/// Retain source borrows and stable `len`; initialize the complete target once.
 /// Never read uninitialized output, retain its access, or invalidate source borrows.
 pub unsafe trait Initializer {
     fn len(&self) -> usize;
@@ -344,21 +260,33 @@ pub unsafe trait Initializer {
     }
 
     /// # Safety
-    /// `target` exclusively retains at least `self.len()` writable bytes.
-    unsafe fn initialize(self, target: *mut mem::MaybeUninit<u8>);
+    /// `target.len()` equals this unchanged source's previously admitted `len()`.
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]);
 }
 
-pub use store::Backing;
-pub(in crate::buffer) use store::{Debit, Header, Heap, Policy, Rc};
+// SAFETY: the immutable array borrow keeps its N initialized bytes unchanged.
+unsafe impl<const N: usize> Initializer for &[u8; N] {
+    fn len(&self) -> usize {
+        N
+    }
 
-mod length;
-pub use length::Length;
-pub(in crate::buffer) use length::truncate;
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
+        // SAFETY: the caller supplies this source's exact disjoint output extent.
+        unsafe {
+            target
+                .as_mut_ptr()
+                .cast::<u8>()
+                .copy_from_nonoverlapping(self.as_ptr(), N)
+        };
+    }
+}
+
+pub(in crate::buffer) use store::{Header, Heap};
+
 mod limit;
 pub use limit::Limit;
-mod selection;
-pub(in crate::buffer) use selection::Selection;
-pub use selection::{Consumed, Slice};
+mod input;
+pub use input::Input;
 
 /// One proven non-empty span borrowed from its source.
 #[repr(transparent)]
@@ -366,12 +294,9 @@ pub struct Chunk<'data, const MAX: usize = { usize::MAX }> {
     bytes: &'data [u8],
 }
 
-/// Borrows exactly `len` initialized bytes at `start` of one allocation.
 /// # Safety
-/// `pointer.add(start)` must be valid. A nonempty selected range must contain
-/// `len` initialized bytes in one allocation retained for `'a`, without
-/// overlapping exclusive access. The nonnull selected pointer and extent must
-/// satisfy [`from_raw_parts`], including its `isize` bound and empty-range rules.
+/// The initialized range at `pointer.add(start)` stays retained for `'a`, without
+/// overlapping exclusive access, and satisfies every `from_raw_parts` requirement.
 pub(in crate::buffer) unsafe fn range<'a>(
     pointer: *const u8,
     start: usize,
@@ -381,12 +306,8 @@ pub(in crate::buffer) unsafe fn range<'a>(
     unsafe { from_raw_parts(pointer.add(start), len) }
 }
 
-/// Borrows the same initialized subrange exclusively.
-///
 /// # Safety
-/// As [`range`], with exclusive access to the selected range for `'a`.
-/// Other accesses during that loan must be disjoint; the selected pointer and
-/// extent must satisfy [`from_raw_parts_mut`], including its empty-range rules.
+/// As [`range`], with exclusive access for `'a` and every `from_raw_parts_mut` requirement.
 pub(in crate::buffer) unsafe fn range_mut<'a>(
     pointer: *mut u8,
     start: usize,
@@ -409,31 +330,597 @@ impl<'data, const MAX: usize> Chunk<'data, MAX> {
         self.bytes
     }
 
-    pub const fn len(&self) -> num::bounded::NonZeroUsize<1, MAX> {
+    pub const fn len(&self) -> bounded::NonZeroUsize<1, MAX> {
         // SAFETY: construction proves the retained span is non-empty and bounded by MAX.
-        unsafe { num::bounded::raw::nonzero_usize(self.bytes.len()) }
+        unsafe { bounded::raw::nonzero_usize(self.bytes.len()) }
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Chunk<'static>>() == mem::size_of::<&[u8]>());
-    assert!(mem::size_of::<Option<Chunk<'static>>>() == mem::size_of::<&[u8]>());
+    assert!(size_of::<Chunk<'static>>() == size_of::<&[u8]>());
+    assert!(size_of::<Option<Chunk<'static>>>() == size_of::<&[u8]>());
 };
 
-/// Copies slices consecutively without publishing a length.
+/// Copies a finite sequence into one admitted exclusive destination.
+pub trait IteratorExt<'a>: IntoIterator<Item = &'a [u8]> + Sized {
+    /// # Safety
+    /// The byte sum fits `isize`; target is nonnull and writable in one allocation (dangling for zero).
+    /// Sources stay valid and disjoint; iteration neither accesses nor invalidates the target.
+    unsafe fn copy_to(self, target: *mut u8) {
+        let mut offset = 0;
+        for source in self {
+            // SAFETY: the caller retains this source and its complete disjoint destination.
+            unsafe { Transfer::copy_to(source, target.add(offset)) };
+            offset += source.len();
+        }
+    }
+}
+
+impl<'a, I: IntoIterator<Item = &'a [u8]>> IteratorExt<'a> for I {}
+
+/// # Safety
+/// Shared access preserves the visible range, backing and contents until mutation.
+/// Projection applies the proved range and preserves the owner's empty-storage policy.
+pub unsafe trait Store: AsRef<[u8]> + Sized {
+    fn advance<const MAX: u32>(prefix: Input<&mut Self, scope::Prefix<MAX>>) {
+        let (source, consumed) = prefix.into_parts();
+        let end = source.as_ref().len();
+        // SAFETY: this admitted total prefix still retains the exact exclusive source.
+        Self::project(unsafe { Input::from_parts(source, consumed.count().get() as usize..end) });
+    }
+
+    /// Returns a canonical empty owner, or `None` to restrict the current owner
+    /// according to its own empty-storage policy.
+    /// A returned owner must expose no bytes and require no allocation.
+    fn empty() -> Option<Self> {
+        None
+    }
+
+    fn project(slice: Input<&mut Self, ops::Range<usize>>) {
+        if slice.proof.is_empty()
+            && let Some(empty) = Self::empty()
+        {
+            *slice.source = empty;
+            return;
+        }
+        Self::restrict(slice);
+    }
+
+    fn try_project(mut self, bounds: ops::Range<usize>) -> Result<Self, Rejected<Self, Error>> {
+        match Input::try_select(&mut self, bounds) {
+            Ok(slice) => {
+                Self::project(slice);
+                Ok(self)
+            }
+            Err(error) => Err(Rejected::new(self, error)),
+        }
+    }
+
+    /// Applies the selected extent. Nonempty selections must retain their original
+    /// backing; empty selections preserve this owner's empty-storage policy.
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>);
+}
+
+// SAFETY: the exclusive slice retains its initialized range and original borrow.
+unsafe impl Store for &mut [u8] {
+    fn empty() -> Option<Self> {
+        Some(&mut [])
+    }
+
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>) {
+        let (target, range) = slice.into_parts();
+        let bytes = take(target);
+        // SAFETY: this admitted range belongs to the unchanged exclusive slice.
+        *target = unsafe { bytes.get_unchecked_mut(range) };
+    }
+}
+
+// SAFETY: shared Vec access preserves its bytes; projection keeps its allocation.
+unsafe impl Store for Vec<u8> {
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>) {
+        let (target, range) = slice.into_parts();
+        let len = range.end - range.start;
+        let bounds = range;
+        if bounds.start != 0 {
+            let pointer = target.as_mut_ptr();
+            // SAFETY: the retained selection proves this initialized range;
+            // copying to its prefix stays in the same allocation and may overlap.
+            unsafe { ptr::copy(pointer.add(bounds.start), pointer, len) };
+        }
+        target.truncate(len);
+    }
+}
+
+/// # Safety
+/// Release the same backing once after all access ends; static dimensions match its Header/Slot geometry.
+/// COUNTED is true whenever a live Span can share its slot before consuming publication.
+pub unsafe trait Backing {
+    type Link: Clone;
+
+    const COUNTED: bool = false;
+    const SLOTS: Option<u32> = None;
+    const CAPACITY: Option<NonZero<u32>> = None;
+
+    /// # Safety
+    /// `core` must be the terminal allocation edge for this backing kind.
+    unsafe fn release<S>(core: owners::Ptr<Self, S>)
+    where
+        Self: Sized,
+    {
+        // SAFETY: the caller transfers this backing's terminal allocation edge.
+        unsafe { core.deallocate() };
+    }
+}
+
+// SAFETY: Plain pool allocations contain no resident account table.
+unsafe impl Backing for owners::Plain {
+    type Link = ();
+}
+
+// SAFETY: Fixed admission binds both dimensions to this plain allocation.
+unsafe impl<const SLOTS: usize, const CAPACITY: usize> Backing
+    for owners::Plain<pool::Fixed<SLOTS, CAPACITY>>
+{
+    type Link = ();
+
+    const SLOTS: Option<u32> = Some(SLOTS as u32);
+    const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
+}
+
+// SAFETY: Width admission binds this capacity to every plain allocation it issues.
+unsafe impl<const CAPACITY: usize> Backing for owners::Plain<pool::Width<CAPACITY>> {
+    type Link = ();
+
+    const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
+}
+// SAFETY: Resident preserves the lifetime-bound form of an accounted pool.
+unsafe impl<'d> Backing for owners::Resident<'d> {
+    type Link = Cell<u32>;
+
+    const COUNTED: bool = true;
+
+    unsafe fn release<S>(core: owners::Ptr<Self, S>) {
+        // SAFETY: the terminal resident edge retains the exact table lifetime.
+        unsafe { core.uncharge() };
+        // SAFETY: the charge is returned before its terminal allocation is freed.
+        unsafe { core.deallocate() };
+    }
+}
+
+pub trait Policy: Copy {
+    type Failure;
+    type Debit: Into<Self>;
+
+    fn available(self) -> usize;
+
+    fn try_acquire(self, amount: NonZero<u32>) -> Result<Self::Debit, Self::Failure>;
+
+    /// # Safety
+    /// Own this policy's terminal header allocation and its exact capacity debit.
+    unsafe fn deallocate(self, pointer: ptr::NonNull<u8>, capacity: NonZero<u32>);
+}
+
+impl Policy for () {
+    type Failure = convert::Infallible;
+    type Debit = ();
+
+    fn available(self) -> usize {
+        usize::MAX
+    }
+
+    fn try_acquire(self, _: NonZero<u32>) -> Result<Self::Debit, Self::Failure> {
+        Ok(())
+    }
+
+    unsafe fn deallocate(self, pointer: ptr::NonNull<u8>, capacity: NonZero<u32>) {
+        // SAFETY: this terminal plain header retains its exact original allocation.
+        unsafe { Header::<Self>::free(pointer.cast(), capacity) };
+    }
+}
+
+/// # Safety
+/// Capacity and backing stay stable through access; the initialized prefix fits and spare is exclusive.
+/// Truncation keeps min(len, current_len); completion extends by exactly amount after external access ends.
+pub unsafe trait Target: AsRef<[u8]> {
+    fn capacity(&self) -> usize;
+    fn truncate(&mut self, len: usize);
+
+    /// # Safety
+    /// Writes may initialize bytes, but must never deinitialize the backing.
+    unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>];
+
+    /// # Safety
+    /// Native access ended and initialized `amount` bytes of this unchanged suffix.
+    unsafe fn complete(&mut self, amount: usize);
+
+    /// # Safety
+    /// The initialized prefix fits capacity and all external access has ended.
+    unsafe fn set_len(&mut self, len: usize);
+}
+
+/// # Safety
+/// Moving the owner preserves the exclusive allocation and its capacity.
+unsafe trait Stable: Exclusive + AsRef<[u8]> {}
+
+// SAFETY: moving the owned allocation preserves its backing and capacity.
+unsafe impl Stable for storage::Owned {}
+
+// SAFETY: moving the charged owner does not move or resize its heap.
+unsafe impl Stable for storage::Owned<resident::Budget<'_>> {}
+
+// SAFETY: Span retains stable slot storage; Exclusive excludes live prefix aliases.
+unsafe impl<K: Backing, S: state::State> Stable for pool::Span<K, pool::Owned, S> where
+    Self: Exclusive
+{
+}
+
+// SAFETY: the stable backing and exclusive prefix remain paired through native completion.
+unsafe impl<T: Stable> Target for T {
+    fn capacity(&self) -> usize {
+        Exclusive::capacity(self) as usize
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Length::truncate(self.len_mut(), len);
+    }
+
+    unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>] {
+        self.spare_parts().1
+    }
+
+    unsafe fn complete(&mut self, amount: usize) {
+        *self.len_mut() += amount as u32;
+    }
+
+    unsafe fn set_len(&mut self, len: usize) {
+        *self.len_mut() = len as u32;
+    }
+}
+
+/// Retained bytes that narrow without copying their payload.
+/// # Safety
+/// Shared access preserves the range, and consuming advances its exact prefix.
+pub unsafe trait Segment:
+    Seal + Source + Store + consume::Consume + buffer::Residency
+{
+    /// # Safety
+    /// Preserve this owner's exact initialized extent and its original backing.
+    unsafe fn extent(&mut self) -> &mut regions::Extent;
+
+    fn try_share(view: &storage::NonEmpty<buffer::View<'_, Self>>) -> Result<Self, rc::Error>;
+
+    fn try_clone(&self) -> Result<Self, rc::Error> {
+        buffer::View::new(self).try_retain()
+    }
+
+    fn try_get(&self, range: ops::Range<usize>) -> Result<Option<Self>, rc::Error> {
+        buffer::View::new(self)
+            .get(range)
+            .map(buffer::View::<Self>::try_retain)
+            .transpose()
+    }
+
+    /// Retains an in-bounds owner subrange without copying its payload.
+    /// # Safety
+    /// `range` must lie within the owner's visible bytes.
+    unsafe fn try_project(&self, range: ops::Range<usize>) -> Result<Self, rc::Error> {
+        // SAFETY: the caller admits this range of the unchanged owner.
+        unsafe { Source::view(self, range) }.try_retain()
+    }
+
+    /// Retains at most `limit` leading bytes without copying the payload.
+    fn prefix(mut self, limit: usize) -> Self {
+        Range::select_max::<false, _>(&mut self, limit);
+        self
+    }
+
+    /// Splits off at most `limit` visible bytes without copying the payload.
+    fn try_split(mut self, limit: usize) -> Result<(Self, Option<Self>), (rc::Error, Self)> {
+        let Some(tail) = segments::Tail::new(&mut self, limit) else {
+            return Ok((self, None));
+        };
+        let prefix = match tail.try_commit() {
+            Ok(result) => result,
+            Err(error) => return Err((error, self)),
+        };
+        Ok((prefix, Some(self)))
+    }
+
+    /// Removes at most `amount` visible bytes without copying the payload.
+    fn suffix(mut self, amount: usize) -> Option<Self> {
+        segments::Tail::new(&mut self, amount)?.commit();
+        Some(self)
+    }
+}
+
+/// Exact-progress traversal over one immutable scattered source.
 ///
 /// # Safety
-/// The finite source sequence's total length must fit `isize` without overflow.
-/// `target` must be nonnull and retain exclusive writable storage for that range
-/// in one allocation; an aligned dangling pointer is allowed for a zero total.
-/// Sources must remain valid and disjoint from the entire destination throughout
-/// the call. Iterator callbacks must preserve these conditions and must not
-/// access the destination.
-pub unsafe fn copy_slices<'a>(sources: impl IntoIterator<Item = &'a [u8]>, target: *mut u8) {
-    let mut offset = 0;
-    for source in sources {
-        // SAFETY: the caller retains all sources and their complete disjoint target.
-        unsafe { source.copy_to(target.add(offset)) };
-        offset += source.len();
+/// Progress, cap, remaining length, and `'data` must all be exact.
+pub unsafe trait Scatter<'data> {
+    fn remaining(&self) -> usize;
+
+    /// Advances to an admitted byte offset in this exact cursor.
+    fn seek(mut self, offset: usize) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        if offset > self.remaining() {
+            return None;
+        }
+        Take::<_>::new(&mut self, offset).finish();
+        Some(self)
+    }
+
+    /// Borrows at most the requested number of remaining bytes.
+    fn take_bytes(&mut self, limit: usize) -> Take<'_, 'data, Self>
+    where
+        Self: Sized,
+    {
+        Take::<_>::new(self, limit)
+    }
+
+    /// Advances by a nonempty prefix of the admitted remaining bytes.
+    ///
+    /// # Safety
+    /// `cap <= self.remaining()` and `cap <= MAX`; output advances exactly `1..=cap` bytes.
+    unsafe fn advance<const MAX: usize>(&mut self, cap: NonZero<usize>) -> Chunk<'data, MAX>;
+}
+
+// SAFETY: the exclusive borrow delegates every observation and transition to
+// the same exact cursor while preventing independent advancement of its state.
+unsafe impl<'data, C: Scatter<'data> + ?Sized> Scatter<'data> for &mut C {
+    fn remaining(&self) -> usize {
+        C::remaining(self)
+    }
+
+    unsafe fn advance<const MAX: usize>(&mut self, cap: NonZero<usize>) -> Chunk<'data, MAX> {
+        // SAFETY: the borrowed cursor has the exact state specified by the caller.
+        unsafe { C::advance(self, cap) }
+    }
+}
+
+// SAFETY: the slice lifetime is the source lifetime, and advancing can only
+// replace it with an exact suffix of the same allocation.
+unsafe impl<'data> Scatter<'data> for &'data [u8] {
+    fn remaining(&self) -> usize {
+        self.len()
+    }
+
+    unsafe fn advance<const MAX: usize>(&mut self, cap: NonZero<usize>) -> Chunk<'data, MAX> {
+        // SAFETY: the caller proves cap <= this slice's length.
+        let (bytes, suffix) = unsafe { self.split_at_unchecked(cap.get()) };
+        *self = suffix;
+        // SAFETY: nonzero cap <= MAX proves a nonempty bounded prefix,
+        // and bytes retains the source slice lifetime.
+        unsafe { Chunk::new(bytes) }
+    }
+}
+
+// SAFETY: the active variant retains one complete cursor unchanged. Each
+// operation forwards the same exact remaining-byte proof to that cursor.
+unsafe impl<'a, L, R> Scatter<'a> for Either<L, R>
+where
+    L: Scatter<'a>,
+    R: Scatter<'a>,
+{
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Left(cursor) => cursor.remaining(),
+            Self::Right(cursor) => cursor.remaining(),
+        }
+    }
+
+    unsafe fn advance<const MAX: usize>(&mut self, cap: NonZero<usize>) -> Chunk<'a, MAX> {
+        match self {
+            // SAFETY: the active cursor retains the admitted remaining bytes.
+            Self::Left(cursor) => unsafe { cursor.advance(cap) },
+            // SAFETY: same proof as the left branch.
+            Self::Right(cursor) => unsafe { cursor.advance(cap) },
+        }
+    }
+}
+
+const _: [(); 3 * size_of::<usize>()] = [(); size_of::<Either<&[u8], &[u8]>>()];
+
+// SAFETY: the iterator retains one immutable queue and its exact bounded range.
+unsafe impl<'a, T: Segment> Scatter<'a> for queue::Iter<'a, T> {
+    fn remaining(&self) -> usize {
+        self.remaining()
+    }
+
+    unsafe fn advance<const MAX: usize>(&mut self, cap: NonZero<usize>) -> Chunk<'a, MAX> {
+        // SAFETY: the raw cursor contract supplies the exact bounds for this
+        // borrowed state, retained until the physical read completes.
+        unsafe { self.next_chunk(cap) }
+    }
+}
+
+unsafe impl<T: Segment> Chunks for queue::Slice<'_, T> {
+    type Cursor<'data>
+        = queue::Iter<'data, T>
+    where
+        Self: 'data;
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn chunks(&self) -> Self::Cursor<'_> {
+        self.fragments()
+    }
+
+    fn cursor(&self, offset: usize) -> Option<Self::Cursor<'_>> {
+        self.get(offset..self.len())
+            .map(<queue::Slice<'_, T>>::fragments)
+    }
+}
+
+unsafe impl<T: Segment> Chunks for queue::Fifo<T> {
+    type Cursor<'data>
+        = queue::Iter<'data, T>
+    where
+        Self: 'data;
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn chunks(&self) -> Self::Cursor<'_> {
+        self.fragments()
+    }
+
+    fn cursor(&self, offset: usize) -> Option<Self::Cursor<'_>> {
+        self.prefix(usize::MAX)
+            .get(offset..self.len())
+            .map(<queue::Slice<'_, T>>::fragments)
+    }
+}
+
+/// # Safety
+/// The nonnull initialized prefix stays immutable during shared access and satisfies all slice rules.
+/// A nonempty prefix stays retained in one live allocation for the complete loan.
+pub(in crate::buffer) unsafe trait Prefix {
+    fn prefix(&self) -> (*mut MaybeUninit<u8>, u32);
+
+    fn as_slice(&self) -> &[u8] {
+        let (pointer, len) = self.prefix();
+        // SAFETY: the backend retains this exact initialized prefix for this borrow.
+        unsafe { range(pointer.cast(), 0, len as usize) }
+    }
+}
+
+/// # Safety
+/// The exact Prefix fits capacity, a disjoint valid slice span retained exclusively through each mutable loan.
+/// Pure projections preserve provenance, owner, length and capacity; writes and growth preserve these proofs.
+pub(in crate::buffer) unsafe trait Exclusive: Prefix {
+    fn as_mut_ptr(&mut self) -> *mut MaybeUninit<u8>;
+
+    fn len_mut(&mut self) -> &mut u32;
+
+    fn capacity(&self) -> u32;
+
+    fn remaining(&self) -> usize {
+        (self.capacity() - self.prefix().1) as usize
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        let pointer = self.as_mut_ptr();
+        let len = self.len_mut();
+        // SAFETY: this exclusive owner retains its exact initialized prefix.
+        unsafe { range_mut(pointer.cast(), 0, *len as usize) }
+    }
+
+    fn spare_parts(&mut self) -> (&mut u32, &mut [MaybeUninit<u8>]) {
+        let capacity = self.capacity();
+        let pointer = self.as_mut_ptr();
+        let len = self.len_mut();
+        let used = *len as usize;
+        // SAFETY: the backend pairs this length word with its disjoint live
+        // allocation, whose remaining suffix is exclusive and unpublished.
+        let spare = unsafe { from_raw_parts_mut(pointer.add(used), capacity as usize - used) };
+        (len, spare)
+    }
+
+    fn fill(&mut self, byte: u8) {
+        let capacity = self.capacity();
+        let pointer = self.as_mut_ptr();
+        let len = self.len_mut();
+        // SAFETY: this exclusive backend retains every unpublished byte,
+        // and writing u8 initializes the complete remaining prefix.
+        unsafe {
+            pointer
+                .add(*len as usize)
+                .cast::<u8>()
+                .write_bytes(byte, (capacity - *len) as usize);
+        }
+        *len = capacity;
+    }
+}
+
+// SAFETY: shared access preserves the slice's exact range and contents.
+unsafe impl Source for [u8] {}
+
+// SAFETY: shared access preserves the array's complete range and contents.
+unsafe impl<const N: usize> Source for [u8; N] {}
+
+// SAFETY: the immutable borrow preserves the exact slice and its contents.
+unsafe impl Source for &[u8] {}
+
+// SAFETY: the immutable borrow preserves the exact array and its contents.
+unsafe impl<const N: usize> Source for &[u8; N] {}
+
+// SAFETY: shared access cannot mutate Vec; its Sink implementation only appends.
+unsafe impl Source for Vec<u8> {}
+
+// SAFETY: Vec's byte projection returns its existing initialized range unchanged.
+unsafe impl Mutable for Vec<u8> {}
+
+// SAFETY: reborrowing this exclusive slice preserves its descriptor and contents.
+unsafe impl Mutable for &mut [u8] {}
+
+pub trait Length: Sealed + marker::Copy {
+    const MAX: usize;
+    const ZERO: Self;
+
+    fn from_usize(value: usize) -> Self;
+    fn into_usize(self) -> usize;
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.into_usize() {
+            *self = Self::from_usize(len);
+        }
+    }
+}
+
+impl Length for u8 {
+    const MAX: usize = u8::MAX as usize;
+    const ZERO: Self = 0;
+
+    fn from_usize(value: usize) -> Self {
+        value as Self
+    }
+
+    fn into_usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl Length for u16 {
+    const MAX: usize = u16::MAX as usize;
+    const ZERO: Self = 0;
+
+    fn from_usize(value: usize) -> Self {
+        value as Self
+    }
+
+    fn into_usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl Length for u32 {
+    const MAX: usize = u32::MAX as usize;
+    const ZERO: Self = 0;
+
+    fn from_usize(value: usize) -> Self {
+        value as Self
+    }
+
+    fn into_usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl Length for usize {
+    const MAX: usize = usize::MAX;
+    const ZERO: Self = 0;
+
+    fn from_usize(value: usize) -> Self {
+        value
+    }
+
+    fn into_usize(self) -> usize {
+        self
     }
 }

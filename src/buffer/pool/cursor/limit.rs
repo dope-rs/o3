@@ -1,8 +1,10 @@
+use std::marker;
+
 use pool::state;
 
 use crate::buffer::{pool, pool::owners, write::consume::Error};
 
-/// A span and the remaining write budget admitted by that exact span.
+/// A target and its admitted remaining write budget.
 pub struct Limit<T, B> {
     target: T,
     remaining: u32,
@@ -26,6 +28,37 @@ impl<T, B> Limit<T, B> {
 
     pub fn into_parts(self) -> (T, B) {
         (self.target, self.brand)
+    }
+}
+
+impl<'pool, L, B> Limit<&'pool pool::Pool<state::Uninit, owners::Plain<L>>, B>
+where
+    owners::Plain<L>: crate::buffer::raw::Backing,
+{
+    pub fn try_bind(
+        target: &'pool pool::Pool<state::Uninit, owners::Plain<L>>,
+        bytes: usize,
+        brand: B,
+    ) -> Result<Self, (B, Error)> {
+        if let Err(error) = Error::check(bytes, target.capacity().get() as usize) {
+            return Err((brand, error));
+        }
+        Ok(Self {
+            target,
+            remaining: bytes as u32,
+            brand,
+        })
+    }
+
+    pub fn acquire(&self) -> Option<Limit<pool::Span<owners::Plain<L>>, B>>
+    where
+        B: Copy,
+    {
+        Some(Limit {
+            target: self.target.acquire()?,
+            remaining: self.remaining,
+            brand: self.brand,
+        })
     }
 }
 
@@ -93,15 +126,14 @@ where
         bytes: usize,
         brand: B,
     ) -> Result<Self, (B, pool::Error)> {
-        if let Err(error) = Error::check(bytes, pool.capacity().get() as usize) {
-            return Err((brand, pool::Error::Capacity(error)));
-        }
-        let Some(target) = pool.borrow() else {
-            return Err((brand, pool::Error::Empty));
-        };
-        Ok(Self {
+        let Limit {
             target,
-            remaining: bytes as u32,
+            remaining: left,
+            brand,
+        } = Limit::try_acquire(pool, bytes, brand)?;
+        Ok(Self {
+            target: target.with_root(pool::Borrowed(marker::PhantomData)),
+            remaining: left,
             brand,
         })
     }

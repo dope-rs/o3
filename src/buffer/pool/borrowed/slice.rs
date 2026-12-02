@@ -39,7 +39,7 @@ impl<'pool> Slice<'pool> {
         prefix: &[u8],
         suffix: usize,
     ) -> Result<borrowed::Frame<'_, 'pool>, borrowed::Error> {
-        let start = (self.data.addr() - self.span.data().addr()) as u32;
+        let start = (self.data.addr() - self.span.slots.data(self.span.key).addr()) as u32;
         if prefix.len() > start as usize {
             return Err(borrowed::Error::Prefix {
                 requested: prefix.len(),
@@ -55,7 +55,7 @@ impl<'pool> Slice<'pool> {
         }
         // SAFETY: both admissions retain the exact prefix and tail in this slot.
         unsafe {
-            buffer::raw::SliceExt::copy_to(prefix, self.data.sub(prefix.len()));
+            buffer::raw::Transfer::copy_to(prefix, self.data.sub(prefix.len()));
         }
         Ok(borrowed::Frame {
             payload: self,

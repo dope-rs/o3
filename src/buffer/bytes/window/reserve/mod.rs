@@ -22,7 +22,7 @@ mod prefix;
 
 /// An owned ring whose open state always retains its terminal reservation.
 pub struct Ring<const N: usize> {
-    buf: array::Block<mem::MaybeUninit<u8>, num::NonZero<usize>>,
+    buf: array::raw::Block<mem::MaybeUninit<u8>, num::NonZero<usize>>,
     thread: marker::PhantomData<ThreadBound>,
     state: State<usize>,
     closed: bool,
@@ -51,7 +51,7 @@ impl<const N: usize> Ring<N> {
     }
 
     pub fn as_slices(&self) -> (&[u8], &[u8]) {
-        self.prefix(self.len())
+        self.prefix(self.state.len())
     }
 
     fn prefix(&self, len: usize) -> (&[u8], &[u8]) {
@@ -71,7 +71,7 @@ impl<const N: usize> Ring<N> {
     ///
     /// Admission proves that the source fits; this owner updates its tail and length.
     fn append(&mut self, src: &[u8]) {
-        use buffer::raw::SliceExt as _;
+        use buffer::raw::Transfer as _;
 
         let mut next = self.state;
         // SAFETY: Append or the retained terminal reservation admitted this

@@ -7,9 +7,9 @@ use crate::{buffer::write::consume, depot::capacity, mem::rc};
 pub mod assembly;
 pub mod queue;
 
+pub mod ranges;
+pub mod raw;
 pub mod scatter;
-pub mod source;
-pub use source::{Data, Normalize};
 
 /// A fixed metadata pool cannot admit the requested transition.
 #[repr(usize)]
@@ -53,8 +53,6 @@ const _: () = {
     assert!(mem::size_of::<Plan>() == 2 * mem::size_of::<usize>());
 };
 
-mod key;
-
 /// Exact segment cardinality in the metadata index domain.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
@@ -68,20 +66,10 @@ impl Plural {
         self.0.get()
     }
 
-    pub(in crate::buffer::segments) const fn nonzero(&self) -> NonZero<u32> {
-        self.0
-    }
-
     pub(in crate::buffer::segments) const fn tail(&self) -> NonZero<u32> {
         // SAFETY: every Plural constructor proves a value of at least two.
         unsafe { NonZero::new_unchecked(self.raw().wrapping_sub(1)) }
     }
-}
-
-pub(in crate::buffer::segments) enum Kind {
-    Empty,
-    One,
-    Many(Plural),
 }
 
 impl Count {
@@ -118,15 +106,6 @@ impl Count {
     pub fn checked_sub(self, removed: Self) -> Option<Self> {
         self.0.checked_sub(removed.0).map(Self)
     }
-
-    pub(in crate::buffer::segments) const fn kind(self) -> Kind {
-        match self.0 {
-            0 => Kind::Empty,
-            1 => Kind::One,
-            // SAFETY: the prior arms exclude zero and one.
-            count => Kind::Many(Plural(unsafe { NonZero::new_unchecked(count) })),
-        }
-    }
 }
 
 const _: () = {
@@ -150,6 +129,15 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Iterator for Chunks<'a, I> {
         match self {
             Self::One(value) => value.take(),
             Self::Many(values) => values.next(),
+        }
+    }
+}
+
+impl From<raw::Space> for Error {
+    fn from(error: raw::Space) -> Self {
+        match error {
+            raw::Space::Nodes(shortage) => Self::SegmentCapacity(shortage),
+            raw::Space::Descriptors(shortage) => Self::ChainCapacity(shortage),
         }
     }
 }

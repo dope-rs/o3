@@ -1,15 +1,32 @@
 pub mod common;
 
-use std::num::NonZero;
+use std::{array, num::NonZero};
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    buffer::pool::try_fill,
+use common::alloc::system::{Activity, Tracker};
+use o3::buffer::{
+    pool::{self, owners, state},
+    raw::{Backing, Output},
+    write::consume,
 };
-use o3::buffer::pool::{self, owners, state};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
+
+fn try_fill<const N: usize, L>(
+    mut output: Output<'_, L>,
+    source: &[u8; N],
+) -> Result<(), consume::Error>
+where
+    owners::Plain<L>: Backing,
+{
+    const { assert!(N > 0) };
+    consume::Error::check(N, output.len())?;
+    output.as_mut_slice()[..N].copy_from_slice(source);
+    // SAFETY: N is nonzero and the same exclusive initialized output retains
+    // the checked N-byte prefix throughout the fixture's write.
+    unsafe { output.complete(NonZero::new_unchecked(N)) };
+    Ok(())
+}
 
 #[test]
 fn admission_is_atomic() {
@@ -18,7 +35,7 @@ fn admission_is_atomic() {
     let (admitted, activity) = Tracker::activity(|| lease.try_append(source));
     assert!(activity == Activity::default());
     let append = (admitted).expect("admit the complete source");
-    let (lease, activity) = Tracker::activity(|| append.commit());
+    let ((), activity) = Tracker::activity(|| append.commit());
     assert!(activity == Activity::default());
     assert_eq!(lease.as_slice(), source);
     let address = lease.as_slice().as_ptr();
@@ -77,10 +94,10 @@ fn retains_prefix_sources() {
     assert_eq!(lease.len(), 0);
     let append = (pool::Append::try_prefixed(&mut lease, *b"<>", [first, second]))
         .expect("admit prefix and both immutable sources");
-    let ((lease, sources), activity) = Tracker::activity(|| append.commit());
+    assert_eq!(append.input().1[0].as_ptr(), first.as_ptr());
+    assert_eq!(append.input().1[1].as_ptr(), second.as_ptr());
+    let ((), activity) = Tracker::activity(|| append.commit());
     assert!(activity == Activity::default());
-    assert_eq!(sources[0].as_ptr(), first.as_ptr());
-    assert_eq!(sources[1].as_ptr(), second.as_ptr());
     assert_eq!(lease.as_slice(), b"<>abcdef");
 }
 
@@ -114,17 +131,15 @@ fn retains_exact_output() {
     let pool =
         (pool::Pool::<state::Initialized>::try_new(1, 8)).expect("allocate initialized output");
     let mut lease = (pool.acquire()).expect("acquire the initialized slot");
-    try_fill::<4, _>(lease.output(), |bytes| bytes.copy_from_slice(b"comp"))
-        .expect("fixture write fits");
+    try_fill(Output::from(&mut lease), b"comp").expect("fixture write fits");
     let ((), activity) = Tracker::activity(|| {
-        try_fill::<4, _>(lease.output(), |bytes| bytes.copy_from_slice(b"lete"))
-            .expect("fixture write fits");
+        try_fill(Output::from(&mut lease), b"lete").expect("fixture write fits");
     });
     assert!(activity == Activity::default());
     assert_eq!(lease.as_slice(), b"complete");
     lease.as_mut_slice().make_ascii_uppercase();
     assert_eq!(lease.as_slice(), b"COMPLETE");
-    assert_eq!(lease.output().len(), 0);
+    assert_eq!(Output::from(&mut lease).len(), 0);
 }
 
 #[test]
@@ -135,8 +150,7 @@ fn lease_outlives_pool() {
 
         (pool.acquire()).expect("acquire the initialized slot")
     };
-    try_fill::<4, _>(lease.output(), |bytes| bytes.copy_from_slice(b"body"))
-        .expect("fixture write fits");
+    try_fill(Output::from(&mut lease), b"body").expect("fixture write fits");
     assert_eq!(lease.as_slice(), b"body");
 }
 
@@ -150,19 +164,14 @@ fn keeps_initialized_bytes() {
         .expect("the initialized-byte reuse pool must allocate");
     {
         let mut lease = (pool.acquire()).expect("acquire the initialized slot");
-        assert_eq!(lease.output().as_mut_slice(), &[0; 8]);
-        try_fill::<4, _>(lease.output(), |bytes| {
-            bytes.copy_from_slice(b"body");
-            bytes.make_ascii_uppercase();
-        })
-        .expect("fixture write fits");
+        assert_eq!(Output::from(&mut lease).as_mut_slice(), &[0; 8]);
+        try_fill(Output::from(&mut lease), b"BODY").expect("fixture write fits");
         assert_eq!(lease.as_slice(), b"BODY");
     }
 
     let mut reused = (pool.acquire()).expect("reacquire the initialized slot");
-    assert_eq!(&reused.output().as_mut_slice()[..4], b"BODY");
-    try_fill::<3, _>(reused.output(), |bytes| bytes.copy_from_slice(b"new"))
-        .expect("fixture write fits");
+    assert_eq!(&Output::from(&mut reused).as_mut_slice()[..4], b"BODY");
+    try_fill(Output::from(&mut reused), b"new").expect("fixture write fits");
     let frozen = reused.freeze();
     assert_eq!(frozen.as_ref(), b"new");
     assert!(pool.acquire().is_none());
@@ -172,7 +181,7 @@ fn keeps_initialized_bytes() {
 
 fn release<S: state::State, L>(pool: pool::Pool<S, owners::Plain<L>>, bytes: usize)
 where
-    owners::Plain<L>: o3::buffer::raw::Backing,
+    owners::Plain<L>: Backing,
 {
     let (slots, lease, closed) = {
         let pool = pool;
@@ -244,7 +253,7 @@ fn static_geometry() {
 }
 
 #[test]
-fn erases_fixed_backing_after_output() {
+fn erases_fixed_backing() {
     let (created, build) = Tracker::activity(|| {
         pool::Pool::<state::Initialized, owners::Plain<pool::Fixed<2, 17>>>::try_from(
             pool::Fixed::new(),
@@ -253,10 +262,9 @@ fn erases_fixed_backing_after_output() {
     let pool = created.expect("allocate two fixed output slots");
     let ([first, last], activity) = Tracker::activity(|| {
         let mut spans: [_; 2] =
-            std::array::from_fn(|_| pool.acquire().expect("acquire a distinct slot"));
+            array::from_fn(|_| pool.acquire().expect("acquire a distinct slot"));
         for (span, bytes) in spans.iter_mut().zip([b"first", b"other"]) {
-            try_fill::<5, _>(span.output(), |target| target.copy_from_slice(bytes))
-                .expect("the initialized suffix fits");
+            try_fill(Output::from(span), bytes).expect("the initialized suffix fits");
         }
         let shared = spans.map(|span| span.freeze().into_shared());
         drop(pool);

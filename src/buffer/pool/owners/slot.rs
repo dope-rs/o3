@@ -1,9 +1,12 @@
-use std::{mem, ptr};
+use std::ptr;
 
 use crate::{
     buffer::{
         pool,
-        pool::{owners::Key, state},
+        pool::{
+            owners::{Key, key},
+            state,
+        },
         storage::regions,
     },
     mem::rc,
@@ -11,7 +14,7 @@ use crate::{
 
 #[repr(C, align(8))]
 pub(in crate::buffer) struct Slot<K: crate::buffer::raw::Backing = super::Plain> {
-    prefix: regions::Prefix,
+    pub(super) prefix: regions::Prefix,
     pub(super) link: K::Link,
 }
 
@@ -44,38 +47,6 @@ pub(super) struct Retired<K, S> {
     key: Key,
 }
 
-impl<K: crate::buffer::raw::Backing, S> pool::Span<K, pool::Owned, S> {
-    pub(in crate::buffer::pool) fn acquire(slots: super::Ptr<K, S>) -> Option<Self> {
-        let key = slots.header().free.head()?;
-        // SAFETY: this exact vacant head is consumed without intervening reentry.
-        Some(unsafe { Self::take(slots, key) })
-    }
-
-    /// # Safety
-    /// `key` is this pool's exclusively claimed, initialized free-list head.
-    unsafe fn take(slots: super::Ptr<K, S>, key: Key) -> Self {
-        use crate::mem::raw::Edge;
-
-        let slot = slots.slot(key);
-        let header = slots.header();
-        // SAFETY: the caller owns this exact vacant head. Any resident association
-        // is empty; only counted spans can issue an alias before publication.
-        unsafe {
-            key.occupy(&header.free, &slot.prefix);
-            if K::COUNTED {
-                slot.activate();
-            }
-        }
-        header.available.set(header.available.get() - 1);
-        Self {
-            slots,
-            key,
-            len: 0,
-            root: pool::Owned,
-        }
-    }
-}
-
 impl<K: crate::buffer::raw::Backing, S> Seed<K, S> {
     /// # Safety
     /// The core must have just published a nonempty Slot list initialized in
@@ -89,7 +60,13 @@ impl<K: crate::buffer::raw::Backing, S> Seed<K, S> {
         // initialized nonempty list and is its current free-list head.
         let key = unsafe { Key::new(0) };
         // SAFETY: Seed owns this initialized head until the first acquisition.
-        unsafe { pool::Span::take(self.slots, key) }
+        unsafe { self.slots.take(key) }
+    }
+
+    pub(in crate::buffer::pool) fn into_span(self) -> pool::Span<K, pool::Owned, S> {
+        let span = self.take();
+        super::Header::detach(span.slots);
+        span
     }
 }
 
@@ -107,27 +84,6 @@ impl<K: crate::buffer::raw::Backing> Slot<K> {
     }
 }
 
-impl<K: crate::buffer::raw::Backing, M, S> pool::Span<K, M, S> {
-    pub(in crate::buffer::pool) fn data(&self) -> *mut u8 {
-        let offset = self.slots.data_offset().get()
-            + self.key.get() as usize * self.capacity().get() as usize;
-        // SAFETY: this live span retains the allocation and its admitted slot range.
-        unsafe { self.slots.as_raw().as_ptr().cast::<u8>().add(offset) }
-    }
-
-    pub(in crate::buffer) fn into_edge(self) -> super::Owner<K, M> {
-        use crate::mem::raw::Edge;
-
-        let this = mem::ManuallyDrop::new(self);
-        let slot = this.slots.ptr(this.key);
-        if !K::COUNTED {
-            // SAFETY: consuming this unique span publishes its first counted edge.
-            unsafe { slot.as_ref().activate() };
-        }
-        super::Owner::new(slot.cast())
-    }
-}
-
 impl<K: crate::buffer::raw::Backing, S> Retired<K, S> {
     pub(super) fn finish(self) {
         {
@@ -141,22 +97,16 @@ impl<K: crate::buffer::raw::Backing, S> Retired<K, S> {
     }
 }
 
-impl<M, S> pool::Span<super::Resident<'_>, M, S> {
-    pub(in crate::buffer::pool) fn is_unique(&self) -> bool {
-        use crate::mem::raw::Edge;
-
-        self.slots.slot(self.key).is_unique()
-    }
-}
-
 const _: () = {
     assert!(size_of::<Slot>() == 8);
     assert!(size_of::<Slot<super::Resident<'static>>>() == 16);
     assert!(align_of::<Slot>() == 8);
     assert!(size_of::<Seed<super::Plain, state::Uninit>>() == size_of::<usize>());
     assert!(size_of::<Retired<super::Plain, state::Uninit>>() == 2 * size_of::<usize>());
-    assert!(size_of::<super::Binding<super::Plain>>() == 2 * size_of::<usize>());
-    assert!(size_of::<super::Binding<super::Resident<'static>>>() == 2 * size_of::<usize>());
+    assert!(size_of::<(super::Ptr<super::Plain, super::Any>, Key)>() == 2 * size_of::<usize>());
+    assert!(
+        size_of::<(super::Ptr<super::Resident<'_>, super::Any>, Key)>() == 2 * size_of::<usize>()
+    );
 };
 
 impl<K: crate::buffer::raw::Backing> Slot<K> {
@@ -165,7 +115,7 @@ impl<K: crate::buffer::raw::Backing> Slot<K> {
         // the Header cell owned by this unpublished allocation base.
         let base = unsafe { base.slots().as_ptr() };
         for index in 0..slots {
-            let next = super::key::link(index + 1, slots);
+            let next = key::link(index + 1, slots);
             // SAFETY: every index is in the allocated Slot array and is
             // initialized exactly once before the pool is published.
             unsafe {

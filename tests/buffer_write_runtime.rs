@@ -1,12 +1,9 @@
-use std::{mem::MaybeUninit, num::NonZero};
+use std::{hint::black_box, mem::MaybeUninit, num::NonZero};
 
-use o3::{
-    base::num::bounded,
-    buffer::{
-        pool,
-        storage::{Owned, inline},
-        write::{self, Array, Sink, Slice, SpareExt as _, consume},
-    },
+use o3::buffer::{
+    pool,
+    storage::{Owned, inline},
+    write::{self, Sink, SpareExt as _, consume},
 };
 
 #[test]
@@ -60,11 +57,10 @@ fn rejects_pair_atomically() {
 #[test]
 fn replaces_inline_suffix() {
     let mut bytes = inline::Bytes::<8>::from_slice(b"original").expect("source bytes");
-    let error = bytes
-        .try_replace(2, 5, [b"ab".as_slice(), b"cd".as_slice()])
-        .expect_err("logical ceiling rejects the complete replacement");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (2, 1));
+    assert!(
+        matches!(bytes.try_replace(2, 5, [b"ab".as_slice(), b"cd".as_slice()]), Err(error)
+        if { let (required, room) = error.into_parts(); (required.get(), room) == (2, 1) })
+    );
     assert_eq!(bytes.as_ref(), b"original");
     bytes
         .try_replace(2, 5, [b"x".as_slice(), b"yz".as_slice()])
@@ -110,7 +106,7 @@ fn inline_preserves_suffix() {
 #[test]
 fn keeps_rejected_sources() {
     let mut bytes = [0xa5; 8];
-    let mut writer = Slice::new(&mut bytes);
+    let mut writer = write::raw::Slice::new(&mut bytes);
     writer
         .write_byte(b'a')
         .as_ref()
@@ -122,135 +118,62 @@ fn keeps_rejected_sources() {
     writer
         .write_slices([])
         .expect("an empty batch keeps the prefix");
-    let error = writer
-        .write_slices([&b"defg"[..], &b"hi"[..]])
-        .expect_err("the combined sources must be rejected before either is copied");
-    assert_eq!(
-        error.into_parts(),
-        (NonZero::<usize>::MIN.saturating_add(1), 1)
+    assert!(
+        matches!(writer.write_slices([&b"defg"[..], &b"hi"[..]]), Err(error)
+        if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(1), 1))
     );
     let written = writer.into_mut();
     assert_eq!(written, b"abc");
     written[0] = b'A';
     assert_eq!(&bytes, b"Abc\xa5\xa5\xa5\xa5\xa5");
-    let mut writer = Slice::new(&mut bytes[3..]);
+    let mut writer = write::raw::Slice::new(&mut bytes[3..]);
     writer
         .write_slices([&b"de"[..], &b"fgh"[..]])
         .as_ref()
         .expect("required fixture outcome");
-    let error = writer
-        .write_byte(b'c')
-        .expect_err("a full slice must reject another byte");
-    assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
+    assert!(matches!(writer.write_byte(b'c'), Err(error)
+        if error.into_parts() == (NonZero::<usize>::MIN, 0)));
     writer
         .write_slices([&[]])
         .as_ref()
         .expect("required fixture outcome");
-    assert_eq!(writer.finish(), 5);
+    assert_eq!(writer.len(), 5);
     assert_eq!(&bytes, b"Abcdefgh");
-}
-
-#[test]
-fn array_rejects_atomically() {
-    let mut bytes = [0xa5; 8];
-    let mut writer = Array::new(&mut bytes);
-    writer
-        .write_slice(b"abc")
-        .as_ref()
-        .expect("required fixture outcome");
-    assert_eq!(
-        writer.write_slices([&b"defg"[..], &b"hi"[..]]),
-        Err(bounded::Error {
-            value: 7,
-            incoming: NonZero::<usize>::MIN.saturating_add(1),
-            maximum: 8,
-        }),
-    );
-    assert_eq!(writer.finish().get(), 3);
-    assert_eq!(&bytes, b"abc\xa5\xa5\xa5\xa5\xa5");
-}
-
-#[test]
-fn array_retry_keeps_bound() {
-    let mut bytes = [0; 8];
-    let mut writer = Array::new(&mut bytes);
-    writer
-        .write_byte(b'a')
-        .as_ref()
-        .expect("required fixture outcome");
-    writer
-        .write_slice(b"bc")
-        .as_ref()
-        .expect("required fixture outcome");
-    assert!(writer.write_slices([&b"defg"[..], &b"hi"[..]]).is_err());
-    writer
-        .write_slices([&b"de"[..], &b"fgh"[..]])
-        .as_ref()
-        .expect("required fixture outcome");
-    assert!(writer.write_byte(b'i').is_err());
-    writer
-        .write_slices([&[], &[]])
-        .as_ref()
-        .expect("required fixture outcome");
-    let count: bounded::U32<0, 16> = writer.finish().into_u32();
-    assert_eq!(count.get(), 8);
-    assert_eq!(&bytes, b"abcdefgh");
-}
-
-#[test]
-fn empty_array_accepts() {
-    let mut bytes = [];
-    let mut writer = Array::new(&mut bytes);
-    writer
-        .write_slices([&[], &[]])
-        .as_ref()
-        .expect("required fixture outcome");
-    assert_eq!(
-        writer.write_byte(1),
-        Err(bounded::Error {
-            value: 0,
-            incoming: NonZero::<usize>::MIN,
-            maximum: 0,
-        }),
-    );
-    assert_eq!(writer.finish().get(), 0);
 }
 
 #[test]
 fn checks_slice_completion() {
     let mut bytes = [0; 4];
-    let mut writer = write::Slice::new(&mut bytes);
+    let mut writer = write::raw::Slice::new(&mut bytes);
     write::Sink::write_slice(&mut writer, b"ab").expect("prefix must fit");
-    let error = writer.try_complete().expect_err("suffix is unwritten");
-    let (expected, actual) = error.into_parts();
-    assert_eq!((expected.get(), actual), (4, 2));
-    let mut writer = write::Slice::new(&mut bytes);
+    assert!(matches!(writer.try_complete(), Err(error)
+        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (4, 2) }));
+    let mut writer = write::raw::Slice::new(&mut bytes);
     write::Sink::write_slice(&mut writer, b"abcd").expect("exact output must fit");
     writer.try_complete().expect("complete slice must succeed");
-    write::Slice::new(&mut [])
+    write::raw::Slice::new(&mut [])
         .try_complete()
         .expect("empty slice is complete");
 }
 
 #[test]
-fn lent_slices_keep_parent_progress() {
+fn lent_progress() {
     let mut first = [MaybeUninit::uninit(); 8];
     first[0].write(b'p');
     let mut written = 1;
     let mut second = [MaybeUninit::uninit(); 8];
     {
         // SAFETY: this owner retains its initialized one-byte prefix.
-        let mut first = unsafe { Slice::from_raw_parts(&mut first, &mut written) };
-        let mut second = Slice::uninit(&mut second);
+        let mut first = unsafe { write::raw::Slice::from_parts(&mut first, &mut written) };
+        let mut second = write::raw::Slice::uninit(&mut second);
         {
             let mut stage = first.stage();
             let mut loan = stage.body();
             loan.write_slice(b"a").expect("prefix");
-            let error = loan
-                .write_slices([b"1234".as_slice(), b"567"])
-                .expect_err("atomic rejection");
-            let (required, available) = error.into_parts();
-            assert_eq!((required.get(), available), (3, 2));
+            assert!(
+                matches!(loan.write_slices([b"1234".as_slice(), b"567"]), Err(error)
+                if { let (required, room) = error.into_parts(); (required.get(), room) == (3, 2) })
+            );
             assert_eq!(loan.len(), 1);
             loan = second.reborrow();
             loan.write_slice(b"bc").expect("other parent");
@@ -265,9 +188,9 @@ fn lent_slices_keep_parent_progress() {
 #[test]
 fn repeats_initialized_tail() {
     let mut bytes = [b'?'; 10];
-    let mut writer = Slice::new(&mut bytes);
+    let mut writer = write::raw::Slice::new(&mut bytes);
     writer.write_slice(b"xab").expect("prefix");
-    let (width, len) = std::hint::black_box((NonZero::new(2).expect("width"), 4));
+    let (width, len) = black_box((NonZero::new(2).expect("width"), 4));
     // SAFETY: the last two bytes are initialized and four bytes fit the suffix.
     unsafe { writer.reborrow().repeat(width, len) };
     assert_eq!(writer.into_mut(), b"xababab");
@@ -275,20 +198,18 @@ fn repeats_initialized_tail() {
 }
 
 #[test]
-fn split_requires_complete_head() {
+fn completes_head() {
     let mut bytes = [MaybeUninit::uninit(); 10];
-    let mut parent = Slice::uninit(&mut bytes);
+    let mut parent = write::raw::Slice::uninit(&mut bytes);
     parent.write_byte(b'p').expect("existing prefix");
-    let error = parent.try_split(3, usize::MAX).err().expect("overflow");
-    let (required, available) = error.into_parts();
-    assert_eq!((required.get(), available), (usize::MAX, 6));
+    assert!(matches!(parent.try_split(3, usize::MAX), Err(error)
+        if { let (required, room) = error.into_parts(); (required.get(), room) == (usize::MAX, 6) }));
     let mut split = parent.try_split(3, 4).expect("partition");
     split.body().write_slice(b"bc").expect("body first");
     assert_eq!(split.body().into_mut(), b"bc");
     split.head().write_slice(b"ab").expect("partial head");
-    let error = split.try_commit().expect_err("head gap");
-    let (expected, actual) = error.into_parts();
-    assert_eq!((expected.get(), actual), (3, 2));
+    assert!(matches!(split.try_commit(), Err(error)
+        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (3, 2) }));
     assert_eq!(parent.len(), 1);
 
     let mut split = parent.try_split(3, 4).expect("retry partition");
@@ -299,9 +220,9 @@ fn split_requires_complete_head() {
 }
 
 #[test]
-fn abandoned_stages_allow_longer_reframe() {
+fn reframes_stage() {
     let mut bytes = [MaybeUninit::uninit(); 16];
-    let mut parent = Slice::uninit(&mut bytes);
+    let mut parent = write::raw::Slice::uninit(&mut bytes);
     parent.write_byte(b'p').expect("common fields");
     {
         let mut stage = parent.stage();
@@ -323,9 +244,10 @@ fn abandoned_stages_allow_longer_reframe() {
 
 #[test]
 fn keeps_usize_length() {
-    let error = consume::Error::check(usize::MAX, usize::MAX - 1).expect_err("one byte is missing");
-    let (expected, actual) = error.into_parts();
-    assert_eq!((expected.get(), actual), (usize::MAX, usize::MAX - 1));
+    assert!(
+        matches!(consume::Error::check(usize::MAX, usize::MAX - 1), Err(error)
+        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (usize::MAX, usize::MAX - 1) })
+    );
 }
 
 #[test]
@@ -336,8 +258,8 @@ fn writes_fitting_prefix() {
     assert_eq!(writer.write(b"x"), 0);
     assert_eq!(writer.write(b""), 0);
     assert_eq!(writer.as_mut_slice(), b"abc");
-    writer.commit();
-    assert_eq!(owner.as_slice(), b"abc");
+    write::Commit::commit(writer);
+    assert_eq!(owner.as_ref(), b"abc");
 }
 
 #[test]
@@ -348,13 +270,13 @@ fn drains_original_tail() {
     let mut writer = owner.spare();
     assert_eq!(writer.write(b"p"), 1);
     writer.drain(&mut source);
-    assert_eq!(owner.as_slice(), b"pabcd");
+    assert_eq!(owner.as_ref(), b"pabcd");
     assert_eq!(source, b"ef");
     assert_eq!(source.as_ptr(), bytes[4..].as_ptr());
     owner.spare().drain(&mut source);
     assert_eq!(source, b"ef");
-    assert_eq!(owner.as_slice(), b"pabcd");
-    let mut empty = Owned::new();
+    assert_eq!(owner.as_ref(), b"pabcd");
+    let mut empty = Owned::<()>::default();
     empty.spare().drain(&mut source);
     assert_eq!(source, b"ef");
     assert!(empty.is_empty());

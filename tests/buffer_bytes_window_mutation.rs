@@ -52,6 +52,6 @@ fn mutation_failure_inert() {
             Err(storage::AllocError::Exhausted(o3::alloc::Exhausted))
         ));
     });
-    assert_eq!(window.as_ref().as_ptr(), retained.as_ptr());
+    assert_eq!(window.as_ref().as_ptr(), retained.as_ref().as_ptr());
     assert_eq!(window.as_ref(), b"cdef");
 }

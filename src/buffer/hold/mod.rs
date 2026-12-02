@@ -2,9 +2,10 @@
 
 use std::{num::NonZero, ptr};
 
-pub use crate::buffer::storage::regions::retained::Retained;
 pub use charge::Charge;
 pub use error::Error;
+pub(in crate::buffer) use owner::Backing;
+pub use owner::Owner;
 
 use crate::buffer::{self, resident, storage};
 
@@ -12,39 +13,9 @@ mod charge;
 mod error;
 pub mod evidence;
 pub mod limits;
+mod owner;
 pub mod ranges;
 pub mod raw;
-
-pub(in crate::buffer) trait Selection {
-    const RESIDENT: bool;
-
-    fn copy(logical: usize) -> Self;
-    fn share(logical: usize, resident: usize) -> Self;
-}
-
-impl Selection for bool {
-    const RESIDENT: bool = false;
-
-    fn copy(_: usize) -> Self {
-        false
-    }
-
-    fn share(_: usize, _: usize) -> Self {
-        true
-    }
-}
-
-impl Selection for (bool, usize) {
-    const RESIDENT: bool = true;
-
-    fn copy(logical: usize) -> Self {
-        (false, logical)
-    }
-
-    fn share(logical: usize, resident: usize) -> Self {
-        (true, logical.max(resident))
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
@@ -66,50 +37,42 @@ impl Policy {
         Self::new(0, usize::MAX)
     }
 
-    pub fn choose(self, logical: usize, resident: &(impl buffer::Residency + ?Sized)) -> bool {
-        match NonZero::new(logical) {
-            Some(logical) => self.select(logical, resident),
+    pub fn can_share(
+        self,
+        logical: impl TryInto<NonZero<usize>>,
+        resident: &(impl buffer::Residency + ?Sized),
+    ) -> bool {
+        let Ok(logical) = logical.try_into() else {
+            return false;
+        };
+        match self.limit(logical) {
+            Some(limit) => limit.get() == usize::MAX || resident.resident() <= limit.get(),
             None => false,
         }
     }
 
-    pub fn choose_nonzero(
-        self,
-        logical: NonZero<usize>,
-        resident: &(impl buffer::Residency + ?Sized),
-    ) -> bool {
-        self.select(logical, resident)
-    }
-
     /// Selects retention and its resident ceiling for a nonempty input.
-    pub fn choose_with_ceiling(
+    pub fn ceiling(
         self,
         logical: NonZero<usize>,
         resident: &(impl buffer::Residency + ?Sized),
     ) -> (bool, usize) {
-        self.select(logical, resident)
+        let Some(limit) = self.limit(logical) else {
+            return (false, logical.get());
+        };
+        let resident = resident.resident();
+        if limit.get() == usize::MAX || resident <= limit.get() {
+            (true, logical.get().max(resident))
+        } else {
+            (false, logical.get())
+        }
     }
 
-    pub(in crate::buffer) fn select<S: Selection>(
-        self,
-        logical: NonZero<usize>,
-        resident: &(impl buffer::Residency + ?Sized),
-    ) -> S {
-        let logical = logical.get();
-        if logical < self.min || self.factor == 0 {
-            return S::copy(logical);
+    fn limit(self, logical: NonZero<usize>) -> Option<NonZero<usize>> {
+        if logical.get() < self.min {
+            return None;
         }
-        let limit = logical.saturating_mul(self.factor);
-        if limit == usize::MAX {
-            let resident = if S::RESIDENT { resident.resident() } else { 0 };
-            return S::share(logical, resident);
-        }
-        let resident = resident.resident();
-        if resident <= limit {
-            S::share(logical, resident)
-        } else {
-            S::copy(logical)
-        }
+        Some(logical.saturating_mul(NonZero::new(self.factor)?))
     }
 
     pub const fn try_limit(self, logical: usize) -> Result<limits::Bound, limits::Error> {
@@ -170,9 +133,8 @@ impl<C: buffer::raw::Segment> Retention<C> {
     }
 }
 
-impl<'d> Retention<resident::Shared<'d>> {
+impl<'d> Retention<storage::Shared<resident::State<'d>>> {
     /// Binds once to an exact resident domain. Rebinding that same domain is inert.
-    #[inline]
     pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), resident::BindError> {
         let bound = self.authority.get_or_insert(budget);
         if ptr::eq(bound.core(), budget.core()) {
@@ -192,5 +154,7 @@ pub enum CopyError {
 
 const _: () = {
     assert!(size_of::<Retention<storage::Shared>>() == 0);
-    assert!(size_of::<Retention<resident::Shared<'static>>>() == size_of::<usize>());
+    assert!(
+        size_of::<Retention<storage::Shared<resident::State<'static>>>>() == size_of::<usize>()
+    );
 };

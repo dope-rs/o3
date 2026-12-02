@@ -35,13 +35,13 @@ impl<'a, 'id> View<'a, 'id> {
         self,
         count: num::NonZero<usize>,
     ) -> Result<(&'a [u8], &'a [u8], scope::Range<'id>), consume::Error> {
-        let (prefix, remaining) = self
+        let (prefix, tail) = self
             .bytes
             .split_at_checked(count.get())
             .ok_or_else(|| consume::Error::new(count, self.bytes.len()))?;
         Ok((
             prefix,
-            remaining,
+            tail,
             scope::Range::new(self, count.get()..self.bytes.len()),
         ))
     }

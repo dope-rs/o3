@@ -24,18 +24,6 @@ impl<L, M> Cursor<L, M>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    fn into_shared(self) -> storage::Shared<owners::Edge<owners::Plain<L>, M>> {
-        let start = self.head as usize;
-        let len = self.lease.len() - start;
-        // SAFETY: consuming the cursor retains the initialized suffix at its admitted head.
-        unsafe { pool::raw::into_shared(self.lease, start, len) }
-    }
-}
-
-impl<L, M> Cursor<L, M>
-where
-    owners::Plain<L>: crate::buffer::raw::Backing,
-{
     pub fn len(&self) -> usize {
         self.lease.len() - self.head as usize
     }
@@ -49,7 +37,7 @@ where
         self.lease.truncate(0);
     }
 
-    pub fn spare(&mut self) -> write::Spare<'_> {
+    pub fn spare(&mut self) -> write::raw::Spare<'_> {
         self.compact();
         self.lease.spare()
     }
@@ -83,7 +71,7 @@ impl<L, M> Cursor<L, M>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    fn advance(prefix: buffer::raw::Selection<'_, Self>) {
+    fn advance(prefix: buffer::raw::Input<&mut Self, usize>) {
         let (target, amount) = prefix.into_parts();
         let head = target.head + amount as u32;
         if head as usize == target.lease.len() {
@@ -101,9 +89,21 @@ where
     pub fn try_append<'a, 'source>(
         &'a mut self,
         source: &'source [u8],
-    ) -> Result<pool::Append<'a, &'source [u8], Self>, consume::Error> {
+    ) -> Result<pool::Append<'a, &'source [u8], L, M>, consume::Error> {
         let input = owners::Measured::slice(source);
-        pool::Append::try_input(self, input)
+        self.try_input(input)
+    }
+
+    fn try_input<I>(
+        &mut self,
+        input: owners::Measured<I>,
+    ) -> Result<pool::Append<'_, I, L, M>, consume::Error> {
+        consume::Error::check(input.len(), self.spare_len())?;
+        self.compact_for(input.len());
+        Ok(pool::Append {
+            target: &mut self.lease,
+            input,
+        })
     }
 
     /// Copies the largest source prefix admitted by this cursor.
@@ -126,7 +126,10 @@ where
 {
     #[must_use]
     pub fn freeze(self) -> storage::Shared {
-        self.into_shared().into()
+        let start = self.head as usize;
+        let len = self.lease.len() - start;
+        // SAFETY: consuming the cursor retains the initialized suffix at its admitted head.
+        unsafe { pool::raw::into_shared(self.lease, start, len) }.into()
     }
 }
 
@@ -135,8 +138,13 @@ where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
     #[must_use]
-    pub fn freeze(self) -> storage::Shared<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>> {
-        self.into_shared()
+    pub fn freeze(
+        self,
+    ) -> storage::Shared<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>>> {
+        let start = self.head as usize;
+        let len = self.lease.len() - start;
+        // SAFETY: consuming the cursor retains the initialized suffix at its admitted head.
+        unsafe { pool::raw::into_shared(self.lease, start, len) }
     }
 }
 
@@ -160,12 +168,12 @@ where
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::raw::Selection::try_new(self, amount).map(Self::advance)
+        buffer::raw::Input::try_new(self, amount).map(Self::advance)
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
-        let selected = buffer::raw::Selection::new(self, max);
-        let amount = selected.len();
+        let selected = buffer::raw::Input::new(self, max);
+        let amount = *selected.as_parts().1;
         Self::advance(selected);
         amount
     }
@@ -184,7 +192,7 @@ where
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         let input = owners::Measured::try_slices(slices, usize::MAX)?;
-        pool::Append::try_input(self, input)?.copy();
+        self.try_input(input)?.commit();
         Ok(())
     }
 }

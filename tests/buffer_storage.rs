@@ -17,7 +17,7 @@ use o3::{
     buffer::{
         self, Residency as _, resident,
         storage::{self, provided},
-        write::{Sink as _, SpareExt as _},
+        write::{Commit, Sink as _, SpareExt as _},
     },
 };
 
@@ -37,21 +37,21 @@ fn keeps_vec_owner() {
     let (result, activity) = Tracker::measure(|| plain.project(2..6));
     let plain = result.expect("the vector's initialized range must project");
     assert_eq!(activity, [0; 4]);
-    assert_eq!(plain.as_ptr(), pointer.wrapping_add(2));
+    assert_eq!(plain.as_ref().as_ptr(), pointer.wrapping_add(2));
     assert_eq!(plain.resident(), capacity);
-    let scoped = resident::Shared::from(shared);
+    let scoped = storage::Shared::<resident::State<'_>>::from(shared);
     let (result, activity) = Tracker::measure(|| scoped.try_clone());
     let held = (result).expect("the scoped edge must retain the same vector");
     assert_eq!(activity, [0; 4]);
     assert_eq!(held.resident(), capacity);
     let ((), activity) = Tracker::measure(move || {
-        assert_eq!(plain.as_slice(), &scoped.as_slice()[2..6]);
+        assert_eq!(plain.as_ref(), &scoped.as_ref()[2..6]);
         drop(plain);
     });
     assert_eq!(activity, [0; 4]);
     let ((), freed) = Tracker::measure(move || {
-        assert_eq!(held.as_slice(), b"payload");
-        assert_eq!(held.as_slice().as_ptr(), pointer);
+        assert_eq!(held.as_ref(), b"payload");
+        assert_eq!(held.as_ref().as_ptr(), pointer);
     });
     assert_eq!(freed, [0, 0, 2, capacity + created[1]]);
 }
@@ -70,8 +70,8 @@ fn retries_vec_admission() {
     assert_eq!(source.capacity(), capacity);
     assert_eq!(source, b"retained input");
     let owner = storage::Shared::try_from(&mut source).expect("the same input can retry");
-    assert_eq!(owner.as_slice().as_ptr(), pointer);
-    assert_eq!(owner.as_slice(), b"retained input");
+    assert_eq!(owner.as_ref().as_ptr(), pointer);
+    assert_eq!(owner.as_ref(), b"retained input");
     assert_eq!(source.capacity(), 0);
 }
 
@@ -97,12 +97,12 @@ fn retries_text_admission() {
 fn detaches_empty_borrow() {
     let detached = {
         let input = *b"abcdef";
-        let source = resident::Shared::from(&input[1..5]);
+        let source = storage::Shared::<resident::State<'_>>::from(&input[1..5]);
         let (result, activity) = Tracker::measure(|| source.try_detach());
         assert_eq!(activity, [0; 4]);
-        let source = result.expect_err("a nonempty borrow keeps its lifetime");
-        assert_eq!(source.as_slice(), b"bcde");
-        assert_eq!(source.as_slice().as_ptr(), input[1..5].as_ptr());
+        let source = result.err().expect("a nonempty borrow keeps its lifetime");
+        assert_eq!(source.as_ref(), b"bcde");
+        assert_eq!(source.as_ref().as_ptr(), input[1..5].as_ptr());
 
         let result = source.project(2..2);
         let empty = result.expect("the empty range lies within the returned extent");
@@ -110,7 +110,7 @@ fn detaches_empty_borrow() {
         assert_eq!(activity, [0; 4]);
         result.expect("an empty borrow detaches without copying")
     };
-    assert!(detached.as_slice().is_empty());
+    assert!(detached.as_ref().is_empty());
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn exhaustion_refunds() {
             let ((), activity) = Tracker::measure(|| {
                 let exact = (resident::Exact::try_copy(&budget, b"payload"))
                     .expect("the refunded budget must admit the retry");
-                assert_eq!(exact.as_slice(), b"payload");
+                assert_eq!(exact.as_ref(), b"payload");
                 assert_eq!(budget.resident(), 7);
             });
             assert_eq!(activity, [1, 16 + 7, 1, 16 + 7]);
@@ -163,20 +163,20 @@ fn plain_copy_owns_once() {
     let (result, allocs) = Tracker::measure(|| storage::Exact::try_copy(b"payload"));
     let exact = (result).expect("the plain exact source must allocate");
     assert_eq!((allocs[0], allocs[2]), (1, 0));
-    assert_eq!(exact.as_slice(), b"payload");
-    let pointer = exact.as_slice().as_ptr();
+    assert_eq!(exact.as_ref(), b"payload");
+    let pointer = exact.as_ref().as_ptr();
     let (shared, activity) = Tracker::measure(|| exact.into_shared());
     assert_eq!(activity, [0; 4]);
     let (held, activity) = Tracker::measure(|| shared.try_clone().expect("asserted retained edge"));
     assert_eq!(activity, [0; 4]);
     let ((), activity) = Tracker::measure(move || {
-        assert_eq!(shared.as_slice().as_ptr(), pointer);
+        assert_eq!(shared.as_ref().as_ptr(), pointer);
         drop(shared);
     });
     assert_eq!(activity, [0; 4]);
     let ((), freed) = Tracker::measure(move || {
-        assert_eq!(held.as_slice(), b"payload");
-        assert_eq!(held.as_slice().as_ptr(), pointer);
+        assert_eq!(held.as_ref(), b"payload");
+        assert_eq!(held.as_ref().as_ptr(), pointer);
         drop(held);
     });
     assert_eq!((freed[0], freed[2]), (0, 1));
@@ -199,7 +199,7 @@ fn empty_copy_is_free() {
     let (result, activity) =
         Tracker::measure(|| Tracker::fail_after(0, || storage::Exact::try_copy(&[])));
     let exact = (result).expect("empty copy must not ask the exhausted allocator");
-    assert!(exact.as_slice().is_empty());
+    assert!(exact.as_ref().is_empty());
     assert_eq!(activity, [0; 4]);
     assert_eq!(size_of::<Option<storage::Exact>>(), size_of::<usize>() * 2);
 }
@@ -211,7 +211,7 @@ fn short_build_frees_owner() {
         owner.write_slice(b"four").expect("partial prefix");
         storage::Exact::try_from(owner)
     });
-    let gap = result.expect_err("underfill must return the exact missing span");
+    let gap = result.err().expect("underfill must return the exact missing span");
     let (expected, actual) = gap.into_parts();
     assert_eq!((expected.get(), actual), (5, 4));
     assert_eq!((activity[0], activity[2]), (1, 1));
@@ -227,12 +227,12 @@ fn build_transfers() {
     });
     let exact = (result).expect("the complete writer must produce an exact owner");
     assert_eq!((allocs[0], allocs[2]), (1, 0));
-    assert_eq!(exact.as_slice(), b"exact");
+    assert_eq!(exact.as_ref(), b"exact");
     assert_eq!(exact.resident(), 5);
-    let pointer = exact.as_slice().as_ptr();
+    let pointer = exact.as_ref().as_ptr();
     let (shared, activity) = Tracker::measure(|| exact.into_shared());
     assert_eq!(activity, [0; 4]);
-    let ((), freed) = Tracker::measure(move || assert_eq!(shared.as_slice().as_ptr(), pointer));
+    let ((), freed) = Tracker::measure(move || assert_eq!(shared.as_ref().as_ptr(), pointer));
     assert_eq!((freed[0], freed[2]), (0, 1));
     assert_eq!(allocs[1], freed[3]);
 }
@@ -240,10 +240,10 @@ fn build_transfers() {
 #[test]
 fn empty_exact_is_free() {
     let (result, activity) = Tracker::measure(|| {
-        Tracker::fail_after(0, || storage::Exact::try_from(storage::Owned::new()))
+        Tracker::fail_after(0, || storage::Exact::try_from(storage::Owned::<()>::default()))
     });
     let exact = result.expect("empty construction must succeed without allocation");
-    assert!(exact.as_slice().is_empty());
+    assert!(exact.as_ref().is_empty());
     assert_eq!(activity, [0; 4]);
 }
 
@@ -251,17 +251,17 @@ fn empty_exact_is_free() {
 fn bind_keeps_edge() {
     let (result, allocs) = Tracker::measure(|| storage::Exact::try_copy(b"plain"));
     let plain = (result).expect("the plain exact owner must allocate");
-    let pointer = plain.as_slice().as_ptr();
+    let pointer = plain.as_ref().as_ptr();
     let (result, count) = Tracker::counts(|| {
         let bound = resident::Exact::from_plain(plain);
         bound.try_clone().map(|held| (bound, held))
     });
     let (bound, held) = (result).expect("the exact owner must retain its backing");
     assert_eq!(count, [0, 0]);
-    let ((), count) = Tracker::counts(move || assert_eq!(held.as_slice(), b"plain"));
+    let ((), count) = Tracker::counts(move || assert_eq!(held.as_ref(), b"plain"));
     assert_eq!(count, [0, 0]);
     let ((), freed) =
-        Tracker::measure(move || assert_eq!(bound.into_shared().as_slice().as_ptr(), pointer));
+        Tracker::measure(move || assert_eq!(bound.into_shared().as_ref().as_ptr(), pointer));
     assert_eq!((allocs[0], allocs[2], freed[0], freed[2]), (1, 0, 0, 1));
     assert_eq!(allocs[1], freed[3]);
 }
@@ -274,7 +274,7 @@ fn compact_retries() {
                 .expect("the initial owner must fit the budget");
             let mut spare = owner.spare();
             assert_eq!(spare.write(b"payload"), 7);
-            spare.commit();
+            Commit::commit(spare);
             let pointer = owner.as_ptr();
             let (result, activity) =
                 Tracker::measure(|| Tracker::fail_after(0, || owner.try_compact()));
@@ -289,11 +289,12 @@ fn compact_retries() {
             assert_eq!(resized[3] - resized[1], 9);
             assert_eq!((owner.capacity(), budget.resident()), (7, 7));
             let pointer = owner.as_ptr();
-            let (shared, activity) = Tracker::measure(|| owner.freeze());
+            let (shared, activity) =
+                Tracker::measure(|| storage::Shared::<resident::State<'_>>::from(owner));
             assert_eq!(activity, [0; 4]);
             let ((), freed) = Tracker::measure(move || {
-                assert_eq!(shared.as_slice(), b"payload");
-                assert_eq!(shared.as_slice().as_ptr(), pointer);
+                assert_eq!(shared.as_ref(), b"payload");
+                assert_eq!(shared.as_ref().as_ptr(), pointer);
             });
             assert_eq!((freed[0], freed[2], freed[3]), (0, 1, resized[1]));
             assert_eq!(budget.resident(), 0);
@@ -305,11 +306,12 @@ fn compact_retries() {
 fn fixed_drop() {
     for retain in [false, true] {
         let drops = Cell::new(Some(0));
-        let mut arena = provided::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN)
-            .expect("fixed fixture arena")(Fixed {
-            len: 1,
-            resident: NonZero::<u32>::MIN,
-        });
+        let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN)
+            .expect("fixed fixture arena")
+            .initialize(Fixed {
+                len: 1,
+                resident: NonZero::<u32>::MIN,
+            });
         arena.scope(pin::Pin::new(&mut ()), |_, root, _| {
             let vacant = root.try_vacant().expect("initial fixed vacancy");
             let item = Item::try_new(b"x", &drops).expect("fixture buffer");
@@ -334,8 +336,9 @@ fn fixed_drop() {
 fn exact_drop() {
     let drops = Cell::new(Some(0));
     {
-        let mut arena = provided::Arena::<Item>::try_allocate(NonZero::<u32>::MIN)
-            .expect("the exact fixture must allocate")(());
+        let mut arena = provided::raw::Arena::<Item>::try_allocate(NonZero::<u32>::MIN)
+            .expect("the exact fixture must allocate")
+            .initialize(());
         arena.scope(pin::Pin::new(&mut ()), |_, root, _| {
             let vacant = root
                 .vacant()
@@ -343,7 +346,6 @@ fn exact_drop() {
             let owner = vacant.try_insert(
                 Item::try_new(b"x", &drops).expect("fixture buffer must allocate"),
                 1,
-                Item::bytes_mut,
             );
             let owner = owner.expect("buffer transition accepted");
             mem::forget(owner);

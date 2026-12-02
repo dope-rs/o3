@@ -1,20 +1,6 @@
-use std::{marker, num::NonZero, ops};
+use std::{num::NonZero, ops};
 
-use crate::{
-    base::{marker::ThreadBound, num::bounded},
-    buffer,
-};
-
-/// # Safety
-/// The bounds must be ordered and within this source's unchanged visible bytes.
-pub unsafe fn project<'id, S: buffer::raw::Store>(source: &'id mut S, bounds: ops::Range<usize>) {
-    let range = super::Range::<'id> {
-        bounds,
-        brand: marker::PhantomData,
-    };
-    // SAFETY: the caller established the bounds for this exclusive source.
-    S::project(unsafe { buffer::raw::Slice::from_parts(source, range) });
-}
+use crate::base::{marker::ThreadBound, num::bounded};
 
 /// # Safety
 /// Self must be invariant in `'id` and bind its bounds to that exact source.

@@ -1,7 +1,7 @@
 use std::array;
 
 use crate::{
-    base::num::bounded::U32,
+    base::num::bounded::raw::U32,
     buffer::{bytes::bounded, storage::inline, write::consume},
 };
 

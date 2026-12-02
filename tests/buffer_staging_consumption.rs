@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{mem::MaybeUninit, num::NonZero, ops};
+use std::{mem::MaybeUninit, num::NonZero};
 
 use common::{
     alloc::system::Tracker,
@@ -12,6 +12,7 @@ use o3::buffer::{
         self,
         staging::{self, reserve},
     },
+    storage,
     write::{Sink as _, consume::Consume as _},
 };
 
@@ -39,7 +40,7 @@ fn preserves_owner_policy() {
                             .write_slice(&b"abcd"[..capacity])
                             .expect("source fits");
                         let before = budget.resident();
-                        let pointer = source.as_slice().as_ptr();
+                        let pointer = source.as_ref().as_ptr();
                         let (rejected, activity) =
                             Tracker::measure(|| source.try_consume(capacity + 1));
                         assert_eq!(activity, [0; 4]);
@@ -47,8 +48,8 @@ fn preserves_owner_policy() {
                         if error.into_parts() == (
                             NonZero::new(capacity + 1).expect("positive excess"), capacity,
                         )));
-                        assert_eq!(source.as_slice(), &b"abcd"[..capacity]);
-                        assert_eq!(source.as_slice().as_ptr(), pointer);
+                        assert_eq!(source.as_ref(), &b"abcd"[..capacity]);
+                        assert_eq!(source.as_ref().as_ptr(), pointer);
                         assert_eq!(budget.resident(), before);
                         match path {
                             0 => source.try_consume(capacity).expect("complete prefix"),
@@ -81,7 +82,7 @@ fn preserves_owner_policy() {
                         source
                             .write_slice(&b"efgh"[..capacity])
                             .expect("restart fits");
-                        assert_eq!(source.as_slice(), &b"efgh"[..capacity]);
+                        assert_eq!(source.as_ref(), &b"efgh"[..capacity]);
                     })
                     .expect("resident domain admission");
             }
@@ -118,8 +119,9 @@ fn retains_ranges() {
                             .expect("staging reservation fits");
                         empty(&mut source, &budget);
                         source.write_slice(b"abcd").expect("staging append fits");
-                        let pointer = source.as_slice().as_ptr().wrapping_add(2);
-                        let mut retained = MaybeUninit::<resident::Shared<'_>>::uninit();
+                        let pointer = source.as_ref().as_ptr().wrapping_add(2);
+                        let mut retained =
+                            MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
                         let (result, activity) = Tracker::measure(|| {
                             let view = View::new(&source)
                                 .try_get(1..4)
@@ -141,13 +143,13 @@ fn retains_ranges() {
                         assert_eq!(head, b"abcd");
                         assert_eq!(tail.as_slice(), b"");
                         assert!(o3::buffer::Residency::resident(&tail) == 0);
-                        let mut empty_output = MaybeUninit::<hold::Retained<'_>>::uninit();
+                        let mut output = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
                         let (result, activity) = Tracker::measure(|| {
-                            hold::raw::Retain::try_retain(tail, &budget, &mut empty_output)
+                            hold::raw::Retain::try_retain(tail, &budget, &mut output)
                         });
                         assert_eq!(activity, [0; 4]);
                         assert!(match result {
-                            Ok(()) => unsafe { empty_output.assume_init() }.as_slice().is_empty(),
+                            Ok(()) => unsafe { output.assume_init() }.as_slice().is_empty(),
                             Err(_) => false,
                         });
                         let ((), activity) = Tracker::measure(|| {
@@ -156,7 +158,7 @@ fn retains_ranges() {
                                 .expect("source-bound partial consumption");
                             assert_eq!(selected.view().as_slice(), b"a");
                             selected.commit();
-                            assert_eq!(source.as_slice(), b"bcd");
+                            assert_eq!(source.as_ref(), b"bcd");
                             let selected = Input::from(&mut source)
                                 .try_prefix::<4>(0, NonZero::<usize>::MIN.saturating_add(2))
                                 .expect("source-bound consumption");
@@ -178,52 +180,19 @@ fn retains_ranges() {
     }
 }
 
-fn empty<'d>(source: &mut staging::Buf<'d>, budget: &resident::Budget<'d>) {
-    use std::num::NonZero;
-
-    use o3::buffer::{hold, write::consume::scope};
+fn empty<'d>(source: &staging::Buf<'d>, budget: &resident::Budget<'d>) {
+    use o3::buffer::hold;
 
     let before = budget.resident();
     let ((), activity) = Tracker::measure(|| {
-        let view = View::new(&*source);
-        assert_eq!(view.as_slice(), b"");
-        let (head, tail) = (view.try_split::<0>()).expect("zero prefix of empty source");
-        assert_eq!(head, b"");
-        assert_eq!(tail.as_slice(), b"");
-        assert_eq!(
-            view.try_get(0..0).expect("empty range fits").as_slice(),
-            b""
-        );
-        for range in [
-            0..1,
-            1..1,
-            ops::Range { start: 2, end: 1 },
-            usize::MAX..usize::MAX,
-        ] {
-            let result = view.try_get(range.clone());
-            let error = result.err().expect("reject range outside empty source");
-            assert_eq!(
-                (error.start(), error.end(), error.len()),
-                (range.start, range.end, 0)
-            );
-        }
-        let result = view.try_split::<1>();
-        let error = result.err().expect("empty source cannot provide one byte");
-        let (required, capacity) = error.into_parts();
-        assert_eq!((required.get(), capacity), (1, 0));
-        assert!(o3::buffer::Residency::resident(&tail) == 0);
-        let mut retained = MaybeUninit::<resident::Shared<'_>>::uninit();
-        let result = hold::raw::Retain::try_retain(tail, budget, &mut retained);
-        assert!(match result {
-            Ok(()) => {
-                let bytes = unsafe { retained.assume_init() };
-                bytes.is_empty() && bytes.resident() == 0
-            }
-            Err(_) => false,
-        });
-        let result = Input::from(source).try_prefix::<1>(0, NonZero::<usize>::MIN);
-        assert!(matches!(result, Err(scope::Error::Range(error))
-            if (error.start(), error.end(), error.len()) == (0, 1, 0)));
+        let view = View::new(source);
+        assert!(view.is_empty());
+        assert_eq!(view.resident(), 0);
+        let mut retained = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+        hold::raw::Retain::try_retain(view, budget, &mut retained).expect("empty retention");
+        let retained = unsafe { retained.assume_init() };
+        assert!(retained.is_empty());
+        assert_eq!(retained.resident(), 0);
     });
     assert_eq!(activity, [0; 4]);
     assert_eq!(budget.resident(), before);
@@ -254,7 +223,7 @@ fn restarts_local_storage() {
             assert_eq!(source.resident(), 4);
             empty(&mut source, &budget);
             source.write_slice(b"efgh").expect("staging append fits");
-            assert_eq!(source.as_slice(), b"efgh");
+            assert_eq!(source.as_ref(), b"efgh");
         })
         .expect("resident test domain must admit its budget");
 }

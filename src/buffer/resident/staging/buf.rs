@@ -1,4 +1,4 @@
-use std::num;
+use std::{mem::MaybeUninit, num};
 
 use crate::{
     buffer,
@@ -7,9 +7,12 @@ use crate::{
         hold, pool,
         pool::owners,
         resident,
-        resident::staging::{Backing, Plan, Pool, reserve},
-        storage,
-        write::{self, consume, consume::Consume},
+        resident::staging::{Mode, Plan, Pool, reserve},
+        storage::{self, regions},
+        write::{
+            self, consume,
+            consume::{Consume, scope::Prefix},
+        },
     },
     mem::rc,
 };
@@ -39,27 +42,13 @@ impl<'d> Buf<'d> {
         self.pool.plan()
     }
 
-    pub fn len(&self) -> usize {
-        self.backing.len() - self.head as usize
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.remaining() == 0
     }
 
     /// Writable bytes remaining in the acquired backing.
     pub fn spare(&self) -> usize {
-        self.backing.capacity() - self.len()
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        let bytes = match &self.backing {
-            State::Empty | State::Cold(_) => return &[],
-            State::Live(Backing::Warm(cursor) | Backing::Accounted(cursor)) => cursor.as_slice(),
-            State::Live(Backing::Local(state)) => state.as_slice(),
-        };
-        // SAFETY: each live backing retains its initialized prefix and bounded suffix cursor.
-        unsafe { bytes.get_unchecked(self.head as usize..) }
+        self.backing.capacity() - self.remaining()
     }
 
     pub fn clear(&mut self) {
@@ -78,7 +67,7 @@ impl<'d> Buf<'d> {
     }
 
     pub fn try_grow(&mut self) -> Result<(), reserve::Error> {
-        let len = self.len();
+        let len = self.remaining();
         if len < self.backing.capacity() {
             return Ok(());
         }
@@ -103,7 +92,6 @@ impl<'d> Buf<'d> {
             Err(reserve::Error::Resident(resident::AllocError::Budget(_)))
         ) && self.is_empty()
         {
-            // Release the empty edge so retained owners can reclaim its backing on drop.
             self.clear();
         }
         result
@@ -131,16 +119,16 @@ impl<T, S> Reserve<T, S> {
     }
 }
 
-impl<I: buffer::raw::SliceExt> Reserve<&mut Buf<'_>, owners::Measured<I>> {
+impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
     fn try_commit<const APPEND: bool>(self) -> Result<(), reserve::Error> {
         let Self {
             buf,
             target,
             source: src,
         } = self;
-        let warm = matches!(&buf.backing, State::Live(Backing::Warm(_)));
+        let warm = matches!(&buf.backing, State::Warm(_));
         match &mut buf.backing {
-            State::Live(Backing::Warm(cursor) | Backing::Accounted(cursor)) => {
+            State::Warm(cursor) | State::Accounted(cursor) => {
                 let source = if APPEND {
                     match pool::Span::try_extend(
                         (&mut *cursor, &mut buf.head),
@@ -167,17 +155,17 @@ impl<I: buffer::raw::SliceExt> Reserve<&mut Buf<'_>, owners::Measured<I>> {
                 {
                     return Ok(());
                 }
-                let next = Backing::try_fresh(Reserve {
+                let next = State::try_fresh(Reserve {
                     buf: &buf.pool,
                     target,
-                    source: (buf.as_slice(), src),
+                    source: (buf.as_ref(), src),
                 })
                 .map_err(failure)?;
-                buf.backing = State::Live(next);
+                buf.backing = next;
                 buf.head = 0;
                 Ok(())
             }
-            State::Live(Backing::Local(snapshot)) => {
+            State::Local(snapshot) => {
                 let result = if APPEND {
                     window::State::try_staged(Reserve {
                         buf: (snapshot, &mut buf.head),
@@ -185,7 +173,6 @@ impl<I: buffer::raw::SliceExt> Reserve<&mut Buf<'_>, owners::Measured<I>> {
                         source: src,
                     })
                 } else {
-                    // The strict target remains bound to this unchanged exclusive owner.
                     window::State::try_reserve(Reserve {
                         buf: (snapshot, &mut buf.head),
                         target,
@@ -198,14 +185,14 @@ impl<I: buffer::raw::SliceExt> Reserve<&mut Buf<'_>, owners::Measured<I>> {
                 Ok(())
             }
             State::Cold(seed) => {
-                let next = window::try_staged(Reserve {
+                let next = window::State::from_staged(Reserve {
                     buf: *seed,
                     target,
                     source: (&[][..], src),
                 })
                 .map_err(resident::AllocError::from)
                 .map_err(reserve::Error::Resident)?;
-                buf.backing = State::Live(Backing::Local(next));
+                buf.backing = State::Local(next);
                 Ok(())
             }
             State::Empty => {
@@ -215,16 +202,16 @@ impl<I: buffer::raw::SliceExt> Reserve<&mut Buf<'_>, owners::Measured<I>> {
                         target,
                         source: &src,
                     }) {
-                    Backing::Warm(cursor)
+                    State::Warm(cursor)
                 } else {
-                    Backing::try_fresh(Reserve {
+                    State::try_fresh(Reserve {
                         buf: &buf.pool,
                         target,
                         source: (&[][..], src),
                     })
                     .map_err(reserve::Error::Resident)?
                 };
-                buf.backing = State::Live(next);
+                buf.backing = next;
                 Ok(())
             }
         }
@@ -235,14 +222,14 @@ impl write::Sink for Buf<'_> {
     type Error = reserve::Error;
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        let len = self.len();
+        let len = self.remaining();
         consume::Error::check(bytes.len(), self.plan().ceiling().get() as usize - len)
             .map_err(reserve::Error::Capacity)?;
         self.append(owners::Measured::slice(bytes), len)
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        let len = self.len();
+        let len = self.remaining();
         let source =
             owners::Measured::try_slices(slices, self.plan().ceiling().get() as usize - len)
                 .map_err(reserve::Error::Capacity)?;
@@ -251,7 +238,7 @@ impl write::Sink for Buf<'_> {
 }
 
 impl Buf<'_> {
-    fn append<I: buffer::raw::SliceExt>(
+    fn append<I: buffer::raw::Transfer>(
         &mut self,
         source: owners::Measured<I>,
         len: usize,
@@ -280,35 +267,41 @@ impl buffer::Residency for Buf<'_> {
 
 impl AsRef<[u8]> for Buf<'_> {
     fn as_ref(&self) -> &[u8] {
-        self.as_slice()
+        let bytes = match &self.backing {
+            State::Empty | State::Cold(_) => return &[],
+            State::Warm(cursor) | State::Accounted(cursor) => cursor.as_slice(),
+            State::Local(state) => state.as_slice(),
+        };
+        // SAFETY: each live backing retains its initialized prefix and bounded suffix cursor.
+        unsafe { bytes.get_unchecked(self.head as usize..) }
     }
 }
 
 impl Consume for Buf<'_> {
     fn remaining(&self) -> usize {
-        self.len()
+        self.backing.len() - self.head as usize
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::raw::Selection::try_new(self, amount).map(Self::advance)
+        buffer::raw::Input::try_new(self, amount).map(Self::advance)
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
-        let selected = buffer::raw::Selection::new(self, max);
-        let amount = selected.len();
+        let selected = buffer::raw::Input::new(self, max);
+        let amount = *selected.as_parts().1;
         Self::advance(selected);
         amount
     }
 }
 
 impl Buf<'_> {
-    fn advance(prefix: buffer::raw::Selection<'_, Self>) {
+    fn advance(prefix: buffer::raw::Input<&mut Self, usize>) {
         let (buf, amount) = prefix.into_parts();
         if amount == 0 {
             return;
         }
         buf.head += amount as u32;
-        if let State::Live(Backing::Local(state)) = &buf.backing
+        if let State::Local(state) = &buf.backing
             && buf.head == state.len()
         {
             buf.backing = State::Cold(state.seed());
@@ -319,66 +312,67 @@ impl Buf<'_> {
 
 // SAFETY: Buf retains the source and cursor validated by this exclusive branded prefix.
 unsafe impl buffer::raw::Consume for Buf<'_> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Consumed<'_, Self, MAX>) {
-        Self::advance(buffer::raw::Selection::from(prefix));
+    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, Prefix<MAX>>) {
+        Self::advance(buffer::raw::Input::from(prefix));
     }
 }
 
 // SAFETY: This immutable view retains the same backing range or copies its exact bytes.
 // Successful retention writes the original place once; decline and errors leave it untouched.
 unsafe impl<'d> hold::raw::Retain<'d> for Buf<'d> {
-    fn try_retain<T: From<hold::Retained<'d>> + From<storage::Owned<resident::Budget<'d>>>>(
+    fn try_retain<
+        T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>,
+    >(
         view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-        place: &mut std::mem::MaybeUninit<T>,
+        place: &mut MaybeUninit<T>,
     ) -> Result<(), hold::Error> {
-        if Buf::try_share(&view, budget, (), place)? {
+        if Buf::try_owner(&view, budget, (), place)? {
             return Ok(());
         }
         Self::try_copy(view, budget, place)
     }
 
-    fn try_retain_with<T: From<hold::Retained<'d>>>(
+    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
         view: buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
         limit: usize,
-        place: &mut std::mem::MaybeUninit<T>,
+        place: &mut MaybeUninit<T>,
     ) -> Result<bool, hold::Error> {
-        Ok(Buf::try_share(&view, budget, resident::Cap(limit), place)?)
+        Ok(Buf::try_owner(&view, budget, resident::Cap(limit), place)?)
     }
 }
 
 impl<'d> Buf<'d> {
-    #[inline(always)]
-    fn try_share<A: resident::Admission, T: From<hold::Retained<'d>>>(
+    fn try_owner<A: resident::Admission, T: From<storage::Shared<hold::Owner<'d>>>>(
         plan: &buffer::View<'_, Self>,
         budget: &resident::Budget<'d>,
-        admission: A,
-        place: &mut std::mem::MaybeUninit<T>,
+        gate: A,
+        place: &mut MaybeUninit<T>,
     ) -> Result<bool, resident::AllocError> {
         use buffer::raw::Retain as _;
-        use storage::regions::ResidentBacking as _;
+        use resident::Backing as _;
 
-        let backing = if !plan.is_empty()
-            && let State::Live(backing) = &plan.source.backing
-        {
-            backing
-        } else {
-            place.write(T::from(hold::Retained::EMPTY));
+        if plan.is_empty() {
+            place.write(T::from(storage::Shared::<hold::Owner<'d>>::EMPTY));
             return Ok(true);
-        };
-        let owner = match backing {
-            Backing::Warm(cursor) | Backing::Accounted(cursor) => {
-                let Some(owner) = owners::Account::try_bind(cursor, budget, admission)? else {
+        }
+        let owner = match &plan.source.backing {
+            State::Empty | State::Cold(_) => {
+                place.write(T::from(storage::Shared::<hold::Owner<'d>>::EMPTY));
+                return Ok(true);
+            }
+            State::Warm(cursor) | State::Accounted(cursor) => {
+                let Some(owner) = owners::Account::try_bind(cursor, budget, gate)? else {
                     return Ok(false);
                 };
                 resident::Kind::Accounted(owner)
             }
-            Backing::Local(state) => {
-                let additional = state
+            State::Local(state) => {
+                let extra = state
                     .buf
                     .additional(*budget, state.capacity().get() as usize);
-                if admission.check(*budget, additional).is_break() {
+                if gate.check(*budget, extra).is_break() {
                     return Ok(false);
                 }
                 let owner = state
@@ -388,9 +382,9 @@ impl<'d> Buf<'d> {
                 resident::Kind::Resident(owner)
             }
         };
-        let owner = storage::regions::retained::Owner::shared(owner);
+        let owner = hold::Owner(hold::Backing::Shared(resident::State(owner)));
         // SAFETY: the admitted owner retains this exact initialized selection.
-        let owner = unsafe { hold::Retained::assume(plan.as_slice(), owner) };
+        let owner = unsafe { regions::Extent::from_bytes(plan.as_slice()).bind(owner) };
         place.write(T::from(owner));
         Ok(true)
     }
@@ -411,30 +405,51 @@ const _: () = {
 enum State<'d> {
     Empty,
     Cold(resident::Budget<'d>),
-    Live(Backing<'d>),
+    Warm(pool::Span<owners::Resident<'d>>),
+    Local(window::State<resident::Budget<'d>, { u32::MAX as usize }>),
+    Accounted(pool::Span<owners::Resident<'d>>),
+}
+
+impl<'d> State<'d> {
+    fn try_fresh<I: buffer::raw::Transfer>(
+        reserve: Reserve<&Pool<'d>, (&[u8], owners::Measured<I>)>,
+    ) -> Result<Self, resident::AllocError> {
+        match reserve.buf.mode() {
+            Mode::Local => {
+                let (pool, target, source) = reserve.into_parts();
+                let state = window::State::from_staged(Reserve {
+                    buf: pool.budget(),
+                    target,
+                    source,
+                })?;
+                Ok(Self::Local(state))
+            }
+            Mode::Accounted => {
+                let cursor = pool::Span::try_staged(reserve)?;
+                Ok(Self::Accounted(cursor))
+            }
+        }
+    }
 }
 
 impl State<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Empty | Self::Cold(_) => 0,
-            Self::Live(Backing::Warm(cursor) | Backing::Accounted(cursor)) => cursor.len(),
-            Self::Live(Backing::Local(state)) => state.len() as usize,
+            Self::Warm(cursor) | Self::Accounted(cursor) => cursor.len(),
+            Self::Local(state) => state.len() as usize,
         }
     }
 
     fn capacity(&self) -> usize {
         match self {
             Self::Empty | Self::Cold(_) => 0,
-            Self::Live(Backing::Warm(cursor) | Backing::Accounted(cursor)) => {
-                cursor.capacity().get() as usize
-            }
-            Self::Live(Backing::Local(state)) => state.capacity().get() as usize,
+            Self::Warm(cursor) | Self::Accounted(cursor) => cursor.capacity().get() as usize,
+            Self::Local(state) => state.capacity().get() as usize,
         }
     }
 }
 
 const _: () = {
-    assert!(size_of::<Backing<'static>>() == 3 * size_of::<usize>());
-    assert!(size_of::<State<'static>>() == size_of::<Backing<'static>>());
+    assert!(size_of::<State<'static>>() == 3 * size_of::<usize>());
 };

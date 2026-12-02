@@ -43,7 +43,7 @@ impl<'d> Pool<'d> {
         if budget.capacity() < layout.resident().get() {
             return Err(resident::AllocError::Budget(credit::Error::new(
                 layout.resident(),
-                budget.available(),
+                crate::buffer::raw::Policy::available(*budget),
             )));
         }
         let warm = pool::Pool::try_account(pool::Tally::from(layout), *budget)?;

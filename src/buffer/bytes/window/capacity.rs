@@ -1,6 +1,6 @@
 use std::num;
 
-use crate::buffer::write::consume;
+use crate::buffer::write::consume::{self, Consume as _};
 
 /// One nonzero window capacity bounded by its owning window's ceiling.
 #[repr(transparent)]
@@ -26,7 +26,7 @@ impl<const MAX: usize> Capacity<MAX> {
         slices: &[&[u8]; N],
     ) -> Result<Option<Self>, consume::Error> {
         let () = Self::VALID;
-        let used = snapshot.len();
+        let used = snapshot.remaining();
         let added = consume::Error::checked_end(first, MAX - used, slices)?;
         Ok(num::NonZero::new(added).map(|added| {
             // SAFETY: added is positive and checked_end bounds the sum by MAX, which fits u32.
