@@ -1,38 +1,35 @@
 use std::marker;
 
-use crate::mem::lease;
+use crate::{
+    base::marker::ThreadBound,
+    mem::{self, lease},
+};
 
 /// A single-threaded counter from which refundable reservations are drawn.
 #[repr(transparent)]
 pub struct Ledger<Tag = ()> {
-    remaining: crate::mem::raw::Account,
+    pub(in crate::mem) remaining: mem::raw::Account,
     tag: marker::PhantomData<fn(Tag) -> Tag>,
 }
 
 /// Returns one unit to the exact ledger which created its lease.
 #[repr(transparent)]
 pub struct Return<'source, Tag = ()> {
-    source: &'source crate::mem::raw::Account,
+    source: &'source mem::raw::Account,
     tag: marker::PhantomData<fn(Tag) -> Tag>,
-}
-
-/// A reservation which can split exclusive child leases through shared access.
-#[must_use = "unused quota is returned when the shared reservation is dropped"]
-#[repr(C)]
-pub struct Shared<'source, Tag = (), M = lease::Sealed> {
-    source: &'source crate::mem::raw::Account,
-    remaining: Ledger<Tag>,
-    mode: marker::PhantomData<M>,
 }
 
 /// An exclusive consumable reservation.
 #[must_use = "unused quota is returned when the lease is dropped"]
 #[repr(C)]
 pub struct Lease<'source, Tag = ()> {
-    source: &'source crate::mem::raw::Account,
+    source: &'source mem::raw::Account,
     remaining: usize,
     tag: marker::PhantomData<fn(Tag) -> Tag>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Exhausted;
 
 /// The result of conditionally admitting one item under quota.
 #[must_use = "admission reports whether work was acquired or quota was exhausted"]
@@ -47,12 +44,12 @@ pub enum Admission<T> {
 #[repr(transparent)]
 pub struct Take<'a> {
     remaining: &'a mut usize,
-    thread: crate::base::marker::ThreadBound,
+    thread: ThreadBound,
 }
 
 impl Take<'_> {
+    /// Commits the nonzero debit retained by this exclusive loan.
     pub fn commit(self) {
-        // The private constructor admitted nonzero; this loan prevents changes.
         *self.remaining -= 1;
     }
 }
@@ -60,7 +57,7 @@ impl Take<'_> {
 impl<Tag> Ledger<Tag> {
     pub const fn new(left: usize) -> Self {
         Self {
-            remaining: crate::mem::raw::Account::new(left),
+            remaining: mem::raw::Account::new(left),
             tag: marker::PhantomData,
         }
     }
@@ -71,63 +68,23 @@ impl<Tag> Ledger<Tag> {
 
     /// Replaces the available quota after every reservation has ended.
     pub fn reset(&mut self, left: usize) {
-        self.remaining = crate::mem::raw::Account::new(left);
+        self.remaining = mem::raw::Account::new(left);
     }
 
-    pub fn take(&self) -> Option<()> {
+    pub fn take(&self) -> Result<(), Exhausted> {
         self.remaining.reserve(1)
     }
 
     /// Reserves one refundable unit whose owner may consume its parts.
-    pub fn open(&self) -> Option<crate::mem::Lease<Return<'_, Tag>, lease::Open>> {
-        self.take()?;
-        Some(crate::mem::Lease::open(
+    pub fn open(&self) -> Option<mem::Lease<Return<'_, Tag>, lease::Open>> {
+        self.take().ok()?;
+        Some(mem::Lease::open(
             Return {
                 source: &self.remaining,
                 tag: marker::PhantomData,
             },
             (),
         ))
-    }
-}
-
-impl<'source, Tag, M> Shared<'source, Tag, M> {
-    pub fn reserve<SourceTag>(source: &'source Ledger<SourceTag>, count: usize) -> Option<Self> {
-        let source = &source.remaining;
-        source.reserve(count)?;
-        Some(Self {
-            source,
-            remaining: Ledger::new(count),
-            mode: marker::PhantomData,
-        })
-    }
-
-    pub fn reserve_up<SourceTag>(source: &'source Ledger<SourceTag>, limit: usize) -> Self {
-        Self {
-            source: &source.remaining,
-            remaining: Ledger::new(source.remaining.reserve_up(limit)),
-            mode: marker::PhantomData,
-        }
-    }
-
-    pub fn reserve_all<SourceTag>(source: &'source Ledger<SourceTag>) -> Self {
-        Self::reserve_up(source, usize::MAX)
-    }
-
-    pub fn lease_up_to<ChildTag>(&self, limit: usize) -> Lease<'_, ChildTag> {
-        Lease::reserve_up(&self.remaining, limit)
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.remaining.remaining()
-    }
-}
-
-impl<Tag> Shared<'_, Tag, lease::Open> {
-    /// # Safety
-    /// `unused` is this reservation's exact unused quota, excluding outstanding debits.
-    pub unsafe fn settle(&mut self, unused: usize) {
-        self.remaining.reset(unused);
     }
 }
 
@@ -157,7 +114,7 @@ impl<'source, Tag> Lease<'source, Tag> {
         }
         Some(Take {
             remaining: &mut self.remaining,
-            thread: crate::base::marker::ThreadBound::NEW,
+            thread: ThreadBound::NEW,
         })
     }
 }
@@ -168,13 +125,7 @@ impl<Tag> Drop for Lease<'_, Tag> {
     }
 }
 
-impl<Tag, M> Drop for Shared<'_, Tag, M> {
-    fn drop(&mut self) {
-        self.source.refund_spare(self.remaining.remaining());
-    }
-}
-
-impl<Tag> crate::mem::Return for Return<'_, Tag> {
+impl<Tag> mem::Return for Return<'_, Tag> {
     type Item = ();
 
     fn return_item(self, (): Self::Item) {
@@ -183,26 +134,21 @@ impl<Tag> crate::mem::Return for Return<'_, Tag> {
 }
 
 const _: () = {
-    use std::mem;
+    use std::mem::{align_of, size_of};
 
-    assert!(mem::size_of::<Ledger>() == mem::size_of::<usize>());
-    assert!(mem::align_of::<Ledger>() == mem::align_of::<usize>());
-    assert!(mem::size_of::<Return<'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<crate::mem::Lease<Return<'static>>>() == mem::size_of::<usize>());
+    assert!(size_of::<Ledger>() == size_of::<usize>());
+    assert!(align_of::<Ledger>() == align_of::<usize>());
+    assert!(size_of::<Return<'static>>() == size_of::<usize>());
+    assert!(size_of::<mem::Lease<Return<'static>>>() == size_of::<usize>());
+    assert!(size_of::<Option<mem::Lease<Return<'static>>>>() == size_of::<usize>());
+    assert!(size_of::<mem::Lease<Return<'static>, lease::Open>>() == size_of::<usize>());
     assert!(
-        mem::size_of::<Option<crate::mem::Lease<Return<'static>>>>() == mem::size_of::<usize>()
+        size_of::<Option<mem::Lease<Return<'static>, lease::Open>>>()
+            == size_of::<usize>()
     );
-    assert!(
-        mem::size_of::<crate::mem::Lease<Return<'static>, lease::Open>>()
-            == mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<Option<crate::mem::Lease<Return<'static>, lease::Open>>>()
-            == mem::size_of::<usize>()
-    );
-    assert!(mem::size_of::<Shared<'static>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Shared<'static, (), lease::Open>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Lease<'static>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Admission<usize>>() == 2 * mem::size_of::<usize>());
-    let _: [(); mem::size_of::<Option<Take<'static>>>()] = [(); mem::size_of::<usize>()];
+    assert!(size_of::<mem::raw::Shared<'_>>() == 2 * size_of::<usize>());
+    assert!(size_of::<mem::raw::Shared<'_, (), lease::Open>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Lease<'static>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Admission<usize>>() == 2 * size_of::<usize>());
+    let _: [(); size_of::<Option<Take<'_>>>()] = [(); size_of::<usize>()];
 };

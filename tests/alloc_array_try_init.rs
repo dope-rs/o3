@@ -3,7 +3,7 @@ pub mod common;
 use std::{cell::Cell, hint, iter, mem};
 
 use common::{Order, alloc::system::Tracker};
-use o3::alloc::{self, array};
+use o3::alloc::array;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -13,7 +13,7 @@ fn retains_final_addresses() {
     let bytes = 3 * mem::size_of::<usize>();
     let ((), activity) = Tracker::measure(|| {
         let block =
-            array::Block::<mem::MaybeUninit<usize>, _>::try_new(3usize, ()).expect("allocation");
+            array::raw::Block::<mem::MaybeUninit<usize>, _>::try_new(3usize, ()).expect("allocation");
         let block = block
             .try_init(|slot| Ok::<_, ()>(slot.as_ptr().addr()))
             .expect("initialization");
@@ -32,7 +32,7 @@ fn failure_drops_prefix() {
     let (result, activity) = Tracker::measure(|| {
         let drops = &drops;
         let factory = Order(drops, 8);
-        let block = array::Block::try_new(4usize, Order(drops, 9)).expect("allocation");
+        let block = array::raw::Block::try_new(4usize, Order(drops, 9)).expect("allocation");
         block.try_init(move |_| {
             let _ = &factory;
             digit += 1;
@@ -55,7 +55,7 @@ fn status_drops_value() {
     let (result, activity) = Tracker::measure(|| {
         let drops = &drops;
         let factory = Order(drops, 8);
-        let mut block = array::Block::try_new(4usize, Order(drops, 9)).expect("allocation");
+        let mut block = array::raw::Block::try_new(4usize, Order(drops, 9)).expect("allocation");
         // SAFETY: the third position is in bounds. Initialize only its scalar field so
         // the source can observe the write without reading an uninitialized Order.
         let third = unsafe { &raw mut (*block.as_mut_ptr().add(2).cast::<Order<'_>>()).1 };
@@ -74,7 +74,7 @@ fn status_drops_value() {
             })
         });
         // SAFETY: at most four values can be produced, in order.
-        unsafe { alloc::raw::try_fill(block, values) }
+        unsafe { block.try_fill(values) }
     });
     assert!(matches!(result, Err(17)));
     assert_eq!(drops.get(), Some(12389));
@@ -86,7 +86,7 @@ fn clones_slice() {
     for (source, expected, count) in [(&[][..], 0, 0), (&[3u8, 1, 2][..], 312, 1)] {
         let mut seen = 0;
         let ((), activity) = Tracker::measure(|| {
-            let block = array::Block::try_clone(source, |value| {
+            let block = array::raw::Block::try_clone(source, |value| {
                 seen = seen * 10 + usize::from(*value);
                 Ok(*value)
             })

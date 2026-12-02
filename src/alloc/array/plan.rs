@@ -23,8 +23,8 @@ impl<T, E: alloc::raw::Extent> Plan<T, E> {
     pub fn try_allocate<S>(
         self,
         state: S,
-    ) -> Result<array::Block<mem::MaybeUninit<T>, E, S>, alloc::Exhausted> {
-        Ok(array::Block {
+    ) -> Result<array::raw::Block<mem::MaybeUninit<T>, E, S>, alloc::Exhausted> {
+        Ok(array::raw::Block {
             pointer: alloc::raw::LayoutExt::try_allocate(self.layout())?,
             extent: self.extent,
             state,

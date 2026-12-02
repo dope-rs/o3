@@ -1,5 +1,3 @@
-#![doc = include_str!("../README.md")]
-
 pub mod alloc;
 pub mod base;
 pub mod buffer;

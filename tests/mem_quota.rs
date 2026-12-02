@@ -1,13 +1,16 @@
 pub mod common;
 
+use std::mem::forget;
+
 use common::mem::{Child, Root};
-use o3::mem::quota::{Lease, Ledger, Shared};
+use o3::mem::{self, lease};
+use o3::mem::quota::{Lease, Ledger};
 
 #[test]
 fn refunds_unused_quota() {
     let ledger = Ledger::<Root>::new(5);
     {
-        let mut shared = Shared::<Root, o3::mem::lease::Open>::reserve(&ledger, 4)
+        let mut shared = mem::raw::Shared::<Root, lease::Open>::reserve(&ledger, 4)
             .expect("ledger begins with five units");
         assert_eq!(ledger.remaining(), 1);
 
@@ -29,7 +32,7 @@ fn refunds_unused_quota() {
 #[test]
 fn preserves_reservations() {
     let ledger = Ledger::<Root>::new(3);
-    assert!(Shared::<Root>::reserve(&ledger, 4).is_none());
+    assert!(mem::raw::Shared::<Root>::reserve(&ledger, 4).is_none());
     assert_eq!(ledger.remaining(), 3);
 
     {
@@ -54,7 +57,7 @@ fn charges_acquired_item() {
     let mut lease = Lease::<Child>::reserve_all(&ledger);
     drop(lease.take().expect("one admitted unit"));
     assert_eq!(lease.remaining(), 1);
-    std::mem::forget(lease.take().expect("uncharged exclusive loan"));
+    forget(lease.take().expect("uncharged exclusive loan"));
     assert_eq!(lease.remaining(), 1);
     lease.take().expect("acquisition succeeded").commit();
     assert_eq!(lease.remaining(), 0);
@@ -68,7 +71,7 @@ fn debits_before_reentry() {
     assert_eq!(ledger.remaining(), 1);
     let second = ledger.open().expect("nested reservation");
     assert_eq!(ledger.remaining(), 0);
-    assert!(ledger.take().is_none());
+    assert!(ledger.take().is_err());
     drop(second);
     assert_eq!(ledger.remaining(), 1);
     ledger.take().expect("refunded nested unit");
@@ -84,12 +87,13 @@ fn returns_full_width() {
     let source = Ledger::<Root>::new(usize::MAX);
     let other = Ledger::<Root>::new(7);
     {
-        let empty = Shared::<Child>::reserve(&source, 0).expect("zero quota fits");
+        let empty = mem::raw::Shared::<Child>::reserve(&source, 0).expect("zero quota fits");
         assert_eq!(empty.remaining(), 0);
         assert_eq!(source.remaining(), usize::MAX);
     }
     {
-        let shared = Shared::<Child>::reserve(&source, usize::MAX).expect("full width fits");
+        let shared =
+            mem::raw::Shared::<Child>::reserve(&source, usize::MAX).expect("full width fits");
         assert_eq!(source.remaining(), 0);
         {
             let tail = shared.lease_up_to::<Child>(1);

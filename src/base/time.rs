@@ -119,7 +119,7 @@ impl<U> Unix<U> {
 
 impl Unix<Nanos> {
     pub fn try_add(self, duration: time::Duration) -> Result<Self, Add> {
-        let Some(ticks) = Self::nanos(duration) else {
+        let Ok(ticks) = u64::try_from(duration.as_nanos()) else {
             return Err(Add::Scale { at: self, duration });
         };
         match self.0.checked_add(ticks) {
@@ -129,17 +129,13 @@ impl Unix<Nanos> {
     }
 
     pub fn try_sub(self, duration: time::Duration) -> Result<Self, Sub> {
-        let Some(ticks) = Self::nanos(duration) else {
+        let Ok(ticks) = u64::try_from(duration.as_nanos()) else {
             return Err(Sub::Scale { at: self, duration });
         };
         match self.0.checked_sub(ticks) {
             Some(ticks) => Ok(Self::new(ticks)),
             None => Err(Sub::Range { at: self, duration }),
         }
-    }
-
-    fn nanos(duration: time::Duration) -> Option<u64> {
-        u64::try_from(duration.as_nanos()).ok()
     }
 
     pub const fn floor_millis(self) -> Unix<Millis> {

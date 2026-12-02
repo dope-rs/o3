@@ -23,10 +23,6 @@ impl<T, E> Rejected<T, E> {
         (self.value, self.error)
     }
 
-    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> Rejected<U, E> {
-        Rejected::new(map(self.value), self.error)
-    }
-
     pub fn discard(self) -> E {
         self.error
     }

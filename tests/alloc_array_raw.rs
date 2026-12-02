@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell, hint, mem, num, rc::Rc};
+use std::{array::from_fn, cell, hint, mem, num, rc::Rc};
 
 use common::alloc::{
     AlignedZst, EmptyRows, Plan, Rows, Wrapped,
@@ -23,7 +23,7 @@ fn planes_own_roots() {
     let ((), activity) = Tracker::measure(|| {
         let drops = &drops;
         let calls = &calls;
-        let block = alloc::raw::Block::try_from_fn(
+        let block = alloc::raw::Uninit::try_from_fn(
             plan,
             Owner {
                 drops,
@@ -58,7 +58,7 @@ fn planes_parts() {
     let calls = cell::Cell::new(0);
     let bytes = alloc::raw::Shape::layout(&Rows).size();
     let ((), activity) = Tracker::measure(|| {
-        let block = alloc::raw::Block::try_parts(Rows, (), |index| {
+        let block = alloc::raw::Uninit::try_parts(Rows, (), |index| {
             calls.set(calls.get() + 1);
             (index as u8, index as u16 + 10)
         })
@@ -114,7 +114,7 @@ fn planes_own_extra() {
     let ((), activity) = Tracker::measure(|| {
         let drops = &drops;
         let calls = &calls;
-        let mut block = alloc::raw::Block::try_planes(
+        let mut block = alloc::raw::Uninit::try_planes(
             plan,
             (),
             move |index| {
@@ -162,7 +162,7 @@ fn planes_extra_failure() {
     let plan = Plan::<u8, u64, Aligned>::try_new(3, 2).expect("representable three-plane layout");
     let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
-            alloc::raw::Block::try_planes(
+            alloc::raw::Uninit::try_planes(
                 plan,
                 (),
                 |index| {
@@ -185,7 +185,7 @@ fn planes_extra_failure() {
 fn planes_extra_empty() {
     let plan =
         Plan::<u8, u64, Aligned>::try_new(0, 2).expect("empty root with aligned auxiliary plane");
-    let block = alloc::raw::Block::try_planes(plan, (), |_| (0, Aligned(0)), |index| index as u64)
+    let block = alloc::raw::Uninit::try_planes(plan, (), |_| (0, Aligned(0)), |index| index as u64)
         .expect("tail-only allocation");
     assert!(block.as_ref().is_empty());
     assert!(block.values().is_empty());
@@ -197,7 +197,7 @@ fn planes_zero_size() {
     let calls = cell::Cell::new(0);
     let ((), activity) = Tracker::measure(|| {
         Tracker::fail_after(0, || {
-            let block = alloc::raw::Block::try_from_fn(
+            let block = alloc::raw::Uninit::try_from_fn(
                 Plan::<u64, u64>::try_new(0, 0).expect("representable plane layouts"),
                 (),
                 |_| {
@@ -212,7 +212,7 @@ fn planes_zero_size() {
             .expect("empty planes");
             assert!(block.as_ref().is_empty());
             assert!(block.tail().is_empty());
-            let block = alloc::raw::Block::try_from_fn(
+            let block = alloc::raw::Uninit::try_from_fn(
                 Plan::<(), ()>::try_new(3, 2).expect("representable plane layouts"),
                 (),
                 |_| (),
@@ -229,19 +229,19 @@ fn planes_zero_size() {
 
 #[test]
 fn block_recovery() {
-    use o3::alloc::array::Block;
+    use o3::alloc::array;
 
     let state = Rc::new(());
     let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
-            Block::<mem::MaybeUninit<u64>, _, _>::try_new(7_usize, state.clone())
+            array::raw::Block::<mem::MaybeUninit<u64>, _, _>::try_new(7_usize, state.clone())
         })
     });
     assert!(matches!(result, Err(alloc::Error::Exhausted)));
     assert_eq!(Rc::strong_count(&state), 1);
     assert!(activity == Activity::default());
     let (overflow, activity) = Tracker::activity(|| {
-        Block::<mem::MaybeUninit<u64>, _, _>::try_new(usize::MAX, state.clone())
+        array::raw::Block::<mem::MaybeUninit<u64>, _, _>::try_new(usize::MAX, state.clone())
     });
     assert!(matches!(overflow, Err(alloc::Error::Overflow)));
     assert_eq!(Rc::strong_count(&state), 1);
@@ -295,22 +295,22 @@ fn plan_limits() {
 
 #[test]
 fn wrapped_migration() -> Result<(), alloc::Error> {
-    use alloc::array::Block;
+    use alloc::array;
 
     let released = {
         let mut owner = Wrapped {
-            block: Block::try_new(5, (3, 0))?,
+            block: array::raw::Block::try_new(5, (3, 0))?,
         };
         for (index, value) in [(3, 10), (4, 20), (0, 30), (1, 40)] {
             owner.block[index].write(alloc::BoxExt::try_new(value)?);
             owner.block.state_mut().1 += 1;
         }
-        let spare = Block::try_new(8, ()).expect("replacement allocation");
+        let spare = array::raw::Block::try_new(8, ()).expect("replacement allocation");
         let (state, trace) = Tracker::activity(|| {
             // SAFETY: the two runs transfer all four initialized values from
             // the five-slot owner into disjoint slots of the empty eight-slot spare.
             unsafe {
-                alloc::raw::relocate(&mut owner.block, spare, [(3, 0, 2), (0, 2, 2)]);
+                owner.block.relocate(spare, [(3, 0, 2), (0, 2, 2)]);
             }
             let state = *owner.block.state();
             *owner.block.state_mut() = (0, 4);
@@ -321,7 +321,7 @@ fn wrapped_migration() -> Result<(), alloc::Error> {
         assert_eq!(trace.deallocations, 1);
         assert_eq!(owner.block.len(), 8);
         let (head, _) = *owner.block.state();
-        let values: [u64; 4] = std::array::from_fn(|index| {
+        let values: [u64; 4] = from_fn(|index| {
             let slot = &owner.block[(head + index) % owner.block.len()];
             // SAFETY: the owner retains this initialized logical prefix.
             **unsafe { slot.assume_init_ref() }
