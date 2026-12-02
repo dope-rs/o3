@@ -54,12 +54,12 @@ impl<'a> fixed::Operation<resident::Domain, Item<'a>, Context> for Run<'a> {
 
     fn run<'d>(
         self,
-        _: brand::Token<brand::Identity<'d>>,
+        _: region::Token<brand::Identity<'d>>,
         regions: (
             region::Token<region::Identity<'d>>,
             region::Token<region::Identity<'d, 1>>,
         ),
-        root: provided::Root<'d, Item<'a>, Context, ()>,
+        root: provided::raw::Root<'d, Item<'a>, Context, ()>,
         domain: pin::Pin<&'d mut resident::Domain>,
         mut terminal: fixed::Loan<'d, Self::Terminal>,
     ) -> (Self::Output, fixed::End<'d, Self::Terminal, Closed>)
@@ -73,7 +73,7 @@ impl<'a> fixed::Operation<resident::Domain, Item<'a>, Context> for Run<'a> {
                 .map_err(Error::Budget)?;
             for bytes in [*b"held", *b"live"] {
                 let vacant = root.try_vacant().map_err(Error::Full)?;
-                let item = (bytes, Counted(self.drops));
+                let item = Item(bytes, Counted(self.drops));
                 // SAFETY: Context's layout is exactly this item's initialized four bytes.
                 let owner = unsafe { buffer::raw::Fixed::insert(vacant, item) };
                 let held = owner
@@ -95,12 +95,12 @@ impl<'a> fixed::Operation<resident::Domain, Item<'a>, Context> for Reuse<'a> {
 
     fn run<'d>(
         self,
-        _: brand::Token<brand::Identity<'d>>,
+        _: region::Token<brand::Identity<'d>>,
         regions: (
             region::Token<region::Identity<'d>>,
             region::Token<region::Identity<'d, 1>>,
         ),
-        root: provided::Root<'d, Item<'a>, Context, ()>,
+        root: provided::raw::Root<'d, Item<'a>, Context, ()>,
         domain: pin::Pin<&'d mut resident::Domain>,
         mut terminal: fixed::Loan<'d, Self::Terminal>,
     ) -> (Self::Output, fixed::End<'d, Self::Terminal, Closed>)
@@ -116,11 +116,11 @@ impl<'a> fixed::Operation<resident::Domain, Item<'a>, Context> for Reuse<'a> {
             let second = root.try_vacant().map_err(Error::Full)?;
             // SAFETY: Context projects the complete initialized four-byte items.
             let first =
-                unsafe { buffer::raw::Fixed::insert(first, (*b"held", Counted(self.drops))) }
+                unsafe { buffer::raw::Fixed::insert(first, Item(*b"held", Counted(self.drops))) }
                     .into_shared();
             // SAFETY: this independent vacancy retains the same fixed layout.
             let second =
-                unsafe { buffer::raw::Fixed::insert(second, (*b"live", Counted(self.drops))) }
+                unsafe { buffer::raw::Fixed::insert(second, Item(*b"live", Counted(self.drops))) }
                     .into_shared();
             let held = first.try_account(&budget).map_err(Error::Account)?;
             let alias = held
@@ -171,7 +171,14 @@ impl<'a> fixed::Release<Terminal<'a>, Item<'a>> for Closed {
     }
 }
 
-type Item<'a> = ([u8; 4], Counted<&'a Cell<Option<usize>>>);
+#[derive(Debug)]
+pub struct Item<'a>(pub [u8; 4], pub Counted<&'a Cell<Option<usize>>>);
+
+impl AsMut<[u8]> for Item<'_> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
 
 pub struct Context;
 

@@ -53,7 +53,7 @@ impl<'id, S: buffer::raw::Store> Owner<'id, &mut S> {
     }
 }
 
-impl<'id, 'd> Owner<'id, resident::Shared<'d>> {
+impl<'id, 'd> Owner<'id, storage::Shared<resident::State<'d>>> {
     /// Retains this same immutable extent and identity through the exact clone.
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
@@ -91,7 +91,9 @@ where
 impl<'id, S: buffer::raw::Store> Owner<'id, S> {
     pub fn project(mut self, range: scope::Range<'id>) -> S {
         // SAFETY: this invariant owner identity binds the range to its unchanged storage.
-        S::project(unsafe { buffer::raw::Slice::from_parts(&mut self.storage, range) });
+        S::project(unsafe {
+            buffer::raw::Input::from_parts(&mut self.storage, range.into_inner())
+        });
         self.storage
     }
 }

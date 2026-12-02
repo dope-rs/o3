@@ -8,13 +8,14 @@ use std::{hint, num::NonZero};
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
     alloc,
-    base::num::bounded::U32,
+    base::num::bounded::raw::U32,
     buffer::{
+        self,
         bytes::{Prefix, Source, TryRetain, bounded, bounded::raw::Input, window::reserve},
-        hold::ranges,
-        resident::{self, copy},
+        hold::{self, ranges},
+        resident,
         segments,
-        storage::{self, Shared},
+        storage::{self, Shared, alloc::Error, backing},
         write::consume::Consume as _,
     },
 };
@@ -31,7 +32,7 @@ fn retains_copy_charge() {
                 let charge = budget.try_charge(1).expect("one byte charge");
                 let result = budget.try_copy(&source);
                 assert!(matches!(result,
-                    Err(copy::Error::Budget(error))
+                    Err(Error::Budget(error))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(3), 3)
                 ));
                 assert_eq!(charge.capacity(), 1);
@@ -40,9 +41,9 @@ fn retains_copy_charge() {
                 let (copied, activity) = Tracker::counts(|| budget.try_copy(&source));
                 let copied = copied.expect("four byte budget");
                 assert_eq!(activity, [1, 0]);
-                assert_eq!(copied.as_slice(), b"body");
+                assert_eq!(copied.as_ref(), b"body");
                 assert_eq!(budget.resident(), 4);
-                let pointer = copied.as_ptr();
+                let pointer = copied.as_ref().as_ptr();
                 let (selected, hot) =
                     Tracker::measure(|| copied.try_clone().expect("retained edge").project(1..3));
                 let selected = selected.expect("buffer transition accepted");
@@ -50,11 +51,11 @@ fn retains_copy_charge() {
                 assert_eq!(hot, [0; 4]);
                 (selected, pointer)
             };
-            assert_eq!(selected.as_slice(), b"od");
-            assert_eq!(selected.as_ptr(), pointer.wrapping_add(1));
+            assert_eq!(selected.as_ref(), b"od");
+            assert_eq!(selected.as_ref().as_ptr(), pointer.wrapping_add(1));
             assert_eq!(budget.resident(), 4);
             selected.try_consume(1).expect("one byte prefix");
-            assert_eq!(selected.as_slice(), b"d");
+            assert_eq!(selected.as_ref(), b"d");
             assert_eq!(budget.resident(), 4);
             selected.try_consume(1).expect("last byte");
             assert!(selected.is_empty());
@@ -72,7 +73,7 @@ fn copy_failure() {
             let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
             assert!(matches!(
                 result,
-                Err(copy::Error::Allocation(alloc::Exhausted))
+                Err(Error::Allocation(alloc::Exhausted))
             ));
             assert_eq!(budget.resident(), 0);
             assert_eq!(source.as_ref(), b"body");
@@ -80,7 +81,7 @@ fn copy_failure() {
                 let copied = budget
                     .try_copy(&source)
                     .expect("retry uses restored credit");
-                assert_eq!(copied.as_slice(), b"body");
+                assert_eq!(copied.as_ref(), b"body");
                 assert_eq!(budget.resident(), 4);
             }
             assert_eq!(budget.resident(), 0);
@@ -158,67 +159,67 @@ fn retain_costs_match() {
     let (result, allocs) = Tracker::count(|| source.try_retain());
     let copied = result.expect("borrowed bytes must retain into owned storage");
     assert_eq!(allocs, 1);
-    assert_eq!(copied.as_slice(), borrowed);
-    assert_ne!(copied.as_slice().as_ptr(), borrowed.as_ptr());
+    assert_eq!(copied.as_ref(), borrowed);
+    assert_ne!(copied.as_ref().as_ptr(), borrowed.as_ptr());
 
     let shared =
         (storage::Shared::try_copy(b"shared")).expect("shared storage backing must allocate");
-    let pointer = shared.as_slice().as_ptr();
+    let pointer = shared.as_ref().as_ptr();
     let (result, allocs) = Tracker::count(|| TryRetain::try_retain(shared));
     let retained = result.expect("shared storage must retain without allocation");
     assert_eq!(allocs, 0);
-    assert_eq!(retained.as_slice().as_ptr(), pointer);
+    assert_eq!(retained.as_ref().as_ptr(), pointer);
 
     let shared =
         (storage::Shared::try_copy(b"source")).expect("owned source backing must allocate");
-    let pointer = shared.as_slice().as_ptr();
+    let pointer = shared.as_ref().as_ptr();
     let source = Source::Owned(shared);
     assert_eq!(source.as_ref(), b"source");
     let (result, allocs) = Tracker::count(|| source.try_retain());
     let retained = result.expect("owned source must retain without allocation");
     assert_eq!(allocs, 0);
-    assert_eq!(retained.as_slice().as_ptr(), pointer);
-    assert_eq!(retained.as_slice(), b"source");
+    assert_eq!(retained.as_ref().as_ptr(), pointer);
+    assert_eq!(retained.as_ref(), b"source");
 }
 
 #[test]
 fn retains_selected_backing() {
     let source = Shared::try_copy(b"_abcdef_").expect("source allocation");
-    let start = source.as_slice().as_ptr();
+    let start = source.as_ref().as_ptr();
     let plain = source
         .try_get(1..7)
         .expect("plain owner")
         .expect("outer range");
     assert_eq!(Tracker::counts(|| drop(source)).1, [0, 0]);
-    assert_eq!(plain.as_slice(), b"abcdef");
-    assert_eq!(plain.as_slice().as_ptr(), start.wrapping_add(1));
+    assert_eq!(plain.as_ref(), b"abcdef");
+    assert_eq!(plain.as_ref().as_ptr(), start.wrapping_add(1));
 
-    let source = resident::Shared::from(plain);
-    let scoped = source
+    let source = storage::Shared::<resident::State<'_>>::from(plain);
+    let scoped = buffer::View::new(&source)
         .get(1..5)
         .expect("inner range")
         .try_own()
         .expect("retained owner")
         .expect("independent backing");
-    let empty = source
+    let empty = buffer::View::new(&source)
         .get(2..2)
         .expect("empty range")
         .try_own()
         .expect("empty owner")
         .expect("independent empty");
     assert_eq!(Tracker::counts(|| drop(source)).1, [0, 0]);
-    assert_eq!(scoped.as_slice(), b"bcde");
-    assert_eq!(scoped.as_slice().as_ptr(), start.wrapping_add(2));
+    assert_eq!(scoped.as_ref(), b"bcde");
+    assert_eq!(scoped.as_ref().as_ptr(), start.wrapping_add(2));
     assert_eq!(Tracker::counts(|| drop(scoped)).1, [0, 1]);
     assert!(empty.is_empty());
-    assert!(empty.backing().is_none());
+    assert!(backing::View::from_plain(&empty).is_none());
 }
 
 #[test]
 fn validates_compact_ranges() {
     let source = b"_ab__cde_".as_slice();
     let spans = [(1, 3), (5, 8)];
-    let ranges = ranges::Set::<_, u16>::try_new(source, &spans, 5);
+    let ranges = hold::raw::Set::<_, u16>::try_new(source, &spans, 5);
     let set = ranges.expect("complete compact ranges must validate");
     let parts = set.iter().map(|view| view.as_slice()).collect::<Vec<_>>();
 
@@ -227,7 +228,7 @@ fn validates_compact_ranges() {
     assert_eq!(set.len(), 5);
     assert!(set.count() == segments::Count::TWO);
     assert!(matches!(
-        ranges::Set::<_, u16>::try_new(source, &[(1, 10)], 9)
+        hold::raw::Set::<_, u16>::try_new(source, &[(1, 10)], 9)
             .map_err(|rejected| rejected.into_parts().1),
         Err(ranges::Error::Bounds {
             index: 0,
@@ -246,12 +247,12 @@ fn hot_paths_do_not_alloc() {
             .try_get(64..4_032)
             .expect("range retention must fit")
             .expect("range must belong to the shared backing");
-        hint::black_box(view.as_slice());
+        hint::black_box(view.as_ref());
         let sibling = shared.try_clone().expect("retained edge must fit");
         let view = sibling
             .project(64..4_032)
             .expect("buffer transition accepted");
-        hint::black_box(view.as_slice());
+        hint::black_box(view.as_ref());
     });
     assert_eq!(allocs, 0);
 }

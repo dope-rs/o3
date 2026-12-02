@@ -2,9 +2,14 @@ pub mod common;
 
 use std::mem::MaybeUninit;
 
-use common::alloc::system::{Activity, Tracker};
+use common::{
+    alloc::system::{Activity, Tracker},
+    buffer::domain::Capacity,
+};
 use o3::buffer::{
-    self, bytes, pool,
+    self, bytes,
+    hold::Retained,
+    pool,
     write::{self, Sink, consume::Consume},
 };
 
@@ -126,9 +131,7 @@ fn bounds_admitted_writes() {
     let identity = String::from("frame");
     let origin = identity.as_ptr();
     let result = Limit::try_from(span, 7, identity);
-    let Err((span, identity, error)) = result else {
-        panic!("quota admitted");
-    };
+    let (span, identity, error) = result.err().expect("quota exceeds the remaining capacity");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (7, 6));
     assert_eq!(span.as_ref(), b"ef");
@@ -142,7 +145,9 @@ fn bounds_admitted_writes() {
         .as_ref()
         .expect("required fixture outcome");
     let result = limit.try_extend(b"jkl");
-    let error = result.expect_err("physical capacity does not authorize a larger quota");
+    let error = result
+        .err()
+        .expect("physical capacity does not authorize a larger quota");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (3, 2));
     assert_eq!(limit.remaining(), 2);
@@ -192,7 +197,8 @@ fn admits_before_acquiring() {
         limit.try_extend(b"abc").expect("the first three bytes fit");
         let error = limit
             .try_extend(b"def")
-            .expect_err("the remaining quota is smaller than physical capacity");
+            .err()
+            .expect("the remaining quota is smaller than physical capacity");
         let (required, room) = error.into_parts();
         assert_eq!((required.get(), room), (3, 2));
         assert_eq!((limit.remaining(), limit.as_ref()), (2, &b"abc"[..]));
@@ -240,7 +246,9 @@ fn appends_in_place() {
         .try_consume(8)
         .expect("the initialized head and body must fit");
     let result = cursor.try_consume(usize::MAX);
-    let error = result.expect_err("an oversized consume must preserve the initialized suffix");
+    let error = result
+        .err()
+        .expect("an oversized consume must preserve the initialized suffix");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (usize::MAX, 4));
     assert_eq!(cursor.as_ref(), b"tail");
@@ -283,7 +291,7 @@ fn fills_in_place() {
 fn retains_beyond_pool() {
     use o3::buffer::{View, hold::raw::Retain};
 
-    common::buffer::domain::Capacity(0)
+    Capacity(0)
         .try_scope(|budget| {
             let scope;
             let retained = {
@@ -294,7 +302,7 @@ fn retains_beyond_pool() {
                 let plan = View::new(&source).try_get(1..6).expect("range");
                 let pointer = plan.as_slice().as_ptr();
                 scope = Tracker::begin();
-                let mut retained = MaybeUninit::<buffer::hold::Retained<'_>>::uninit();
+                let mut retained = MaybeUninit::<Retained<'_>>::uninit();
                 Retain::try_retain(plan, &budget, &mut retained).expect("independent edge");
                 let retained = unsafe { retained.assume_init() };
                 assert_eq!(retained.as_slice().as_ptr(), pointer);

@@ -1,13 +1,15 @@
-use resident::copy;
-use storage::{provided::account, range};
+use storage::{alloc, provided::account, range};
 
-use crate::buffer::{resident, storage};
+use crate::{
+    buffer::{resident, storage},
+    mem::credit,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Range(range::Error),
     Resident(resident::AllocError),
-    Copy(copy::Error),
+    Copy(alloc::Error<credit::Error>),
     Account(account::Cause),
 }
 
@@ -23,8 +25,8 @@ impl From<resident::AllocError> for Error {
     }
 }
 
-impl From<copy::Error> for Error {
-    fn from(error: copy::Error) -> Self {
+impl From<alloc::Error<credit::Error>> for Error {
+    fn from(error: alloc::Error<credit::Error>) -> Self {
         Self::Copy(error)
     }
 }

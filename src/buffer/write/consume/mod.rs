@@ -1,3 +1,5 @@
+use crate::buffer::{self, bytes::scope::Range};
+
 mod error;
 
 pub mod scope;
@@ -11,16 +13,20 @@ pub trait Consume {
     fn consume_max(&mut self, max: usize) -> usize;
 }
 
-impl Consume for &mut [u8] {
+impl<S: buffer::raw::Store> Consume for S {
     fn remaining(&self) -> usize {
-        self.len()
+        self.as_ref().len()
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), Error> {
-        crate::buffer::bytes::scope::Range::try_consume(self, amount)
+        let end = self.as_ref().len();
+        Error::check(amount, end)?;
+        // SAFETY: admission bounds this suffix within the retained exclusive source.
+        S::project(unsafe { buffer::raw::Input::from_parts(self, amount..end) });
+        Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
-        crate::buffer::raw::Selection::new(self, max).take().len()
+        Range::select_max::<true, _>(self, max)
     }
 }

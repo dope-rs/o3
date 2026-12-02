@@ -5,6 +5,7 @@ pub(in crate::buffer::pool::state) use seal::Seal;
 pub struct Initialized;
 
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct Uninit;
 
 #[doc(hidden)]

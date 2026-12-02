@@ -1,10 +1,11 @@
-use std::{num::NonZero, ops};
+use std::{mem, num::NonZero, ops, ptr};
 
 use crate::{
     alloc,
     buffer::{
-        self, hold, resident, segments, storage,
-        write::{Append, Sink as _, consume},
+        self, pool, resident, segments, storage,
+        storage::regions,
+        write::{self, Append, Sink as _, consume},
     },
     mem::{Rejected, rc},
 };
@@ -34,7 +35,7 @@ impl<T: buffer::raw::Source> NonEmpty<T> {
 }
 
 impl<T> NonEmpty<T> {
-    pub const fn get_ref(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         &self.0
     }
 
@@ -43,44 +44,44 @@ impl<T> NonEmpty<T> {
     }
 }
 
-impl NonEmpty<storage::Owned> {
-    pub fn freeze(self) -> NonEmpty<storage::Shared> {
-        let owner = std::mem::ManuallyDrop::new(self.0);
-        // SAFETY: this positive initialized prefix proves its original heap is
-        // present; no exposed NonEmpty mutation can clear or replace that owner.
-        let heap = unsafe { std::ptr::read(crate::mem::raw::initialized(&owner.allocation)) };
-        // SAFETY: consuming the same owner transfers this complete nonempty
-        // initialized prefix once; ManuallyDrop prevents its former heap drop.
-        let shared = unsafe { heap.into_shared().into_range(0, owner.len) }.into();
-        NonEmpty(shared)
+impl From<NonEmpty<storage::Owned>> for NonEmpty<storage::Shared> {
+    fn from(value: NonEmpty<storage::Owned>) -> Self {
+        let owner = mem::ManuallyDrop::new(value.0);
+        // SAFETY: the positive initialized prefix proves this unique heap is present.
+        let heap = unsafe { ptr::read(crate::mem::raw::initialized(&owner.allocation)) };
+        // SAFETY: consuming the same owner transfers its nonempty initialized range once.
+        let shared = unsafe { buffer::raw::Header::into_range(heap.into_shared(), 0, owner.len) };
+        Self(shared.into())
     }
 }
 
-impl NonEmpty<buffer::pool::Span> {
+impl NonEmpty<pool::Span> {
     pub fn try_append<const N: usize>(
-        mut value: buffer::pool::Span,
+        mut value: pool::Span,
         source: &[u8; N],
     ) -> Result<Self, consume::Error> {
         const { assert!(N != 0) };
         value.try_append(source)?.commit();
         Ok(Self(value))
     }
+}
 
-    pub fn spare(&mut self) -> buffer::write::Spare<'_> {
-        buffer::write::SpareExt::spare(&mut self.0)
-    }
-
-    pub fn freeze(self) -> NonEmpty<storage::Shared> {
-        // SAFETY: the initial positive append and every exposed mutation retain
-        // this same initialized prefix without clearing or replacing its span.
-        let len = unsafe { NonZero::new_unchecked(self.0.len()) };
-        // SAFETY: consuming the original span transfers its exact initialized
-        // nonempty prefix and slot edge without leaving any live mutable loan.
-        NonEmpty(unsafe { buffer::pool::raw::into_nonempty(self.0, 0, len) }.into())
+impl<'a> From<&'a mut NonEmpty<pool::Span>> for write::raw::Spare<'a> {
+    fn from(value: &'a mut NonEmpty<pool::Span>) -> Self {
+        write::SpareExt::spare(&mut value.0)
     }
 }
 
-impl ops::DerefMut for NonEmpty<buffer::pool::Span> {
+impl From<NonEmpty<pool::Span>> for NonEmpty<storage::Shared> {
+    fn from(value: NonEmpty<pool::Span>) -> Self {
+        // SAFETY: every exposed mutation preserves this exact span's positive prefix.
+        let len = unsafe { NonZero::new_unchecked(value.0.len()) };
+        // SAFETY: consuming the original span transfers the initialized range and edge.
+        Self(unsafe { pool::raw::into_nonempty(value.0, 0, len) }.into())
+    }
+}
+
+impl ops::DerefMut for NonEmpty<pool::Span> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.0.as_mut_slice()
     }
@@ -108,12 +109,14 @@ impl NonEmpty<Vec<u8>> {
         Ok(Self(value))
     }
 
-    pub fn append(&mut self) -> Append<'_> {
-        Append::new(&mut self.0)
-    }
-
     pub fn truncate(&mut self, len: NonZero<usize>) {
         self.0.truncate(len.get());
+    }
+}
+
+impl<'a> From<&'a mut NonEmpty<Vec<u8>>> for Append<'a> {
+    fn from(value: &'a mut NonEmpty<Vec<u8>>) -> Self {
+        Append::new(&mut value.0)
     }
 }
 
@@ -160,33 +163,35 @@ impl<T: AsRef<[u8]>> NonEmpty<T> {
 unsafe impl<T: buffer::raw::Source> buffer::raw::Source for NonEmpty<T> {}
 
 // SAFETY: consuming the nonempty proof returns the exact original owner unchanged.
-unsafe impl<T> buffer::raw::Convert<T> for NonEmpty<T> {
+unsafe impl<T> crate::mem::raw::Convert<T> for NonEmpty<T> {
     fn into(self) -> T {
         self.0
     }
 }
 
-impl<'d> From<NonEmpty<&'d [u8]>> for NonEmpty<resident::Shared<'d>> {
+impl<'d> From<NonEmpty<&'d [u8]>> for NonEmpty<storage::Shared<resident::State<'d>>> {
     fn from(source: NonEmpty<&'d [u8]>) -> Self {
-        Self(resident::Shared::from(source.0))
+        Self(storage::Shared::<resident::State<'_>>::from(source.0))
     }
 }
 
-impl From<storage::regions::Init> for NonEmpty<storage::Shared> {
-    fn from(source: storage::regions::Init) -> Self {
+impl From<regions::Init> for NonEmpty<storage::Shared> {
+    fn from(source: regions::Init) -> Self {
         Self(source.into_buf().into())
     }
 }
 
-impl NonEmpty<&[u8]> {
-    pub fn try_copy(self) -> Result<NonEmpty<storage::Shared>, storage::AllocError> {
-        let len = self.len();
+impl TryFrom<NonEmpty<&[u8]>> for NonEmpty<storage::Shared> {
+    type Error = storage::AllocError;
+
+    fn try_from(source: NonEmpty<&[u8]>) -> Result<Self, Self::Error> {
+        let len = source.len();
         let capacity = NonZero::<u32>::try_from(len).map_err(|_| {
             storage::AllocError::Capacity(consume::Error::new(len, u32::MAX as usize))
         })?;
         // SAFETY: this admitted positive slice retains exactly capacity initialized bytes.
-        let init = unsafe { storage::regions::try_init(capacity, self.0, ()) }?;
-        Ok(NonEmpty::from(init))
+        let init = unsafe { regions::try_init(capacity, source.0, ()) }?;
+        Ok(Self::from(init))
     }
 }
 
@@ -194,14 +199,16 @@ impl TryFrom<NonEmpty<Vec<u8>>> for NonEmpty<storage::Shared> {
     type Error = alloc::Exhausted;
 
     fn try_from(mut source: NonEmpty<Vec<u8>>) -> Result<Self, Self::Error> {
-        storage::regions::Header::try_allocated(&mut source.0).map(Self)
+        regions::Header::try_allocate(&mut source.0).map(Self)
     }
 }
 
-impl<'d, const N: usize> From<&'d [u8; N]> for NonEmpty<resident::Shared<'d>> {
+impl<'d, const N: usize> From<&'d [u8; N]> for NonEmpty<storage::Shared<resident::State<'d>>> {
     fn from(bytes: &'d [u8; N]) -> Self {
         const { assert!(N != 0) };
-        Self(resident::Shared::from(bytes.as_slice()))
+        Self(storage::Shared::<resident::State<'_>>::from(
+            bytes.as_slice(),
+        ))
     }
 }
 
@@ -216,14 +223,14 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
 
     /// # Safety
     /// The amount is a strict prefix of this unchanged nonempty owner.
-    pub(in crate::buffer) unsafe fn consume_prefix(&mut self, amount: NonZero<usize>) {
+    pub(in crate::buffer) unsafe fn consume(&mut self, amount: NonZero<usize>) {
         let extent = unsafe { self.0.extent() };
         *extent = unsafe { extent.restrict(amount.get()..extent.len()) };
     }
 
     /// # Safety
     /// The amount is strictly below this owner's length and the edge was retained from its backing.
-    pub(in crate::buffer) unsafe fn split_retained(
+    pub(in crate::buffer) unsafe fn split(
         &mut self,
         amount: NonZero<usize>,
         edge: T::Backing,
@@ -231,29 +238,21 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
         let extent = unsafe { self.0.extent() };
         let prefix = unsafe { extent.restrict(0..amount.get()) };
         *extent = unsafe { extent.restrict(amount.get()..extent.len()) };
-        Self(unsafe { storage::Shared::from_extent(edge, prefix) }.into())
+        Self(unsafe { prefix.bind(edge) }.into())
     }
 }
 
-impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<resident::Shared<'d>> {
+impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<storage::Shared<resident::State<'d>>> {
     fn from(owner: NonEmpty<storage::Shared>) -> Self {
-        Self(resident::Shared::from(owner.0))
+        Self(storage::Shared::<resident::State<'_>>::from(owner.0))
     }
 }
 
-impl<'d> From<NonEmpty<&mut resident::Shared<'d>>> for NonEmpty<resident::Shared<'d>> {
-    fn from(source: NonEmpty<&mut resident::Shared<'d>>) -> Self {
-        Self(std::mem::take(source.0))
-    }
-}
-
-impl<'d> NonEmpty<resident::Shared<'d>> {
-    pub fn try_owned(self) -> Result<NonEmpty<storage::Shared>, Self> {
-        self.0.try_owned().map(NonEmpty).map_err(Self)
-    }
-
-    pub fn prepare_owned(&mut self) -> Option<&resident::Shared<'d>> {
-        self.0.prepare_owned()
+impl<'d> From<NonEmpty<&mut storage::Shared<resident::State<'d>>>>
+    for NonEmpty<storage::Shared<resident::State<'d>>>
+{
+    fn from(source: NonEmpty<&mut storage::Shared<resident::State<'d>>>) -> Self {
+        Self(mem::take(source.0))
     }
 }
 
@@ -275,76 +274,20 @@ impl<'a, T: buffer::raw::Segment> NonEmpty<buffer::View<'a, T>> {
     }
 }
 
-impl<S: buffer::raw::Segment> buffer::View<'_, S> {
-    /// Retains this already-validated range without allocating or copying.
-    pub fn try_retain(self) -> Result<S, rc::Error> {
-        if self.is_empty() {
-            return Ok(S::EMPTY);
-        }
-        S::try_share(&NonEmpty(self))
-    }
-}
-
-impl buffer::raw::Seal for storage::Shared {
-    type Backing = Option<storage::regions::Tag>;
-    type Retention = ();
-
-    const EMPTY: Self = Self::new();
-
-    fn try_copy(
-        source: Result<buffer::raw::Slices<'_, 1>, consume::Error>,
-        (): &Self::Retention,
-    ) -> Result<NonEmpty<Self>, hold::CopyError> {
-        let source = source
-            .map_err(storage::AllocError::Capacity)
-            .map_err(hold::CopyError::Storage)?;
-        let value = source
-            .try_owned()
-            .map_err(storage::AllocError::Exhausted)
-            .map_err(hold::CopyError::Storage)?
-            .into_shared();
-        Ok(NonEmpty(value))
-    }
-}
-
-impl<'d> buffer::raw::Seal for resident::Shared<'d> {
-    type Backing = resident::State<'d>;
-    type Retention = Option<resident::Budget<'d>>;
-
-    const EMPTY: Self = Self::new();
-
-    fn try_copy(
-        source: Result<buffer::raw::Slices<'_, 1>, consume::Error>,
-        domain: &Self::Retention,
-    ) -> Result<NonEmpty<Self>, hold::CopyError> {
-        let source = source
-            .map_err(resident::AllocError::Capacity)
-            .map_err(hold::CopyError::Resident)?;
-        let budget = domain
-            .as_ref()
-            .ok_or(hold::CopyError::Authority(resident::BindError::Unbound))?;
-        let value = source
-            .try_copy(budget)
-            .map_err(resident::AllocError::from)
-            .map_err(hold::CopyError::Resident)?
-            .into_shared();
-        Ok(NonEmpty(value))
-    }
-}
-
 const _: () = {
     assert!(size_of::<NonEmpty<Vec<u8>>>() == size_of::<Vec<u8>>());
     assert!(size_of::<Option<NonEmpty<Vec<u8>>>>() == size_of::<Option<Vec<u8>>>());
     assert!(
-        size_of::<NonEmpty<resident::Shared<'static>>>() == size_of::<resident::Shared<'static>>()
+        size_of::<NonEmpty<storage::Shared<resident::State<'static>>>>()
+            == size_of::<storage::Shared<resident::State<'static>>>()
     );
     assert!(
-        align_of::<NonEmpty<resident::Shared<'static>>>()
-            == align_of::<resident::Shared<'static>>()
+        align_of::<NonEmpty<storage::Shared<resident::State<'static>>>>()
+            == align_of::<storage::Shared<resident::State<'static>>>()
     );
     assert!(
-        size_of::<Option<NonEmpty<resident::Shared<'static>>>>()
-            == size_of::<Option<resident::Shared<'static>>>()
+        size_of::<Option<NonEmpty<storage::Shared<resident::State<'static>>>>>()
+            == size_of::<Option<storage::Shared<resident::State<'static>>>>()
     );
     assert!(size_of::<NonEmpty<storage::Shared>>() == size_of::<storage::Shared>());
     assert!(align_of::<NonEmpty<storage::Shared>>() == align_of::<storage::Shared>());

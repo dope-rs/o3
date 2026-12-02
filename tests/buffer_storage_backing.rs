@@ -13,10 +13,7 @@ use std::{
     pin::Pin,
 };
 
-use common::{
-    alloc::system::Tracker,
-    buffer::{Reject, provided::Item},
-};
+use common::{alloc::system::Tracker, buffer::provided::Item};
 use o3::{
     alloc,
     buffer::{
@@ -44,9 +41,9 @@ fn fills_at_capacity() {
     assert_eq!(size_of::<Bytes>(), CAPACITY + 1);
     assert!(Bytes::<CAPACITY>::from_slice(&[0; CAPACITY + 1]).is_err());
 
-    let error = inline.write_byte(0).expect_err("full inline buffer");
-    let (required, available) = error.into_parts();
-    assert_eq!((required.get(), available), (1, 0));
+    let error = inline.write_byte(0).err().expect("full inline buffer");
+    let (required, room) = error.into_parts();
+    assert_eq!((required.get(), room), (1, 0));
 }
 
 #[test]
@@ -56,11 +53,13 @@ fn converts_bounded_prefix() {
     let inline = Bytes::<3>::from(prefix);
     assert_eq!(inline.as_ref(), b"abc");
 
-    let error = Prefix::<2>::try_new(b"abc").expect_err("oversized prefix");
+    let error = Prefix::<2>::try_new(b"abc")
+        .err()
+        .expect("oversized prefix");
     assert_eq!(
         {
-            let (required, available) = error.into_parts();
-            (required.get(), available)
+            let (required, room) = error.into_parts();
+            (required.get(), room)
         },
         (3, 2)
     );
@@ -101,16 +100,9 @@ fn compares_active_prefix() {
 #[test]
 fn publishes_exact_region() {
     let mut bytes = Bytes::<8>::new();
-    let append = (bytes.try_reserve(2)).expect("the initial two-byte region must fit");
-    append.write(|output| output.copy_from_slice(b"ab"));
-    assert_eq!(bytes.as_ref(), b"ab");
-
-    let append = (bytes.try_reserve(2)).expect("the rejected two-byte region must fit");
-    let reject = append.try_write(|output| {
-        output.copy_from_slice(b"xx");
-        Err::<(), _>(Reject::Requested)
-    });
-    assert!(reject == Err(Reject::Requested));
+    let mut append = (bytes.try_reserve(2)).expect("the initial two-byte region must fit");
+    append.as_mut().copy_from_slice(b"ab");
+    append.commit();
     assert_eq!(bytes.as_ref(), b"ab");
 
     {
@@ -168,10 +160,10 @@ fn keeps_u16_layout() {
 #[test]
 fn context_failure_frees() {
     let (result, stats) = Tracker::activity(|| {
-        let initialize = provided::Arena::<u8, ()>::try_allocate(NonZero::<u32>::MIN)?;
-        Ok::<_, alloc::Error>(initialize(hint::black_box(Err::<(), _>(
-            alloc::Error::Overflow,
-        ))?))
+        let input = provided::raw::Arena::<u8, ()>::try_allocate(NonZero::<u32>::MIN)?;
+        Ok::<_, alloc::Error>(
+            input.initialize(hint::black_box(Err::<(), _>(alloc::Error::Overflow))?),
+        )
     });
     assert!(matches!(result, Err(alloc::Error::Overflow)));
     assert_eq!(stats.allocations, 1);
@@ -182,9 +174,10 @@ fn context_failure_frees() {
 #[test]
 fn reuses_rejected_slot() {
     let drops = Cell::new(Some(0));
-    let mut arena = provided::Arena::<Item, _>::try_allocate(NonZero::<u32>::MIN)
-        .expect("the single slot must allocate")(7_u8);
-    let buffer = Item::try_new(b"body", &drops).expect("fixture buffer must allocate");
+    let mut arena = provided::raw::Arena::<Item, _>::try_allocate(NonZero::<u32>::MIN)
+        .expect("the single slot must allocate")
+        .initialize(7_u8);
+    let mut buffer = Item::try_new(b"body", &drops).expect("fixture buffer must allocate");
     let pointer = buffer.bytes.as_ptr();
     let measured = Tracker::begin();
     arena.scope(Pin::new(&mut ()), |_, arena, _| {
@@ -194,18 +187,15 @@ fn reuses_rejected_slot() {
         let vacant = arena
             .vacant()
             .expect("an unused vacancy must return its slot");
-        let (rejected, stats) = Tracker::activity(|| {
-            vacant.try_insert(buffer, 2, |item| {
-                assert!(arena.vacant().is_none());
-                assert!(!arena.has_returned());
-                let bytes = item.bytes_mut();
-                bytes[0] = b'B';
-                bytes
-            })
-        });
+        assert!(arena.vacant().is_none());
+        assert!(!arena.has_returned());
+        buffer.as_mut()[0] = b'B';
+        let (rejected, stats) = Tracker::activity(|| vacant.try_insert(buffer, 2));
         assert_eq!(stats.allocations, 0);
         assert_eq!(stats.deallocations, 0);
-        let rejected = rejected.expect_err("four bytes exceed the two-byte ceiling");
+        let rejected = rejected
+            .err()
+            .expect("four bytes exceed the two-byte ceiling");
         let (buffer, error) = rejected.into_parts();
         assert_eq!(error.projected(), 4);
         assert_eq!(error.resident(), 2);
@@ -216,8 +206,7 @@ fn reuses_rejected_slot() {
             let vacant = arena
                 .vacant()
                 .expect("rejection must return its exact slot");
-            let (owner, stats) =
-                Tracker::activity(|| vacant.try_insert(buffer, 4, Item::bytes_mut));
+            let (owner, stats) = Tracker::activity(|| vacant.try_insert(buffer, 4));
             assert_eq!(stats.allocations, 0);
             assert_eq!(stats.deallocations, 0);
             let owner = owner.expect("buffer transition accepted");

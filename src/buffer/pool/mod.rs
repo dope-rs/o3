@@ -5,7 +5,7 @@ pub use growing::Growing;
 use layout::NonEmpty;
 pub(in crate::buffer) use layout::Tally;
 pub use layout::{Layout, fixed::Fixed, width::Width};
-pub use span::{Span, append::Append, frozen::Frozen};
+pub use span::{Span, append::Append};
 
 use crate::{
     buffer,
@@ -59,13 +59,17 @@ impl<S: state::State, const CAPACITY: usize> Pool<S, owners::Plain<Width<CAPACIT
 
 impl<S: state::State, K: crate::buffer::raw::Backing> Pool<S, K> {
     pub fn acquire(&self) -> Option<Span<K, Owned, S>> {
-        Span::acquire(self.core)
+        self.core.acquire()
     }
 
     /// Acquires a slot whose lifetime is tied to this pool borrow.
     /// Like [`acquire`](Self::acquire), the active slot keeps its allocation alive.
     pub fn borrow(&self) -> Option<Span<K, Borrowed<'_>, S>> {
-        Span::borrow(&self.core)
+        Some(
+            self.core
+                .acquire()?
+                .with_root(Borrowed(marker::PhantomData)),
+        )
     }
 
     pub fn capacity(&self) -> num::NonZero<u32> {
@@ -124,7 +128,7 @@ impl<'d> Pool<state::Uninit, owners::Resident<'d>> {
         Ok(Self { core })
     }
 
-    pub(in crate::buffer) fn staged<I: buffer::raw::SliceExt>(
+    pub(in crate::buffer) fn staged<I: buffer::raw::Transfer>(
         reserve: staging::Reserve<&Self, &owners::Measured<I>>,
     ) -> Option<Span<owners::Resident<'d>>> {
         let (pool, _, src) = reserve.into_parts();
@@ -187,6 +191,10 @@ const _: () = {
 #[derive(Clone, Copy, Debug)]
 pub struct Owned;
 
+/// A slot whose writable state has been consumed.
+#[derive(Debug)]
+pub struct Frozen;
+
 /// One slot edge whose allocation remains live through an exact pool borrow.
 #[derive(Clone, Copy, Debug)]
 pub struct Borrowed<'pool>(pub(in crate::buffer::pool) marker::PhantomData<&'pool ()>);
@@ -194,12 +202,3 @@ pub struct Borrowed<'pool>(pub(in crate::buffer::pool) marker::PhantomData<&'poo
 mod cursor;
 
 mod span;
-
-impl<K: crate::buffer::raw::Backing, M, S> Span<K, M, S> {
-    fn copy_in<I: buffer::raw::SliceExt>(mut self, sources: I, len: usize) -> Self {
-        // SAFETY: fresh-slot admission proves all sources fit this retained exclusive span.
-        unsafe { sources.copy_to(self.data()) };
-        self.len = len as u32;
-        self
-    }
-}

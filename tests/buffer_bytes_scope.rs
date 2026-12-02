@@ -36,8 +36,8 @@ fn transfers_frozen() {
         {
             let (body, allocs) = Tracker::count(|| owner.into_shared().project(range));
             assert_eq!(allocs, 0);
-            assert_eq!(body.as_slice(), b"cde");
-            assert_eq!(body.as_slice().as_ptr(), pointer);
+            assert_eq!(body.as_ref(), b"cde");
+            assert_eq!(body.as_ref().as_ptr(), pointer);
             assert!(pool.acquire().is_none());
         }
         assert!(pool.acquire().is_some());
@@ -63,7 +63,7 @@ fn rejects_foreign_storage() {
     let first = storage::Shared::try_copy(b"same bytes").expect("the first owner must allocate");
     let second = storage::Shared::try_copy(b"same bytes").expect("the second owner must allocate");
     scope::Owner::with(first, |first| {
-        assert!(first.view().select(second.as_slice()).is_none());
+        assert!(first.view().select(second.as_ref()).is_none());
         assert!(first.view().select(first.as_ref()).is_some());
     });
 }
@@ -111,30 +111,30 @@ fn returns_rejected_owners() {
         usize::MAX..usize::MAX,
     ] {
         let shared = storage::Shared::try_copy(b"abcdef").expect("fixture owner");
-        let pointer = shared.as_slice().as_ptr();
+        let pointer = shared.as_ref().as_ptr();
         let (result, activity) = Tracker::measure(|| shared.project(bounds.clone()));
         assert_eq!(activity, [0; 4]);
 
-        let error = result.expect_err("invalid bounds");
+        let error = result.err().expect("invalid bounds");
         let (shared, error) = error.into_parts();
         assert_eq!(
             (error.start(), error.end(), error.len()),
             (bounds.start, bounds.end, 6)
         );
-        assert_eq!(shared.as_slice(), b"abcdef");
-        assert_eq!(shared.as_slice().as_ptr(), pointer);
-        let shared = resident::Shared::from(shared);
+        assert_eq!(shared.as_ref(), b"abcdef");
+        assert_eq!(shared.as_ref().as_ptr(), pointer);
+        let shared = storage::Shared::<resident::State<'_>>::from(shared);
         let (result, activity) = Tracker::measure(|| shared.project(bounds.clone()));
         assert_eq!(activity, [0; 4]);
 
-        let error = result.expect_err("invalid resident bounds");
+        let error = result.err().expect("invalid resident bounds");
         let (shared, error) = error.into_parts();
         assert_eq!(
             (error.start(), error.end(), error.len()),
             (bounds.start, bounds.end, 6)
         );
-        assert_eq!(shared.as_slice(), b"abcdef");
-        assert_eq!(shared.as_slice().as_ptr(), pointer);
+        assert_eq!(shared.as_ref(), b"abcdef");
+        assert_eq!(shared.as_ref().as_ptr(), pointer);
     }
 }
 
@@ -207,7 +207,7 @@ fn retains_wrapped_sources() {
 }
 
 #[test]
-fn prefix_keeps_mutable_owner() {
+fn keeps_mutable_owner() {
     let mut bytes = *b"abcdef";
     let pointer = bytes.as_ptr();
     let two = NonZero::<usize>::MIN.saturating_add(1);
@@ -226,7 +226,8 @@ fn prefix_keeps_mutable_owner() {
         let error = owner
             .view()
             .try_split_at(five)
-            .expect_err("prefix exceeds suffix");
+            .err()
+            .expect("prefix exceeds suffix");
         (error, owner.into_inner())
     });
     assert_eq!(error.into_parts(), (five, 4));
@@ -237,7 +238,7 @@ fn prefix_keeps_mutable_owner() {
 #[test]
 fn trailer_keeps_borrow() {
     let source = [1, 2, 3, 4, 5, 6];
-    let owner = resident::Shared::from(source.as_slice());
+    let owner = storage::Shared::<resident::State<'_>>::from(source.as_slice());
     let result = scope::Owner::with(owner, |owner| {
         let (tail, range) = owner.view().try_rsplit::<4>()?;
         assert_eq!(tail.as_ptr(), source[2..].as_ptr());
@@ -246,8 +247,8 @@ fn trailer_keeps_borrow() {
     });
     let (header, payload) = (result).expect("trailer fits");
     assert_eq!(header, 0x0605_0403);
-    assert_eq!(payload.as_slice(), &[1, 2]);
-    assert_eq!(payload.as_ptr(), source.as_ptr());
+    assert_eq!(payload.as_ref(), &[1, 2]);
+    assert_eq!(payload.as_ref().as_ptr(), source.as_ptr());
 }
 
 #[test]
@@ -271,7 +272,7 @@ fn vec_keeps_allocation() {
 fn shared_keeps_owner() {
     let source =
         (storage::Shared::try_copy(&[1, 2, 3, 4, 5, 6])).expect("source allocation succeeds");
-    let pointer = source.as_ptr();
+    let pointer = source.as_ref().as_ptr();
     let result = scope::Owner::with(source, |owner| {
         let (tail, range) = owner.view().try_rsplit::<4>()?;
         let header = tail[0];
@@ -279,15 +280,15 @@ fn shared_keeps_owner() {
     });
     let (header, payload) = (result).expect("trailer fits");
     assert_eq!(header, 3);
-    assert_eq!(payload.as_slice(), &[1, 2]);
-    assert_eq!(payload.as_ptr(), pointer);
+    assert_eq!(payload.as_ref(), &[1, 2]);
+    assert_eq!(payload.as_ref().as_ptr(), pointer);
 }
 
 #[test]
 fn clones_scoped_ranges() {
     let source = storage::Shared::try_copy(b"abcdef").expect("source allocation");
-    let pointer = source.as_ptr();
-    let source = resident::Shared::from(source);
+    let pointer = source.as_ref().as_ptr();
+    let source = storage::Shared::<resident::State<'_>>::from(source);
     let ((left, right), activity) = Tracker::measure(|| {
         scope::Owner::with(source, |owner| {
             let cloned = owner.try_clone().expect("same source retention");
@@ -300,11 +301,11 @@ fn clones_scoped_ranges() {
         })
     });
     assert_eq!(activity, [0; 4]);
-    let bytes = scope::Owner::with(&left, |owner| owner.borrow().as_slice());
+    let bytes = scope::Owner::with(&left, |owner| owner.borrow().as_ref());
     assert_eq!(bytes, b"bc");
     assert_eq!(bytes.as_ptr(), pointer.wrapping_add(1));
-    assert_eq!(right.as_slice(), b"def");
-    assert_eq!(right.as_ptr(), pointer.wrapping_add(3));
+    assert_eq!(right.as_ref(), b"def");
+    assert_eq!(right.as_ref().as_ptr(), pointer.wrapping_add(3));
 }
 
 #[test]

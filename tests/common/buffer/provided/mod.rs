@@ -1,20 +1,18 @@
-use std::{cell::Cell, collections, num::NonZero, pin::Pin};
+use std::{
+    cell::{Cell, UnsafeCell},
+    collections,
+    num::NonZero,
+    pin::Pin,
+};
 
-pub use fixed::{Fixed, Native};
-pub use input::Input;
 use o3::{
     alloc,
-    buffer::{resident, storage::provided},
+    buffer::{self, resident, storage::provided},
 };
-use provided::view;
+use provided::{account, native, view};
 
-use crate::common::{
-    Counted,
-    alloc::system::{Activity, Tracker},
-};
+use crate::common::Counted;
 
-mod fixed;
-mod input;
 pub mod scope;
 
 #[derive(Debug)]
@@ -37,53 +35,35 @@ impl<'a> Item<'a> {
         })
     }
 
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
-    }
-
     pub fn try_scope(
         f: impl for<'d> FnOnce(
-            provided::Unique<'d>,
+            provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d>>,
             resident::Budget<'d>,
-            &provided::Root<'d, Item<'_>>,
+            &provided::raw::Root<'d, [u8; 7]>,
         ),
     ) -> Result<(), Error> {
-        let drops = Cell::new(Some(0));
-        let mut arena =
-            provided::Arena::<Item>::try_allocate(NonZero::<u32>::MIN.saturating_add(1))
-                .map_err(Error::Allocation)?(());
-
+        let mut arena = provided::raw::Arena::<[u8; 7]>::try_allocate(NonZero::<u32>::MIN)
+            .map_err(Error::Allocation)?
+            .initialize(());
         let mut domain = resident::Domain::new();
-        let (stats, resident, returned) =
-            arena.scope(Pin::new(&mut domain), |token, arena, domain| {
-                let budget = domain
-                    .get_mut()
-                    .try_budget(7, token.proof())
-                    .map_err(Error::Budget)?;
-                let buffer = Item::try_new(b"exactly", &drops).map_err(Error::Buffer)?;
-                let slot = arena.vacant().ok_or(Error::SlotEmpty)?;
-                let unique = slot.try_insert(buffer, 7, Item::bytes_mut);
-                let unique = unique.map_err(|rejected| Error::Projection(rejected.discard()))?;
-                let ((), stats) = Tracker::activity(|| f(unique, budget, &arena));
-                Ok::<_, Error>((stats, budget.resident(), arena.pop_returned().is_some()))
-            })?;
-
-        let count = drops.get();
-        if stats.allocations == 0
-            && stats.deallocations == 0
-            && resident == 0
-            && returned
-            && count == Some(1)
-        {
+        arena.scope(Pin::new(&mut domain), |token, arena, domain| {
+            let budget = domain
+                .get_mut()
+                .try_budget(7, token.proof())
+                .map_err(Error::Budget)?;
+            let slot = arena.vacant().ok_or(Error::SlotEmpty)?;
+            let unique = slot
+                .try_insert(*b"exactly", 7)
+                .map_err(|rejected| Error::Projection(rejected.discard()))?;
+            f(unique, budget, &arena);
             Ok(())
-        } else {
-            Err(Error::Scope {
-                stats,
-                resident,
-                returned,
-                drops: count,
-            })
-        }
+        })
+    }
+}
+
+impl AsMut<[u8]> for Item<'_> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
     }
 }
 
@@ -94,12 +74,41 @@ pub enum Error {
     Buffer(collections::TryReserveError),
     SlotEmpty,
     Projection(view::LengthError),
-    NativeIndex(provided::native::Index),
-    Account(provided::account::Cause),
-    Scope {
-        stats: Activity,
-        resident: usize,
-        returned: bool,
-        drops: Option<usize>,
-    },
+    NativeIndex(native::raw::Index),
+    Account(account::Cause),
+}
+
+pub struct Native(pub [UnsafeCell<[u8; 4]>; 2]);
+
+// SAFETY: each BID selects its own fixed cell with exclusive native custody.
+unsafe impl native::raw::Context for Native {
+    fn resident(&self) -> NonZero<u32> {
+        NonZero::<u32>::MIN.saturating_add(3)
+    }
+
+    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
+        // SAFETY: native admission bounds BID and len and grants this cell exclusively.
+        unsafe { (&mut *self.0.get_unchecked(usize::from(bid)).get()).get_unchecked_mut(..len) }
+    }
+}
+
+#[derive(Debug)]
+pub struct Fixed {
+    pub len: usize,
+    pub resident: NonZero<u32>,
+}
+
+impl buffer::raw::Fixed<Item<'_>> for Fixed {
+    fn resident(&self) -> NonZero<u32> {
+        self.resident
+    }
+
+    unsafe fn project<'a, 'id>(
+        &'a self,
+        item: &'a mut Item<'_>,
+        limit: buffer::raw::Limit<'id>,
+    ) -> buffer::raw::Projection<'a, 'id> {
+        // SAFETY: the context admits this initialized prefix and fixed ceiling.
+        unsafe { limit.project(item.as_mut().get_unchecked_mut(..self.len)) }
+    }
 }

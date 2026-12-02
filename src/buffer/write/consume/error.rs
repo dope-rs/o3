@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{convert::Infallible, num::NonZero};
 
 use crate::buffer::write::spans;
 
@@ -60,8 +60,8 @@ impl From<spans::Gap> for Error {
     }
 }
 
-impl From<std::convert::Infallible> for Error {
-    fn from(never: std::convert::Infallible) -> Self {
+impl From<Infallible> for Error {
+    fn from(never: Infallible) -> Self {
         match never {}
     }
 }
