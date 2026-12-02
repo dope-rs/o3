@@ -1,6 +1,6 @@
 use std::{cell, marker, slice};
 
-use crate::depot::index::{bitmap, bitmap::entry::Row, set};
+use crate::depot::index::{bitmap, set};
 
 pub(in crate::depot) struct View<S, Tag, Raw, const N: usize> {
     pub(in crate::depot::index::set) source: S,
@@ -38,8 +38,9 @@ impl<'a, Tag, Raw, const N: usize, M> NonEmpty<'a, Tag, Raw, N, M> {
     }
 
     /// Advances the original source plane from its retained bounded row.
-    pub(in crate::depot::index::set) fn advance<S>(row: &'a Row<View<S, Tag, Raw, N>, set::Id<N>>)
-    where
+    pub(in crate::depot::index::set) fn advance<S>(
+        row: &'a bitmap::raw::Row<View<S, Tag, Raw, N>, set::Id<N>>,
+    ) where
         S: crate::depot::raw::SetSource<Tag, Raw, N, Mode = M>,
     {
         let state = row.source().source.planes();
@@ -95,7 +96,7 @@ where
         };
         view.words(plane)
     }
-    fn row(entry: Row<&Self>, plane: Self::Plane) -> &[bitmap::Word] {
+    fn row(entry: bitmap::raw::Row<&Self>, plane: Self::Plane) -> &[bitmap::Word] {
         NonEmpty {
             state: entry.source().source.planes(),
         }

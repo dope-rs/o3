@@ -4,7 +4,7 @@ use std::marker;
 #[repr(transparent)]
 pub struct Stored<K: crate::depot::raw::Key> {
     raw: K::Raw,
-    marker: Identity<K>,
+    marker: marker::PhantomData<(K, fn(K) -> K)>,
 }
 
 impl<K: crate::depot::raw::Key> Stored<K> {
@@ -21,5 +21,3 @@ impl<K: crate::depot::raw::Key> Stored<K> {
         self.raw
     }
 }
-
-pub(in crate::depot) type Identity<K> = marker::PhantomData<(K, fn(K) -> K)>;

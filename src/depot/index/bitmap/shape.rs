@@ -1,4 +1,4 @@
-use std::{marker, num::NonZero};
+use std::{iter, marker, num::NonZero};
 
 use crate::depot::index::bitmap;
 
@@ -61,7 +61,7 @@ impl<N: Copy + Into<u32>, W: bitmap::Width> Shape<N, W> {
         let mut bits = self.bits();
         let mut word = 0;
         let mut words = bits.div_ceil(W::BITS as usize);
-        std::iter::from_fn(move || {
+        iter::from_fn(move || {
             if bits == 0 {
                 return None;
             }

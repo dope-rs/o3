@@ -11,7 +11,7 @@ use common::{
 };
 use o3::depot::{
     capacity::{Count, Limit},
-    index::bitmap::{self, entry::Row},
+    index::bitmap,
     raw::Proof,
 };
 
@@ -29,7 +29,7 @@ fn borrows_exact_planes() {
         let source = unsafe { Borrowed::new(shape, &cells) };
         let ((), counts) = Tracker::measure(|| {
             for index in 0..capacity as usize {
-                let row = Row::try_new(&source, index).expect("bounded row");
+                let row = bitmap::raw::Row::try_new(&source, index).expect("bounded row");
                 assert!(!row.contains(()));
                 row.update::<true>(());
                 assert!(row.contains(()));
@@ -84,7 +84,9 @@ fn rejects_first_admission() {
         let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
             .expect("bitmap storage allocates");
         for index in [capacity as usize, usize::MAX] {
-            let error = Row::try_new(&owner, index).err().expect("invalid row");
+            let error = bitmap::raw::Row::try_new(&owner, index)
+                .err()
+                .expect("invalid row");
             assert_eq!(
                 error,
                 bitmap::Error {
@@ -94,7 +96,8 @@ fn rejects_first_admission() {
             );
         }
         if capacity != 0 {
-            let row = Row::try_new(&mut owner, capacity as usize - 1).expect("bounded row");
+            let row =
+                bitmap::raw::Row::try_new(&mut owner, capacity as usize - 1).expect("bounded row");
             let absent = row.occupied(()).err().expect("empty row");
             assert_eq!(absent.index(), capacity as usize - 1);
         }
@@ -105,11 +108,11 @@ fn rejects_first_admission() {
 fn consumes_occupancy() {
     let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(4097), bitmap::Fill::Empty)
         .expect("bitmap storage allocates");
-    let row = Row::try_new(&owner, 4096).expect("row");
+    let row = bitmap::raw::Row::try_new(&owner, 4096).expect("row");
     row.update::<true>(());
     row.update::<true>(());
     let ((), counts) = Tracker::measure(|| {
-        let row = Row::try_new(&mut owner, 4096).expect("row");
+        let row = bitmap::raw::Row::try_new(&mut owner, 4096).expect("row");
         let result = row.occupied(());
         let occupied = result
             .map_err(|error| error.index())
@@ -121,7 +124,7 @@ fn consumes_occupancy() {
     });
     assert_eq!(counts, [0; 4]);
     assert!(bitmap::Access::is_empty(&owner, ()));
-    let row = Row::try_new(&owner, 4096).expect("row");
+    let row = bitmap::raw::Row::try_new(&owner, 4096).expect("row");
     row.update::<false>(());
     row.update::<false>(());
     assert!(bitmap::Access::find(&owner, (), 0).is_none());
@@ -158,7 +161,7 @@ fn retains_nonempty_domain() {
         )
         .expect("bitmap storage allocates");
         let ((), counts) = Tracker::measure(|| {
-            let entry = Row::clamp(&owner, usize::MAX);
+            let entry = bitmap::raw::Row::clamp(&owner, usize::MAX);
             assert_eq!(entry.index(), capacity.get() as usize - 1);
             let position = entry.position();
             entry.update::<true>(());
@@ -167,7 +170,7 @@ fn retains_nonempty_domain() {
             // SAFETY: the retained position came from this owner's unchanged domain;
             // membership changed, but the physical row remained initialized.
             let source = unsafe { Proof::new((&owner, position)) };
-            let entry = Row::from_source(source);
+            let entry = bitmap::raw::Row::from_source(source);
             assert!(!entry.contains(()));
             entry.update::<true>(());
             entry.update::<false>(());
@@ -187,7 +190,7 @@ fn preserves_summaries() {
             for step in 0..4096 {
                 let seed = rng.advance();
                 let index = (seed >> 32) as usize % model.len();
-                let row = Row::try_new(&owner, index).expect("bounded row");
+                let row = bitmap::raw::Row::try_new(&owner, index).expect("bounded row");
                 if step % 3 == 0 {
                     row.update::<false>(());
                     model[index] = false;
@@ -229,7 +232,7 @@ fn preserves_summaries() {
 
 #[test]
 fn preserves_count_domain() {
-    use o3::alloc::{array::Block, raw::Empty, tail};
+    use o3::alloc::{array, raw::Empty, tail};
 
     assert!(Limit::<65536>::new(0).is_none());
     assert!(Limit::<65536>::new(65537).is_none());
@@ -244,15 +247,9 @@ fn preserves_count_domain() {
     }
     if usize::BITS > 32 {
         for needed in [u32::MAX as usize + 1, usize::MAX] {
-            let error = Count::try_from(needed).expect_err("capacity above u32");
-            assert_eq!(error.requested(), needed);
+            assert!(matches!(Count::try_from(needed), Err(error) if error.requested() == needed));
             let count = NonZero::new(needed).expect("nonzero");
-            assert_eq!(
-                Count::try_nonzero(count)
-                    .expect_err("count overflow")
-                    .requested(),
-                needed
-            );
+            assert!(matches!(Count::try_nonzero(count), Err(error) if error.requested() == needed));
         }
     }
     assert_eq!(
@@ -265,7 +262,7 @@ fn preserves_count_domain() {
         assert!(o3::alloc::raw::TailExtent::indices(count).eq(0..len));
     }
     let ((), counts) = Tracker::measure(|| {
-        const EMPTY: Block<u64, Count> = Block::empty(Empty::EMPTY, ());
+        const EMPTY: array::raw::Block<u64, Count> = array::raw::Block::empty(Empty::EMPTY, ());
         assert!(EMPTY.is_empty());
     });
     assert_eq!(counts, [0; 4]);

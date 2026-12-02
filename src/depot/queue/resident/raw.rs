@@ -4,11 +4,9 @@ use std::{cell, convert::Infallible, mem, ops};
 
 use crate::depot::{self, queue::links};
 
-pub use crate::depot::raw::Node;
-
 /// One resident entry borrowed together with its exact compact identity.
 pub struct View<'a, T> {
-    item: &'a Node<T>,
+    item: &'a depot::raw::Node<T>,
     key: links::Index,
 }
 
@@ -21,7 +19,7 @@ impl<T> Clone for View<'_, T> {
 impl<T> Copy for View<'_, T> {}
 
 impl<T> ops::Deref for View<'_, T> {
-    type Target = Node<T>;
+    type Target = depot::raw::Node<T>;
 
     fn deref(&self) -> &Self::Target {
         self.item
@@ -31,14 +29,14 @@ impl<T> ops::Deref for View<'_, T> {
 impl<'a, T> View<'a, T> {
     /// # Safety
     /// `key` resolves a node in this exact slice.
-    pub unsafe fn new(entries: &'a [Node<T>], key: links::Index) -> Self {
+    pub unsafe fn new(entries: &'a [depot::raw::Node<T>], key: links::Index) -> Self {
         let item = unsafe { entries.get_unchecked(key.get()) };
         Self { item, key }
     }
 
     /// # Safety
     /// Reachable hooks belong to these entries and form an acyclic vacant chain.
-    pub unsafe fn acquire(free: &links::Free, entries: &'a [Node<T>]) -> Option<Self> {
+    pub unsafe fn acquire(free: &links::Free, entries: &'a [depot::raw::Node<T>]) -> Option<Self> {
         let key = unsafe { depot::raw::Hooks::acquire(entries, free) }?;
         Some(unsafe { Self::new(entries, key) })
     }
@@ -47,13 +45,12 @@ impl<'a, T> View<'a, T> {
         &self.key
     }
 
-    pub fn into_ref(self) -> &'a Node<T> {
+    pub fn into_ref(self) -> &'a depot::raw::Node<T> {
         self.item
     }
 
-    pub(super) fn grant_index<P: super::GrantIndex>(self, lane: usize) -> Option<P> {
+    pub(super) fn grant_index<P: super::Grant>(self, lane: usize) -> Option<P> {
         let index = P::from_lane(lane)?;
-        // A lease is outside the free list. Only a parked grant points forward to itself.
         (self.item.hook().next.get() == self.key.raw()).then_some(index)
     }
 
@@ -61,10 +58,6 @@ impl<'a, T> View<'a, T> {
     /// This view owns its exact detached hook outside every list.
     pub(super) unsafe fn detached(self) -> links::Detached<'a> {
         unsafe { links::Detached::new(self.item.hook(), self.key) }
-    }
-
-    pub fn unpark(self) -> Option<links::Detached<'a>> {
-        self.item.hook().try_unpark(self.key)
     }
 }
 

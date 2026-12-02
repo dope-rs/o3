@@ -1,8 +1,8 @@
+pub mod raw;
+
 mod detached;
-mod list;
 
 pub use detached::Detached;
-pub use list::List;
 
 mod index;
 pub use index::Index;
@@ -15,9 +15,6 @@ pub use free::Free;
 
 mod cycle;
 pub use cycle::Cycle;
-
-mod chain;
-pub use chain::Chain;
 
 /// The retained hook and index are exclusively detached from every topology with no other capability.
 /// This authority holds until consumption; its borrowed outputs retain the same hook lifetime.

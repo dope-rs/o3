@@ -1,7 +1,9 @@
+use crate::base::num::{Step, bounded};
+
 pub(super) use record::Record;
 
 use crate::{
-    alloc::raw::Vacant,
+    alloc,
     depot::{
         map::{self, resident},
         queue::links,
@@ -17,7 +19,7 @@ const FREE: u64 = 1 << 63;
 pub(super) unsafe fn insert<T, H, const MAX: u32>(
     table: &mut resident::Table<T, H, MAX>,
     bucket: map::raw::Vacant,
-    id: resident::Id,
+    id: bounded::U64<0, { u64::MAX >> 2 }>,
     value: T,
 ) -> links::Index {
     let index = match table.free {
@@ -34,7 +36,7 @@ pub(super) unsafe fn insert<T, H, const MAX: u32>(
             // initialized prefix is shorter than the original allocation.
             let index = unsafe { links::Index::new_usize(next) };
             // SAFETY: the same retained credit admits this exact vector's next slot.
-            (unsafe { Vacant::new(&mut table.records) }).insert(Record::new(id, value));
+            (unsafe { alloc::raw::Vacant::new(&mut table.records) }).insert(Record::new(id, value));
             index
         }
     };
@@ -45,7 +47,11 @@ pub(super) unsafe fn insert<T, H, const MAX: u32>(
 
 /// # Safety
 /// The retained bucket names this live record in the same exclusive owner.
-pub(super) unsafe fn remove<T, H: map::Hasher<resident::Id>, const MAX: u32>(
+pub(super) unsafe fn remove<
+    T,
+    H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>,
+    const MAX: u32,
+>(
     table: &mut resident::Table<T, H, MAX>,
     bucket: map::raw::Occupied,
     index: links::Index,

@@ -1,75 +1,56 @@
-use std::{marker, ops};
+use std::{marker, mem, ops, pin::Pin, ptr};
 
 pub use grant::Grant;
-pub use pinned::{Anchor, Anchored, Pinned};
+pub use occupied::Occupied;
+pub use staged::Staged;
+pub use vacant::Vacant;
 
 use crate::{
     base::num,
     depot::{
-        arena::slab::{self, entries, entry::Slot, external, storage::Plane},
+        arena::slab::{self, Plane, entries, external},
         capacity,
         index::Initialized,
         queue::links,
-        raw::Proof,
     },
-    mem::lease,
 };
 
 pub mod errors;
 mod grant;
-pub(in crate::depot) mod pinned;
+mod occupied;
+pub mod raw;
 pub mod shared;
-
-/// A closed non-wrapping logical generation; `None` permanently exhausts identity.
-/// Issuance and comparison cannot invoke caller-provided code.
-pub trait Generation: Copy + Eq + crate::depot::raw::Numeric {
-    const INITIAL: Self;
-
-    #[must_use]
-    fn next(self) -> Option<Self>;
-}
-
-impl<const MAX: u32> crate::depot::raw::Numeric for num::Generation<MAX> {}
-impl<const MAX: u32> crate::depot::raw::Numeric for slab::key::Generation<MAX> {}
-impl crate::depot::raw::Numeric for num::Epoch {}
-
-impl Generation for num::Epoch {
-    const INITIAL: Self = Self::INITIAL;
-
-    fn next(self) -> Option<Self> {
-        self.checked_add(1)
-    }
-}
-
-impl<const MAX: u32> Generation for num::Generation<MAX> {
-    const INITIAL: Self = Self::INITIAL;
-
-    fn next(self) -> Option<Self> {
-        num::Generation::next(self)
-    }
-}
+mod staged;
+mod vacant;
 
 /// A typed external identity independent of the slab's private generation.
 #[repr(C)]
 #[derive(Debug)]
-pub struct Key<G: Generation, Tag = ()> {
+pub struct Key<G: num::Step, Tag = ()> {
     generation: G,
     index: u32,
     tag: marker::PhantomData<*mut Tag>,
 }
 
-pub struct Stamped<T, G: Generation> {
+pub struct Stamped<T, G: num::Step> {
     pub(in crate::depot) generation: G,
     pub(in crate::depot) value: T,
 }
 
+impl<T, G: num::Step> Stamped<T, G> {
+    pub(in crate::depot) fn pinned(self: Pin<&mut Self>) -> Pin<&mut T> {
+        // SAFETY: the pinned stamp never moves or replaces its payload before in-place Drop.
+        unsafe { self.map_unchecked_mut(|stamp| &mut stamp.value) }
+    }
+}
+
 /// Exclusive storage with non-wrapping logical identities.
-pub struct Exclusive<T, G: Generation, Tag = (), const PARTITIONS: usize = 1> {
+pub struct Exclusive<T, G: num::Step, Tag = (), const PARTITIONS: usize = 1> {
     inner: slab::Store<Stamped<T, G>, Tag, 1, true, PARTITIONS>,
     next: Option<G>,
 }
 
-impl<G: Generation, Tag> Key<G, Tag> {
+impl<G: num::Step, Tag> Key<G, Tag> {
     #[must_use]
     pub const fn new(index: u32, epoch: G) -> Self {
         Self {
@@ -98,23 +79,23 @@ impl<G: Generation, Tag> Key<G, Tag> {
     }
 }
 
-impl<G: Generation, Tag> Clone for Key<G, Tag> {
+impl<G: num::Step, Tag> Clone for Key<G, Tag> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<G: Generation, Tag> Copy for Key<G, Tag> {}
+impl<G: num::Step, Tag> Copy for Key<G, Tag> {}
 
-impl<G: Generation, Tag> PartialEq for Key<G, Tag> {
+impl<G: num::Step, Tag> PartialEq for Key<G, Tag> {
     fn eq(&self, other: &Self) -> bool {
         self.index == other.index && self.generation == other.generation
     }
 }
 
-impl<G: Generation, Tag> Eq for Key<G, Tag> {}
+impl<G: num::Step, Tag> Eq for Key<G, Tag> {}
 
-impl<T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
+impl<T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         let inner = slab::Store {
             core: entries::Core::try_new(cap)?,
@@ -128,7 +109,7 @@ impl<T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTIT
 }
 
 impl<T, Tag, const PARTITIONS: usize> Exclusive<T, num::Epoch, Tag, PARTITIONS> {
-    pub const fn next_generation(&self) -> Option<num::Epoch> {
+    pub const fn next(&self) -> Option<num::Epoch> {
         self.next
     }
 
@@ -141,7 +122,7 @@ impl<T, Tag, const PARTITIONS: usize> Exclusive<T, num::Epoch, Tag, PARTITIONS> 
     }
 }
 
-impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
+impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     pub fn capacity(&self) -> capacity::Count {
         self.inner.core.slots.count()
     }
@@ -150,12 +131,16 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
         self.inner.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == capacity::Count::EMPTY
-    }
-
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.inner.core.iter_mut().map(|stamp| &mut stamp.value)
+        let core = &mut self.inner.core;
+        let slots = core.slots.as_ref();
+        // SAFETY: this exclusive owner retains one distinct slot per live dense position.
+        let dense = unsafe { core.slots.tail().get_unchecked(..core.len().get()) };
+        dense.iter().map(move |index| {
+            // SAFETY: each initialized index is visited once under the original exclusive loan.
+            let slot = unsafe { slots.get_unchecked(index.get().assume_init() as usize) };
+            unsafe { &mut (*slot.value_ptr()).value }
+        })
     }
 
     pub fn get(&'a self, key: Key<G, Tag>) -> Option<&'a T> {
@@ -163,23 +148,24 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
         (stamp.generation == key.generation()).then_some(&stamp.value)
     }
 
-    pub fn current(physical: Proof<(&'a Self, u32), capacity::Physical>) -> Option<Key<G, Tag>> {
+    pub fn current(
+        physical: crate::depot::raw::Proof<(&'a Self, u32), capacity::Physical>,
+    ) -> Option<Key<G, Tag>> {
         let (owner, index) = physical.into_inner();
-        // SAFETY: this eager store constructed every slot header in its fixed extent.
-        let header = unsafe { Proof::new((&owner.inner.core, index)) };
-        let stamp = entries::Core::try_occupied(header).ok()?.read();
+        // SAFETY: the original physical proof covers this eager owner's initialized headers.
+        let stamp = unsafe { entries::Occupied::allocated(&owner.inner.core, index) }
+            .ok()?
+            .read();
         Some(Key::new(index, stamp.generation))
     }
 
     /// Projects an admitted payload while retaining its exact owner, index, and predicate.
     pub fn value<P>(
         live: crate::depot::raw::Proof<(&'a Self, links::Index), Initialized<P>>,
-    ) -> crate::depot::raw::Proof<(&'a T, links::Index), Initialized<P>> {
-        // SAFETY: the original external owner retains this same initialized physical store.
-        let live = unsafe { live.map(|(owner, index)| (&owner.inner, index)) };
-        let value = slab::Store::value(live);
-        // SAFETY: the stamped payload remains borrowed from this exact live slot.
-        unsafe { value.map(|(stamp, index)| (&stamp.value, index)) }
+    ) -> &'a T {
+        let (owner, index) = live.into_inner();
+        // SAFETY: the original initialized proof retains this stamped payload's loan.
+        &unsafe { owner.inner.core.read(index) }.value
     }
 
     pub fn key_at(&'a self, index: u32) -> Option<Key<G, Tag>> {
@@ -187,161 +173,206 @@ impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PA
             return None;
         }
         // SAFETY: this index is in the immutable extent of the borrowed owner.
-        Self::current(unsafe { Proof::new((self, index)) })
+        Self::current(unsafe { crate::depot::raw::Proof::new((self, index)) })
     }
 }
 
-impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
+impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     /// Validates an identity once and retains exclusive access to its live slot.
     pub fn try_occupied(
         &'a mut self,
         key: Key<G, Tag>,
-    ) -> Result<OccupiedSlot<'a, T, G, Tag, PARTITIONS>, errors::Lookup<G, Tag>> {
-        let inner = self
-            .inner
-            .try_entry_at(key.index())
-            .map_err(|cause| errors::Lookup::Physical { key, cause })?;
-        key.check(inner.get().generation)?;
-        Ok(inner.with_state(Logical))
+    ) -> Result<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>, errors::Lookup<G, Tag>>
+    {
+        let entry = entries::Occupied::try_at(&self.inner.core, key.index())
+            .map_err(|cause| errors::Lookup::Physical { key, cause })?
+            .take();
+        key.check(entry.value().generation)?;
+        Ok(Occupied::new(entry))
     }
 
     pub fn occupied(
         &'a mut self,
         key: Key<G, Tag>,
-    ) -> Option<OccupiedSlot<'a, T, G, Tag, PARTITIONS>> {
-        let inner = self.inner.entry_at(key.index())?;
-        (inner.get().generation == key.generation()).then_some(inner.with_state(Logical))
+    ) -> Option<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>> {
+        let entry = entries::Occupied::at(&self.inner.core, key.index())?.take();
+        (entry.value().generation == key.generation()).then_some(Occupied::new(entry))
     }
 
     /// Borrows the current occupied owner at one physical position.
     pub fn occupied_at(
         &'a mut self,
         index: u32,
-    ) -> Option<OccupiedSlot<'a, T, G, Tag, PARTITIONS>> {
-        let inner = self.inner.entry_at(index)?;
-        Some(inner.with_state(Logical))
-    }
-
-    pub fn get_mut(&'a mut self, key: Key<G, Tag>) -> Option<&'a mut T> {
-        Some(self.occupied(key)?.into_mut())
+    ) -> Option<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>> {
+        Some(Occupied::new(
+            entries::Occupied::at(&self.inner.core, index)?.take(),
+        ))
     }
 }
 
-impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> OccupiedSlot<'a, T, G, Tag, PARTITIONS> {
-    pub fn from_live<C, P>(
-        live: Live<'a, T, G, Tag, C, P, PARTITIONS>,
-    ) -> (OccupiedSlot<'a, T, G, Tag, PARTITIONS, P>, C) {
-        // SAFETY: the consumed proof retains this exact physical owner and context.
-        let live =
-            unsafe { live.map(|((owner, context), index)| ((&mut owner.inner, context), index)) };
-        let (inner, context) = slab::Occupied::from_live(live);
-        (inner.with_state(Logical), context)
-    }
-}
-
-impl<T, G: Generation, Tag, M: entries::Mode, const N: usize, P>
-    Slot<Busy<'_, T, G, M, N, P>, Tag, true, Logical>
-{
-    pub fn key(&self) -> Key<G, Tag> {
-        Key::new(self.entry.index(), self.entry.value().generation)
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.entry.value_mut().value
-    }
-}
-
-impl<'a, T, G: Generation, Tag, const PARTITIONS: usize, P>
-    OccupiedSlot<'a, T, G, Tag, PARTITIONS, P>
-{
-    /// Whether every slot contains an initialized value.
-    pub fn is_full(&self) -> bool {
-        self.entry.core.len() == self.entry.core.slots.count()
-    }
-
-    pub fn get(&self) -> &T {
-        &self.entry.value().value
-    }
-
-    pub fn into_mut(self) -> &'a mut T {
-        &mut self.entry.into_mut().value
-    }
-
-    pub fn remove(self) -> T {
-        self.entry.remove().value
-    }
-
-    pub fn project<Q>(
-        live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<Q>>,
-    ) -> (Key<G, Tag>, &T) {
-        // SAFETY: the logical phase retains the native root's exact exclusive loan.
-        let index = *live.key();
-        let live = unsafe { live.map(|(owner, index)| (&owner.entry, index)) };
-        let (_, stamp) = entries::Busy::project(live);
-        (Key::new(index.raw(), stamp.generation), &stamp.value)
-    }
-}
-
-impl<'a, T, G: Generation, Tag, const PARTITIONS: usize> VacantSlot<'a, T, G, Tag, PARTITIONS> {
-    pub fn commit(self, value: T) {
-        self.stage(value).publish();
-    }
-
-    pub fn stage_with(
-        self,
-        build: impl FnOnce(links::Index) -> T,
-    ) -> StagedSlot<'a, T, G, Tag, PARTITIONS> {
-        let value = build(self.entry.index());
-        self.stage(value)
-    }
-}
-
-impl<'a, T, G: external::Generation, Tag, const PARTITIONS: usize>
-    external::Exclusive<T, G, Tag, PARTITIONS>
-{
-    pub fn try_grant(
-        &'a mut self,
-    ) -> Result<external::Grant<'a, T, G, Tag, PARTITIONS>, slab::Vacancy> {
-        external::Grant::try_new(&mut self.next, || self.inner.try_vacant().ok())
+impl<'a, T, G: num::Step, Tag, const N: usize> Exclusive<T, G, Tag, N> {
+    pub fn try_grant(&'a mut self) -> Result<Grant<'a, T, G, Tag, N>, slab::Vacancy> {
+        let epoch = self.next.ok_or(slab::Vacancy::IdentityExhausted)?;
+        let entry = self.inner.core.free().ok_or(slab::Vacancy::Full)?;
+        Ok(Grant {
+            entry,
+            next: &mut self.next,
+            generation: epoch,
+            tag: marker::PhantomData,
+        })
     }
 
     pub fn try_grant_in(
         &'a mut self,
         range: ops::Range<u32>,
-    ) -> Result<external::Grant<'a, T, G, Tag, PARTITIONS>, slab::Vacancy> {
-        external::Grant::try_new(&mut self.next, || self.inner.vacant_in(range))
+    ) -> Result<Grant<'a, T, G, Tag, N>, slab::Vacancy> {
+        let epoch = self.next.ok_or(slab::Vacancy::IdentityExhausted)?;
+        let entry = self.inner.core.in_range(range).ok_or(slab::Vacancy::Full)?;
+        Ok(Grant {
+            entry,
+            next: &mut self.next,
+            generation: epoch,
+            tag: marker::PhantomData,
+        })
     }
 
-    /// Grants a reusable slot in `range`, excluding one physical position.
-    /// Physical absence reports `Full` before logical identity exhaustion.
-    /// Selection does not reserve a slot or spend an identity on failure.
+    /// Physical absence precedes logical exhaustion; failure spends neither identity nor slot.
     pub fn try_except(
         &'a mut self,
         range: ops::Range<u32>,
         excluded: u32,
-    ) -> Result<external::Grant<'a, T, G, Tag, PARTITIONS>, slab::Vacancy> {
+    ) -> Result<Grant<'a, T, G, Tag, N>, slab::Vacancy> {
         let free = entries::Free::in_range(&mut self.inner.core, range, excluded)
             .ok_or(slab::Vacancy::Full)?;
-        external::Grant::try_new(&mut self.next, || Some(slab::Vacant::new(free.take())))
+        let epoch = self.next.ok_or(slab::Vacancy::IdentityExhausted)?;
+        Ok(Grant {
+            entry: free.take(),
+            next: &mut self.next,
+            generation: epoch,
+            tag: marker::PhantomData,
+        })
     }
 }
 
-pub(super) use slab::entry::Logical;
-pub type Staged<B, Tag = (), const ROOT: bool = true> = Slot<B, Tag, ROOT, Logical>;
-pub use slab::entry::Slot as Vacant;
+pub struct Pinned<T, G: num::Step, Tag = ()> {
+    pub(in crate::depot) inner: slab::Pinned<external::Stamped<T, G>, Tag, 1, true, 1, slab::Lazy>,
+    pub(in crate::depot) next: Option<G>,
+}
 
-/// Exclusive physical phases retain the exact stamped payload and partition domain.
-type Live<'a, T, G, Tag, C, P, const N: usize> =
-    crate::depot::raw::Live<(&'a mut Exclusive<T, G, Tag, N>, C), links::Index, P>;
-type Busy<'a, T, G, M, const N: usize, P = ()> = entries::Busy<'a, Stamped<T, G>, 1, M, N, P>;
-type Pending<'a, T, G, const N: usize, P = ()> =
-    entries::Pending<'a, Stamped<T, G>, 1, entries::Exclusive<true>, N, P>;
-pub type OccupiedSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
-    Slot<Busy<'a, T, G, entries::Exclusive<true>, N, P>, Tag, true, Logical>;
-pub type VacantSlot<'a, T, G, Tag = (), const N: usize = 1> =
-    Vacant<Pending<'a, T, G, N>, Tag, true, G>;
-pub type StagedSlot<'a, T, G, Tag = (), const N: usize = 1> =
-    Staged<entries::Installed<'a, Stamped<T, G>, 1, entries::Exclusive<true>, N>, Tag, true>;
+impl<T, G: num::Step, Tag> Pinned<T, G, Tag> {
+    pub(in crate::depot) fn split(
+        self: Pin<&mut Self>,
+    ) -> (
+        &mut Option<G>,
+        Pin<&mut slab::Pinned<external::Stamped<T, G>, Tag, 1, true, 1, slab::Lazy>>,
+    ) {
+        // SAFETY: inner remains pinned; next is a disjoint, unpinned identity field.
+        let owner = unsafe { self.get_unchecked_mut() };
+        (&mut owner.next, unsafe {
+            Pin::new_unchecked(&mut owner.inner)
+        })
+    }
 
-pub type WithdrawnSlot<'a, T, G, Tag = (), const N: usize = 1, P = ()> =
-    crate::mem::Lease<Staged<Pending<'a, T, G, N, P>, Tag>, lease::Open>;
+    pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
+        Ok(Self {
+            inner: slab::Pinned::try_new(cap)?,
+            next: Some(G::INITIAL),
+        })
+    }
+
+    pub fn capacity(&self) -> capacity::Count {
+        slab::Plane::count(&self.inner.core.slots)
+    }
+
+    pub fn try_grant(
+        self: Pin<&mut Self>,
+    ) -> Result<external::raw::Anchor<'_, T, G, Tag>, slab::Vacancy> {
+        let (next, inner) = self.split();
+        let epoch = next.ok_or(slab::Vacancy::IdentityExhausted)?;
+        let entry = inner.vacant().ok_or(slab::Vacancy::Full)?.entry;
+        Ok(external::raw::Anchor {
+            entry,
+            next,
+            generation: epoch,
+            tag: marker::PhantomData,
+        })
+    }
+
+    pub fn try_occupied(
+        self: Pin<&mut Self>,
+        key: external::Key<G, Tag>,
+    ) -> Result<external::raw::Anchored<'_, T, G, Tag>, errors::Lookup<G, Tag>> {
+        let owner = self.into_ref().get_ref();
+        let entry = entries::Occupied::try_at(&owner.inner.core, key.index())
+            .map_err(|cause| errors::Lookup::Physical { key, cause })?
+            .take();
+        key.check(entry.value().generation)?;
+        // SAFETY: this validated stamped value retains the original exclusive pinned loan.
+        Ok(unsafe { external::raw::Anchored::pinned(entry) })
+    }
+}
+/// A detached initialized value retaining its physical reservation.
+pub struct Withdrawn<'a, T, G: num::Step, Tag = (), const N: usize = 1> {
+    pub(in crate::depot::arena::slab::external) entry: entries::Entry<
+        'a,
+        external::Stamped<T, G>,
+        1,
+        entries::Exclusive<true>,
+        N,
+        slab::Heap,
+        false,
+        true,
+    >,
+    pub(in crate::depot::arena::slab::external) tag: marker::PhantomData<fn() -> Tag>,
+}
+
+impl<'a, T, G: num::Step, Tag, const N: usize> Withdrawn<'a, T, G, Tag, N> {
+    pub fn get_mut(&mut self) -> &mut T {
+        // SAFETY: this detached reservation owns the initialized stamped payload exclusively.
+        unsafe { &mut (*self.entry.slot.value_ptr()).value }
+    }
+
+    /// Transfers destruction responsibility while retaining the slot until cleanup completes.
+    pub fn into_uninit(self) -> Backing<'a, T, G, Tag, N> {
+        let owner = mem::ManuallyDrop::new(self);
+        Backing {
+            entry: entries::Entry {
+                core: owner.entry.core,
+                slot: owner.entry.slot,
+            },
+            tag: marker::PhantomData,
+        }
+    }
+}
+
+impl<T, G: num::Step, Tag, const N: usize> Drop for Withdrawn<'_, T, G, Tag, N> {
+    fn drop(&mut self) {
+        // SAFETY: this detached owner alone retains the value's destruction.
+        unsafe { self.entry.slot.drop_value() };
+    }
+}
+
+/// The value's destructor belongs to its consumer; the reservation still prevents reuse.
+pub struct Backing<'a, T, G: num::Step, Tag = (), const N: usize = 1> {
+    entry: entries::Entry<
+        'a,
+        external::Stamped<T, G>,
+        1,
+        entries::Exclusive<true>,
+        N,
+        slab::Heap,
+        false,
+        true,
+    >,
+    tag: marker::PhantomData<fn() -> Tag>,
+}
+
+impl<T, G: num::Step, Tag, const N: usize> Backing<'_, T, G, Tag, N> {
+    pub fn get_mut(&mut self) -> &mut mem::MaybeUninit<T> {
+        // SAFETY: destruction has transferred; this exact payload storage stays exclusive.
+        unsafe {
+            &mut *ptr::addr_of_mut!((*self.entry.slot.value_ptr()).value)
+                .cast::<mem::MaybeUninit<T>>()
+        }
+    }
+}

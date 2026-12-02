@@ -2,52 +2,15 @@ pub mod common;
 
 use std::{
     cell::{Cell, RefCell},
-    mem, ptr,
-    rc::Rc,
+    rc::{Rc, Weak},
     slice,
 };
 
-use common::depot::arena::pool::{Pinned, Reentry, Releases};
+use common::depot::arena::pool::{Reentry, Releases};
 use o3::depot::{
     arena::pool::recycle::{self, release},
     capacity::Count,
 };
-
-#[test]
-fn reuses_pinned_value() {
-    let mut address = ptr::null();
-    // SAFETY: the initializer writes a complete Pinned into the borrowed final slot.
-    let pool = unsafe {
-        recycle::Store::<Pinned>::try_init(Count::new(1), |_, slot| {
-            address = slot.as_ptr();
-            slot.write(Pinned::default());
-        })
-    }
-    .expect("one pinned slot");
-    {
-        let first = pool.take().expect("the slot is initially free");
-        assert_eq!(ptr::from_ref(first.get().get_ref()), address);
-        assert!(pool.take().is_none());
-        assert_eq!(mem::size_of_val(&first.get().pin), 0);
-        let raw = first.into_raw();
-        let value = o3::depot::arena::pool::Entry::value_ptr(raw);
-        assert_eq!(value.as_ptr().cast_const(), address);
-        assert!(pool.take().is_none());
-        // SAFETY: value came from this exact still-reserved Entry.
-        let raw = unsafe { o3::depot::arena::pool::Entry::from_value_ptr(value) };
-        // SAFETY: this sole reservation and its original pool remain live.
-        let mut first = unsafe { o3::depot::arena::pool::Unique::from_raw(raw) };
-        first.get_mut().value.set(7);
-        assert_eq!(first.get().value.get(), 7);
-    }
-
-    {
-        let second = (pool.take()).expect("the released slot is free");
-        assert_eq!(ptr::from_ref(second.get().get_ref()), address);
-        assert_eq!(second.get().value.get(), 7);
-        assert!(pool.take().is_none());
-    }
-}
 
 #[test]
 fn fills_disjoint_borrows() {
@@ -130,7 +93,7 @@ fn observes_each_release() {
 
 #[test]
 fn publishes_before_notify() {
-    let call = Rc::new(RefCell::new(None::<Box<dyn Fn()>>));
+    let owner = Rc::new(RefCell::new(Weak::new()));
     let closed = Rc::new(Cell::new(Some(0)));
     let ran = Rc::new(Cell::new(false));
     let status = Rc::new(Cell::new(Ok(())));
@@ -138,7 +101,7 @@ fn publishes_before_notify() {
         let result = release::Store::try_init(
             Count::new(1),
             Reentry {
-                callback: Rc::clone(&call),
+                owner: Rc::clone(&owner),
                 closed: Rc::clone(&closed),
                 entered: Rc::clone(&ran),
                 status: Rc::clone(&status),
@@ -147,24 +110,11 @@ fn publishes_before_notify() {
         );
         let pool = result.expect("the reentrant store must admit one slot");
         let pool = Rc::new(pool);
-        let weak = Rc::downgrade(&pool);
-        call.borrow_mut().replace(Box::new(move || {
-            let pool = (weak.upgrade()).expect("live pool");
-            {
-                let vacancy =
-                    (pool.vacancy()).expect("the slot must be published before its callback");
-                {
-                    assert!(pool.vacancy().is_none());
-                    let claim = vacancy.reserve();
-                    assert!(pool.vacancy().is_none());
-                    drop(claim);
-                }
-            }
-        }));
+        *owner.borrow_mut() = Rc::downgrade(&pool);
 
         {
             let vacancy =
-                (pool.vacancy()).expect("the slot must be vacant before the first callback");
+                (pool.vacancy()).expect("the slot must be vacant before the first release");
             {
                 assert!(pool.vacancy().is_none());
                 let claim = vacancy.reserve();

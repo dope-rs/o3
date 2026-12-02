@@ -1,9 +1,8 @@
-use std::num::NonZero;
-
 use o3::{
     alloc::{self, BoxSliceExt as _},
     depot,
     depot::{
+        arena::slab::key,
         capacity,
         index::Initialized,
         queue::{
@@ -13,23 +12,21 @@ use o3::{
     },
 };
 
-use crate::common::depot::index::{Id, id};
-
 pub struct Node {
-    pub key: Id,
-    link: Link<Id>,
+    pub key: key::Handle,
+    link: Link<key::Handle>,
 }
 
 pub struct Slots {
     nodes: Box<[Node]>,
-    fifo: Fifo<Id>,
-    target: Fifo<Id>,
+    fifo: Fifo<key::Handle>,
+    target: Fifo<key::Handle>,
 }
 
 #[derive(Debug)]
 pub enum Error {
     Bounds { index: usize, capacity: usize },
-    Linked(Id),
+    Linked(key::Handle),
 }
 
 impl Slots {
@@ -77,7 +74,10 @@ impl Slots {
                 // SAFETY: this range ends at or below the excluded sentinel.
                 let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
                 Node {
-                    key: id(index.raw(), NonZero::<u32>::MIN),
+                    key: key::Handle::from_parts(key::Parts::new(
+                        index.raw(),
+                        key::Generation::MIN,
+                    )),
                     link: Link::from(index),
                 }
             })?,
@@ -89,8 +89,8 @@ impl Slots {
 
 pub struct Queues<'a> {
     slots: &'a [Node],
-    fifo: &'a mut Fifo<Id>,
-    target: &'a mut Fifo<Id>,
+    fifo: &'a mut Fifo<key::Handle>,
+    target: &'a mut Fifo<key::Handle>,
 }
 
 impl<'a> Queues<'a> {
@@ -113,16 +113,16 @@ impl<'a> Selected<'a> {
 
 // SAFETY: private construction borrows both FIFOs and their nodes from one owner.
 unsafe impl depot::raw::KeySource for Queues<'_> {
-    type Key = Id;
+    type Key = key::Handle;
 
-    fn fifo(&self) -> &Fifo<Id> {
+    fn fifo(&self) -> &Fifo<key::Handle> {
         self.fifo
     }
 }
 
 // SAFETY: retaining this root prevents mutation or replacement of its slots and FIFOs.
 unsafe impl depot::raw::KeyRead for Queues<'_> {
-    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<Id> {
+    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
         &live.into().link
     }
 }
@@ -151,19 +151,20 @@ unsafe impl<'a> depot::raw::KeyPlane for Queues<'a> {
 // SAFETY: selection retains the complete exclusive root and its initialized
 // index; only a detached Route can change the selected FIFO.
 unsafe impl depot::raw::KeyOwner for Selected<'_> {
-    type Key = Id;
+    type Key = key::Handle;
     type Fifo = Fifo<Self::Key>;
 
-    fn parts(&self) -> (Id, &keyed::Link<Id>) {
+    fn parts(&self) -> (key::Handle, &keyed::Link<key::Handle>) {
         (self.node.key, &self.node.link)
     }
 
-    fn fifo(&self) -> &Fifo<Id> {
+    fn fifo(&self) -> &Fifo<key::Handle> {
         self.owner.fifo
     }
 
-    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<Id> {
-        let live = unsafe { live.map(|(selected, index)| (&selected.owner, index)) };
+    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
+        let (selected, index) = live.into_inner();
+        let live = unsafe { depot::raw::Proof::new((&selected.owner, index)) };
         &live.into().link
     }
 }
@@ -196,11 +197,11 @@ unsafe impl<const LINKED: bool> depot::raw::KeyFinish<LINKED> for Selected<'_> {
 
 // SAFETY: Queues owns disjoint FIFO loans and their one initialized node set.
 unsafe impl depot::raw::KeyJoin for Queues<'_> {
-    fn target(&self) -> &Fifo<Id> {
+    fn target(&self) -> &Fifo<key::Handle> {
         self.target
     }
 
-    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<Id> {
+    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
         &live.into().link
     }
 }

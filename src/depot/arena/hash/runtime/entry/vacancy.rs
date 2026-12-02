@@ -3,10 +3,7 @@ use std::mem;
 use runtime::entry;
 
 use crate::depot::{
-    arena::{
-        hash::{self, runtime},
-        slab::key,
-    },
+    arena::hash::{self, runtime},
     map,
     queue::links,
 };
@@ -47,14 +44,7 @@ impl<'a, T, Tag> Vacancy<'a, T, Tag> {
         self.value.index.into()
     }
 
-    pub(in crate::depot) fn insert_entry(
-        self,
-        value: T,
-    ) -> entry::Live<'a, T, Tag, entry::Occupied> {
-        entry::Live::index(self.value.insert(value), self.bucket, self.hash).with_phase()
-    }
-
-    pub fn insert(self, value: T) -> key::Handle<runtime::Domain<Tag>> {
-        self.insert_entry(value).key()
+    pub fn insert(self, value: T) -> entry::Live<'a, T, Tag, entry::Occupied> {
+        hash::Vacant::index(self.value.insert(value), self.bucket, self.hash).with_phase()
     }
 }

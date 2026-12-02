@@ -56,7 +56,9 @@ impl Store {
     pub fn try_find(&self, hash: u64) -> Result<Vec<usize>, alloc::Error> {
         use compact::Access as _;
         let mut found = Vec::try_new(self.records.len())?;
-        found.extend(Read(self).scan(hash));
+        for (index, _) in Read(self).scan(hash) {
+            found.push(index);
+        }
         found.sort_unstable();
         Ok(found)
     }
@@ -64,7 +66,7 @@ impl Store {
     pub fn try_remove(&mut self, hash: u64, index: usize) -> Result<Option<u64>, Error> {
         use compact::Access as _;
         Remove(self)
-            .find(hash, &index)
+            .find(hash, &(index, hash))
             .map(compact::Found::remove)
             .transpose()
     }
@@ -139,9 +141,9 @@ unsafe impl compact::raw::Source for Read<'_> {
 }
 
 unsafe impl compact::raw::Query for Read<'_> {
-    type Item = usize;
-    fn get(value: compact::Value<'_, Self>) -> usize {
-        value.index()
+    type Item = (usize, u64);
+    fn get(value: compact::Value<'_, Self>) -> Self::Item {
+        (value.index(), value.owner().0.records[value.index()].0)
     }
 }
 
@@ -163,9 +165,9 @@ unsafe impl compact::raw::Source for Remove<'_> {
 }
 
 unsafe impl compact::raw::Query for Remove<'_> {
-    type Item = usize;
-    fn get(value: compact::Value<'_, Self>) -> usize {
-        value.index()
+    type Item = (usize, u64);
+    fn get(value: compact::Value<'_, Self>) -> Self::Item {
+        (value.index(), value.owner().0.records[value.index()].0)
     }
 }
 

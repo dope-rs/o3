@@ -1,7 +1,7 @@
 pub mod common;
 
 use core::iter;
-use std::mem;
+use std::{mem, ptr};
 
 use common::alloc::system::Tracker;
 use o3::depot::{
@@ -128,9 +128,12 @@ fn publishes_linked_batch() {
         unsafe { slots.assume_init() };
     });
     assert_eq!(activity, [0; 4]);
-    let mut owner = Vec::new();
-    ledger.visit_owner(9, Index::at::<0>(), |value| owner.push(*value));
-    assert_eq!(owner, [1, 2, 4]);
+    assert!(
+        ledger
+            .iter_owner(9, Index::at::<0>())
+            .copied()
+            .eq([1, 2, 4])
+    );
     assert!(ledger.pop_front(Index::at::<1>()) == Some((2, 3)));
     for expected in [(9, 1), (9, 2), (9, 4), (3, 5)] {
         assert!(ledger.pop_front(Index::at::<0>()) == Some(expected));
@@ -191,12 +194,12 @@ fn clears_owned_slots() {
             "required fixture outcome"
         );
     }
-    let pointer = std::ptr::from_ref(ledger.front(Index::at::<0>()).expect("first value"));
+    let pointer = ptr::from_ref(ledger.front(Index::at::<0>()).expect("first value"));
     let mut released = Vec::with_capacity(keys.len());
     let ((), counts) = Tracker::measure(|| {
         ledger.clear(|value| {
             if released.is_empty() {
-                assert_eq!(std::ptr::from_ref(&*value), pointer);
+                assert_eq!(ptr::from_ref(&*value), pointer);
             }
             released.push(value.into_inner());
         })
@@ -245,9 +248,8 @@ fn proves_capacity_domain() {
         (capacity::Count::<2>::try_from(maximum)).is_ok(),
         "required fixture outcome"
     );
-    let error = capacity::Count::<2>::try_from(Count::MAX)
-        .expect_err("two lanes reserve an index beyond the maximum count");
-    assert_eq!(error.requested(), u32::MAX as usize);
+    assert!(matches!(capacity::Count::<2>::try_from(Count::MAX),
+        Err(error) if error.requested() == u32::MAX as usize));
 }
 
 #[test]
@@ -349,9 +351,7 @@ fn preserves_sparse_lookup() {
         assert!(drain.next_entry().is_none());
     }
     for key in keys.iter().skip(1).step_by(2).copied() {
-        let mut seen = None;
-        ledger.visit_owner(key, Index::at::<0>(), |value| seen = Some(*value));
-        assert_eq!(seen, Some(key));
+        assert!(ledger.iter_owner(key, Index::at::<0>()).copied().eq([key]));
     }
     for key in keys.iter().skip(1).step_by(2).rev().copied() {
         let mut drain = Drain::new(&mut ledger, key, Index::at::<0>()).expect("owner lane");
@@ -377,9 +377,7 @@ fn preserves_dense_chains() {
         );
     }
     for key in keys.iter().rev().copied() {
-        let mut seen = None;
-        ledger.visit_owner(key, Index::at::<0>(), |value| seen = Some(*value));
-        assert_eq!(seen, Some(key));
+        assert!(ledger.iter_owner(key, Index::at::<0>()).copied().eq([key]));
         let mut drain = Drain::new(&mut ledger, key, Index::at::<0>()).expect("owner lane");
         assert_eq!(
             drain.next_entry().expect("entry").remove().into_inner(),

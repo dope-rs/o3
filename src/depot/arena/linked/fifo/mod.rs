@@ -2,14 +2,14 @@
 
 use std::mem;
 
-use crate::depot::{self, arena::linked::slots};
+use crate::depot::{self, arena::linked, capacity};
 
 pub mod ends;
 
 /// Compact counted FIFO state stored outside its linked node arena.
 #[repr(C)]
 pub struct Fifo<Tag = ()> {
-    pub(in crate::depot) links: ends::Exclusive<slots::Index<Tag>>,
+    pub(in crate::depot) links: ends::Exclusive<linked::raw::Index<Tag>>,
     len: u32,
 }
 
@@ -45,8 +45,8 @@ impl<Tag> Fifo<Tag> {
     /// The queue owns a disjoint live partition in this store. The detached slot has no successor.
     pub(in crate::depot) unsafe fn link<T, const FRONT: bool>(
         &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
     ) {
         if FRONT {
             unsafe { self.links.prepend_link(store, index) };
@@ -60,8 +60,8 @@ impl<Tag> Fifo<Tag> {
     /// The index is the unchanged front of this queue in its original store.
     pub(in crate::depot) unsafe fn unlink<T>(
         &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
     ) {
         unsafe { self.links.unlink(store, index) };
         self.len = self.len.wrapping_sub(1);
@@ -71,15 +71,15 @@ impl<Tag> Fifo<Tag> {
     /// The index is the original front with this store's exact accounting policy.
     pub(in crate::depot) unsafe fn pop<T, const TRACK: bool>(
         &mut self,
-        store: &slots::Store<T>,
-        index: slots::Index<Tag>,
+        store: &linked::raw::Store<T>,
+        index: linked::raw::Index<Tag>,
     ) -> T {
         unsafe { self.unlink(store, index) };
         unsafe { store.take::<_, TRACK>(index) }
     }
 
-    pub(in crate::depot) const fn count(&self) -> depot::capacity::Count {
-        depot::capacity::Count::new(self.len)
+    pub(in crate::depot) const fn count(&self) -> capacity::Count {
+        capacity::Count::new(self.len)
     }
 }
 
@@ -89,11 +89,11 @@ const _: [(); mem::size_of::<Fifo>()] = [(); 3 * mem::size_of::<u32>()];
 #[must_use]
 #[repr(transparent)]
 pub struct Back<Tag> {
-    index: slots::Index<Tag>,
+    index: linked::raw::Index<Tag>,
 }
 
 impl<Tag> Back<Tag> {
-    pub(in crate::depot) const fn into_index(self) -> slots::Index<Tag> {
+    pub(in crate::depot) const fn into_index(self) -> linked::raw::Index<Tag> {
         self.index
     }
 }
@@ -120,8 +120,7 @@ pub enum Append {}
 
 /// The exact endpoints delimit a stable nonempty source disjoint from the destination.
 /// Its ownership transfers to that destination in the same store.
-/// The supplied previous tail is unchanged and, when present, already links to the source head.
-/// Neither chain is reentered or invalidated before endpoint publication.
+/// The unchanged prior tail already links to the source head; neither chain is reentered before publication.
 #[derive(Debug)]
 pub enum Join {}
 

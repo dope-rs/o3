@@ -1,16 +1,16 @@
 //! Fixed-domain sets with retained bounds and membership ownership.
 
-use std::{array, cell, marker};
+use std::{array::from_fn, cell, marker};
 
 use bitmap::Error;
 pub use entry::Entry;
 pub use id::Id;
 
 use crate::{
-    alloc::{self, array::Block},
+    alloc::{self, array},
     depot::{
         index,
-        index::{bitmap, bitmap::entry::Row, set},
+        index::{bitmap, set},
     },
 };
 
@@ -24,7 +24,7 @@ pub(in crate::depot) use views::View;
 pub mod view;
 
 pub struct State<Tag = (), Raw = usize, const N: usize = 1, M = set::Planar> {
-    block: Block<cell::Cell<usize>, set::Extent<Tag, Raw, N>>,
+    block: array::raw::Block<cell::Cell<usize>, set::Extent<Tag, Raw, N>>,
     mode: marker::PhantomData<fn(M) -> M>,
 }
 
@@ -38,7 +38,8 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize, M> State<Tag, Raw, N, M>
     }
 
     pub fn contains(&self, id: set::Id<N>, index: index::Ordinal<Tag, Raw>) -> bool {
-        Row::try_new(set::View::new(self), index.offset()).is_ok_and(|row| row.contains(id))
+        bitmap::raw::Row::try_new(set::View::new(self), index.offset())
+            .is_ok_and(|row| row.contains(id))
     }
 }
 
@@ -71,7 +72,7 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N> 
         &self,
         index: index::Ordinal<Tag, Raw>,
     ) -> Result<set::Entry<&Self, Tag, Raw, N>, Error> {
-        let row = Row::try_new(set::View::new(self), index.offset())?;
+        let row = bitmap::raw::Row::try_new(set::View::new(self), index.offset())?;
         Ok(set::Entry { row })
     }
 
@@ -92,7 +93,7 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N, 
         domain: index::Domain<Tag, Raw>,
         initial: set::Id<N>,
     ) -> Result<Self, alloc::Error> {
-        let fill = array::from_fn(|id| {
+        let fill = from_fn(|id| {
             if id == initial.offset() {
                 bitmap::Fill::Full
             } else {
@@ -104,10 +105,6 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N, 
             block,
             mode: marker::PhantomData,
         })
-    }
-
-    pub fn take(&self, id: set::Id<N>) -> Option<set::Entry<&Self, Tag, Raw, N, set::Id<N>>> {
-        set::Entry::take_front(self, id)
     }
 
     pub fn take_from(

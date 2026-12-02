@@ -2,7 +2,10 @@ use std::{cell, mem, pin};
 
 use crate::{
     alloc::tail,
-    depot::{arena::pool, capacity},
+    depot::{
+        arena::pool::{self, shared::Resident},
+        capacity,
+    },
 };
 
 pub mod release;
@@ -18,14 +21,14 @@ pub trait Recycle {
 
 #[derive(Debug)]
 pub struct Header<T, C = ()> {
-    pub(in crate::depot::arena::pool) free: cell::Cell<*mut pool::Entry<T, C>>,
+    pub(in crate::depot::arena::pool) free: cell::Cell<*mut pool::raw::Entry<T, C>>,
     pub(in crate::depot::arena::pool) context: mem::ManuallyDrop<C>,
 }
 
 /// Fixed initialized storage; leases return slots without changing their contents.
 #[repr(transparent)]
 pub struct Store<T> {
-    block: tail::Block<Header<T>, pool::Entry<T>, capacity::Count>,
+    block: tail::Block<Header<T>, pool::raw::Entry<T>, capacity::Count>,
 }
 
 impl<T> Store<T> {
@@ -40,26 +43,10 @@ impl<T> Store<T> {
     /// The retained extent also admits zero residents without invoking `init`.
     pub fn try_from_fn(
         capacity: capacity::Count,
-        mut init: impl FnMut(u32) -> T,
-    ) -> Result<Self, crate::alloc::Error> {
-        // SAFETY: each call writes one fully initialized value into its final slot.
-        unsafe {
-            Self::try_init(capacity, |index, slot| {
-                slot.write(init(index));
-            })
-        }
-    }
-
-    /// Visits each final slot once in index order before publication.
-    /// # Safety
-    /// Each call must leave its slot fully initialized as `T`.
-    pub unsafe fn try_init(
-        capacity: capacity::Count,
-        init: impl FnMut(u32, &mut mem::MaybeUninit<T>),
+        init: impl FnMut(u32) -> T,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            // SAFETY: the caller establishes every final value before publication.
-            block: unsafe { pool::Entry::try_init(capacity, (), init) }?,
+            block: pool::raw::Entry::try_new(capacity, (), init)?,
         })
     }
 
@@ -67,13 +54,25 @@ impl<T> Store<T> {
         tail::View::new(&self.block).header()
     }
 
-    pub fn take(&self) -> Option<pool::Unique<'_, T>> {
+    pub fn take(&self) -> Option<pool::raw::Unique<'_, T>> {
         self.vacancies().take()
     }
 }
 
 impl<T> Header<T> {
-    pub fn take(&self) -> Option<pool::Unique<'_, T>> {
-        Some(pool::Vacant::new(self)?.reserve())
+    pub fn take(&self) -> Option<pool::raw::Unique<'_, T>> {
+        Some(pool::raw::Vacant::new(self)?.reserve())
+    }
+}
+
+impl<T> Store<Resident<T>> {
+    pub fn vacancy(&self) -> Option<pool::raw::Vacant<'_, Resident<T>>> {
+        self.vacancies().vacancy()
+    }
+}
+
+impl<T> Header<Resident<T>> {
+    pub fn vacancy(&self) -> Option<pool::raw::Vacant<'_, Resident<T>>> {
+        pool::raw::Vacant::new(self)
     }
 }

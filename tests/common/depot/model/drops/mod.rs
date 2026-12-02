@@ -1,13 +1,10 @@
 use std::{
     cell::{self, Cell},
     cmp::Ordering,
-    ops::ControlFlow,
 };
 
 pub use block::Block;
-use o3::depot::array::init;
-
-use crate::common::{Counted, Order};
+use crate::common::Counted;
 
 mod block;
 
@@ -43,26 +40,6 @@ impl PartialOrd for Tracked<'_> {
 impl Ord for Tracked<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.order.cmp(&other.order)
-    }
-}
-
-impl<'a> Order<'a> {
-    pub fn fill<const REVERSE: bool>(
-        mut guard: init::Guard<'_, Self, 3, REVERSE>,
-        order: &'a Cell<Option<u64>>,
-        fail: bool,
-    ) -> Result<[Self; 3], u64> {
-        loop {
-            let vacant = match guard.next() {
-                ControlFlow::Break(full) => return Ok(full.into_array()),
-                ControlFlow::Continue(vacant) => vacant,
-            };
-            let value = *vacant.get(&[1, 2, 3]);
-            if fail && value == 3 {
-                return Err(value);
-            }
-            guard = vacant.insert(Self(order, value));
-        }
     }
 }
 

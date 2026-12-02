@@ -23,7 +23,7 @@ impl Plan {
     }
 
     pub const fn from_bounded<const MIN: u32, const MAX: u32>(
-        value: bounded::U32<MIN, MAX>,
+        value: bounded::raw::U32<MIN, MAX>,
     ) -> Self {
         const { assert!(MAX as usize <= Self::MAX.get()) };
         Self {

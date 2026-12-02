@@ -1,5 +1,3 @@
-use std::cell::Cell;
-
 use o3::depot::{
     self,
     arena::slab::{self, key},
@@ -43,9 +41,4 @@ impl<'a> Slot<'a> {
     pub fn owner(&self) -> &slab::Store<u64> {
         self.table
     }
-}
-
-pub struct Family {
-    pub value: Option<Box<u64>>,
-    pub links: [Cell<u64>; 3],
 }

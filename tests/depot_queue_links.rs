@@ -1,7 +1,7 @@
 use o3::depot::{
     self,
     queue::links,
-    raw::{Hooks as _, Node, Proof},
+    raw::{Hooks as _, Node},
 };
 
 #[test]
@@ -37,46 +37,43 @@ fn ring_singleton_endpoints() {
 #[test]
 fn retains_nonempty_head() {
     let keys = [0, 1, 2].map(|index| links::Index::try_new(index).expect("list index"));
-    let mut hooks = keys.map(|index| Node::vacant((), index.raw(), u32::MAX));
-    let list = links::List::new();
+    let hooks = keys.map(|index| Node::vacant((), index.raw(), u32::MAX));
+    let list = links::raw::List::new();
     for index in keys {
         // SAFETY: each detached hook belongs to this exact reciprocal list plane.
-        unsafe { hooks.link_raw(&list, index) };
+        unsafe { hooks.link_raw(&list, index, hooks[index.get()].hook()) };
     }
     assert_eq!(list.front(), Some(keys[2].get()));
     // SAFETY: this original list still owns its initialized head without intervening mutation.
-    let head = links::List::front_from(unsafe { Proof::new(&list) });
+    let head = unsafe { list.front_key() };
     assert_eq!(head, keys[2]);
+    let middle = hooks[keys[1].get()].hook();
+    let adjacent = (middle.prev_index(), middle.next_index());
     // SAFETY: keys[1] is the middle member of this exact reciprocal list.
-    unsafe { hooks.unlink_raw(&list, keys[1]) };
+    unsafe { hooks.unlink_raw(&list, middle) };
+    assert_eq!((middle.prev_index(), middle.next_index()), adjacent);
     assert_eq!(hooks[2].hook().next_index(), Some(keys[0]));
     assert_eq!(hooks[0].hook().prev_index(), Some(head));
     // SAFETY: removing the middle preserved this original head's membership.
-    unsafe { hooks.unlink_raw(&list, head) };
+    unsafe { hooks.unlink_raw(&list, hooks[head.get()].hook()) };
     assert_eq!(list.front(), Some(keys[0].get()));
     // SAFETY: keys[1] is detached; keys[0] is the resulting reciprocal tail.
     unsafe {
-        hooks.link_raw(&list, keys[1]);
-        hooks.unlink_raw(&list, keys[0]);
+        hooks.link_raw(&list, keys[1], hooks[keys[1].get()].hook());
+        hooks.unlink_raw(&list, hooks[keys[0].get()].hook());
     }
     assert_eq!(list.front(), Some(keys[1].get()));
     assert_eq!(hooks[1].hook().next_index(), None);
     // SAFETY: keys[1] is now this list's sole live member.
-    unsafe { hooks.unlink_raw(&list, keys[1]) };
+    unsafe { hooks.unlink_raw(&list, hooks[keys[1].get()].hook()) };
     assert!(list.is_empty());
-    assert!(
-        hooks
-            .iter()
-            .enumerate()
-            .all(|(index, node)| node.hook().is_vacant(index))
-    );
 }
 
 #[test]
 fn try_unpark_once() {
     let index = links::Index::try_new(0).expect("parked ring index");
     let hooks = [0, 1].map(|index| Node::vacant((), index, u32::MAX));
-    let chain = links::Chain::<()>::new();
+    let chain = links::raw::Chain::<()>::new();
     // SAFETY: the hook is detached and belongs to this chain's store.
     unsafe { hooks.chain_push(&chain, index) };
     // SAFETY: the hook is the sole reciprocal member of this chain.

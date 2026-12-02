@@ -30,33 +30,12 @@ fn rejects_stale_handles() {
 }
 
 #[test]
-fn rejects_failed_handles() {
-    let mut fifo = (slab::Slab::<usize, Tag>::try_from(capacity::Count::new(1)))
-        .expect("the one-slot FIFO must allocate");
-    let vacant = (fifo.vacant()).expect("the empty FIFO must have a vacancy");
-    let stale = vacant
-        .try_insert(Err::<usize, _>)
-        .err()
-        .expect("rejected key");
-    assert!(fifo.is_empty());
-    assert_eq!(fifo.available(), 1);
-    let fresh = (fifo.vacant().map(|vacant| vacant.insert(11).key()))
-        .expect("the rejected insertion must release capacity");
-    assert_eq!(fresh.index(), stale.index());
-    assert!(fresh != stale);
-    assert!(fifo.entry(stale).is_none());
-    assert!(fifo.front_pair().map(|pair| pair.0) == Some(fresh));
-}
-
-#[test]
 fn retires_failed_epoch() {
     let mut fifo = (slab::Slab::<usize, Tag, 1>::try_from(capacity::Count::new(1)))
         .expect("the one-epoch FIFO must allocate");
     let vacant = (fifo.vacant()).expect("the empty FIFO must have its first epoch");
-    let stale = vacant
-        .try_insert(Err::<usize, _>)
-        .err()
-        .expect("rejected key");
+    let (stale, issued) = vacant.key();
+    drop(issued);
     assert!(fifo.entry(stale).is_none());
     assert!(fifo.is_empty());
     assert_eq!(fifo.available(), 0);

@@ -5,7 +5,7 @@ use crate::{
     depot::{
         array::copy,
         index,
-        index::{bitmap::entry::Row, set},
+        index::{bitmap, set},
     },
 };
 
@@ -22,7 +22,7 @@ unsafe impl<'a, T: Copy, const N: usize> depot::raw::Project<usize> for &'a copy
 
     unsafe fn project(self, index: usize) -> Self::Output {
         // SAFETY: Project requires an initialized index in this retained source.
-        unsafe { self.as_slice().get_unchecked(index) }
+        unsafe { self.get_unchecked(index) }
     }
 }
 
@@ -34,7 +34,7 @@ unsafe impl<Tag, Raw: depot::raw::Word, const N: usize>
 
     unsafe fn project(self, index: index::Ordinal<Tag, Raw>) -> Self::Output {
         // SAFETY: Project admits this row in this same initialized set; no membership is implied.
-        let row = unsafe { Row::new(set::View::new(self), index.offset()) };
+        let row = unsafe { bitmap::raw::Row::new(set::View::new(self), index.offset()) };
         set::Entry { row }
     }
 }
@@ -46,15 +46,6 @@ impl<S, P: depot::Predicate> Proof<S, P> {
     pub const unsafe fn new(value: S) -> Self {
         Self {
             value,
-            invariant: marker::PhantomData,
-        }
-    }
-
-    /// # Safety
-    /// The returned value preserves the complete predicate P and its exact retained authority.
-    pub unsafe fn map<T>(self, project: impl FnOnce(S) -> T) -> Proof<T, P> {
-        Proof {
-            value: project(self.value),
             invariant: marker::PhantomData,
         }
     }

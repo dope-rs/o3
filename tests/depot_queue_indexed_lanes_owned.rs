@@ -19,7 +19,7 @@ fn destinations_are_exact() {
     let mut table = (lanes::Table::<Id<'static>, Owner<'_>, 2>::try_new(capacity::Count::new(2)))
         .expect("the two-slot lane transition table must allocate");
     table
-        .vacant(first)
+        .try_vacant(first)
         .expect("first key is vacant")
         .insert(Owner {
             drops: Counted(&drops),
@@ -27,7 +27,7 @@ fn destinations_are_exact() {
         })
         .move_to_back(ready);
     table
-        .vacant(second)
+        .try_vacant(second)
         .expect("second key is vacant")
         .insert(Owner {
             drops: Counted(&drops),
@@ -42,10 +42,10 @@ fn destinations_are_exact() {
         value.value = 9;
         assert!(table.front(ready).map(|front| front.key()) == Some(first));
         let stale = Id::try_new(0, 2).expect("identity components fit");
-        assert!(table.vacant(stale).is_none());
+        assert!(table.try_vacant(stale).is_err());
         assert_eq!(drops.get(), Some(0));
 
-        let front = table
+        let mut front = table
             .front(ready)
             .expect("ready lane retains its first entry");
         front.move_to_back(waiting);
@@ -55,7 +55,7 @@ fn destinations_are_exact() {
         let front = table
             .front(ready)
             .expect("ready lane retains its second entry");
-        front.unlink();
+        front.unlink::<false>();
 
         let front = table
             .front(waiting)
@@ -67,8 +67,8 @@ fn destinations_are_exact() {
     assert_eq!(removed, 9);
     assert!(table.is_vacant(ready));
     assert!(table.is_vacant(waiting));
-    assert!(table.lane(second) == Some(None));
-    assert!(table.vacant(first).is_some());
+    assert!(table.entry(second).map(|entry| entry.lane()) == Some(None));
+    assert!(table.try_vacant(first).is_ok());
     assert_eq!(drops.get(), Some(1));
     let (seen, counts) = Tracker::measure(|| {
         let entry = table

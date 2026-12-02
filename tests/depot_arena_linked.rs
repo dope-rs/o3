@@ -13,7 +13,7 @@ use common::{
     Counted,
     alloc::system::Tracker,
     depot::{
-        arena::linked::{Branded, Head, NONE, Pool, Slots, Tag},
+        arena::linked::{Branded, Head, NONE, Node, Slots, Tag},
         model::Random,
     },
 };
@@ -22,6 +22,8 @@ use o3::depot::{
     arena::linked::{fifo::ends, head},
     raw::Link as _,
 };
+
+type Pool<T> = depot::raw::Arena<Node<T>, Tag>;
 
 #[test]
 fn raw_head_keeps_links() {
@@ -371,7 +373,7 @@ fn reuses_sorted_slots() {
 #[test]
 fn fixed_keeps_owner() {
     use common::depot::arena::linked::FixedNode;
-    use o3::depot::{arena::linked::slots::fixed::Fixed, array::copy, capacity::Count};
+    use o3::depot::{arena::linked::fixed::Fixed, array::copy, capacity::Count};
 
     let counts = Cell::new((0, 0));
     let mut owner = Fixed::<FixedNode<'_>>::try_new(Count::new(3)).expect("three slots");

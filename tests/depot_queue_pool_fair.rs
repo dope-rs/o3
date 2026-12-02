@@ -79,7 +79,7 @@ fn settles_permits() {
 
             second
         };
-        second.push_back(&mut token, 7);
+        second.insert::<false, 0>(&mut token, 7u64);
         {
             let _front = lane.front_entry(&mut token).expect("retained head");
             let unused = lane.reserve();
@@ -88,20 +88,20 @@ fn settles_permits() {
         assert_eq!(lane.view(&token).front(), Some(&7));
 
         let take = lane.front_entry(&mut token).expect("retained head");
-        let (value, permit) = take.into();
+        let (value, permit) = take.take();
         assert_eq!(value, 7);
         assert_eq!(lane.view(&token).len(), 0);
-        permit.push_back(&mut token, 9);
+        permit.insert::<false, 0>(&mut token, 9u64);
         {
             let retired =
                 (lane.take_front(&mut token)).expect("the detached permit must publish again");
             assert_eq!(retired.0, 9);
         }
 
-        for value in [11, 13] {
+        for value in [11u64, 13] {
             let permit = (lane.reserve()).expect("credit demand must fit its original lane");
 
-            permit.push_back(&mut token, value);
+            permit.insert::<false, 0>(&mut token, value);
         }
         for expected in [11, 13] {
             let retired =
@@ -130,12 +130,12 @@ fn protects_idle_lanes() {
                 [a.index(), b.index(), c.index()],
                 [first, (first + 1) % 3, (first + 2) % 3]
             );
-            for value in [21, 22, 23] {
+            for value in [21u64, 22, 23] {
                 let permit = a
                     .reserve()
                     .expect("credit demand must fit its original lane");
 
-                permit.push_back(&mut token, value);
+                permit.insert::<false, 0>(&mut token, value);
             }
             let full = Cause::Exhausted {
                 axis,
@@ -149,7 +149,7 @@ fn protects_idle_lanes() {
                     .expect("credit demand must fit its original lane");
                 let third = c.reserve();
                 assert!(third.is_ok(), "credit demand must fit its original lane");
-                second.push_back(&mut token, 31);
+                second.insert::<false, 0>(&mut token, 31u64);
             }
             assert!(matches!(a.reserve(), Err(cause) if cause == full));
 
@@ -160,12 +160,12 @@ fn protects_idle_lanes() {
                 assert!(matches!(a.reserve(), Err(cause) if cause == full));
                 let permit = (c.reserve()).expect("credit demand must fit its original lane");
 
-                permit.push_back(&mut token, 41);
+                permit.insert::<false, 0>(&mut token, 41u64);
                 assert!(matches!(c.reserve(), Err(cause) if cause == full));
             }
             let shared = (c.reserve()).expect("credit demand must fit its original lane");
 
-            shared.push_back(&mut token, 42);
+            shared.insert::<false, 0>(&mut token, 42u64);
             for (lane, expected) in [(a, 22), (c, 41), (b, 31), (c, 42), (a, 23)] {
                 let retired = (lane.take_front(&mut token))
                     .expect("interleaved retirement must retain every queued value");
@@ -192,7 +192,7 @@ fn fair_keeps_allocation() {
             assert_eq!(lanes.capacity().get(), 1);
             // SAFETY: this owner retains the one initialized lane admitted by its plan.
             let source = unsafe { depot::raw::Proof::new((&lanes, 0)) };
-            let lane = fair::Binding::from_source(source);
+            let lane = fair::raw::Binding::from_source(source);
             let ((), hot) = Tracker::measure(|| {
                 let first = (lane.reserve()).expect("credit demand must fit its original lane");
 
@@ -201,10 +201,10 @@ fn fair_keeps_allocation() {
                 second.as_ref().expect("the second reservation must fit");
                 *value += 1;
                 assert_eq!(*value, 1);
-                first.push_back(&mut token, 11);
+                first.insert::<false, 0>(&mut token, 11u64);
                 let (value, permit) = (lane.take_front(&mut token))
                     .expect("publication must retain the reserved slot");
-                permit.push_back(&mut token, value + 2);
+                permit.insert::<false, 0>(&mut token, value + 2);
                 let retired = (lane.take_front(&mut token))
                     .expect("the detached reservation must publish without allocation");
                 assert_eq!(retired.0, 13);
@@ -227,20 +227,20 @@ fn fair_preserves_order() {
         let left = lanes.bind(0).expect("first configured lane");
         let right = lanes.bind(1).expect("second configured lane");
         let ((), activity) = Tracker::measure(|| {
-            for value in [11, 22, 33] {
+            for value in [11u64, 22, 33] {
                 let permit = (left.reserve()).expect("credit demand must fit its original lane");
 
-                permit.push_back(&mut token, value);
+                permit.insert::<false, 0>(&mut token, value);
             }
             let permit = (right.reserve()).expect("credit demand must fit its original lane");
 
-            permit.push_back(&mut token, 44);
+            permit.insert::<false, 0>(&mut token, 44u64);
             let (value, permit) =
                 (left.take_front(&mut token)).expect("the original head must remain queued");
             assert_eq!(value, 11);
             assert!(left.reserve().is_err());
             assert!(right.reserve().is_err());
-            permit.push_front(&mut token, value);
+            permit.insert::<true, 0>(&mut token, value);
             assert!(left.reserve().is_err());
             assert!(right.reserve().is_err());
             for expected in [11, 22, 33] {

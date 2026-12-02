@@ -1,34 +1,36 @@
 pub mod common;
 
 #[global_allocator]
-static ALLOCATOR: common::alloc::system::Tracker = common::alloc::system::Tracker;
+static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, mem, pin::pin, ptr};
+use std::{cell::Cell, hint, mem, pin::pin, ptr};
 
-use common::depot::arena::slab::{
-    Short,
-    external::{Generation, Pinned, Wide},
+use common::{
+    alloc::system::Tracker,
+    depot::arena::slab::{Short, external::Pinned},
 };
+use o3::base::num;
 use o3::depot::{
+    self,
     arena::slab::{
         self,
         external::{self, Exclusive, errors::Lookup, shared::Storage},
+        key::{self, Generation},
         lookup,
     },
     capacity::{self, Count},
     index::Initialized,
-    raw::Proof,
 };
 
 #[test]
 fn pinned_issuance() {
     let drops = Cell::new(0);
-    let ((), counts) = common::alloc::system::Tracker::counts(|| {
+    let ((), counts) = Tracker::counts(|| {
         let mut owner = pin!(
-            external::Pinned::<_, Generation>::try_new(Count::new(1)).expect("one physical slot")
+            external::Pinned::<_, Generation<3>>::try_new(Count::new(1)).expect("one physical slot")
         );
-        let mut owner = std::hint::black_box(owner.as_mut());
-        let initial = external::Key::new(0, Generation::MIN);
+        let mut owner = hint::black_box(owner.as_mut());
+        let initial = external::Key::new(0, Generation::<3>::MIN);
         assert!(matches!(
             owner.as_mut().try_occupied(initial),
             Err(Lookup::Physical {
@@ -37,7 +39,7 @@ fn pinned_issuance() {
             })
         ));
         assert!(matches!(
-            owner.as_mut().try_occupied(external::Key::new(1, Generation::MIN)),
+            owner.as_mut().try_occupied(external::Key::new(1, Generation::<3>::MIN)),
             Err(Lookup::Physical { cause: lookup::Error::Index { index: 1, capacity }, .. })
                 if capacity == Count::new(1)
         ));
@@ -45,6 +47,7 @@ fn pinned_issuance() {
         let grant = owner.as_mut().try_grant().expect("unspent identity");
         assert_eq!(grant.index(), 0);
         let (first, value) = grant.occupy(Pinned::new(&drops));
+        let value = value.into_value();
         let address = ptr::from_ref(value.as_ref().get_ref());
         value.address.set(address);
         assert_eq!(first, initial);
@@ -70,6 +73,7 @@ fn pinned_issuance() {
             .try_grant()
             .expect("recycled slot")
             .occupy(Pinned::new(&drops));
+        let value = value.into_value();
         value.address.set(ptr::from_ref(value.as_ref().get_ref()));
         assert_eq!(second.generation().get(), 2);
         assert!(matches!(
@@ -77,12 +81,15 @@ fn pinned_issuance() {
             Err(Lookup::Generation { key, actual }) if key == first && actual == second.generation()
         ));
         // SAFETY: second's index is initialized in this same retained owner.
-        let live =
-            unsafe { Proof::<_, Initialized<()>>::new((owner.as_ref().get_ref(), second.index())) };
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<()>>::new((owner.as_ref().get_ref(), second.index()))
+        };
         let value = live.into();
         assert!(ptr::eq(value, address));
         // SAFETY: the same live index remains under this owner's exclusive pinned loan.
-        let live = unsafe { Proof::<_, Initialized<()>>::new((owner.as_mut(), second.index())) };
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<()>>::new((owner.as_mut(), second.index()))
+        };
         let mut entry = live.into();
         assert!(ptr::eq(entry.value().as_ref().get_ref(), address));
         entry.discard();
@@ -93,6 +100,7 @@ fn pinned_issuance() {
             .try_grant()
             .expect("last logical identity")
             .occupy(Pinned::new(&drops));
+        let value = value.into_value();
         value.address.set(ptr::from_ref(value.as_ref().get_ref()));
         assert_eq!(last.generation().get(), 3);
         assert!(matches!(
@@ -106,7 +114,7 @@ fn pinned_issuance() {
 
 #[test]
 fn partition_ranges() {
-    let mut slab = (Exclusive::<u32, Wide, (), 2>::try_new(capacity::Count::new(8)))
+    let mut slab = (Exclusive::<u32, Generation, (), 2>::try_new(capacity::Count::new(8)))
         .expect("eight partitioned slab slots must fit");
 
     {
@@ -154,7 +162,7 @@ fn partition_ranges() {
 
 #[test]
 fn stale_after_wrap() {
-    let mut slab = (Exclusive::<u32, Generation>::try_new(capacity::Count::new(1)))
+    let mut slab = (Exclusive::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
         .expect("one wrapping slab slot must fit");
 
     let first = (slab.try_grant()).expect("the first logical identity must be available");
@@ -201,18 +209,18 @@ fn stale_after_wrap() {
 
 #[test]
 fn exclusive_cancel_epoch() {
-    let mut slab = (Exclusive::<u32, Generation>::try_new(capacity::Count::new(2)))
+    let mut slab = (Exclusive::<u32, Generation<3>>::try_new(capacity::Count::new(2)))
         .expect("two exclusive slab slots must fit");
     let index = {
         let free = (slab.try_grant_in(1..2)).expect("the indexed slot must initially be vacant");
         let free = free.reserve();
         let key = free.key();
-        assert_eq!(key.generation(), Generation::MIN);
-        std::hint::black_box(key.index())
+        assert_eq!(key.generation(), Generation::<3>::MIN);
+        hint::black_box(key.index())
     };
     // SAFETY: the reservation came from this slab, whose physical extent survives cancellation.
-    assert!(Exclusive::current(unsafe { Proof::new((&slab, index)) }).is_none());
-    assert!(slab.key_at(std::hint::black_box(2)).is_none());
+    assert!(Exclusive::current(unsafe { depot::raw::Proof::new((&slab, index)) }).is_none());
+    assert!(slab.key_at(hint::black_box(2)).is_none());
 
     let key = (slab.try_grant_in(1..2)).expect("the cancelled reservation must restore its slot");
     let key = {
@@ -224,10 +232,13 @@ fn exclusive_cancel_epoch() {
     assert_eq!(key.generation().get(), 2);
     // SAFETY: replacing the occupant leaves the original slot in the same extent.
     assert_eq!(
-        Exclusive::current(unsafe { Proof::new((&slab, index)) }),
+        Exclusive::current(unsafe { depot::raw::Proof::new((&slab, index)) }),
         Some(key)
     );
-    let value = (slab.get_mut(key)).expect("current key remains live");
+    let value = slab
+        .occupied(key)
+        .expect("current key remains live")
+        .into_mut();
     assert_eq!(*value, 7);
     *value = 9;
     let entry = (slab.occupied(key)).expect("current entry remains live");
@@ -236,11 +247,11 @@ fn exclusive_cancel_epoch() {
 
 #[test]
 fn shared_drop_spends_epoch() {
-    let slab = (Storage::<u32, Generation>::try_new(capacity::Count::new(1)))
+    let slab = (Storage::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
         .expect("one shared slab slot must fit");
     {
         let free = (slab.vacancy()).expect("the shared slot must initially be vacant");
-        assert_eq!(free.key().generation(), Generation::MIN);
+        assert_eq!(free.key().generation(), Generation::<3>::MIN);
     }
 
     let key = (slab.vacancy()).expect("the cancelled shared vacancy must be restored");
@@ -251,7 +262,7 @@ fn shared_drop_spends_epoch() {
 
 #[test]
 fn shared_physical_key() {
-    let slab = (Storage::<u32, Generation>::try_new(capacity::Count::new(2)))
+    let slab = (Storage::<u32, Generation<3>>::try_new(capacity::Count::new(2)))
         .expect("two shared slab slots must fit");
     let first = (slab.vacancy().map(|vacant| vacant.insert(1)))
         .expect("the first physical slot must be vacant");
@@ -259,7 +270,7 @@ fn shared_physical_key() {
         .expect("the second physical slot must be vacant");
     assert_eq!((first.index(), second.index()), (0, 1));
     assert!(matches!(
-        slab.try_entry(first).map(|entry| entry.take()),
+        slab.try_entry(first).map(|entry| entry.remove()),
         Ok(1)
     ));
     assert!(matches!(
@@ -273,17 +284,17 @@ fn shared_physical_key() {
 
 #[test]
 fn shared_forget() {
-    let forgotten = Cell::new(Some(0));
+    let skipped = Cell::new(Some(0));
     let drops = Cell::new(Some(0));
-    let slab = Storage::<_, Generation>::try_new(Count::new(2)).expect("two slots");
+    let slab = Storage::<_, Generation<3>>::try_new(Count::new(2)).expect("two slots");
     let first = slab
         .vacancy()
         .expect("first slot")
-        .insert(common::Counted(&forgotten));
+        .insert(common::Counted(&skipped));
     slab.vacancy()
         .expect("second slot")
         .insert(common::Counted(&drops));
-    std::hint::black_box(slab.try_entry(first).expect("first identity")).forget();
+    hint::black_box(slab.try_entry(first).expect("first identity")).forget();
     let next = slab
         .vacancy()
         .expect("returned slot")
@@ -294,13 +305,13 @@ fn shared_forget() {
         Err(Lookup::Generation { key, actual }) if key == first && actual == next.generation()
     ));
     drop(slab);
-    assert_eq!(forgotten.get(), Some(0));
+    assert_eq!(skipped.get(), Some(0));
     assert_eq!(drops.get(), Some(2));
 }
 
 #[test]
 fn shared_transactions() {
-    let slab = (Storage::<u32, Generation>::try_new(capacity::Count::new(1)))
+    let slab = (Storage::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
         .expect("one shared slot must allocate");
     let first = (slab.vacancy()).expect("the empty slab must reserve its first value");
     let first = first.insert(1);
@@ -309,7 +320,7 @@ fn shared_transactions() {
         Err(o3::depot::arena::slab::Vacancy::Full)
     ));
     assert!(matches!(
-        slab.try_entry(first).map(|entry| entry.take()),
+        slab.try_entry(first).map(|entry| entry.remove()),
         Ok(1)
     ));
     let free = (slab.vacancy()).expect("the removed slot must accept a second generation");
@@ -327,7 +338,7 @@ fn shared_transactions() {
     staged.publish();
     assert!(matches!(slab.try_entry_at(0).map(|entry| entry.key()), Ok(actual) if actual == key));
     assert!(matches!(
-        slab.try_entry(key).map(|entry| entry.take()),
+        slab.try_entry(key).map(|entry| entry.remove()),
         Ok(4)
     ));
     {
@@ -349,14 +360,14 @@ fn shared_transactions() {
 
 #[test]
 fn shared_reuse() {
-    let slab = Storage::<u32, slab::key::Generation<6>>::try_new(Count::new(2))
+    let slab = Storage::<u32, Generation<6>>::try_new(Count::new(2))
         .expect("two shared slots must fit");
     let first = (slab.vacancy_at(0).map(|vacant| vacant.insert(1)))
         .expect("the empty shared slab must admit its first value");
     let entry = slab.try_entry(first);
     let entry = entry.expect("external key must retain its original logical generation");
 
-    let value = entry.take();
+    let value = entry.remove();
     assert_eq!(value, 1);
     let vacant = slab.vacancy_at(first.index()).expect("the second identity");
     let stale = [3, 4].map(|epoch| {
@@ -365,7 +376,10 @@ fn shared_reuse() {
             .expect("the other slot remains available while zero is reserved")
             .insert(epoch);
         assert_eq!(key.generation().get(), epoch);
-        assert_eq!(slab.try_entry(key).expect("issued neighbor").take(), epoch);
+        assert_eq!(
+            slab.try_entry(key).expect("issued neighbor").remove(),
+            epoch
+        );
         key
     });
     let second = vacant.insert(2);
@@ -374,7 +388,7 @@ fn shared_reuse() {
     let mut entry = entry.expect("external key must retain its original logical generation");
 
     *entry.get_mut() += 1;
-    let value = entry.take();
+    let value = entry.remove();
     assert_eq!(value, 3);
     let vacant = slab
         .vacancy_at(second.index())
@@ -396,9 +410,9 @@ fn shared_reuse() {
     let entry = slab.try_entry(third);
     let entry = entry.expect("external key must retain its original logical generation");
 
-    let value = entry.take();
+    let value = entry.remove();
     assert_eq!(value, 3);
-    assert_eq!(slab.try_entry(current).expect("live neighbor").take(), 6);
+    assert_eq!(slab.try_entry(current).expect("live neighbor").remove(), 6);
     assert!(slab.is_empty());
     assert!(matches!(
         slab.vacancy(),
@@ -408,13 +422,13 @@ fn shared_reuse() {
 
 #[test]
 fn checked_lookup() {
-    let mut slab =
-        (Exclusive::<u32, Wide>::try_new(capacity::Count::new(1))).expect("one slot must allocate");
-    let outside = external::Key::new(u32::MAX, Wide::MIN);
+    let mut slab = Exclusive::<u32, Generation>::try_new(capacity::Count::new(1))
+        .expect("one slot must allocate");
+    let outside = external::Key::new(u32::MAX, Generation::MIN);
     assert!(matches!(slab.try_occupied(outside),
         Err(Lookup::Physical { key, cause: lookup::Error::Index { index: u32::MAX, capacity } })
         if key == outside && capacity == capacity::Count::new(1)));
-    let vacant = external::Key::new(0, Wide::MIN);
+    let vacant = external::Key::new(0, Generation::MIN);
     assert!(matches!(slab.try_occupied(vacant),
         Err(Lookup::Physical { key, cause: lookup::Error::Free { index: 0 } })
         if key == vacant));
@@ -461,21 +475,18 @@ fn advances_past_retired() {
         actual
     })
     .expect("the two-slot short-generation slab must allocate"),);
-    let first = slab
-        .vacant_at(0)
+    let first = slab::raw::Vacant::at(&mut slab, 0)
         .expect("slot zero begins vacant")
         .insert(1);
     assert_eq!(first.generation().get(), 1);
     assert_eq!(slab.remove(first), Some(1));
-    let second = slab
-        .vacant_at(0)
+    let second = slab::raw::Vacant::at(&mut slab, 0)
         .expect("removing the first value vacates slot zero")
         .insert(2);
     assert_eq!(second.generation().get(), 2);
-    assert_eq!(slab.try_get(first).ok(), None);
+    assert!(slab::Occupied::try_new(&mut slab, first).is_err());
     assert_eq!(slab.remove(second), Some(2));
-    let third = slab
-        .vacant_at(0)
+    let third = slab::raw::Vacant::at(&mut slab, 0)
         .expect("removing the second value vacates slot zero")
         .insert(3);
     assert_eq!(third.generation().get(), 3);
@@ -501,7 +512,7 @@ fn advances_past_retired() {
         .expect("the fresh cell slab has a slot");
     assert_eq!(
         slab.entry(first.parts()).map(|entry| {
-            let value = *entry.value();
+            let value = *entry.get();
             entry.discard();
             value
         }),
@@ -514,7 +525,7 @@ fn advances_past_retired() {
     assert_eq!(second.generation().get(), 2);
     assert_eq!(
         slab.entry(second.parts()).map(|entry| {
-            let value = *entry.value();
+            let value = *entry.get();
             entry.discard();
             value
         }),
@@ -527,15 +538,15 @@ fn advances_past_retired() {
     assert_eq!(third.generation().get(), 3);
     assert_eq!(
         slab.entry(third.parts()).map(|entry| {
-            let value = *entry.value();
+            let value = *entry.get();
             entry.discard();
             value
         }),
         Some(3)
     );
     assert!(!slab.is_full());
-    assert_eq!(slab.update(first, |_| ()), None);
-    assert_eq!(slab.update(second, |_| ()), None);
+    assert!(slab.entry(first.parts()).is_none());
+    assert!(slab.entry(second.parts()).is_none());
     assert_eq!(
         slab.vacancy()
             .map(|vacant| vacant.insert(4))
@@ -547,70 +558,24 @@ fn advances_past_retired() {
 }
 
 #[test]
-fn cancel_keeps_generation() {
-    let (mut slab,) = (({
-        let actual: Result<slab::Store<u32, Short, 3>, _> =
-            slab::Store::<u32, Short, 3>::try_new(Count::new(1));
-        actual
-    })
-    .expect("the short-generation cancellation slab must allocate"),);
-    assert!(slab.vacant_at(0).is_some());
-    let second = slab
-        .vacant_at(0)
-        .expect("canceling vacancy keeps slot zero available")
-        .insert(2);
-    assert_eq!(second.generation().get(), 1);
-    assert_eq!(slab.remove(second), Some(2));
-    let third = slab
-        .vacant_at(0)
-        .expect("removing the second value vacates slot zero")
-        .insert(3);
-    assert_eq!(third.generation().get(), 2);
-    assert_eq!(slab.remove(third), Some(3));
-    let fourth = slab
-        .insert(4)
-        .expect("the final live generation remains available");
-    assert_eq!(fourth.generation().get(), 3);
-    assert_eq!(slab.remove(fourth), Some(4));
-    assert!(slab.insert(5).is_err());
-    assert!(slab.is_full());
-
-    let (mut slab,) = (({
-        let actual: Result<slab::Store<u32>, _> = slab::Store::<_>::try_new(Count::new(1));
-        actual
-    })
-    .expect("the full-generation cancellation slab must allocate"),);
-    assert!(slab.try_vacant().is_ok());
-    let fresh = slab
-        .insert(7)
-        .expect("canceling the vacancy leaves its generation unchanged");
-    assert_eq!(fresh.generation().get(), 1);
-    assert_eq!(slab.try_get(fresh).ok(), Some(&7));
-}
-
-#[test]
-fn projects_logical_neighbors() {
+fn projects_neighbors() {
     let mut slots =
-        Exclusive::<_, o3::base::num::Epoch>::try_new(Count::new(2)).expect("two slots");
+        Exclusive::<_, num::Epoch>::try_new(Count::new(2)).expect("two slots");
     let [first, second] = [11, 22].map(|value| {
-        let entry = slots
-            .try_grant()
-            .expect("logical identity")
-            .reserve()
-            .stage_with(|index| (index, value))
-            .commit();
+        let reserved = slots.try_grant().expect("logical identity").reserve();
+        let index = reserved.index();
+        let entry = reserved.stage((index, value)).commit();
         (entry.key(), entry.get().0)
     });
-    let mut context = 0;
+    let context = &mut 0;
     // SAFETY: both entries remain initialized in this exact exclusively borrowed owner.
-    let live =
-        unsafe { Proof::<_, Initialized<Short>>::new(((&mut slots, &mut context), first.1)) };
-    let (entry, context) = external::OccupiedSlot::from_live(live);
+    let live = unsafe { depot::raw::Proof::<_, Initialized<Short>>::new((&mut slots, first.1)) };
+    let entry = external::Occupied::from_live(live);
     *context = 7;
     // SAFETY: the retained root still owns the other initialized slot.
-    let neighbor = unsafe { Proof::<_, Initialized<()>>::new((&entry, second.1)) };
-    let (key, value) = external::OccupiedSlot::project(neighbor);
-    assert_eq!((entry.key(), key, value.1), (first.0, second.0, 22));
+    let neighbor = unsafe { depot::raw::Proof::<_, Initialized<()>>::new((&entry, second.1)) };
+    let value = external::Occupied::project(neighbor);
+    assert_eq!((entry.key(), value.1), (first.0, 22));
     entry.into_mut().1 += *context;
     assert_eq!(slots.get(first.0).map(|value| value.1), Some(18));
     assert_eq!(slots.get(second.0).map(|value| value.1), Some(22));

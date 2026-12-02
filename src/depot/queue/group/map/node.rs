@@ -1,15 +1,15 @@
 use std::{marker, ops};
 
 use crate::depot::{
+    arena::slab::key,
     queue::{indexed::slab, links},
-    raw,
 };
 
 /// An affine link retained inside its allocation-owning ledger.
 #[repr(transparent)]
 pub(in crate::depot::queue::group) struct Node<Tag>(
     links::Index,
-    marker::PhantomData<slab::Handle<Tag>>,
+    marker::PhantomData<key::Handle<Tag, { u32::MAX }, true>>,
 );
 
 impl<Tag> Node<Tag> {
@@ -21,7 +21,9 @@ impl<Tag> Node<Tag> {
         self.0
     }
 
-    pub(in crate::depot::queue::group) fn inserted(key: slab::Handle<Tag>) -> Self {
+    pub(in crate::depot::queue::group) fn inserted(
+        key: key::Handle<Tag, { u32::MAX }, true>,
+    ) -> Self {
         Self::new(links::Index::from(key))
     }
 
@@ -30,10 +32,10 @@ impl<Tag> Node<Tag> {
         source: S,
     ) -> S::Output
     where
-        H: raw::IndexedHook,
-        C: raw::Count,
+        H: crate::depot::raw::IndexedHook,
+        C: crate::depot::raw::Count,
         S: ops::Deref<Target = slab::Slab<T, Tag, { u32::MAX }, H, N, C>>
-            + raw::Project<links::Index, H>,
+            + crate::depot::raw::Project<links::Index, H>,
     {
         // SAFETY: only the ledger owning both this affine link and its allocation
         // can borrow Node. Unlinking consumes the link before retiring its slot.

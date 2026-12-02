@@ -1,17 +1,25 @@
 //! Exclusive resident capabilities for a fair set.
 
+use std::convert::Infallible;
+
 use crate::{
-    alloc,
+    alloc, depot,
     depot::{
         arena::slab::{self, entries, key},
         capacity,
-        queue::{links, round::Set},
-        raw::{Hooks as _, Live, Proof},
+        index::Initialized,
+        queue::links,
     },
 };
 
 mod order;
 pub(super) use order::Order;
+
+/// Generation-addressed residents and their insertion-ordered fair schedule.
+pub struct Set<T, Tag = (), const MAX: u32 = { u32::MAX }> {
+    values: slab::Store<T, Tag, MAX>,
+    order: Order<Tag>,
+}
 
 impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
     pub fn try_new(count: capacity::Count) -> Result<Self, alloc::Error> {
@@ -36,7 +44,7 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
 
     pub fn try_vacant(&mut self) -> Result<Vacant<'_, T, Tag, MAX>, slab::Vacancy> {
         Ok(Vacant {
-            entry: self.values.try_vacant()?.into_inner(),
+            entry: slab::raw::Vacant::try_new(&mut self.values)?.entry,
             order: &self.order,
         })
     }
@@ -46,11 +54,11 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
         let order = &self.order;
         self.values.entries().map(move |entry| match entry {
             slab::Entry::Vacant(entry) => Entry::Vacant(Vacant {
-                entry: entry.into_inner(),
+                entry: entry.entry,
                 order,
             }),
             slab::Entry::Occupied(entry) => {
-                Entry::Occupied(Occupied::from_slot(entry.into_inner(), order, ()))
+                Entry::Occupied(Occupied::from_slot(entry.entry, order, ()))
             }
         })
     }
@@ -65,29 +73,39 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
     /// # Safety
     /// The indexed resident is occupied in this set and satisfies the supplied schedule phase.
     unsafe fn live<P>(&mut self, index: links::Index, phase: P) -> Occupied<'_, T, Tag, P, MAX> {
-        // SAFETY: this projected loan retains the exact initialized resident.
-        let live = unsafe { Proof::new(((&mut self.values, ()), index)) };
-        let (entry, ()) = slab::Occupied::from_live(live);
+        // SAFETY: this original exclusive set loan retains its initialized resident.
+        let live = unsafe { depot::raw::Proof::new((&mut self.values, index)) };
+        let entry = slab::Occupied::from_live::<P>(live).entry;
         Occupied {
-            entry: entry.into_inner(),
+            entry,
             order: &self.order,
             index,
             phase,
         }
     }
 
-    pub fn contains(proof: Proof<(&Self, key::Handle<Tag, MAX>), capacity::Physical>) -> bool {
-        slab::Store::contains(unsafe { proof.map(|(set, key)| (&set.values, key)) })
+    pub fn contains(
+        proof: depot::raw::Proof<(&Self, key::Handle<Tag, MAX>), capacity::Physical>,
+    ) -> bool {
+        let (set, key) = proof.into_inner();
+        slab::Store::contains(unsafe { depot::raw::Proof::new((&set.values, key)) })
     }
 
     pub fn try_entry(
-        proof: Proof<(&mut Self, key::Handle<Tag, MAX>), capacity::Physical>,
-    ) -> Result<Occupied<'_, T, Tag, (), MAX>, key::Stale<Tag, MAX>> {
+        proof: depot::raw::Proof<(&mut Self, key::Handle<Tag, MAX>), capacity::Physical>,
+    ) -> Result<
+        Occupied<'_, T, Tag, (), MAX>,
+        (
+            key::Handle<Tag, MAX>,
+            key::Observation<MAX, Infallible, (), Infallible>,
+        ),
+    > {
         let (set, key) = proof.into_inner();
         let index = unsafe { links::Index::new_usize(key.index() as usize) };
-        let entry = slab::Occupied::try_from(unsafe { Proof::new((&mut set.values, key)) })?;
+        let entry =
+            slab::Occupied::try_from(unsafe { depot::raw::Proof::new((&mut set.values, key)) })?;
         Ok(Occupied {
-            entry: entry.into_inner(),
+            entry: entry.entry,
             order: &set.order,
             index,
             phase: (),
@@ -109,7 +127,7 @@ pub enum State<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
 
 /// One reserved physical slot that cannot yet appear in the schedule.
 pub struct Vacant<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
-    entry: entries::Pending<'a, T, MAX>,
+    entry: entries::Entry<'a, T, MAX, entries::Exclusive, 1, slab::Heap, false, false>,
     order: &'a Order<Tag>,
 }
 
@@ -121,15 +139,19 @@ impl<'a, T, Tag, const MAX: u32> Vacant<'a, T, Tag, MAX> {
 
 /// One occupied resident retaining its exact order and exclusive slot loan.
 pub struct Occupied<'a, T, Tag = (), P = (), const MAX: u32 = { u32::MAX }> {
-    entry: entries::Busy<'a, T, MAX>,
+    entry: entries::Entry<'a, T, MAX, entries::Exclusive, 1, slab::Heap, true, false>,
     order: &'a Order<Tag>,
     index: links::Index,
     phase: P,
 }
 
 impl<'a, T, Tag, P, const MAX: u32> Occupied<'a, T, Tag, P, MAX> {
-    fn from_slot(entry: entries::Busy<'a, T, MAX>, order: &'a Order<Tag>, phase: P) -> Self {
-        let index = entry.slot_index();
+    fn from_slot(
+        entry: entries::Entry<'a, T, MAX, entries::Exclusive, 1, slab::Heap, true, false>,
+        order: &'a Order<Tag>,
+        phase: P,
+    ) -> Self {
+        let index = entry.index();
         Self {
             entry,
             order,
@@ -165,9 +187,16 @@ impl<'a, T, Tag, P, const MAX: u32> Occupied<'a, T, Tag, P, MAX> {
 }
 
 impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, (), MAX> {
+    pub fn try_reuse(self) -> Result<Occupied<'a, T, Tag, key::Generation<MAX>, MAX>, Self> {
+        match self.entry.generation().checked_add(1) {
+            Some(next) => Ok(self.phase(next)),
+            None => Err(self),
+        }
+    }
+
     pub fn state(self) -> State<'a, T, Tag, MAX> {
         // SAFETY: this resident retains its original order and in-bounds hook.
-        let hook = unsafe { self.order.hook_raw(self.index) };
+        let hook = unsafe { depot::raw::Hooks::hook_raw(self.order, self.index) };
         if self.index.is_linked(hook) {
             State::Ready(self.phase(Ready))
         } else {
@@ -204,7 +233,7 @@ impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Idle, MAX> {
 
 /// Idle admission retains both the resident identity and the unscheduled owner phase.
 type Admission<'a, T, Tag, const MAX: u32, C, P> =
-    Live<(&'a mut Set<T, Tag, MAX>, C), key::Handle<Tag, MAX>, P>;
+    depot::raw::Proof<((&'a mut Set<T, Tag, MAX>, C), key::Handle<Tag, MAX>), Initialized<P>>;
 
 /// An occupied resident proved present in its owner's schedule.
 #[derive(Debug)]
@@ -245,22 +274,7 @@ impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Head, MAX> {
     }
 }
 
-/// An occupied resident with an admitted successor generation.
-pub type Reuse<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> =
-    Occupied<'a, T, Tag, key::Generation<MAX>, MAX>;
-
-impl<'a, T, Tag, const MAX: u32> TryFrom<Occupied<'a, T, Tag, (), MAX>> for Reuse<'a, T, Tag, MAX> {
-    type Error = Occupied<'a, T, Tag, (), MAX>;
-
-    fn try_from(entry: Self::Error) -> Result<Self, Self::Error> {
-        match entry.entry.generation().checked_add(1) {
-            Some(next) => Ok(entry.phase(next)),
-            None => Err(entry),
-        }
-    }
-}
-
-impl<'a, T, Tag, const MAX: u32> Reuse<'a, T, Tag, MAX> {
+impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, key::Generation<MAX>, MAX> {
     pub fn replace(mut self, value: T) -> (Occupied<'a, T, Tag, (), MAX>, T) {
         let prior = self.entry.replace(self.phase, value);
         (self.phase(()), prior)
@@ -271,8 +285,8 @@ const _: () = {
     let _: [(); size_of::<Set<()>>()] = [(); size_of::<slab::Store<()>>() + 2 * size_of::<usize>()];
     let _: [(); size_of::<Set<u64>>()] = [(); 6 * size_of::<usize>()];
     let _: [(); size_of::<Option<Set<()>>>()] = [(); size_of::<Set<()>>()];
-    type Member = Occupied<'static, ()>;
-    type Reusable = Reuse<'static, ()>;
+    type Member<'a> = Occupied<'a, ()>;
+    type Reusable<'a> = Occupied<'a, (), (), key::Generation<{ u32::MAX }>>;
     let _: [(); size_of::<Member>()] = [(); 4 * size_of::<usize>()];
     let _: [(); size_of::<Option<Member>>()] = [(); size_of::<Member>()];
     let _: [(); size_of::<Reusable>()] = [(); 3 * size_of::<usize>() + 2 * size_of::<u32>()];

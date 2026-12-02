@@ -21,7 +21,7 @@ use o3::depot::{
 #[test]
 fn allocation_is_compact() {
     let (cell, counts) = Tracker::measure(|| {
-        slab::Slab::<usize, Tag, { u32::MAX }, tagged::Hook, 2, _>::try_from(
+        slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 2, _>::try_from(
             Count::<3>::try_new(capacity::Count::new(3)).expect("count fits bound"),
         )
     });
@@ -29,7 +29,7 @@ fn allocation_is_compact() {
     let mut cell = (cell).expect("the three-entry lane slab must allocate");
 
     let (_, counts) = Tracker::measure(|| {
-        let vacant = (slab::Batch::new(&mut cell).map(|batch| batch.into_entry(READY)))
+        let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
             .expect("the empty slab has a vacancy");
         let key = vacant.insert(1).key();
         let read = (cell.try_get(key)).expect("queue handle must retain its original generation");
@@ -45,14 +45,14 @@ fn allocation_is_compact() {
 
 #[test]
 fn generation_routes_value() {
-    let mut cell = (slab::Slab::<usize, Tag, { u32::MAX }, tagged::Hook, 2, _>::try_from(
+    let mut cell = (slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 2, _>::try_from(
         Count::<3>::try_new(capacity::Count::new(3)).expect("count fits bound"),
     ))
     .expect("the three-entry lane slab must allocate");
-    let vacant = (slab::Batch::new(&mut cell).map(|batch| batch.into_entry(READY)))
+    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
         .expect("the first slot is vacant");
     let first = vacant.insert(10).key();
-    let vacant = (slab::Batch::new(&mut cell).map(|batch| batch.into_entry(READY)))
+    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
         .expect("the second slot is vacant");
     let second = vacant.insert(20).key();
 
@@ -80,14 +80,14 @@ fn generation_routes_value() {
 
 #[test]
 fn removal_retires_key() {
-    let mut cell = (slab::Slab::<usize, Tag, { u32::MAX }, tagged::Hook, 2, _>::try_from(
+    let mut cell = (slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 2, _>::try_from(
         Count::<2>::try_new(capacity::Count::new(2)).expect("count fits bound"),
     ))
     .expect("the two-entry lane slab must allocate");
-    let vacant = (slab::Batch::new(&mut cell).map(|batch| batch.into_entry(READY)))
+    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
         .expect("the initial slot is vacant");
     let stale = vacant.insert(7).key();
-    let vacant = (slab::Batch::new(&mut cell).map(|batch| batch.into_entry(READY)))
+    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
         .expect("the second slot is vacant");
     let next = vacant.insert(8).key();
     let entry = (cell.try_entry(stale)).expect("queue handle must retain its original generation");
@@ -102,7 +102,7 @@ fn removal_retires_key() {
             if key == stale && Some(actual) == stale.generation().checked_add(1)
     ));
 
-    let vacant = (slab::Batch::new(&mut cell).map(|batch| batch.into_entry(READY)))
+    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
         .expect("the removed slot is reusable");
     let current = vacant.insert(9).key();
     assert_eq!(current.index(), stale.index());
@@ -157,7 +157,7 @@ fn empty_allocates_nothing() {
     let (built, counts) = Tracker::measure(|| {
         (
             slab::Slab::<usize, Tag>::try_from(capacity::Count::new(0)),
-            slab::Slab::<usize, Tag, { u32::MAX }, tagged::Hook, 0, capacity::Count>::try_from(
+            slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 0, capacity::Count>::try_from(
                 capacity::Count::new(0),
             ),
         )
@@ -209,15 +209,17 @@ fn edits_owned_slot() {
 fn recycles_after_remove() {
     let mut queue = (slab::Slab::<String, Domain>::try_from(capacity::Count::new(3)))
         .expect("the three-slot generational FIFO must allocate");
-    let (cancelled, vacant) = queue.vacant().expect("the first reservation fits").key();
+    let (canceled, vacant) = queue.vacant().expect("the first reservation fits").key();
     drop(vacant);
-    let (first, vacant) = queue.vacant().expect("the cancelled slot is reusable").key();
+    let (first, vacant) = queue.vacant().expect("the canceled slot is reusable").key();
     let occupied = vacant.insert(String::from("first"));
     assert!(occupied.key() == first);
     drop(occupied);
-    assert_eq!(first.index(), cancelled.index());
-    assert!(matches!(queue.try_get(cancelled), Err(slab::Error::Generation { key, actual })
-        if key == cancelled && actual == first.generation()));
+    assert_eq!(first.index(), canceled.index());
+    assert!(
+        matches!(queue.try_get(canceled), Err(slab::Error::Generation { key, actual })
+        if key == canceled && actual == first.generation())
+    );
     let second = (queue
         .vacant()
         .map(|vacant| vacant.insert(String::from("second")).key()))
