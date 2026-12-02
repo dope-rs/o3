@@ -4,7 +4,6 @@ use std::{marker, ops::ControlFlow, ptr};
 
 pub use error::Error;
 pub use occupied::Occupied;
-pub use vacant::Vacant;
 
 use crate::{
     alloc::array,
@@ -19,18 +18,18 @@ use crate::{
 mod error;
 
 mod occupied;
-pub(in crate::depot) mod raw;
-mod vacant;
+pub mod raw;
 
 /// One-allocation direct table for caller-owned exact keys.
 pub struct Table<K: crate::depot::raw::Key, V> {
-    pub(in crate::depot) block: array::Block<raw::Entry<K, V>, capacity::Count, capacity::Count>,
+    pub(in crate::depot) block:
+        array::raw::Block<raw::Entry<K, V>, capacity::Count, capacity::Count>,
 }
 
 impl<K: crate::depot::raw::Key, V> Table<K, V> {
     /// Allocates and initializes one exact backing table.
     pub fn try_new(capacity: capacity::Count) -> Result<Self, crate::alloc::Error> {
-        let block = array::Block::try_new(capacity, capacity::Count::EMPTY)?
+        let block = array::raw::Block::try_new(capacity, capacity::Count::EMPTY)?
             .repeat_with(raw::Entry::vacant);
         Ok(Self { block })
     }
@@ -102,21 +101,8 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
         Some((key, ptr::NonNull::from(row)))
     }
 
-    pub fn entry_at_mut(&mut self, index: usize) -> Option<direct::Occupied<'_, K, V>> {
-        let (key, _) = self.entry_row(index)?;
-        Some(direct::Occupied {
-            table: self,
-            key,
-            plane: marker::PhantomData,
-        })
-    }
-
     pub fn key_at(&self, index: usize) -> Option<K> {
         self.block.get(index)?.read().map(|(key, _)| key)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
-        self.block.iter().filter_map(raw::Entry::read)
     }
 
     /// Returns the raw address and complete identity of the admitted slot.
@@ -135,28 +121,10 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
 }
 
 impl<K: crate::depot::raw::Key, V> Table<K, V> {
-    pub fn entry(&mut self, key: K) -> Option<direct::Occupied<'_, K, V>> {
-        self.select(key).ok()?.break_value()
-    }
-
-    pub fn try_vacant(&mut self, key: K) -> Result<direct::Vacant<'_, K, V>, direct::Error<K>> {
-        match self.select(key)? {
-            ControlFlow::Continue(vacant) => Ok(vacant),
-            ControlFlow::Break(occupied) => Err(direct::Error::Occupied {
-                key,
-                stored: occupied.key(),
-            }),
-        }
-    }
-
-    pub fn vacant(&mut self, key: K) -> Option<direct::Vacant<'_, K, V>> {
-        self.select(key).ok()?.continue_value()
-    }
-
     pub fn select(
         &mut self,
         key: K,
-    ) -> Result<ControlFlow<direct::Occupied<'_, K, V>, direct::Vacant<'_, K, V>>, direct::Error<K>>
+    ) -> Result<ControlFlow<direct::Occupied<'_, K, V>, raw::Vacant<'_, K, V>>, direct::Error<K>>
     {
         Ok(match self.select_row(key)? {
             ControlFlow::Break(_) => ControlFlow::Break(direct::Occupied {
@@ -164,7 +132,7 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
                 key,
                 plane: marker::PhantomData,
             }),
-            ControlFlow::Continue(_) => ControlFlow::Continue(direct::Vacant {
+            ControlFlow::Continue(_) => ControlFlow::Continue(raw::Vacant {
                 table: self,
                 key,
                 plane: marker::PhantomData,

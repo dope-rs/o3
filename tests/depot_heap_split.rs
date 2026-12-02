@@ -1,54 +1,55 @@
 pub mod common;
 
+use std::ptr;
+
 use common::depot::model::Lcg;
 use o3::depot::{
     capacity::Count,
-    heap::{self, Capacity, raw},
+    heap::{self, raw},
     queue::links::Index,
     raw::Word,
 };
 
 #[test]
 fn preserves_split_storage() -> Result<(), heap::Error> {
-    let mut heap =
-        Capacity::<(Index, u32), u32, u32>::try_new(Count::new(7))?.allocate_repeat(73)?;
+    let mut heap = raw::Capacity::<(Index, u32), u32, u32>::try_new(Count::new(7))?.repeat(73)?;
     assert_eq!(heap.values(), &[73; 7]);
-    let resident = std::ptr::from_ref(&heap.values()[6]);
+    let resident = ptr::from_ref(&heap.values()[6]);
     for (slot, value) in [10, 30, 20, 40, 50, 25, 21].into_iter().enumerate() {
         // SAFETY: each distinct slot is below this admitted seven-slot extent.
         let index = unsafe { Index::from_offset(slot) };
-        unsafe { raw::append(&mut heap, (index, value)) };
+        unsafe { raw::Source::append(&mut heap, (index, value)) };
     }
     // SAFETY: slot six remains live in this same root through every replacement.
     let index = unsafe { Index::from_offset(6) };
     *unsafe { heap.resident_mut(index) } = 99;
     for value in [22, 22, 5, 21] {
-        let position = unsafe { heap.heap_position(index) } as usize;
-        unsafe { raw::replace::<true, _>(&mut heap, position, (index, value)) };
+        let position = unsafe { heap.position(index) } as usize;
+        unsafe { raw::Source::replace::<true>(&mut heap, position, (index, value)) };
     }
     let position = heap.tail()[3] as usize;
-    assert_eq!(unsafe { raw::remove(&mut heap, position) }.1, 40);
+    assert_eq!(unsafe { raw::Source::remove(&mut heap, position) }.1, 40);
     assert_eq!(heap.tail()[6], 1);
     for value in [10, 20, 21, 25, 30, 50] {
-        assert_eq!(unsafe { raw::remove(&mut heap, 0) }.1, value);
+        assert_eq!(unsafe { raw::Source::remove(&mut heap, 0) }.1, value);
     }
     assert!(heap.tail().iter().all(|position| *position == u32::MAX));
     let lane = unsafe { heap.resident(index) };
-    assert_eq!((std::ptr::from_ref(lane), *lane), (resident, 99));
+    assert_eq!((ptr::from_ref(lane), *lane), (resident, 99));
     Ok(())
 }
 
 #[test]
 fn matches_heap_model() -> Result<(), heap::Error> {
     let mut heap =
-        Capacity::<(Index, u32), u32, (), Count, true>::try_new(Count::new(64))?.allocate()?;
+        raw::Capacity::<(Index, u32), u32, (), Count, true>::try_new(Count::new(64))?.allocate()?;
     for (slot, priority) in [(7, 9), (5, 3), (2, 3), (0, 3), (6, 1)] {
         // SAFETY: these distinct slots fit this root and each is absent.
         let index = unsafe { Index::from_offset(slot) };
-        unsafe { raw::append(&mut heap, (index, priority)) };
+        unsafe { raw::Source::append(&mut heap, (index, priority)) };
     }
     for expected in [(6, 1), (0, 3), (2, 3), (5, 3), (7, 9)] {
-        let (index, priority) = unsafe { raw::remove(&mut heap, 0) };
+        let (index, priority) = unsafe { raw::Source::remove(&mut heap, 0) };
         assert_eq!((index.get(), priority), expected);
     }
 
@@ -64,14 +65,14 @@ fn matches_heap_model() -> Result<(), heap::Error> {
                 if model[slot].is_none() {
                     // SAFETY: the model and reverse plane retain this absent bounded slot.
                     let index = unsafe { Index::from_offset(slot) };
-                    unsafe { raw::append(&mut heap, (index, priority)) };
+                    unsafe { raw::Source::append(&mut heap, (index, priority)) };
                     model[slot] = Some(priority);
                 }
             }
             2 => {
                 if let Some(priority) = model[slot].take() {
                     let position = heap.tail()[slot] as usize;
-                    let (index, actual) = unsafe { raw::remove(&mut heap, position) };
+                    let (index, actual) = unsafe { raw::Source::remove(&mut heap, position) };
                     assert_eq!((index.get(), actual), (slot, priority));
                 }
             }

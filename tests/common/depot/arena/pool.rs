@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     marker, pin, ptr,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use o3::depot::arena::pool::{recycle, recycle::release};
@@ -18,10 +18,8 @@ pub struct Releases<'a> {
     pub released: &'a Cell<(Option<usize>, bool)>,
 }
 
-type Callback = Box<dyn Fn()>;
-
 pub struct Reentry {
-    pub callback: Rc<RefCell<Option<Callback>>>,
+    pub owner: Rc<RefCell<Weak<release::Store<Reused, Self>>>>,
     pub closed: Rc<Cell<Option<usize>>>,
     pub entered: Rc<Cell<bool>>,
     pub status: Rc<Cell<Result<(), Error>>>,
@@ -77,8 +75,20 @@ impl<'owner> release::Context<'owner, Reused> for Reentry {
         } else if self.entered.replace(true) {
             Ok(())
         } else {
-            match self.callback.try_borrow() {
-                Ok(callback) => callback.as_ref().ok_or(Error::Missing).map(|call| call()),
+            match self.owner.try_borrow() {
+                Ok(owner) => match owner.upgrade() {
+                    Some(pool) => match pool.vacancy() {
+                        Some(vacancy) if pool.vacancy().is_none() => {
+                            let claim = vacancy.reserve();
+                            let held = pool.vacancy().is_none();
+                            drop(claim);
+                            held.then_some(()).ok_or(Error::Unready)
+                        }
+                        Some(_) => Err(Error::Unready),
+                        None => Err(Error::Missing),
+                    },
+                    None => Err(Error::Missing),
+                },
                 Err(_) => Err(Error::Borrowed),
             }
         };

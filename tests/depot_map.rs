@@ -12,14 +12,17 @@ use common::{
         model::{Random, drops::Tracked},
     },
 };
-use o3::depot::{
-    capacity::Count,
-    map::{
-        self, Plan,
-        flat::{Entry, Table, errors::Insert},
-        priority,
+use o3::{
+    alloc,
+    depot::{
+        capacity::{Count, Limit},
+        map::{
+            self, Entry, Plan,
+            flat::{Table, errors::Insert},
+            priority,
+        },
+        raw::Proof,
     },
-    raw::Proof,
 };
 
 #[test]
@@ -183,6 +186,37 @@ fn binds_probe_to_mutation() {
         table.values().map(String::as_str).collect::<Vec<_>>(),
         ["reused"]
     );
+}
+
+#[test]
+fn replaces_full_minimum() -> Result<(), alloc::Error> {
+    let mut table = Table::try_new(Limit::<3>::fixed::<3>())?;
+    let hashes = [
+        u64::MAX,
+        u64::MAX - (1 << 32),
+        u64::MAX - (2 << 32),
+        u64::MAX - (3 << 32),
+    ];
+    for (hash, value) in hashes.into_iter().zip([9_u32, 5, 5]) {
+        assert!(table.try_insert(hash, value, |_| false).is_ok());
+    }
+
+    let entry = table.entry_or_minimum::<u32>(hashes[3], |_| false);
+    assert!(entry.is_err());
+    drop(entry);
+    for (hash, value) in hashes.into_iter().zip([9, 5, 5]) {
+        assert_eq!(table.get(hash, |_| true), Some(&value));
+    }
+
+    if let Err(victim) = table.entry_or_minimum::<u32>(hashes[3], |_| false) {
+        assert_eq!(victim.get(), &5);
+        victim.replace(hashes[3], 7);
+    }
+    assert_eq!(table.len(), 3);
+    for (hash, value) in hashes.into_iter().zip([Some(9), None, Some(5), Some(7)]) {
+        assert_eq!(table.get(hash, |_| true).copied(), value);
+    }
+    Ok(())
 }
 
 #[test]

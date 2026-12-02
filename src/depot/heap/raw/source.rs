@@ -1,15 +1,11 @@
-use std::{cmp, mem, ptr};
+use std::{cmp, ptr};
 
-use crate::{
-    alloc,
-    depot::{heap, index::Position, raw::Address},
-};
+use crate::{alloc, depot::heap};
 
 /// # Safety
-/// Given a caller-admitted initialized prefix, reverse map and ordering domain, each
-/// primitive preserves the stated transition. This trait does not initialize a heap.
-/// Comparisons preserve storage and membership. Mutations never expose or reenter a hole.
-pub unsafe trait Source {
+/// Preserve the caller-admitted initialized prefix, reverse map and ordering domain.
+/// Comparisons preserve storage and membership; mutations never expose or reenter a hole.
+pub unsafe trait Source: Sized {
     type Value;
 
     fn len(&self) -> u32;
@@ -43,89 +39,97 @@ pub unsafe trait Source {
     /// # Safety
     /// The target is this owner's final hole. Without PLACE its identity is unchanged.
     unsafe fn write<const PLACE: bool>(&mut self, position: usize, value: Self::Value);
-}
 
-impl<E, I: Position, R, C: alloc::raw::Extent, const INDEXED: bool>
-    heap::Capacity<E, I, R, C, INDEXED>
-{
-    pub(in crate::depot::heap) fn uninit(self) -> Result<alloc::raw::Uninit<Self>, heap::Error<C>> {
-        let mut memory =
-            alloc::raw::Uninit::try_new(self).map_err(move |error| heap::Error::Allocation {
-                capacity: self.count(),
-                layout: alloc::raw::Shape::layout(&self),
-                error,
-            })?;
-        memory.planes_mut().1.fill(mem::MaybeUninit::new(I::NONE));
-        Ok(memory)
-    }
-
-    pub fn allocate(self) -> Result<alloc::raw::Block<Self, u32>, heap::Error<C>> {
-        let memory = self.uninit()?;
-        // SAFETY: the reverse plane is initialized; the dense prefix is empty.
-        Ok(unsafe { memory.finish(0, ()) })
-    }
-
-    pub fn allocate_repeat(
-        self,
-        resident: R,
-    ) -> Result<alloc::raw::Block<Self, u32, ptr::NonNull<R>>, heap::Error<C>>
-    where
-        R: Copy,
-    {
-        let mut memory = self.uninit()?;
-        let residents = memory.planes_mut().2;
-        residents.fill(mem::MaybeUninit::new(resident));
-        let residents = ptr::NonNull::from(residents).cast();
-        // SAFETY: both complete planes are initialized; Copy residents require no Drop.
-        Ok(unsafe { memory.finish(0, residents) })
-    }
-}
-
-impl<K: Address, P, R, C: alloc::raw::Extent, X, const INDEXED: bool>
-    alloc::raw::Block<heap::Capacity<(K, P), u32, R, C, INDEXED>, u32, X>
-{
     /// # Safety
-    /// State retains this block's admitted initialized heap prefix.
-    pub unsafe fn heap_first(&self) -> Option<&(K, P)> {
-        if self.state == 0 {
-            None
+    /// The caller retains this root's initialized-prefix/reverse-map bijection.
+    /// It admits the absent value and one spare position below u32::MAX.
+    unsafe fn append(&mut self, value: Self::Value) -> usize {
+        let owner = self;
+        let position = owner.len() as usize;
+        unsafe { *owner.len_mut() = position as u32 + 1 };
+        let mut hole = heap::raw::Hole {
+            owner,
+            value,
+            position,
+        };
+        unsafe { hole.up(|owner, position, value| owner.compare(position, value)) };
+        let position = hole.position;
+        unsafe { hole.commit::<true>() };
+        position
+    }
+
+    /// # Safety
+    /// Retain this initialized member and the prefix/reverse-map bijection.
+    /// Preserve its reverse-map entry; UPDATE also preserves encoded identity and ancillary records.
+    unsafe fn replace<const UPDATE: bool>(
+        &mut self,
+        position: usize,
+        value: Self::Value,
+    ) -> (usize, Self::Value) {
+        let owner = self;
+        let order = if UPDATE {
+            unsafe { owner.direction(position, &value) }
         } else {
-            Some(unsafe { self.heap_value(0) })
+            cmp::Ordering::Equal
+        };
+        let old = unsafe { owner.read::<false>(position) };
+        let len = owner.len() as usize;
+        let mut hole = heap::raw::Hole {
+            owner,
+            value,
+            position,
+        };
+        if UPDATE {
+            match order {
+                cmp::Ordering::Less => unsafe {
+                    hole.up(|owner, position, value| owner.compare(position, value))
+                },
+                cmp::Ordering::Greater => unsafe {
+                    hole.down(len, |owner, position, value| owner.compare(position, value))
+                },
+                cmp::Ordering::Equal => {}
+            }
+        } else {
+            unsafe { hole.repair(len, |owner, position, value| owner.compare(position, value)) };
         }
+        let end = hole.position;
+        if !UPDATE || end != position {
+            unsafe { hole.commit::<true>() };
+        } else {
+            unsafe { hole.commit::<false>() };
+        }
+        (end, old)
     }
 
     /// # Safety
-    /// The reverse plane is initialized and key belongs to its admitted index domain.
-    pub unsafe fn heap_position(&self, key: K) -> u32 {
-        unsafe { *self.tail().get_unchecked(key.index()) }
-    }
-
-    /// # Safety
-    /// Position belongs to this block's initialized heap prefix.
-    pub unsafe fn heap_value(&self, position: usize) -> &(K, P) {
-        unsafe { self.as_ref().get_unchecked(position).assume_init_ref() }
+    /// The caller retains this root's initialized-prefix/reverse-map bijection and
+    /// this position is its initialized heap member.
+    unsafe fn remove(&mut self, position: usize) -> Self::Value {
+        let owner = self;
+        let tail = (owner.len() - 1) as usize;
+        let value = unsafe { owner.read::<true>(position) };
+        if position == tail {
+            unsafe { *owner.len_mut() = tail as u32 };
+            return value;
+        }
+        let mut hole = heap::raw::Hole {
+            owner,
+            value,
+            position,
+        };
+        // SAFETY: the tail stays initialized outside the active tree until its final move.
+        unsafe {
+            hole.repair(tail, |owner, position, _| owner.compare_at(tail, position));
+            hole.shift(tail);
+            *hole.owner.len_mut() = tail as u32;
+        }
+        hole.value
     }
 }
 
-impl<K: Address, P, R, C: alloc::raw::Extent, const INDEXED: bool>
-    alloc::raw::Block<heap::Capacity<(K, P), u32, R, C, INDEXED>, u32, ptr::NonNull<R>>
-{
-    /// # Safety
-    /// Key belongs to this block's admitted, initialized resident plane.
-    pub unsafe fn resident(&self, key: K) -> &R {
-        unsafe { self.values().get_unchecked(key.index()) }
-    }
-
-    /// # Safety
-    /// Key belongs to this block's admitted, initialized resident plane.
-    pub unsafe fn resident_mut(&mut self, key: K) -> &mut R {
-        unsafe { self.values_mut().get_unchecked_mut(key.index()) }
-    }
-}
-
-// The final owner's admitted dense entries and reverse positions share this block.
-unsafe impl<K: Address, P: Ord, R, C: alloc::raw::Extent, X, const INDEXED: bool> Source
-    for alloc::raw::Block<heap::Capacity<(K, P), u32, R, C, INDEXED>, u32, X>
+// SAFETY: the final owner retains the admitted dense prefix and reverse map together.
+unsafe impl<K: crate::depot::raw::Address, P: Ord, R, C: alloc::raw::Extent, X, const INDEXED: bool>
+    Source for alloc::raw::Block<heap::raw::Capacity<(K, P), u32, R, C, INDEXED>, u32, X>
 {
     type Value = (K, P);
 
@@ -156,29 +160,29 @@ unsafe impl<K: Address, P: Ord, R, C: alloc::raw::Extent, X, const INDEXED: bool
     }
 
     unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> Self::Value {
-        let (_, values, positions) = self.parts_mut();
+        let (_, values, reverse) = self.parts_mut();
         let value = unsafe { values.get_unchecked_mut(position) };
         if REMOVE {
             let index = unsafe { value.assume_init_ref() }.0;
-            unsafe { *positions.get_unchecked_mut(index.index()) = u32::MAX };
+            unsafe { *reverse.get_unchecked_mut(index.index()) = u32::MAX };
         }
         unsafe { value.assume_init_read() }
     }
 
     unsafe fn shift(&mut self, source: usize, target: usize) {
-        let (_, values, positions) = self.parts_mut();
+        let (_, values, reverse) = self.parts_mut();
         let [to, from] = unsafe { values.get_disjoint_unchecked_mut([target, source]) };
         let value = unsafe { from.assume_init_ref() };
         unsafe {
-            *positions.get_unchecked_mut(value.0.index()) = target as u32;
+            *reverse.get_unchecked_mut(value.0.index()) = target as u32;
             ptr::copy_nonoverlapping(value, to.as_mut_ptr(), 1);
         }
     }
 
     unsafe fn write<const PLACE: bool>(&mut self, position: usize, value: Self::Value) {
-        let (_, values, positions) = self.parts_mut();
+        let (_, values, reverse) = self.parts_mut();
         if PLACE {
-            unsafe { *positions.get_unchecked_mut(value.0.index()) = position as u32 };
+            unsafe { *reverse.get_unchecked_mut(value.0.index()) = position as u32 };
         }
         unsafe { values.get_unchecked_mut(position) }.write(value);
     }

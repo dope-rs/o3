@@ -16,17 +16,6 @@ impl Free {
     }
 
     /// # Safety
-    /// `index` is this head, preserved by its owner's exclusive reservation.
-    pub unsafe fn acquire_at<const PLANE: usize, H: crate::depot::raw::Hooks<PLANE> + ?Sized>(
-        &self,
-        hooks: &H,
-        index: links::Index,
-    ) {
-        let hook = unsafe { hooks.hook_raw(index) };
-        unsafe { self.acquire_hook::<true>(hook) };
-    }
-
-    /// # Safety
     /// This is the exclusively retained free head. Without CLEAR, publication
     /// overwrites its link before any observation or fallible operation.
     pub(in crate::depot) unsafe fn acquire_hook<const CLEAR: bool>(&self, hook: &links::Hook) {

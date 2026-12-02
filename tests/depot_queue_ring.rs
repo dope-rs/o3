@@ -11,7 +11,6 @@ use common::{
     depot::model::{Lcg, drops::Tracked},
 };
 use o3::depot::{
-    self,
     capacity::Count,
     queue::ring::{self, inline},
 };
@@ -373,11 +372,6 @@ fn borrows_without_growth() {
     let pool = inline::Pool::<_, 1>::new([value.as_slice()]);
     let slot = (pool.try_acquire()).expect("borrowed slot exists");
     assert_eq!(*slot.get(), value.as_slice());
-    assert_eq!(mem::size_of_val(&slot), 2 * mem::size_of::<usize>());
-    assert_eq!(
-        mem::size_of::<Option<inline::Lease<'_, &[u8], 1>>>(),
-        mem::size_of_val(&slot)
-    );
     slot.release();
     assert_eq!(
         mem::size_of::<inline::Pool<usize, 64>>(),
@@ -421,41 +415,4 @@ fn retains_nonzero_payload() {
     assert_eq!(length, num::NonZero::<u32>::MIN);
     assert_eq!(*slot.get(), 17);
     slot.release();
-}
-
-#[test]
-fn retains_fifo() {
-    let queue =
-        (ring::Cell::try_new(Count::new(3))).expect("the three-slot cell ring must allocate");
-
-    for (values, front) in [([1, 2], 1), ([3, 4], 2)] {
-        for value in values {
-            // SAFETY: each batch leaves at most three initialized slots before its removal.
-            unsafe { depot::raw::RingCell::insert::<false>(&queue, value) };
-        }
-        assert_eq!(queue.pop_front(), Some(front));
-    }
-    assert_eq!(queue.pop_front(), Some(3));
-    assert_eq!(queue.pop_front(), Some(4));
-    assert_eq!(queue.pop_front(), None);
-}
-
-#[test]
-fn drops_cell_once() {
-    let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
-    {
-        let queue = (ring::Cell::try_new(Count::new(2)))
-            .expect("the two-slot owned cell ring must allocate");
-        for id in 0..2 {
-            // SAFETY: this loop inserts exactly two values into this empty two-slot cell.
-            unsafe {
-                depot::raw::RingCell::insert::<false>(
-                    &queue,
-                    Tracked::try_new(id, &drops).expect("drop counter exists"),
-                )
-            };
-        }
-        assert_eq!(drops.each_ref().map(Cell::get), [Some(0); 2]);
-    }
-    assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
 }

@@ -100,7 +100,7 @@ where
         key: K,
     ) -> Result<priority::Entry<'a, K, P, V>, crate::mem::Rejected<K, errors::Full>> {
         let hash = self.hasher.hash(&key);
-        match map::raw::entry(&mut self.core, hash, |pair| pair.key.eq(&key)) {
+        match map::raw::Insertion::entry(&mut self.core, hash, |pair| pair.key.eq(&key)) {
             map::Entry::Occupied(raw) => Ok(priority::Entry::Occupied(raw)),
             map::Entry::Vacant(Some(entry)) => {
                 Ok(priority::Entry::Vacant(priority::Vacant { entry, key }))
@@ -112,11 +112,11 @@ where
     /// Returns an occupied entry when the key is present.
     pub fn occupied<'a>(&'a mut self, key: &K) -> Option<priority::Occupied<'a, K, P, V>> {
         let hash = self.hasher.hash(key);
-        map::raw::find(&mut self.core, hash, |pair| pair.key.eq(key))
+        map::raw::Query::find(&mut self.core, hash, |pair| pair.key.eq(key))
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
-        map::raw::find(&self.core, self.hasher.hash(key), |pair| pair.key.eq(key))
+        map::raw::Query::find(&self.core, self.hasher.hash(key), |pair| pair.key.eq(key))
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
@@ -129,15 +129,6 @@ where
 
     pub fn pop(&mut self) -> Option<(K, P, V)> {
         let occupied = self.peek_mut()?;
-        let (key, value, priority) = occupied.remove_parts();
-        Some((key, priority, value))
-    }
-
-    pub fn pop_if(&mut self, test: impl FnOnce(&P) -> bool) -> Option<(K, P, V)> {
-        let occupied = self.peek_mut()?;
-        if !test(occupied.priority()) {
-            return None;
-        }
         let (key, value, priority) = occupied.remove_parts();
         Some((key, priority, value))
     }

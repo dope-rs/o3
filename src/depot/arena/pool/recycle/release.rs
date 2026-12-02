@@ -28,22 +28,17 @@ impl<T: recycle::Recycle, C> Store<T, C> {
         seed: T::Seed,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            // SAFETY: each call writes one fully initialized value into its final slot.
-            block: unsafe {
-                pool::Entry::try_init(capacity, context, |_, slot| {
-                    slot.write(T::from_seed(seed));
-                })
-            }?,
+            block: pool::raw::Entry::try_new(capacity, context, |_| T::from_seed(seed))?,
         })
     }
 
-    pub fn vacancy<'owner>(&'owner self) -> Option<pool::Vacant<'owner, T, C, Notify<'owner>>>
+    pub fn vacancy<'owner>(&'owner self) -> Option<pool::raw::Vacant<'owner, T, C, Notify<'owner>>>
     where
         T: 'owner,
         C: Context<'owner, T>,
     {
         let header = tail::View::new(&self.block).header();
-        pool::Vacant::new(header)
+        pool::raw::Vacant::new(header)
     }
 }
 
@@ -62,23 +57,23 @@ pub struct Notify<'a>(marker::PhantomData<fn(&'a ()) -> &'a ()>);
 pub struct Frozen;
 
 // SAFETY: the policy is installed only for the initialized slots of this owner.
-unsafe impl<'owner, T, C> crate::depot::raw::PoolPolicy<T, C> for Notify<'owner>
+unsafe impl<'owner, T, C> pool::raw::Policy<T, C> for Notify<'owner>
 where
     T: recycle::Recycle + 'owner,
     C: Context<'owner, T>,
 {
-    fn retire(mut entry: pool::Terminal<'_, T, C>) {
+    fn retire(mut entry: pool::raw::Terminal<'_, T, C>) {
         let result = T::recycle(entry.get_mut());
         entry.recycle().context.released(result);
     }
 }
 
 // SAFETY: the exclusive pinned reservation excludes every other lease of this slot.
-unsafe impl<'owner, T, C> crate::depot::raw::PoolMutable<T, C> for Notify<'owner>
+unsafe impl<'owner, T, C> pool::raw::Mutable<T, C> for Notify<'owner>
 where
     T: recycle::Recycle + 'owner,
     C: Context<'owner, T>,
 {
 }
 
-type Storage<T, C> = tail::Block<recycle::Header<T, C>, pool::Entry<T, C>, capacity::Count>;
+type Storage<T, C> = tail::Block<recycle::Header<T, C>, pool::raw::Entry<T, C>, capacity::Count>;

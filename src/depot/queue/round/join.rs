@@ -10,7 +10,7 @@ use crate::{
 pub struct Join<'a, H: ?Sized, L: ?Sized> {
     pub hooks: &'a H,
     pub lanes: &'a L,
-    pub entries: &'a links::Chain,
+    pub entries: &'a links::raw::Chain,
     pub active: &'a links::Cycle,
     pub index: links::Index,
 }
@@ -27,7 +27,7 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
     pub fn push(source: depot::raw::Proof<(Self, links::Detached<'a>), phase::Vacant>) {
         let (lane, vacant) = source.into_inner();
         // SAFETY: the source retains this exact vacant hook and reciprocal destination.
-        if unsafe { lane.entries.push(lane.hooks, vacant) } {
+        if let links::raw::Insertion::First = unsafe { lane.entries.push(lane.hooks, vacant) } {
             // SAFETY: the empty lane was absent from its active ring.
             unsafe { lane.active.push(lane.lanes, lane.index) };
         }
@@ -38,7 +38,12 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
     ) -> links::Detached<'a> {
         let (lane, index) = source.into_inner();
         // SAFETY: the source retains this resident's exact reciprocal membership.
-        let vacant = unsafe { lane.entries.unlink(lane.hooks, index) };
+        let hook = unsafe { lane.hooks.hook_raw(index) };
+        let vacant = unsafe {
+            lane.entries
+                .detach_hook::<false, 0, _>(lane.hooks, index, hook)
+        }
+        .0;
         if lane.entries.is_empty() {
             // SAFETY: the last resident's removal retains this lane's active membership.
             unsafe { lane.active.unlink_key(lane.lanes, lane.index) };
@@ -88,7 +93,11 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
         self,
         index: links::Index,
     ) -> links::Detached<'a> {
-        let (vacant, last) = unsafe { self.entries.pop(self.hooks, index) };
+        let hook = unsafe { self.hooks.hook_raw(index) };
+        let (vacant, last) = unsafe {
+            self.entries
+                .detach_hook::<true, 0, _>(self.hooks, index, hook)
+        };
         if last {
             if ACTIVE {
                 unsafe { self.active.pop_front(self.lanes, self.index) };

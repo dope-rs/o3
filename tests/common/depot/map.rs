@@ -1,9 +1,6 @@
 use std::cell::Cell;
 
-use o3::{
-    alloc,
-    depot::map::{self, resident},
-};
+use o3::{alloc, base::num::bounded, depot::map};
 
 pub struct Directory {
     pub table: map::raw::Table<u32>,
@@ -106,14 +103,8 @@ fn mix(mut value: u64) -> u64 {
 
 pub struct ResidentHash<'a>(pub &'a Cell<u64>);
 
-impl map::Hasher<resident::Id> for ResidentHash<'_> {
-    fn hash(&self, _: &resident::Id) -> u64 {
+impl map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>> for ResidentHash<'_> {
+    fn hash(&self, _: &bounded::U64<0, { u64::MAX >> 2 }>) -> u64 {
         self.0.get()
-    }
-}
-
-impl std::borrow::Borrow<usize> for crate::common::Owner<'_> {
-    fn borrow(&self) -> &usize {
-        &self.value
     }
 }

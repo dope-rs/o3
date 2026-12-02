@@ -1,34 +1,37 @@
 use std::cell;
 
 use crate::{
-    depot::{self, index},
-    mem::{self, slot},
+    base::num,
+    depot::{self, arena::slab::external, index, queue::links},
+    mem,
 };
 
 // SAFETY: the retained cell initialization lasts for the complete output loan.
-unsafe impl<'a, T, M> depot::raw::Project<(), T> for &'a slot::Storage<T, M> {
+unsafe impl<'a, T, M> depot::raw::Project<(), T> for &'a mem::raw::Storage<T, M> {
     type Output = &'a T;
 
     unsafe fn project(self, _: ()) -> Self::Output {
-        unsafe { mem::raw::project(self) }
+        unsafe { mem::raw::Storage::project(self) }
     }
 }
 
 // SAFETY: the exclusive initialized cell owns its value and destruction.
-unsafe impl<'a, T, M> depot::raw::Project<(), T> for &'a mut slot::Storage<T, M> {
+unsafe impl<'a, T, M> depot::raw::Project<(), T> for &'a mut mem::raw::Storage<T, M> {
     type Output = mem::raw::Occupied<'a, T>;
 
     unsafe fn project(self, _: ()) -> Self::Output {
-        unsafe { mem::raw::occupy(self) }
+        unsafe { mem::raw::Storage::occupy(self) }
     }
 }
 
 // SAFETY: the proof retains this exact vacant cell with no intervening writes.
-unsafe impl<'a, T, M> depot::raw::Project<(), index::Vacant<T>> for &'a mut slot::Storage<T, M> {
+unsafe impl<'a, T, M> depot::raw::Project<(), index::Vacant<T>>
+    for &'a mut mem::raw::Storage<T, M>
+{
     type Output = mem::raw::Vacant<'a, T>;
 
     unsafe fn project(self, _: ()) -> Self::Output {
-        unsafe { mem::raw::vacancy(self) }
+        unsafe { mem::raw::Storage::vacancy(self) }
     }
 }
 
@@ -147,3 +150,17 @@ unsafe impl crate::depot::raw::Compact for u32 {
 }
 
 mod exacts;
+
+// SAFETY: copies retain the complete logical identity and its numeric index.
+unsafe impl<G: num::Step, Tag> crate::depot::raw::Address for external::Key<G, Tag> {
+    fn index(self) -> usize {
+        self.index() as usize
+    }
+}
+
+// SAFETY: copies retain one complete compact identity and its total numeric index.
+unsafe impl crate::depot::raw::Address for links::Index {
+    fn index(self) -> usize {
+        self.get()
+    }
+}

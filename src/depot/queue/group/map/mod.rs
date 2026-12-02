@@ -1,15 +1,18 @@
 use std::{mem, num::NonZero};
 
+use crate::depot::queue::group::Place;
+
 pub(in crate::depot::queue::group) use branch::Branch;
 pub(in crate::depot::queue::group) use node::Node;
 
 use crate::{
     alloc,
     depot::{
+        arena::slab::key,
         array::Index,
         queue::{
             group::{self, capacity},
-            indexed::slab,
+            indexed::{slab, slab::phase},
             links,
         },
     },
@@ -18,7 +21,6 @@ use crate::{
 mod branch;
 mod mask;
 mod node;
-mod path;
 
 pub(super) enum Tag {}
 pub(super) enum BranchTag {}
@@ -88,8 +90,6 @@ impl Binding {
     }
 }
 
-pub(super) type Place = (links::Index, Option<links::Index>);
-
 impl<const LANES: usize> Tree<LANES> {
     pub(in crate::depot::queue::group) fn clear(&mut self) {
         while self.map.pop_front().is_some() {}
@@ -98,10 +98,10 @@ impl<const LANES: usize> Tree<LANES> {
 
     pub(in crate::depot::queue::group) const fn record_bytes() -> usize {
         mem::size_of::<Entry<LANES>>()
-            + mem::size_of::<slab::Handle<Tag>>()
+            + mem::size_of::<key::Handle<Tag, { u32::MAX }, true>>()
             + mem::size_of::<links::Hook>()
             + mem::size_of::<Branch>()
-            + mem::size_of::<slab::Handle<BranchTag>>()
+            + mem::size_of::<key::Handle<BranchTag, { u32::MAX }, true>>()
             + mem::size_of::<links::Hook>()
     }
 
@@ -153,7 +153,6 @@ impl<const LANES: usize> Tree<LANES> {
         owner.bind(&mut self.map).into_mut()
     }
 
-    #[inline(always)]
     pub(super) fn intern(&mut self, key: u64) -> Result<(Root<'_, LANES>, Binding), Error<LANES>> {
         let binding = if self.map.is_empty() {
             let capacity = self.map.capacity();
@@ -180,7 +179,7 @@ impl<const LANES: usize> Tree<LANES> {
             // SAFETY: a retained branch keeps this tree's root initialized until unlink completes.
             let root = unsafe { self.root.assume_init_mut() };
             *root.edge(spare.core, parent, key) = removed.sibling(key);
-            spare.cancel();
+            drop(spare.into_phase(phase::Issued));
         }
         owner.bind(&mut self.map).detach().discard();
     }
@@ -191,7 +190,6 @@ impl<'a, const LANES: usize> Root<'a, LANES> {
         self.0
     }
 
-    #[inline(always)]
     pub(super) fn intern(&mut self, key: u64) -> Result<Binding, Error<LANES>> {
         let Tree {
             map,
@@ -276,7 +274,7 @@ impl<const LANES: usize> Tree<LANES> {
         &mut self,
         owner: Node<Tag>,
         lane: Index<LANES>,
-        key: slab::Handle<group::EntryTag>,
+        key: key::Handle<group::EntryTag, { u32::MAX }, true>,
     ) -> (Node<Tag>, Option<Node<group::EntryTag>>) {
         let entry = self.get_mut(&owner);
         let next = lane.get_mut(&mut entry.heads).replace(Node::inserted(key));
@@ -286,7 +284,7 @@ impl<const LANES: usize> Tree<LANES> {
         (owner, next)
     }
 
-    pub(in crate::depot::queue::group) fn remove_member(
+    pub(in crate::depot::queue::group) fn detach(
         &mut self,
         owner: Node<Tag>,
         lane: Index<LANES>,
@@ -346,3 +344,42 @@ type Entries<const N: usize> =
     slab::Slab<Entry<N>, Tag, { u32::MAX }, links::Hook, 0, capacity::Count<N>>;
 type Branches<const N: usize> =
     slab::Slab<Branch, BranchTag, { u32::MAX }, links::Hook, 0, capacity::Count<N>>;
+
+impl Link {
+    pub(super) fn leaf<'a, const LANES: usize>(
+        &'a self,
+        branches: &'a Branches<LANES>,
+        key: u64,
+    ) -> (&'a Node<Tag>, Option<Place>) {
+        let mut node = match self {
+            Self::Owner(owner) => return (owner, None),
+            Self::Branch(node) => node,
+        };
+        let mut parent = None;
+        loop {
+            let branch: &Branch = node.bind(branches);
+            match branch.child(key) {
+                Self::Owner(owner) => return (owner, Some((node.index(), parent))),
+                Self::Branch(child) => {
+                    parent = Some(node.index());
+                    node = child;
+                }
+            }
+        }
+    }
+
+    pub(super) fn edge<'a, const LANES: usize>(
+        &'a mut self,
+        branches: &'a mut Branches<LANES>,
+        parent: Option<links::Index>,
+        key: u64,
+    ) -> &'a mut Self {
+        match parent {
+            Some(index) => Node::<BranchTag>::new(index)
+                .bind(branches)
+                .into_mut()
+                .child_mut(key),
+            None => self,
+        }
+    }
+}

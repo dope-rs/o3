@@ -12,8 +12,6 @@ use crate::{
 mod raw;
 pub mod scoped;
 
-pub type Id = bounded::U64<0, { u64::MAX >> 2 }>;
-
 /// The record extent and nonempty directory extent admitted before allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
@@ -26,7 +24,7 @@ impl Plan {
     /// A one-bit shift rounds the doubled count to a power of two.
     /// Zero records wrap to zero leading zeros and retain one bucket.
     pub const fn counts<const N: usize, const LIMIT: u32>(
-        counts: [bounded::U32<0, LIMIT>; N],
+        counts: [bounded::raw::U32<0, LIMIT>; N],
     ) -> Self {
         const { assert!((N as u128) * (LIMIT as u128) <= 1 << 29, "capacity") };
         let mut records = 0_u32;
@@ -91,7 +89,7 @@ pub struct Table<T, H, const MAX: u32> {
     bound: PhantomData<ThreadBound>,
 }
 
-impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
+impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32> Table<T, H, MAX> {
     pub fn try_new(plan: Plan, hash: H) -> Result<Self, alloc::Error> {
         let records = Vec::try_new(plan.records as usize)?;
         let buckets = if plan.records == 0 {
@@ -120,16 +118,16 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
         Some(unsafe { record.value.assume_init_ref() })
     }
 
-    pub fn lookup(&self, key: Key<MAX>, id: Id) -> Option<&T> {
+    pub fn lookup(&self, key: Key<MAX>, id: bounded::U64<0, { u64::MAX >> 2 }>) -> Option<&T> {
         let record = self.record(key, Some(id))?;
         Some(unsafe { record.value.assume_init_ref() })
     }
 
-    pub fn id(&self, key: Key<MAX>) -> Option<Id> {
+    pub fn id(&self, key: Key<MAX>) -> Option<bounded::U64<0, { u64::MAX >> 2 }>> {
         Some(self.record(key, None)?.id())
     }
 
-    pub fn find(&self, id: Id) -> Option<(Key<MAX>, &T)> {
+    pub fn find(&self, id: bounded::U64<0, { u64::MAX >> 2 }>) -> Option<(Key<MAX>, &T)> {
         let Some(map::Entry::Occupied(bucket)) = self.scan(id) else {
             return None;
         };
@@ -141,13 +139,13 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
         }))
     }
 
-    pub fn key(&self, id: Id) -> Option<Key<MAX>> {
+    pub fn key(&self, id: bounded::U64<0, { u64::MAX >> 2 }>) -> Option<Key<MAX>> {
         self.find(id).map(|(key, _)| key)
     }
 
     pub fn entry(
         &mut self,
-        id: Id,
+        id: bounded::U64<0, { u64::MAX >> 2 }>,
     ) -> map::Entry<Occupied<'_, T, H, MAX>, Option<Vacant<'_, T, H, MAX>>> {
         match self.scan(id) {
             Some(map::Entry::Occupied(bucket)) => {
@@ -170,7 +168,11 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
     }
 
     /// Admits identity and generation once, retaining the owner even on rejection.
-    pub fn exact(&mut self, key: Key<MAX>, id: Id) -> Result<Occupied<'_, T, H, MAX>, &mut Self> {
+    pub fn exact(
+        &mut self,
+        key: Key<MAX>,
+        id: bounded::U64<0, { u64::MAX >> 2 }>,
+    ) -> Result<Occupied<'_, T, H, MAX>, &mut Self> {
         if self.record(key, Some(id)).is_none() {
             return Err(self);
         }
@@ -188,17 +190,23 @@ impl<T, H: map::Hasher<Id>, const MAX: u32> Table<T, H, MAX> {
         run(scoped::Scope::new(self))
     }
 
-    fn record(&self, key: Key<MAX>, id: Option<Id>) -> Option<&raw::Record<T, MAX>> {
+    fn record(
+        &self,
+        key: Key<MAX>,
+        id: Option<bounded::U64<0, { u64::MAX >> 2 }>>,
+    ) -> Option<&raw::Record<T, MAX>> {
         let record = self.records.get(key.index() as usize)?;
         let matches = match id {
-            // FREE sets a bit outside every admitted Id.
             Some(id) => record.id == id.get(),
             None => record.is_live(),
         };
         (matches && record.generation.get() == key.generation()).then_some(record)
     }
 
-    fn scan(&self, id: Id) -> Option<map::raw::Bucket> {
+    fn scan(
+        &self,
+        id: bounded::U64<0, { u64::MAX >> 2 }>,
+    ) -> Option<map::Entry<map::raw::Occupied, map::raw::Vacant>> {
         match map::raw::scan::<_, Infallible, true>(self, self.hash.hash(&id), |bucket| {
             let index = unsafe { self.index(&bucket) };
             Ok(unsafe { self.at(index) }.id == id.get())
@@ -249,7 +257,9 @@ impl<T, H, const MAX: u32> Drop for Table<T, H, MAX> {
 
 // SAFETY: only this owner publishes bucket indices, after initializing their
 // exact record; removal closes the directory before recycling that record.
-unsafe impl<T, H: map::Hasher<Id>, const MAX: u32> map::raw::Directory for Table<T, H, MAX> {
+unsafe impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
+    map::raw::Directory for Table<T, H, MAX>
+{
     fn buckets(&self) -> usize {
         self.buckets.len()
     }
@@ -271,7 +281,9 @@ unsafe impl<T, H: map::Hasher<Id>, const MAX: u32> map::raw::Directory for Table
 
 // SAFETY: the scalar directory stores the exact live index in one word;
 // relocation leaves its record untouched and vacates the source bucket.
-unsafe impl<T, H: map::Hasher<Id>, const MAX: u32> map::raw::Shift for Table<T, H, MAX> {
+unsafe impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32> map::raw::Shift
+    for Table<T, H, MAX>
+{
     unsafe fn shift(&mut self, hole: &map::raw::Vacant, next: &map::raw::Occupied, _: u64) {
         let raw = unsafe { *self.buckets.get_unchecked(next.index()) };
         unsafe {
@@ -288,12 +300,14 @@ pub struct Occupied<'a, T, H, const MAX: u32> {
     index: links::Index,
 }
 
-impl<'a, T, H: map::Hasher<Id>, const MAX: u32> Occupied<'a, T, H, MAX> {
+impl<'a, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
+    Occupied<'a, T, H, MAX>
+{
     pub fn key(&self) -> Key<MAX> {
         Key::new(self.index, unsafe { self.table.at(self.index) }.generation)
     }
 
-    pub fn id(&self) -> Id {
+    pub fn id(&self) -> bounded::U64<0, { u64::MAX >> 2 }> {
         unsafe { self.table.at(self.index) }.id()
     }
 
@@ -324,10 +338,12 @@ impl<'a, T, H: map::Hasher<Id>, const MAX: u32> Occupied<'a, T, H, MAX> {
 pub struct Vacant<'a, T, H, const MAX: u32> {
     table: &'a mut Table<T, H, MAX>,
     bucket: map::raw::Vacant,
-    id: Id,
+    id: bounded::U64<0, { u64::MAX >> 2 }>,
 }
 
-impl<'a, T, H: map::Hasher<Id>, const MAX: u32> Vacant<'a, T, H, MAX> {
+impl<'a, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
+    Vacant<'a, T, H, MAX>
+{
     pub fn insert(self, value: T) -> Occupied<'a, T, H, MAX> {
         let Self { table, bucket, id } = self;
         let offset = bucket.index();

@@ -15,9 +15,9 @@ fn coalesces_each_index() {
         .expect("the two-slot exact FIFO must allocate");
     assert_eq!(queue.len(), 0);
     let mut entry = queue.try_entry(1).expect("represented identity");
-    entry.schedule(7);
-    entry.schedule(7);
-    entry.schedule(9);
+    entry.schedule::<true>(7);
+    entry.schedule::<true>(7);
+    entry.schedule::<true>(9);
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.front(), Some(9));
     queue.try_entry(1).expect("represented identity").unlink(7);
@@ -54,7 +54,7 @@ fn sweeps_original_heads() {
         queue
             .try_entry(index)
             .expect("admission")
-            .schedule(raw as u32);
+            .schedule::<true>(raw as u32);
     }
     {
         let pass = queue.sweep(2);
@@ -67,7 +67,7 @@ fn sweeps_original_heads() {
             let (mut entry, value) = pass.next().expect("initial cardinality");
             assert_eq!((entry.index().raw(), value), (step, step));
             if step == 0 {
-                entry.requeue(10);
+                entry.schedule::<false>(10);
             }
         }
         assert!(pass.next().is_none());
@@ -77,7 +77,7 @@ fn sweeps_original_heads() {
         assert_eq!(pass.len(), 2);
         let (mut entry, value) = pass.next().expect("partial pass");
         assert_eq!((entry.index().raw(), value), (2, 2));
-        entry.requeue(22);
+        entry.schedule::<false>(22);
     }
     assert_eq!(queue.pop_front(), Some(10));
     assert_eq!(queue.pop_front(), Some(22));
@@ -91,13 +91,16 @@ fn preserves_order() {
         queue
             .try_entry(index)
             .expect("admission")
-            .schedule((index, 1));
+            .schedule::<true>((index, 1));
     }
     let mut entry = queue.try_entry(0).expect("admission");
-    entry.schedule((0, 1));
+    entry.schedule::<true>((0, 1));
     entry.unlink((0, 2));
     assert_eq!(queue.front(), Some((0, 1)));
-    queue.try_entry(0).expect("admission").schedule((0, 2));
+    queue
+        .try_entry(0)
+        .expect("admission")
+        .schedule::<true>((0, 2));
     assert_eq!(queue.pop_front(), Some((1, 1)));
     assert_eq!(queue.pop_front(), Some((2, 1)));
     assert_eq!(queue.pop_front(), Some((0, 2)));
@@ -111,16 +114,16 @@ fn requeues_admitted_head() {
         queue
             .try_entry(index)
             .expect("admission")
-            .schedule(index + 10);
+            .schedule::<true>(index + 10);
     }
-    queue.try_entry(0).expect("admission").requeue(10);
+    queue.try_entry(0).expect("admission").schedule::<false>(10);
     assert_eq!(queue.front(), Some(11));
     let (source, value) = queue.pop().expect("queued head keeps its admission");
     assert_eq!(*source.key(), 1);
     assert_eq!(value, 11);
     let mut entry = source.into();
-    entry.requeue(value);
-    entry.requeue(value);
+    entry.schedule::<false>(value);
+    entry.schedule::<false>(value);
     assert_eq!(queue.len(), 3);
     assert_eq!(queue.pop_front(), Some(12));
     assert_eq!(queue.pop_front(), Some(10));
@@ -142,8 +145,8 @@ fn matches_model() {
         match random % 4 {
             0 | 1 => {
                 let mut entry = queue.try_entry(index).expect("physical identity");
-                entry.schedule(value);
-                entry.schedule(value);
+                entry.schedule::<true>(value);
+                entry.schedule::<true>(value);
                 if !model.contains(&value) {
                     model.retain(|&(stored, _)| stored != index);
                     model.push_back(value);
@@ -172,17 +175,17 @@ fn exact_allocates_once() {
         let ((), hot) = Tracker::measure(|| {
             let mut entry = queue.try_entry(2).expect("admitted slot");
             for value in 0..1_000 {
-                entry.schedule(value);
-                entry.schedule(value);
+                entry.schedule::<true>(value);
+                entry.schedule::<true>(value);
                 entry.unlink(value + 1);
                 entry.unlink(value);
             }
-            entry.schedule(9);
+            entry.schedule::<true>(9);
             for _ in 0..1_000 {
                 let (source, value) = queue.pop().expect("queued admission");
                 let mut entry = source.into();
-                entry.requeue(value);
-                entry.requeue(value);
+                entry.schedule::<false>(value);
+                entry.schedule::<false>(value);
             }
             assert_eq!(queue.pop_front(), Some(9));
             let error = queue.try_entry(4).err().expect("out of bounds");

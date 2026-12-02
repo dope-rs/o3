@@ -1,19 +1,23 @@
 use std::{marker, mem, num::NonZero};
 
 pub use entry::Entry;
-pub(in crate::depot::queue::indexed) use nodes::{NodeEntry, Store};
 
 use crate::depot::{
     capacity,
-    queue::{indexed::fifo, links},
+    index::Initialized,
+    queue::{
+        self,
+        indexed::{exact, fifo},
+        links,
+    },
 };
 
 mod entry;
-mod nodes;
+pub mod store;
 
 /// A fixed-capacity FIFO whose physical index is supplied by the caller.
 pub struct List<T = (), I: crate::depot::raw::Compact = u32> {
-    pub(in crate::depot::queue::indexed) store: fifo::Store<T>,
+    pub(in crate::depot::queue) store: store::Store<T>,
     index: marker::PhantomData<fn() -> I>,
 }
 
@@ -60,7 +64,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         count: C,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            store: fifo::Store::try_count(count.count(), || ())?,
+            store: store::Store::try_count(count.count(), |_| ())?,
             index: marker::PhantomData,
         })
     }
@@ -70,7 +74,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
     }
 
     pub(in crate::depot::queue::indexed) fn pop_head(&mut self) -> Option<(links::Index, T)> {
-        let index = self.store.chain::<0>().first()?;
+        let index = self.store.queue::<0>().chain().first()?;
         // SAFETY: this exclusive loan retains the original initialized head.
         Some((index, unsafe {
             self.store.at(index.get()).take_head::<0>(index)
@@ -78,7 +82,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
     }
 
     pub fn len(&self) -> usize {
-        self.store.chain::<0>().len()
+        self.store.queue::<0>().chain().len()
     }
 
     pub fn capacity(&self) -> usize {
@@ -86,7 +90,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.store.chain::<0>().is_empty()
+        self.store.queue::<0>().chain().is_empty()
     }
 
     pub fn entry(&mut self, index: I) -> Option<Entry<'_, T, I>> {
@@ -94,7 +98,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         let entry = self.store.get(raw as usize)?;
         // SAFETY: the retained physical slot is below the compact sentinel.
         Some(
-            if !entry.linked::<0>(unsafe { links::Index::new_raw(raw) }) {
+            if !entry.is_linked::<0>(unsafe { links::Index::new_raw(raw) }) {
                 Entry::Vacant(Slot {
                     entry,
                     phase: marker::PhantomData,
@@ -118,18 +122,14 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
 
 const _: () = {
     assert!(mem::size_of::<List<u64>>() == 3 * mem::size_of::<usize>());
-    assert!(
-        mem::size_of::<fifo::Slot<'static, u64, fifo::Vacant>>() == 2 * mem::size_of::<usize>()
-    );
-    assert!(
-        mem::size_of::<fifo::Slot<'static, u64, fifo::Occupied>>() == 2 * mem::size_of::<usize>()
-    );
+    assert!(mem::size_of::<fifo::Slot<'_, u64, fifo::Vacant>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<fifo::Slot<'_, u64, fifo::Occupied>>() == 2 * mem::size_of::<usize>());
 };
 
 /// One exclusive FIFO position with its occupied or vacant phase retained.
 #[must_use]
 pub struct Slot<'a, T, P, I: crate::depot::raw::Compact = u32> {
-    entry: NodeEntry<'a, T>,
+    entry: store::Entry<'a, T>,
     phase: Domain<'a, T, P, I>,
 }
 
@@ -149,7 +149,7 @@ impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Occupied, I> {
     }
 
     pub fn remove(self) -> (Slot<'a, T, fifo::Vacant, I>, T) {
-        unsafe { self.entry.unlink::<0>(self.entry.position()) };
+        unsafe { self.entry.unlink::<0, false>(self.entry.position()) };
         let value = unsafe { (*self.entry.value::<0>()).assume_init_read() };
         (
             Slot {
@@ -161,7 +161,7 @@ impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Occupied, I> {
     }
 
     pub fn clear(self) {
-        unsafe { self.entry.unlink::<0>(self.entry.position()) };
+        unsafe { self.entry.unlink::<0, false>(self.entry.position()) };
         unsafe { (*self.entry.value::<0>()).assume_init_drop() };
     }
 }
@@ -170,3 +170,37 @@ pub enum Vacant {}
 pub enum Occupied {}
 
 type Domain<'a, T, P, I> = marker::PhantomData<(&'a mut T, fn(P, I) -> (P, I))>;
+
+impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
+    pub fn sweep(&mut self, limit: usize) -> queue::Sweep<'_, Self> {
+        let left = limit.min(self.len());
+        queue::Sweep {
+            owner: self,
+            remaining: left,
+        }
+    }
+
+    pub fn try_entry(&mut self, index: I) -> Result<exact::Entry<'_, T, I>, exact::Bounds<I>> {
+        let capacity = self.store.capacity();
+        if index.into_raw() as usize >= capacity {
+            return Err(exact::Bounds { index, capacity });
+        }
+        Ok(exact::Entry { owner: self, index })
+    }
+
+    pub fn front(&self) -> Option<T> {
+        self.store.queue::<0>().front()
+    }
+
+    /// Removes the head while retaining its original physical-slot admission.
+    pub fn pop(
+        &mut self,
+    ) -> Option<(crate::depot::raw::Proof<(&mut Self, I), Initialized<()>>, T)> {
+        let (index, value) = self.pop_head()?;
+        // SAFETY: the retained owner still contains the exact initialized physical node.
+        Some((
+            unsafe { crate::depot::raw::Proof::new((self, I::from_raw(index.raw()))) },
+            value,
+        ))
+    }
+}

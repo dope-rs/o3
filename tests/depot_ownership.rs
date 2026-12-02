@@ -3,11 +3,7 @@ pub mod common;
 use std::{cell::Cell, num::NonZero};
 
 use common::{Counted, alloc::system::Tracker};
-use o3::depot::{
-    arena::slab::Store,
-    capacity::Count,
-    queue::{indexed::fifo, pool},
-};
+use o3::depot::queue::{indexed::fifo, pool};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -58,24 +54,4 @@ fn drops_pool_values_once() {
         }
     }
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
-}
-
-#[test]
-fn clear_restores_slab() {
-    let drops = [const { Cell::new(Some(0)) }; 4];
-    {
-        let mut slab = Store::<Counted<_>>::try_new(Count::new(2)).expect("two clearable slots");
-        for drops in &drops[..2] {
-            slab.insert(Counted(drops)).expect("available slot");
-        }
-        slab.clear();
-        assert_eq!(slab.len(), Count::EMPTY);
-        assert!(!slab.is_full());
-        assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 0, 0].map(Some));
-        for drops in &drops[2..] {
-            slab.insert(Counted(drops)).expect("cleared slot");
-        }
-        assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 0, 0].map(Some));
-    }
-    assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 4]);
 }

@@ -2,24 +2,25 @@
 
 use std::{mem, ops};
 
-pub use batch::Batch;
-use batch::reserved::Reserved;
 pub use error::Error;
-pub use slot::{Slot, vacant::Vacant};
+pub use reserved::Reserved;
+pub use slot::Slot;
+pub use vacant::Vacant;
 
 use crate::depot::{
     arena::slab::key,
     array::Index,
     capacity,
+    index::Initialized,
     queue::{indexed::slab, links, tagged},
-    raw::Live,
 };
 
 mod error;
 
-mod batch;
 pub mod phase;
+mod reserved;
 mod slot;
+mod vacant;
 
 pub struct Slab<
     T,
@@ -65,9 +66,9 @@ impl<
         self.block.state().available as usize
     }
 
-    pub fn vacant(&mut self) -> Option<slab::Vacant<'_, T, Tag, MAX, H, N, C, phase::Vacant>> {
+    pub fn vacant(&mut self) -> Option<slab::Vacant<'_, T, Tag, MAX, H, N, C>> {
         let (core, [index]) = Reserved::admit(self)?.into_parts();
-        Some(slab::Slot {
+        Some(slab::Vacant {
             core,
             index,
             phase: phase::Vacant,
@@ -82,56 +83,52 @@ impl<
         self.available() == 0
     }
 
-    pub fn try_get(&self, handle: slab::Handle<Tag, MAX>) -> Result<&T, slab::Error<Tag, MAX, C>> {
-        Ok(handle.resolve(self)?.into())
+    pub fn try_get(
+        &self,
+        handle: key::Handle<Tag, MAX, true>,
+    ) -> Result<&T, slab::Error<Tag, MAX, C>> {
+        Ok(Self::resolve(self, handle)?.into())
     }
 
     pub fn try_entry(
         &mut self,
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
     ) -> Result<slab::Slot<'_, T, Tag, MAX, H, N, C>, slab::Error<Tag, MAX, C>> {
-        Ok(key.resolve(self)?.into())
+        Ok(Self::resolve(self, key)?.into())
     }
 }
 
 impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count> Slab<T, Tag, MAX, links::Hook, 0, C> {
     pub fn entry(
         &mut self,
-        key: slab::Handle<Tag, MAX>,
+        key: key::Handle<Tag, MAX, true>,
     ) -> Option<slab::Slot<'_, T, Tag, MAX, links::Hook, 0, C>> {
-        Some(key.resolve(self).ok()?.into())
+        Some(Self::resolve(self, key).ok()?.into())
     }
 
-    pub fn front_pair(&self) -> Option<(slab::Handle<Tag, MAX>, &T)> {
+    pub fn front_pair(&self) -> Option<(key::Handle<Tag, MAX, true>, &T)> {
         let index = self.chain.first()?;
         Some(unsafe { self.block.pair(index) })
     }
 }
 
 impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
-    Slab<T, Tag, MAX, tagged::Hook, N, C>
+    Slab<T, Tag, MAX, tagged::raw::Hook, N, C>
 {
     pub fn select<I, const M: usize>(
         &mut self,
         order: [(Index<N>, I); M],
-    ) -> Option<(I, slab::Slot<'_, T, Tag, MAX, tagged::Hook, N, C>)> {
+    ) -> Option<(I, slab::Slot<'_, T, Tag, MAX, tagged::raw::Hook, N, C>)> {
         for (lane, item) in order {
             // SAFETY: the admitted lane names this original head array.
             let head = unsafe { self.block.heads().get_unchecked(lane.index()) };
             if let Some(index) = head.first() {
-                return Some((
-                    item,
-                    slab::Slot {
-                        core: self,
-                        index,
-                        phase: phase::Occupied,
-                    },
-                ));
+                return Some((item, slab::Slot { core: self, index }));
             }
         }
         None
     }
-    pub fn front_pair(&self, lane: Index<N>) -> Option<(slab::Handle<Tag, MAX>, &T)> {
+    pub fn front_pair(&self, lane: Index<N>) -> Option<(key::Handle<Tag, MAX, true>, &T)> {
         // SAFETY: the admitted lane names this original head array.
         let head = unsafe { self.block.heads().get_unchecked(lane.index()) };
         let index = head.first()?;
@@ -147,35 +144,26 @@ impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count> Slab<T, Tag, MAX, link
         let detached =
             unsafe { crate::depot::raw::Hooks::chain_pop(&self.block, &self.chain, index) };
         detached.idle();
-        Some(
-            slab::Slot {
-                core: self,
-                index,
-                phase: phase::Detached,
-            }
-            .read(),
-        )
+        Some(slab::Slot { core: self, index }.read())
     }
 }
 
-/// A compact physical index and generation in one typed slab domain.
-pub type Handle<Tag = (), const MAX: u32 = { u32::MAX }> = key::handle::Handle<Tag, MAX, true>;
-
-impl<Tag, const MAX: u32> Handle<Tag, MAX> {
-    pub(in crate::depot) fn resolve<
-        T,
-        O,
-        H: crate::depot::raw::IndexedHook,
-        const N: usize,
-        C: crate::depot::raw::Count,
-    >(
-        self,
+impl<
+    T,
+    Tag,
+    const MAX: u32,
+    H: crate::depot::raw::IndexedHook,
+    const N: usize,
+    C: crate::depot::raw::Count,
+> Slab<T, Tag, MAX, H, N, C>
+{
+    pub(in crate::depot) fn resolve<O>(
         owner: O,
-    ) -> Result<Live<O, links::Index, H>, slab::Error<Tag, MAX, C>>
+        key: key::Handle<Tag, MAX, true>,
+    ) -> Result<crate::depot::raw::Proof<(O, links::Index), Initialized<H>>, Error<Tag, MAX, C>>
     where
-        O: ops::Deref<Target = Slab<T, Tag, MAX, H, N, C>>,
+        O: ops::Deref<Target = Self>,
     {
-        let key = self;
         let core = &*owner;
         let index = key.index();
         let ready = core.block.state().initialized;
@@ -209,13 +197,6 @@ impl<Tag, const MAX: u32> Handle<Tag, MAX> {
     }
 }
 
-impl<Tag, const MAX: u32> From<Handle<Tag, MAX>> for links::Index {
-    fn from(handle: Handle<Tag, MAX>) -> Self {
-        // SAFETY: the sole Handle constructor retains a compact index excluding END.
-        unsafe { Self::new_raw(handle.index()) }
-    }
-}
-
 const _: () = {
     assert!(mem::size_of::<crate::depot::raw::IndexedState>() == 4 * mem::size_of::<u32>());
     assert!(
@@ -224,7 +205,7 @@ const _: () = {
     );
     assert!(
         mem::align_of::<crate::depot::raw::IndexedMeta<{ u32::MAX }, links::Hook>>()
-            == mem::align_of::<links::Chain<()>>()
+            == mem::align_of::<links::raw::Chain<()>>()
     );
     assert!(mem::size_of::<Slab<u64, (), { u32::MAX }>>() == 4 * mem::size_of::<usize>());
 };

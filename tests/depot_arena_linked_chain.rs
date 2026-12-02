@@ -5,16 +5,12 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{cell::Cell, num::NonZero, ptr};
 
-use common::{
-    Counted,
-    alloc::system::Tracker,
-    depot::arena::linked::Tag,
-};
+use common::{Counted, alloc::system::Tracker, depot::arena::linked::Tag};
 use o3::{
     alloc::tail,
     depot::{
         self,
-        arena::linked::{chain, fifo, head, slots},
+        arena::linked::{self, chain, fifo, head},
         capacity,
     },
 };
@@ -32,20 +28,18 @@ fn reuses_one_admission() {
             // SAFETY: this reservation and empty list belong to the same node arena.
             unsafe {
                 let mut cursor = nodes.cursor(&mut head);
-                let claim = slots::Reserve::claim(
+                let claim = linked::raw::Reserve::claim(
                     depot::raw::Proof::new(&mut reserve),
                     Counted(&drops),
                 );
-                slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
+                linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
             }
             // SAFETY: the preceding insertion owns this exact list's only node.
             let (_, slot) = unsafe { nodes.front_entry(&mut head) }
                 .expect("inserted node")
                 .take();
             // SAFETY: taking that node returns the same reservation's vacant slot.
-            slots::Reserve::recycle(unsafe {
-                depot::raw::Proof::new((&mut reserve, slot))
-            });
+            linked::raw::Reserve::recycle(unsafe { depot::raw::Proof::new((&mut reserve, slot)) });
         }
     });
     assert_eq!(counts, [0; 4]);
@@ -60,7 +54,7 @@ fn recycles_full_store() {
     let slot = (nodes.vacant()).expect("initial vacancy");
     unsafe {
         let mut cursor = nodes.cursor(&mut head);
-        slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
+        linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
     }
     assert_eq!(nodes.available(), 0);
     {
@@ -73,10 +67,10 @@ fn recycles_full_store() {
             .take();
         // SAFETY: both the reservation and detached slot belong to this arena.
         unsafe {
-            slots::Reserve::recycle(depot::raw::Proof::new((&mut reserve, slot)));
-            let claim = slots::Reserve::claim(depot::raw::Proof::new(&mut reserve), 23);
+            linked::raw::Reserve::recycle(depot::raw::Proof::new((&mut reserve, slot)));
+            let claim = linked::raw::Reserve::claim(depot::raw::Proof::new(&mut reserve), 23);
             let mut cursor = nodes.cursor(&mut head);
-            slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
+            linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
         }
     }
     assert_eq!(nodes.available(), 0);
@@ -85,7 +79,7 @@ fn recycles_full_store() {
 }
 
 #[test]
-fn shortage_preserves_capacity() {
+fn shortage_keeps_capacity() {
     let nodes = depot::raw::Arena::<()>::try_new(1).expect("one node");
     let error = nodes
         .try_reserve(capacity::Count::new(2))
@@ -108,7 +102,7 @@ fn retains_detached_slot() {
     let slot = (nodes.vacant()).expect("initial vacancy");
     unsafe {
         let mut cursor = nodes.cursor(&mut head);
-        slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
+        linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
     }
     let entry = (unsafe { nodes.front_entry(&mut head) }).expect("one live node");
     let (value, slot) = entry.take();
@@ -117,7 +111,7 @@ fn retains_detached_slot() {
     assert_eq!(nodes.available(), 0);
     unsafe {
         let mut cursor = nodes.cursor(&mut head);
-        slots::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(23))));
+        linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(23))));
     }
     assert_eq!(unsafe { nodes.pop_front(&mut head) }, Some(23));
     assert_eq!(nodes.available(), 1);
@@ -216,7 +210,7 @@ fn carries_claim_identity() {
 
     let claim = pool.permit().expect("vacant slot").claim(7);
     // SAFETY: this claim and the empty FIFO belong to this exact pool.
-    slots::Live::push_back(unsafe { depot::raw::Proof::new((claim, &mut queue)) });
+    linked::raw::Live::push_back(unsafe { depot::raw::Proof::new((claim, &mut queue)) });
     assert_eq!(pool.available(), 0);
     assert!(pool.permit().is_none());
     *unsafe { pool.back_mut(queue.back().expect("live tail")) } = 11;
@@ -224,7 +218,7 @@ fn carries_claim_identity() {
 
     let claim = pool.permit().expect("recycled slot").claim(13);
     // SAFETY: popping returned the FIFO's only slot to this same pool.
-    slots::Live::push_back(unsafe { depot::raw::Proof::new((claim, &mut queue)) });
+    linked::raw::Live::push_back(unsafe { depot::raw::Proof::new((claim, &mut queue)) });
     let mut front = unsafe { pool.queue(&mut queue) }
         .front_entry()
         .expect("live head");

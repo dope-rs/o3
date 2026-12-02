@@ -3,7 +3,7 @@ pub mod common;
 use std::{collections::BTreeSet, mem, num::NonZero};
 
 use common::depot::index::Bitmap;
-use o3::depot::index::bitmap::{self, Access as _, entry::Row};
+use o3::depot::index::bitmap::{self, Access as _};
 
 #[test]
 fn retains_membership() {
@@ -19,10 +19,10 @@ fn retains_membership() {
     for step in 0usize..4096 {
         let index = step.wrapping_mul(73).wrapping_add(step / 7) % 255;
         if step % 3 != 0 {
-            Row::try_new(&compact, index)
+            bitmap::raw::Row::try_new(&compact, index)
                 .expect("compact row")
                 .update::<true>(());
-            Row::try_new(&flat, index)
+            bitmap::raw::Row::try_new(&flat, index)
                 .expect("flat row")
                 .update::<true>(());
             model.insert(index);
@@ -50,7 +50,9 @@ fn retains_membership() {
             model.range(index..).next().copied()
         );
         assert_eq!(
-            Row::try_new(&compact, index).expect("row").contains(()),
+            bitmap::raw::Row::try_new(&compact, index)
+                .expect("row")
+                .contains(()),
             model.contains(&index)
         );
     }
@@ -67,7 +69,7 @@ fn retains_membership() {
     }
     assert!(compact.is_empty(()));
     assert!(flat.is_empty(()));
-    assert!(Row::try_new(&compact, 255).is_err());
+    assert!(bitmap::raw::Row::try_new(&compact, 255).is_err());
     assert!((&compact).find((), 255).is_none());
 }
 
@@ -79,7 +81,7 @@ fn wraps_domain() {
     )
     .expect("compact fixture");
     for index in [0, 63, 64, 127, 128, 191, 192, 255] {
-        Row::clamp(&owner, index).update::<true>(());
+        bitmap::raw::Row::clamp(&owner, index).update::<true>(());
     }
     let mut cursor = 255u8;
     for expected in [255, 0, 63, 64, 127, 128, 191, 192] {
@@ -119,7 +121,7 @@ fn initializes_width() {
         assert!((&owner).find((), bits as usize).is_none());
         if bits != 0 {
             let last = bits as usize - 1;
-            Row::try_new(&owner, last)
+            bitmap::raw::Row::try_new(&owner, last)
                 .expect("last row")
                 .update::<true>(());
             assert_eq!(

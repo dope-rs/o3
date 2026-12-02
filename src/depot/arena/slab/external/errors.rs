@@ -1,10 +1,12 @@
-use std::convert;
+use crate::base::num;
+use crate::depot::arena::slab;
+use std::{convert, mem};
 
 use crate::depot::arena::slab::{external, lookup};
 
 /// A rejected external identity with its complete slot observation.
 #[derive(Debug)]
-pub enum Lookup<G: external::Generation, Tag = (), B = convert::Infallible> {
+pub enum Lookup<G: num::Step, Tag = (), B = convert::Infallible> {
     Physical {
         key: external::Key<G, Tag>,
         cause: lookup::Error<B, convert::Infallible>,
@@ -19,5 +21,5 @@ pub enum Lookup<G: external::Generation, Tag = (), B = convert::Infallible> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Exhausted;
 
-const _: () = assert!(std::mem::size_of::<crate::depot::arena::slab::Vacancy>() == 1);
-const _: () = assert!(std::mem::size_of::<Exhausted>() == 0);
+const _: () = assert!(mem::size_of::<slab::Vacancy>() == 1);
+const _: () = assert!(mem::size_of::<Exhausted>() == 0);

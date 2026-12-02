@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use o3::depot::{array::Index, queue::indexed::slab};
+use o3::depot::array::Index;
 
 #[derive(Debug)]
 pub enum Tag {}
@@ -25,9 +25,4 @@ impl Drop for Value<'_> {
                 .and_then(|count| count.checked_add(self.id)),
         );
     }
-}
-
-pub struct Node {
-    pub value: usize,
-    pub next: Option<slab::Handle>,
 }

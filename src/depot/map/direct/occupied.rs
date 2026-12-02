@@ -1,6 +1,6 @@
 use std::{marker, ptr};
 
-use crate::depot::{map::direct, queue::links, raw::Live};
+use crate::depot::{self, index::Initialized, map::direct, queue::links};
 
 /// A direct-address slot validated occupied for one exact key.
 pub struct Occupied<'a, K: crate::depot::raw::Key, V, P = ()> {
@@ -11,7 +11,7 @@ pub struct Occupied<'a, K: crate::depot::raw::Key, V, P = ()> {
 
 impl<'a, K: crate::depot::raw::Key, V> Occupied<'a, K, V> {
     pub fn from_live<C, P>(
-        live: Live<(&'a mut direct::Table<K, V>, C), links::Index, P>,
+        live: depot::raw::Proof<((&'a mut direct::Table<K, V>, C), links::Index), Initialized<P>>,
     ) -> (Occupied<'a, K, V, P>, C) {
         let ((table, context), index) = live.into_inner();
         // SAFETY: the consumed live proof retains this initialized slot's exact key.
@@ -72,20 +72,20 @@ impl<'a, K: crate::depot::raw::Key, V, P> Occupied<'a, K, V, P> {
     }
 
     /// Disarms value destruction while retaining the exact vacant table loan.
-    pub fn into_uninit(mut self) -> direct::Vacant<'a, K, V, P> {
+    pub fn into_uninit(mut self) -> direct::raw::Vacant<'a, K, V, P> {
         self.vacate();
-        direct::Vacant {
+        direct::raw::Vacant {
             table: self.table,
             key: self.key,
             plane: marker::PhantomData,
         }
     }
 
-    pub fn take(mut self) -> (direct::Vacant<'a, K, V, P>, V) {
+    pub fn take(mut self) -> (direct::raw::Vacant<'a, K, V, P>, V) {
         // SAFETY: vacating transfers this original value's sole destruction right.
         let value = unsafe { self.vacate().as_ptr().read() };
         (
-            direct::Vacant {
+            direct::raw::Vacant {
                 table: self.table,
                 key: self.key,
                 plane: marker::PhantomData,

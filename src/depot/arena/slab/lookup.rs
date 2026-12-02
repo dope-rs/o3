@@ -1,6 +1,5 @@
 use std::{convert, mem};
 
-use super::{entries::Mode, key::cycle::Policy};
 use crate::depot::capacity;
 
 /// The exact physical slot observation that rejected a lookup.
@@ -25,10 +24,6 @@ pub enum Error<B = convert::Infallible, R = ()> {
         borrow: B,
     },
 }
-
-/// Lookup outcomes retain their owner's borrow and retirement policy.
-pub(in crate::depot) type Result<T, M> =
-    std::result::Result<T, Error<<M as Mode>::Busy, <<M as Mode>::Cycle as Policy>::Retired>>;
 
 const _: () = {
     assert!(mem::size_of::<Error>() == 3 * mem::size_of::<u32>());

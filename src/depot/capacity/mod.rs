@@ -65,7 +65,6 @@ impl Count {
         Self::try_index(count, u32::MAX as usize, error)
     }
 
-    #[inline]
     pub fn try_nonzero(count: NonZero<usize>) -> Result<NonZero<u32>, Error> {
         Self::try_narrow(count, Error::new(count.get()))
     }

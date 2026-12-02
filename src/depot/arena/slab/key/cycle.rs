@@ -7,12 +7,10 @@ pub struct Mode<const RECYCLE: bool>;
 
 /// Exact exhaustion state of a physical generation policy.
 pub trait Policy {
-    type Stored<const MAX: u32>: Copy;
+    type Stored<const MAX: u32>: Copy + Default;
     type Retired: Copy + Eq;
 
     fn generation<const MAX: u32>(stored: Self::Stored<MAX>) -> key::Generation<MAX>;
-
-    fn stored<const MAX: u32>(generation: key::Generation<MAX>) -> Self::Stored<MAX>;
 
     fn next<const MAX: u32>(current: Self::Stored<MAX>)
     -> Result<Self::Stored<MAX>, Self::Retired>;
@@ -24,10 +22,6 @@ impl Policy for Mode<false> {
 
     fn generation<const MAX: u32>(stored: Self::Stored<MAX>) -> key::Generation<MAX> {
         stored
-    }
-
-    fn stored<const MAX: u32>(generation: key::Generation<MAX>) -> Self::Stored<MAX> {
-        generation
     }
 
     fn next<const MAX: u32>(
@@ -44,8 +38,6 @@ impl Policy for Mode<true> {
     fn generation<const MAX: u32>((): Self::Stored<MAX>) -> key::Generation<MAX> {
         key::Generation::MIN
     }
-
-    fn stored<const MAX: u32>(_: key::Generation<MAX>) -> Self::Stored<MAX> {}
 
     fn next<const MAX: u32>((): Self::Stored<MAX>) -> Result<Self::Stored<MAX>, Self::Retired> {
         Ok(())

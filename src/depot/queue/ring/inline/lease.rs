@@ -48,6 +48,6 @@ impl<T, const N: usize, P: Copy> Lease<'_, T, N, P> {
 }
 
 const _: () = {
-    let _: [(); size_of::<Lease<'static, u64, 64>>()] = [(); 2 * size_of::<usize>()];
-    let _: [(); size_of::<Option<Lease<'static, u64, 64>>>()] = [(); size_of::<Lease<'static, u64, 64>>()];
+    let _: [(); size_of::<Lease<'_, u64, 64>>()] = [(); 2 * size_of::<usize>()];
+    let _: [(); size_of::<Option<Lease<'_, u64, 64>>>()] = [(); size_of::<Lease<'_, u64, 64>>()];
 };

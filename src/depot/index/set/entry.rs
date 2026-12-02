@@ -1,13 +1,8 @@
-use crate::depot::index::{
-    self, bitmap,
-    bitmap::entry::{Removed, Row},
-    set,
-};
-use crate::depot::raw::Proof;
+use crate::depot::index::{self, bitmap, set};
 
 /// A bounded position retaining its original shared or exclusive source.
 pub struct Entry<S, Tag = (), Raw = usize, const N: usize = 1, P = ()> {
-    pub(in crate::depot) row: Row<set::View<S, Tag, Raw, N>, P>,
+    pub(in crate::depot) row: bitmap::raw::Row<set::View<S, Tag, Raw, N>, P>,
 }
 
 impl<S: Copy, Tag, Raw, const N: usize> Clone for Entry<S, Tag, Raw, N> {
@@ -29,7 +24,7 @@ where
     }
 
     pub(in crate::depot::index::set) fn new(
-        removed: Row<set::View<S, Tag, Raw, N>, set::Id<N>, Removed>,
+        removed: bitmap::raw::Row<set::View<S, Tag, Raw, N>, set::Id<N>, bitmap::raw::Removed>,
     ) -> Self {
         let row = removed.with_phase();
         set::NonEmpty::advance(&row);
@@ -72,21 +67,21 @@ impl<'a, Tag, Raw, const N: usize> Entry<&'a set::State<Tag, Raw, N>, Tag, Raw, 
         let position = self.row.position();
         Entry {
             // SAFETY: project the same source owner with its original lifetime and domain.
-            row: Row::from_source(unsafe { Proof::new((self.row.source, position)) }),
+            row: bitmap::raw::Row::from_source(unsafe {
+                crate::depot::raw::Proof::new((self.row.source, position))
+            }),
         }
     }
 }
 
 const _: () = {
+    assert!(size_of::<Entry<&'_ set::State<(), u16, 5>, (), u16, 5>>() == 2 * size_of::<usize>());
     assert!(
-        size_of::<Entry<&'static set::State<(), u16, 5>, (), u16, 5>>() == 2 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<Entry<&'static set::State<(), u16, 2, set::Disjoint>, (), u16, 2, set::Id<2>>>()
+        size_of::<Entry<&'_ set::State<(), u16, 2, set::Disjoint>, (), u16, 2, set::Id<2>>>()
             == 2 * size_of::<usize>()
     );
     assert!(
-        size_of::<Entry<&'static mut set::State<(), u16, 2>, (), u16, 2, set::Id<2>>>()
+        size_of::<Entry<&'_ mut set::State<(), u16, 2>, (), u16, 2, set::Id<2>>>()
             == 2 * size_of::<usize>()
     );
 };

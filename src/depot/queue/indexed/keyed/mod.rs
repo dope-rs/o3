@@ -1,6 +1,6 @@
 //! Generation-checked FIFO topology over caller-owned keyed slots.
 
-use crate::depot::{queue::links, raw};
+use crate::depot::queue::links;
 
 mod fifo;
 mod link;
@@ -14,10 +14,10 @@ pub use slot::Slot;
 mod iter;
 pub use iter::Iter;
 
-fn selected<O: raw::KeyOwner<P>, P>(owner: &O) -> (links::Index, &Link<O::Key, P>) {
+fn selected<O: crate::depot::raw::KeyOwner<P>, P>(owner: &O) -> (links::Index, &Link<O::Key, P>) {
     let (key, link) = owner.parts();
     // SAFETY: this owner loan retains the exact key/link pair and an index below u32::MAX.
-    let index = unsafe { links::Index::new_usize(raw::Address::index(key)) };
+    let index = unsafe { links::Index::new_usize(crate::depot::raw::Address::index(key)) };
     (index, link)
 }
 

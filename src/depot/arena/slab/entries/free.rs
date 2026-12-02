@@ -1,9 +1,6 @@
-use std::{marker, ops};
+use std::ops;
 
-use crate::depot::arena::slab::{
-    self, entries,
-    storage::{self, Plane},
-};
+use crate::depot::arena::slab::{self, Plane, entries};
 
 pub(in crate::depot::arena::slab) struct Free<
     'a,
@@ -11,25 +8,25 @@ pub(in crate::depot::arena::slab) struct Free<
     const MAX: u32,
     M: entries::Mode,
     const PARTITIONS: usize,
-    S = storage::Heap,
+    S = slab::Heap,
 > where
-    S: storage::Storage,
+    S: slab::Storage,
 {
     core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-    slot: &'a storage::Slot<T, MAX, M>,
+    slot: &'a slab::Slot<T, MAX, M>,
     index: u32,
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, S>
     Free<'a, T, MAX, M, PARTITIONS, S>
 where
-    S: storage::Storage,
+    S: slab::Storage,
 {
     /// # Safety
     /// `slot` is this core's free entry at `index`, with reciprocal free neighbors.
     pub(in crate::depot::arena::slab) unsafe fn new(
         core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-        slot: &'a storage::Slot<T, MAX, M>,
+        slot: &'a slab::Slot<T, MAX, M>,
         index: u32,
     ) -> Self {
         Self { core, slot, index }
@@ -104,7 +101,7 @@ where
 
     pub(in crate::depot::arena::slab) fn take(
         self,
-    ) -> entries::Pending<'a, T, MAX, M, PARTITIONS, (), S> {
+    ) -> entries::Entry<'a, T, MAX, M, PARTITIONS, S, false, false> {
         // SAFETY: Free retains the active Links member and its original core.
         let crate::depot::raw::SlabLinks { next, prev } = unsafe { self.slot.links() };
         let view = self.core.slots.as_ref();
@@ -119,8 +116,7 @@ where
             unsafe { view.get_unchecked(next as usize).set_prev(prev) };
         }
         self.slot.metadata.state.set(slab::State::Reserved);
-        entries::Pending {
-            plane: marker::PhantomData,
+        entries::Entry {
             core: self.core,
             slot: self.slot,
         }

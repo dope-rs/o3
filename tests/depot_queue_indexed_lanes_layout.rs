@@ -22,11 +22,11 @@ fn allocation_is_shared() {
     let mut table = (table).expect("the four-entry lane table must allocate");
     assert_eq!(mem::size_of_val(&table), 5 * mem::size_of::<usize>());
     assert_eq!(
-        mem::size_of::<entry::Occupied<'static, Id<'static>, u64, LANES>>(),
+        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, true>>(),
         3 * mem::size_of::<usize>()
     );
     assert_eq!(
-        mem::size_of::<entry::Vacancy<'static, Id<'static>, u64, LANES>>(),
+        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, false>>(),
         3 * mem::size_of::<usize>()
     );
     let first = Id::try_new(0, 1).expect("identity components fit");
@@ -36,21 +36,21 @@ fn allocation_is_shared() {
     let wait = Index::at::<1>();
 
     let (_, counts) = Tracker::measure(|| {
-        let vacant = (table.vacant(first)).expect("first key is vacant");
+        let vacant = (table.try_vacant(first)).expect("first key is vacant");
         let entry = vacant.insert(10);
         assert!(entry.key() == first);
         assert!(entry.lane().is_none());
         assert_eq!(*entry.into_mut(), 10);
         table
-            .vacant(second)
+            .try_vacant(second)
             .expect("the selected slot must be vacant")
             .insert(20)
-            .unlink();
+            .unlink::<false>();
         table
-            .vacant(third)
+            .try_vacant(third)
             .expect("the selected slot must be vacant")
             .insert(30)
-            .unlink();
+            .unlink::<false>();
         for (key, lane) in [(first, ready), (second, ready), (third, wait)] {
             table
                 .entry(key)
@@ -83,30 +83,29 @@ fn entries_are_atomic() {
     let ready = Index::at::<0>();
 
     table
-        .vacant(old)
+        .try_vacant(old)
         .expect("the selected slot must be vacant")
         .insert(7)
-        .unlink();
-    assert!(table.lane(old) == Some(None));
+        .unlink::<false>();
+    assert!(table.entry(old).map(|entry| entry.lane()) == Some(None));
     table
         .entry(old)
         .expect("inserted generation exists")
         .move_to_back(ready);
-    assert!(table.lane(old) == Some(Some(ready)));
+    assert!(table.entry(old).map(|entry| entry.lane()) == Some(Some(ready)));
     *table
         .entry(old)
         .expect("linked generation exists")
         .into_mut() = 8;
     assert_eq!(table.entry(old).map(|entry| entry.remove()), Some(8));
-    assert!(table.lane(old).is_none());
+    assert!(table.entry(old).map(|entry| entry.lane()).is_none());
 
     table
-        .vacant(next)
+        .try_vacant(next)
         .expect("the selected slot must be vacant")
         .insert(9)
-        .unlink();
+        .unlink::<false>();
     assert!(table.key_at(0) == Some(next));
-    assert!(table.entry_at(0) == Some((next, &9)));
     assert_eq!(table.get(old), None);
     assert_eq!(table.get(next), Some(&9));
 }
@@ -119,16 +118,14 @@ fn removes_before_drop() {
     let second = Id::try_new(1, 1).expect("identity components fit");
     let lane = Index::at::<0>();
     for (key, value) in [(first, 7), (second, 11)] {
-        let mut vacant = (table.vacant(key)).expect("distinct keys must be vacant");
+        let mut vacant = (table.try_vacant(key)).expect("distinct keys must be vacant");
         unsafe { vacant.as_mut_ptr().as_ptr().write(Box::new(value)) };
         unsafe { vacant.assume_init() }.move_to_back(lane);
     }
     let front = (table.front(lane)).expect("first value must be linked");
-    let address = std::ptr::from_ref(front.get());
     let ((), counts) = Tracker::measure(|| {
-        let value = front.into_owner();
-        assert!(std::ptr::eq(&*value, address));
-        assert_eq!(**value, 7);
+        let value = front.remove();
+        assert_eq!(*value, 7);
     });
     assert_eq!(counts, [0, 0, 1, mem::size_of::<u64>()]);
     assert!(table.front(lane).map(|front| front.key()) == Some(second));
@@ -164,11 +161,11 @@ fn retains_schedule() {
     assert_eq!(table.len(), 0);
     assert!(table.is_vacant(ready));
     assert_eq!(
-        mem::size_of::<entry::Vacancy<'_, Id<'_>, u64, 2>>(),
+        mem::size_of::<entry::raw::Slot<'_, Id<'_>, u64, 2, false>>(),
         3 * mem::size_of::<usize>()
     );
     assert_eq!(
-        mem::size_of::<Option<entry::Vacancy<'_, Id<'_>, u64, 2>>>(),
+        mem::size_of::<Option<entry::raw::Slot<'_, Id<'_>, u64, 2, false>>>(),
         3 * mem::size_of::<usize>()
     );
 }

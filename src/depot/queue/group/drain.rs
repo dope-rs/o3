@@ -1,13 +1,16 @@
-use crate::depot::{
-    array::Index,
-    queue::group::{self, map},
+use crate::{
+    depot::{
+        array::Index,
+        queue::group::{self, map},
+    },
+    mem::slot,
 };
 
 /// Retains the owner and its tree position throughout a partial drain.
 pub struct Drain<'a, V, const LANES: usize> {
     ledger: &'a mut group::Ledger<V, LANES>,
     owner: map::Node<map::Tag>,
-    branch: Option<map::Place>,
+    branch: Option<group::Place>,
     lane: Index<LANES>,
 }
 
@@ -53,7 +56,7 @@ impl<'a, V, const LANES: usize> Item<'a, '_, V, LANES> {
         &self.entry.bind(&self.drain.ledger.entries).value
     }
 
-    pub fn remove(self) -> crate::mem::slot::Occupied<'a, V> {
+    pub fn remove(self) -> slot::Occupied<'a, V> {
         let drain = self.drain;
         let slot = self.entry.bind(&mut drain.ledger.entries).detach();
         // SAFETY: the whole record is still initialized before the payload is lent.

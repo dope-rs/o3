@@ -23,6 +23,7 @@ use o3::depot::{
         slab::key,
     },
     index::Access as _,
+    map,
     queue::links,
 };
 
@@ -32,10 +33,16 @@ fn drops_live_reverse_dense() {
     let mut map =
         runtime::Map::<Order<'_>>::try_new(hash::Plan::new(4).expect("capacity")).expect("map");
     let keys: [_; 4] = array::from_fn(|index| {
-        map.try_create(0, |_| false, |_| Order(&drops, index as u64 + 1))
+        map.try_vacant(0, |_| false)
+            .map(|slot| slot.insert(Order(&drops, index as u64 + 1)).key())
             .expect("vacancy")
     });
-    drop(map.remove(keys[1]).expect("live"));
+    drop(
+        map.entry(keys[1])
+            .ok()
+            .map(entry::Live::remove)
+            .expect("live"),
+    );
     drop(map);
     assert_eq!(drops.get(), Some(2341));
 }
@@ -44,18 +51,19 @@ fn drops_live_reverse_dense() {
 fn matcher_keeps_failure() {
     let plan = hash::Plan::new(2).expect("capacity");
     let mut map = runtime::Map::<u32>::try_new(plan).expect("map");
-    let key = map.try_create(9, |_| false, |_| 7).expect("resident");
+    let key = map
+        .try_vacant(9, |_| false)
+        .map(|slot| slot.insert(7).key())
+        .expect("resident");
     let life = Rc::new(());
     let token = String::from("matcher");
     let mark = &token;
     let held = Rc::clone(&life);
-    let error = map.try_key(9, move |value| {
+    let error = map::raw::Query::try_find(&map, 9, move |value| {
         assert_eq!(Rc::strong_count(&held), 2);
         Err::<bool, _>((*value, mark))
     });
-    let error = error.expect_err("matcher failure");
-    assert_eq!(error.0, 7);
-    assert!(ptr::eq(error.1, mark));
+    assert!(matches!(error, Err((7, observed)) if ptr::eq(observed, mark)));
     assert_eq!(Rc::strong_count(&life), 1);
 
     let held = Rc::clone(&life);
@@ -63,38 +71,35 @@ fn matcher_keeps_failure() {
         assert_eq!(Rc::strong_count(&held), 2);
         Err::<bool, _>((*value, mark))
     });
-    let error = error.err().expect("entry matcher failure");
-    assert_eq!(error.0, 7);
-    assert!(ptr::eq(error.1, mark));
+    assert!(matches!(error, Err((7, observed)) if ptr::eq(observed, mark)));
     assert_eq!(Rc::strong_count(&life), 1);
     assert_eq!(map.len(), 1);
     assert_eq!(map.get(key), Some(&7));
 
     for value in [7, 8] {
         let held = Rc::clone(&life);
-        let found = map
-            .try_key(9, move |stored| {
-                assert_eq!(Rc::strong_count(&held), 2);
-                Ok::<_, ()>(*stored == value)
-            })
-            .expect("lookup");
+        let found = map::raw::Query::try_find(&map, 9, move |stored| {
+            assert_eq!(Rc::strong_count(&held), 2);
+            Ok::<_, ()>(*stored == value)
+        })
+        .expect("lookup");
         assert!(found == (value == 7).then_some(key));
         assert_eq!(Rc::strong_count(&life), 1);
     }
 
     let held = Rc::clone(&life);
     let created = map
-        .try_create(
-            9,
-            move |_| {
-                assert_eq!(Rc::strong_count(&held), 2);
-                false
-            },
-            |_| {
+        .try_vacant(9, move |_| {
+            assert_eq!(Rc::strong_count(&held), 2);
+            false
+        })
+        .map(|slot| {
+            slot.insert({
                 assert_eq!(Rc::strong_count(&life), 1);
                 8
-            },
-        )
+            })
+            .key()
+        })
         .expect("created");
     assert_eq!(map.get(created), Some(&8));
 }
@@ -104,7 +109,8 @@ fn rejects_unproved_keys() {
     let plan = (hash::Plan::new(1)).expect("capacity must fit");
     let mut map = (runtime::Map::<u64>::try_new(plan)).expect("map must allocate");
     let first = map
-        .try_create(3, |stored| *stored == 3, |_| 3)
+        .try_vacant(3, |stored| *stored == 3)
+        .map(|slot| slot.insert(3).key())
         .expect("hash key must own its original vacant slot");
     assert!(map.key_value_at(first.index() as usize) == Some((first, &3)));
     assert!(map.key_at(map.capacity()).is_none());
@@ -112,27 +118,27 @@ fn rejects_unproved_keys() {
     let outside =
         key::Handle::<runtime::Domain>::from_parts(key::Parts::new(7, first.generation()));
     assert!(
-        matches!(entry::Live::<_, (), entry::Occupied>::try_new(&mut map, outside), Err(errors::Lookup::Index { key, capacity: 1 }) if key == outside)
+        matches!(map.entry(outside), Err(errors::Lookup::Index { key, capacity: 1 }) if key == outside)
     );
-    let selected = (entry::Live::<_, (), entry::Occupied>::try_new(&mut map, first))
-        .expect("hash key must retain its original generation");
+    let selected = (map.entry(first)).expect("hash key must retain its original generation");
 
     assert_eq!(selected.remove(), 3);
     assert!(map.get(first).is_none());
     assert!(map.key_value_at(first.index() as usize).is_none());
     assert!(
-        matches!(entry::Live::<_, (), entry::Occupied>::try_new(&mut map, first), Err(errors::Lookup::Vacant { key, actual }) if key == first && Some(actual) == first.generation().checked_add(1))
+        matches!(map.entry(first), Err(errors::Lookup::Vacant { key, actual }) if key == first && Some(actual) == first.generation().checked_add(1))
     );
-    let second = (map.try_create(5, |value| *value == 5, |_| 5))
-        .expect("hash key must own its original vacant slot");
+    let second = (map
+        .try_vacant(5, |value| *value == 5)
+        .map(|slot| slot.insert(5).key()))
+    .expect("hash key must own its original vacant slot");
     assert!(map.key_at(second.index() as usize) == Some(second));
 
     assert_eq!(second.index(), first.index());
     assert!(
-        matches!(entry::Live::<_, (), entry::Occupied>::try_new(&mut map, first), Err(errors::Lookup::Generation { key, actual }) if key == first && actual == second.generation())
+        matches!(map.entry(first), Err(errors::Lookup::Generation { key, actual }) if key == first && actual == second.generation())
     );
-    let (selected, delta) =
-        Tracker::measure(|| entry::Live::<_, (), entry::Occupied>::try_new(&mut map, second));
+    let (selected, delta) = Tracker::measure(|| map.entry(second));
     assert_eq!(delta, [0; 4]);
     let mut selected = (selected).expect("hash key must retain its original generation");
 
@@ -140,57 +146,29 @@ fn rejects_unproved_keys() {
     assert_eq!(*selected.get(), 7);
     selected.discard();
     assert_eq!(map.len(), 0);
-    assert!((map.key(5, |_| true)).is_none());
+    assert!((map::raw::Query::find(&map, 5, |_| true)).is_none());
 }
 
 #[test]
 fn rejects_before_create() {
-    let plan = (hash::Plan::new(1)).expect("capacity must fit");
-    let mut map = (runtime::Map::<u64>::try_new(plan)).expect("map must allocate");
-    let mut made = 0;
-    let mut live = (map.try_live(
-        3,
-        |value| *value == 3,
-        |index| {
-            made += 1;
-            assert_eq!(index.raw(), 0);
-            3
-        },
-    ))
-    .expect("hash key must own its original vacant slot");
+    let plan = hash::Plan::new(1).expect("capacity");
+    let mut map = runtime::Map::<u64>::try_new(plan).expect("map");
+    let vacant = map.try_vacant(3, |value| *value == 3).expect("vacancy");
+    assert_eq!(vacant.index().raw(), 0);
+    let mut live = vacant.insert(3);
     *live.get_mut() += 4;
     assert_eq!(*live.get(), 7);
     *live.get_mut() = 3;
     let first = live.key();
-
-    let (clash, delta) = Tracker::measure(|| {
-        map.try_live(
-            3,
-            |value| *value == 3,
-            |_| {
-                made += 1;
-                7
-            },
-        )
-    });
+    let (clash, delta) = Tracker::measure(|| map.try_vacant(3, |value| *value == 3));
     assert!(matches!(clash, Err(errors::Create::Occupied { key }) if key == first));
     assert_eq!(delta, [0; 4]);
-    let (full, delta) = Tracker::measure(|| {
-        map.try_live(
-            5,
-            |value| *value == 5,
-            |_| {
-                made += 1;
-                5
-            },
-        )
-    });
+    let (full, delta) = Tracker::measure(|| map.try_vacant(5, |value| *value == 5));
     assert!(matches!(full, Err(errors::Create::Full { capacity: 1 })));
     assert_eq!(delta, [0; 4]);
-    assert_eq!(made, 1);
     assert_eq!(map.len(), 1);
     assert_eq!(map.get(first), Some(&3));
-    assert!((map.key(3, |value| *value == 3)) == (Some(first)));
+    assert!(map::raw::Query::find(&map, 3, |value| *value == 3) == Some(first));
 }
 
 #[test]
@@ -213,21 +191,17 @@ fn randomized_model_matches() {
         let id = (random % u64::from(DOMAIN)) as u8;
         match op {
             0 | 1 => {
-                let inserted = map.try_create(
-                    Item::hash(id),
-                    |stored| stored.id == id,
-                    |_| Item { id, revision: step },
-                );
-                if let Some(prior) = model.get(&id) {
-                    let error = inserted.expect_err("model duplicate");
-                    assert!(matches!(error, errors::Create::Occupied { .. }));
-                    if let errors::Create::Occupied { key } = error {
-                        assert!(key == keys[id as usize].expect("model resident key"));
-                        assert_eq!(map.get(key).expect("model resident").revision, *prior);
-                    }
+                let inserted = map
+                    .try_vacant(Item::hash(id), |stored| stored.id == id)
+                    .map(|slot| slot.insert(Item { id, revision: step }).key());
+                if model.contains_key(&id) {
+                    assert!(matches!(inserted, Err(errors::Create::Occupied { key })
+                        if Some(key) == keys[id as usize]));
                 } else if model.len() == CAPACITY {
-                    let error = inserted.expect_err("full model map");
-                    assert!(matches!(error, errors::Create::Full { capacity: CAPACITY }));
+                    assert!(matches!(
+                        inserted,
+                        Err(errors::Create::Full { capacity: CAPACITY })
+                    ));
                 } else {
                     assert!(inserted.is_ok());
                     if let Ok(key) = inserted {
@@ -240,14 +214,21 @@ fn randomized_model_matches() {
             }
             2 => {
                 if let Some(key) = keys[id as usize].take() {
-                    let gone = map.remove(key).expect("model resident removal");
+                    let gone = map
+                        .entry(key)
+                        .ok()
+                        .map(entry::Live::remove)
+                        .expect("model resident removal");
                     assert_eq!(model.remove(&id), Some(gone.revision));
                     ptrs[id as usize] = None;
                     stale.push(key);
                 }
             }
             3 => {
-                assert!((map.key(Item::hash(id), |stored| stored.id == id)) == (keys[id as usize]))
+                assert!(
+                    (map::raw::Query::find(&map, Item::hash(id), |stored| stored.id == id))
+                        == (keys[id as usize])
+                )
             }
             _ => {
                 if let Some(key) = keys[id as usize] {
@@ -276,35 +257,37 @@ fn randomized_model_matches() {
 fn retains_owner_context() {
     let plan = (hash::Plan::new(1)).expect("capacity must fit");
     let mut map = (runtime::Map::<u64>::try_new(plan)).expect("map must allocate");
-    let key = (map.try_create(11, |value| *value == 11, |_| 11))
-        .expect("hash key must own its original vacant slot");
+    let key = (map
+        .try_vacant(11, |value| *value == 11)
+        .map(|slot| slot.insert(11).key()))
+    .expect("hash key must own its original vacant slot");
 
     let mut context = 17;
     let ((observed, value), delta) = Tracker::measure(|| {
         let live = unsafe { Slot::new(&mut map, key) }.into_live();
+        let (slot, key) = live.into_inner();
         // SAFETY: this preserves the retained Map, exact slot, and indexed plane.
         let live = unsafe {
-            live.map(|(slot, key)| {
-                (
-                    (slot.into_owner(), &mut context),
-                    <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
-                )
-            })
+            depot::raw::Proof::new((
+                (slot.into_owner(), &mut context),
+                <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
+            ))
         };
-        let (selected, context) = entry::Live::<_, (), entry::Occupied>::from_live(live);
+        let (selected, context) = runtime::Map::bind(live);
         let mut member = Member(selected);
         let live = member.read();
+        let (owner, key) = live.into_inner();
         // SAFETY: the guard is the same original owner of this initialized slot.
         let live = unsafe {
-            live.map(|(member, key)| {
-                (
-                    &member.0,
-                    <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
-                )
-            })
+            depot::raw::Proof::new((
+                &owner.0,
+                <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
+            ))
         };
-        let (observed, value) = entry::Live::<_, (), entry::Occupied>::project(live);
-        assert_eq!(*value, 11);
+        let value = entry::Live::<_, (), entry::Occupied>::project_raw(live);
+        // SAFETY: the original indexed owner retains this initialized value.
+        assert_eq!(unsafe { *value }, 11);
+        let observed = member.0.key();
         *member.0.get_mut() += 12;
         *context += 1;
         (observed, member.0.remove())
@@ -313,5 +296,5 @@ fn retains_owner_context() {
     assert_eq!(delta, [0; 4]);
     assert_eq!(map.len(), 0);
     assert_eq!(map.get(key), None);
-    assert!((map.key(11, |_| true)).is_none());
+    assert!((map::raw::Query::find(&map, 11, |_| true)).is_none());
 }

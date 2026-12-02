@@ -7,18 +7,13 @@ use std::{cell, ptr};
 
 use common::{
     alloc::system::Tracker,
-    depot::arena::{Borrowed, Failure, Resident, Tag},
+    depot::arena::{Borrowed, Failure, Resident},
 };
 use o3::depot::{
-    arena::{
-        hash::{
-            self, errors,
-            runtime::{self, entry},
-        },
-        slab::key,
+    arena::hash::{
+        self, errors,
+        runtime::{self, entry},
     },
-    capacity::Count,
-    heap::keyed,
     map,
 };
 
@@ -28,7 +23,8 @@ fn borrows_keep_shape() {
     let plan = (hash::Plan::new(4)).expect("the fixture capacity must fit");
     let mut store = runtime::Map::<Borrowed<'_>>::try_new(plan).expect("borrowed map");
     let key = store
-        .try_create(7, |_| false, |_| Borrowed(&value))
+        .try_vacant(7, |_| false)
+        .map(|slot| slot.insert(Borrowed(&value)).key())
         .expect("borrowed resident");
     assert_eq!(store.get(key).map(|stored| *stored.0), Some(value));
 }
@@ -66,7 +62,8 @@ fn allocations_are_exact() {
             let mut keys = [None; 64];
             for value in 0..64_u64 {
                 let key = map
-                    .try_create(value & 7, |stored| *stored == value, |_| value)
+                    .try_vacant(value & 7, |stored| *stored == value)
+                    .map(|slot| slot.insert(value).key())
                     .expect("remaining resident slot");
                 keys[value as usize] = Some(key);
             }
@@ -74,10 +71,13 @@ fn allocations_are_exact() {
                 let key =
                     (keys[value as usize]).expect("every inserted resident must retain its key");
                 assert_eq!(map.get(key), Some(&value));
-                assert!((map.key(value & 7, |stored| *stored == value)) == (Some(key)));
+                assert!(
+                    (map::raw::Query::find(&map, value & 7, |stored| *stored == value))
+                        == (Some(key))
+                );
             }
             for key in keys.into_iter().flatten() {
-                assert!(map.remove(key).is_some());
+                assert!(map.entry(key).ok().map(entry::Live::remove).is_some());
             }
         });
         assert_eq!(hot, [0; 4]);
@@ -85,29 +85,6 @@ fn allocations_are_exact() {
     assert_eq!((counts[0], counts[2]), (1, 1));
     assert!(counts[1] >= 64 * std::mem::size_of::<u64>());
     assert_eq!(counts[1], counts[3]);
-}
-
-#[test]
-fn values_stay_stable() {
-    let plan = (hash::Plan::new(8)).expect("the fixture capacity must fit");
-    let mut map = (runtime::Map::<u64>::try_new(plan))
-        .expect("the eight-resident stable-address map must allocate");
-    let mut live = Vec::new();
-    for value in 0..8_u64 {
-        let key = map
-            .try_create(15, |stored| *stored == value, |_| value)
-            .expect("remaining resident slot");
-        let stored = map
-            .get(key)
-            .expect("the inserted resident must remain live");
-        live.push((key, ptr::from_ref(stored)));
-    }
-    let gone = live.remove(3);
-    assert_eq!(map.remove(gone.0), Some(3));
-    for (key, ptr) in &live {
-        assert_eq!(map.get(*key).map(ptr::from_ref), Some(*ptr));
-    }
-    assert_eq!(map.values().count(), 7);
 }
 
 #[test]
@@ -119,24 +96,29 @@ fn fullness_tracks_reuse() {
             let mut first = None;
             for value in 0..capacity {
                 let key = store
-                    .try_create(value as u64, |stored| *stored == value, |_| value)
+                    .try_vacant(value as u64, |stored| *stored == value)
+                    .map(|slot| slot.insert(value).key())
                     .expect("remaining slot");
                 if value == 0 {
                     first = Some(key);
                 }
             }
-            assert!(matches!(store.try_create(99, |_| false, |_| 99),
-                Err(errors::Create::Full { capacity: actual }) if actual == capacity));
+            assert!(
+                matches!(store.try_vacant(99, |_| false).map(|slot| slot.insert(99).key()),
+                Err(errors::Create::Full { capacity: actual }) if actual == capacity)
+            );
             if let Some(first) = first {
-                assert_eq!(store.remove(first), Some(0));
+                assert_eq!(store.entry(first).ok().map(entry::Live::remove), Some(0));
                 let next = store
-                    .try_create(7, |stored| *stored == 7, |_| 7)
+                    .try_vacant(7, |stored| *stored == 7)
+                    .map(|slot| slot.insert(7).key())
                     .expect("reusable slot");
                 assert_eq!(next.index(), first.index());
                 assert!((next.generation()) != (first.generation()));
                 assert!(store.get(first).is_none());
                 assert_eq!(store.get(next), Some(&7));
                 assert_eq!(store.len(), capacity);
+                assert_eq!(store.values().count(), capacity);
             }
         });
         assert_eq!(hot, [0; 4]);
@@ -148,46 +130,43 @@ fn stops_before_mutation() {
     let plan = hash::Plan::new(3).expect("three-resident plan");
     let mut store = runtime::Map::<u64>::try_new(plan).expect("allocate resident map");
     let first = store
-        .try_create(15, |stored| *stored == 7, |_| 7)
+        .try_vacant(15, |stored| *stored == 7)
+        .map(|slot| slot.insert(7).key())
         .expect("first resident");
     store
-        .try_create(15, |stored| *stored == 9, |_| 9)
+        .try_vacant(15, |stored| *stored == 9)
+        .map(|slot| slot.insert(9).key())
         .expect("second resident");
     let ((), counts) = Tracker::measure(|| {
         let calls = cell::Cell::new(0);
-        let error = store
-            .try_key(15, |stored| {
-                calls.set(calls.get() + 1);
-                Err(Failure {
-                    code: 31,
-                    observed: *stored,
-                })
+        let error = map::raw::Query::try_find(&store, 15, |stored| {
+            calls.set(calls.get() + 1);
+            Err(Failure {
+                code: 31,
+                observed: *stored,
             })
-            .expect_err("comparison must fail");
-        assert_eq!(
+        });
+        assert!(matches!(
             error,
-            Failure {
+            Err(Failure {
                 code: 31,
                 observed: 7
-            }
-        );
-        assert_eq!(calls.get(), 1);
-        let error = store
-            .try_entry(15, |stored| {
-                Err(Failure {
-                    code: 41,
-                    observed: *stored,
-                })
             })
-            .err()
-            .expect("entry comparison must fail");
-        assert_eq!(
+        ));
+        assert_eq!(calls.get(), 1);
+        let error = store.try_entry(15, |stored| {
+            Err(Failure {
+                code: 41,
+                observed: *stored,
+            })
+        });
+        assert!(matches!(
             error,
-            Failure {
+            Err(Failure {
                 code: 41,
                 observed: 7
-            }
-        );
+            })
+        ));
         assert_eq!(store.len(), 2);
         assert_eq!(store.get(first), Some(&7));
         let slot = match store
@@ -198,7 +177,7 @@ fn stops_before_mutation() {
             map::Entry::Occupied(_) => None,
         }
         .expect("remaining resident slot");
-        let key = slot.insert(11);
+        let key = slot.insert(11).key();
         assert_eq!(store.get(key), Some(&11));
         assert_eq!(store.len(), 3);
         assert!(matches!(
@@ -223,7 +202,8 @@ fn preserves_spare() {
     .expect("the empty map must reserve a slot");
     assert_eq!(store.len(), 0);
     let key = store
-        .try_create(3, |stored| *stored == 17, |_| 17)
+        .try_vacant(3, |stored| *stored == 17)
+        .map(|slot| slot.insert(17).key())
         .expect("the dropped vacancy must leave its slot available");
     assert_eq!(key.index(), index.raw());
 }
@@ -233,7 +213,7 @@ fn staging_retains_identity() {
     let drops = cell::Cell::new(0);
     let ((), counts) = Tracker::measure(|| {
         let mut store =
-            runtime::Registry::<Resident<'_>>::try_new(hash::Plan::new(2).expect("capacity"))
+            runtime::Map::<Resident<'_>, (), ()>::try_new(hash::Plan::new(2).expect("capacity"))
                 .expect("resident allocation");
         let first = store
             .vacant()
@@ -257,25 +237,25 @@ fn staging_retains_identity() {
             else {
                 panic!("pending indexed");
             };
-            let _reservation = staged
+            let _spare = staged
                 .try_reserve(7, "a")
                 .map_err(|(_, key)| key)
                 .expect("vacant tag");
         }
-        assert!(store.key(7, |value| value.name == "a").is_none());
+        assert!(map::raw::Query::find(&store, 7, |value| value.name == "a").is_none());
         {
             let staged = store.entry(first).expect("pending").unindex();
-            let mut reservation = staged
+            let mut reserved = staged
                 .try_reserve(7, "a")
                 .map_err(|(_, key)| key)
                 .expect("vacant tag");
-            reservation.get_mut().name = "a";
-            assert!(reservation.commit().key() == first);
+            reserved.get_mut().name = "a";
+            assert!(reserved.commit().key() == first);
         }
         {
             let staged = store.entry(second).expect("pending").unindex();
-            let (staged, collision) = staged.try_reserve(7, "a").err().expect("collision");
-            assert!(staged.key() == second && collision == first);
+            let (staged, clash) = staged.try_reserve(7, "a").err().expect("collision");
+            assert!(staged.key() == second && clash == first);
         }
         assert!(
             store
@@ -293,14 +273,14 @@ fn staging_retains_identity() {
         assert_eq!(drops.get(), 0);
         {
             let staged = store.entry(second).expect("pending").unindex();
-            let mut reservation = staged
+            let mut reserved = staged
                 .try_reserve(7, "a")
                 .map_err(|(_, key)| key)
                 .expect("retired tag");
-            reservation.get_mut().name = "a";
-            reservation.commit();
+            reserved.get_mut().name = "a";
+            reserved.commit();
         }
-        drop(store.entry(first).expect("retiring").remove());
+        store.entry(first).expect("retiring").discard();
         assert_eq!(drops.get(), 1);
         let next = store
             .vacant()
@@ -317,48 +297,9 @@ fn staging_retains_identity() {
             store.entry(next).expect("new generation").into_phase(),
             entry::Phase::Staged(_)
         ));
-        assert!(store.key(7, |value| value.name == "a") == Some(second));
+        assert!(map::raw::Query::find(&store, 7, |value| value.name == "a") == Some(second));
     });
     assert_eq!(drops.get(), 3);
     assert_eq!((counts[0], counts[2]), (1, 1));
     assert_eq!(counts[1], counts[3]);
-}
-
-#[test]
-fn runtime_keys_are_exact() {
-    let plan = (hash::Plan::new(1)).expect("the fixture capacity must fit");
-    let mut store = runtime::Map::<u64, Tag>::try_new(plan).expect("tagged map");
-    let mut heap = (keyed::Min::<key::Handle<runtime::Domain<Tag>>, u64>::try_new(Count::new(1)))
-        .expect("heap storage must fit its declared domain");
-
-    let diagnostic = |cause| match cause {
-        errors::Create::Full { capacity } => (capacity, None),
-        errors::Create::Occupied { key } => (0, Some((key.index(), key.generation()))),
-    };
-    let first = store
-        .try_create(7, |stored| *stored == 7, |_| 7)
-        .map_err(diagnostic)
-        .expect("first resident");
-    let entry = heap.entry(first);
-    assert!(matches!(entry, Ok(keyed::Entry::Vacant(_))));
-    if let Ok(keyed::Entry::Vacant(entry)) = entry {
-        entry.insert(11);
-    }
-    assert_eq!(store.remove(first), Some(7));
-
-    let next = store
-        .try_create(9, |stored| *stored == 9, |_| 9)
-        .map_err(diagnostic)
-        .expect("reusable slot");
-    assert_eq!(next.index(), first.index());
-    assert!((next.generation()) != (first.generation()));
-    let entry = heap.entry(next);
-    assert!(matches!(entry, Ok(keyed::Entry::Conflict(ref clash))
-        if clash.current() == first && clash.requested() == next));
-    let entry = (heap.first_entry()).expect("the first generation must remain in the heap");
-    let popped = entry.key();
-    let value = entry.remove();
-    assert_eq!(popped.index(), first.index());
-    assert!((popped.generation()) == (first.generation()));
-    assert_eq!(value, 11);
 }

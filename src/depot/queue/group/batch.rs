@@ -1,10 +1,4 @@
-use crate::depot::{
-    array::Index,
-    queue::{
-        group::{self, capacity, vacant},
-        indexed::slab,
-    },
-};
+use crate::depot::{array::Index, queue::group};
 
 /// N slots admitted before any value is accepted.
 pub struct Batch<'a, V, const LANES: usize, const N: usize> {
@@ -13,7 +7,7 @@ pub struct Batch<'a, V, const LANES: usize, const N: usize> {
 
 impl<'a, V, const LANES: usize, const N: usize> Batch<'a, V, LANES, N> {
     pub fn new(ledger: &'a mut group::Ledger<V, LANES>) -> Result<Self, group::Error<LANES>> {
-        Slots::<_, LANES, N>::new(&mut ledger.entries).map_err(group::Error::Entries)?;
+        group::Slots::<_, LANES, N>::new(&mut ledger.entries).map_err(group::Error::Entries)?;
         Ok(Self { ledger })
     }
 
@@ -21,17 +15,7 @@ impl<'a, V, const LANES: usize, const N: usize> Batch<'a, V, LANES, N> {
     pub fn bind(
         self,
         owners: [(Index<LANES>, u64); N],
-    ) -> Result<vacant::Entry<'a, V, LANES, N>, group::Error<LANES>> {
-        vacant::Entry::new(self, owners)
+    ) -> Result<group::raw::Entry<'a, V, LANES, N>, group::Error<LANES>> {
+        group::raw::Entry::new(self, owners)
     }
 }
-
-pub(super) type Slots<'a, V, const LANES: usize, const N: usize> = slab::Batch<
-    'a,
-    group::Entry<V>,
-    group::EntryTag,
-    LANES,
-    N,
-    { u32::MAX },
-    capacity::Count<LANES>,
->;

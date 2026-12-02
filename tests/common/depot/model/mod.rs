@@ -26,14 +26,14 @@ where
 
 impl<const A: u32, const B: u32, const C: u32> Random<u32, A, B, C> {
     pub fn try_new(seed: u32) -> Result<Self, bounded::Overflow<{ u32::BITS - 1 }>> {
-        bounded::U32::<0, { u32::BITS - 1 }>::try_usize(A.max(B).max(C) as usize)?;
+        bounded::raw::U32::<0, { u32::BITS - 1 }>::try_usize(A.max(B).max(C) as usize)?;
         Ok(Self(seed))
     }
 }
 
 impl<const A: u32, const B: u32, const C: u32> Random<u64, A, B, C> {
     pub fn try_new(seed: u64) -> Result<Self, bounded::Overflow<{ u64::BITS - 1 }>> {
-        bounded::U32::<0, { u64::BITS - 1 }>::try_usize(A.max(B).max(C) as usize)?;
+        bounded::raw::U32::<0, { u64::BITS - 1 }>::try_usize(A.max(B).max(C) as usize)?;
         Ok(Self(seed))
     }
 }

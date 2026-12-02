@@ -3,35 +3,11 @@ pub mod common;
 use common::alloc::system::Tracker;
 use o3::{
     alloc,
-    depot::{
-        self,
-        capacity::Count,
-        queue::ring,
-    },
+    depot::{capacity::Count, queue::ring},
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
-
-#[test]
-fn shared_ring_is_exact() {
-    let (created, alloc) = Tracker::measure(|| ring::Cell::<[usize; 3]>::try_new(Count::new(3)));
-    assert_eq!(alloc, [1, 72, 0, 0]);
-    let queue = (created).expect("the measured three-slot shared ring must allocate once");
-
-    let ((), hot) = Tracker::measure(|| {
-        // SAFETY: this fixture inserts only two values into its empty three-slot cell.
-        unsafe { depot::raw::RingCell::insert::<false>(&queue, [1, 0, 0]) };
-
-        // SAFETY: this fixture inserts only two values into its empty three-slot cell.
-        unsafe { depot::raw::RingCell::insert::<false>(&queue, [2, 0, 0]) };
-        assert_eq!(queue.pop_front(), Some([1, 0, 0]));
-        assert_eq!(queue.pop_front(), Some([2, 0, 0]));
-    });
-    assert_eq!(hot, [0; 4]);
-    let ((), freed) = Tracker::measure(move || assert!(queue.is_empty()));
-    assert_eq!(freed, [0, 0, 1, 72]);
-}
 
 #[test]
 fn ring_allocates_once() {

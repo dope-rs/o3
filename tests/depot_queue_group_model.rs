@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::array;
+use std::{array, ptr};
 
 use common::{alloc::system::Tracker, depot::model::Random};
 use o3::depot::{
@@ -161,9 +161,9 @@ fn retains_partial_drain() {
             .next_entry()
             .expect("the owner's first record must resolve");
         assert_eq!(*item.get(), 10);
-        let pointer = std::ptr::from_ref(item.get());
+        let pointer = ptr::from_ref(item.get());
         let value = item.remove();
-        assert_eq!(std::ptr::from_ref(&*value), pointer);
+        assert_eq!(ptr::from_ref(&*value), pointer);
         assert_eq!(value.into_inner(), 10);
         let item = drain
             .next_entry()

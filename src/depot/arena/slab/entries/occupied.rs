@@ -1,15 +1,11 @@
-use std::marker;
-
+use crate::mem::Rejected;
 use cycle::Policy;
+use std::convert;
 
-use crate::depot::{
-    arena::slab::{
-        self, entries,
-        key::{self, cycle},
-        lookup,
-        storage::{self, Plane},
-    },
-    capacity::Physical,
+use crate::depot::arena::slab::{
+    self, Plane, entries,
+    key::{self, cycle},
+    lookup,
 };
 
 pub(in crate::depot) struct Occupied<
@@ -18,19 +14,19 @@ pub(in crate::depot) struct Occupied<
     const MAX: u32,
     M: entries::Mode,
     const PARTITIONS: usize,
-    S = storage::Heap,
+    S = slab::Heap,
 > where
-    S: storage::Storage,
+    S: slab::Storage,
 {
     pub(in crate::depot) core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-    pub(in crate::depot) slot: &'a storage::Slot<T, MAX, M>,
+    pub(in crate::depot) slot: &'a slab::Slot<T, MAX, M>,
 }
 
 impl<'a, T, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, S>
     Occupied<'a, T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, S>
 where
     cycle::Mode<RECYCLE>: Policy,
-    S: storage::Storage,
+    S: slab::Storage,
 {
     pub(in crate::depot) fn read(self) -> &'a T {
         // SAFETY: the admitted slot retains its exclusive owner's shared loan.
@@ -41,12 +37,15 @@ where
 impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, S>
     Occupied<'a, T, MAX, M, PARTITIONS, S>
 where
-    S: storage::Storage,
+    S: slab::Storage,
 {
     pub(in crate::depot) fn try_at(
         core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
         index: u32,
-    ) -> lookup::Result<Self, M> {
+    ) -> Result<
+        Self,
+        lookup::Error<<M as entries::Mode>::Busy, <<M as entries::Mode>::Cycle as Policy>::Retired>,
+    > {
         let slots = &core.slots;
         if index >= slots.built() {
             return Err(if index as usize >= slots.capacity() {
@@ -59,15 +58,33 @@ where
             });
         }
         // SAFETY: this index is within the owner's initialized backing prefix.
-        let live = unsafe { crate::depot::raw::Proof::new((core, index)) };
-        entries::Core::try_occupied(live)
+        unsafe { Self::allocated(core, index) }
+    }
+
+    /// # Safety
+    /// Index names an initialized backing slot in this retained owner.
+    pub(in crate::depot) unsafe fn allocated(
+        core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
+        index: u32,
+    ) -> Result<
+        Self,
+        lookup::Error<<M as entries::Mode>::Busy, <<M as entries::Mode>::Cycle as Policy>::Retired>,
+    > {
+        let slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
+        match slot.metadata.state.get() {
+            slab::State::Occupied => Ok(Self { core, slot }),
+            slab::State::Free => Err(lookup::Error::Free { index }),
+            slab::State::Reserved => Err(lookup::Error::Reserved { index }),
+            slab::State::Busy(borrow) => Err(lookup::Error::Busy { index, borrow }),
+            slab::State::Retired(retired) => Err(lookup::Error::Retired { index, retired }),
+        }
     }
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, S>
     Occupied<'a, T, MAX, M, PARTITIONS, S>
 where
-    S: storage::Storage,
+    S: slab::Storage,
 {
     pub(in crate::depot) fn at(
         core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
@@ -89,12 +106,13 @@ where
         (entry.generation() == epoch).then_some(entry)
     }
 
-    pub(in crate::depot) fn take(self) -> entries::Busy<'a, T, MAX, M, PARTITIONS, (), S> {
+    pub(in crate::depot) fn take(
+        self,
+    ) -> entries::Entry<'a, T, MAX, M, PARTITIONS, S, true, false> {
         if M::REENTRANT {
             self.slot.metadata.state.set(M::TAKEN);
         }
-        entries::Busy {
-            plane: marker::PhantomData,
+        entries::Entry {
             core: self.core,
             slot: self.slot,
         }
@@ -104,7 +122,7 @@ where
 impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, S>
     Occupied<'a, T, MAX, M, PARTITIONS, S>
 where
-    S: storage::Storage,
+    S: slab::Storage,
 {
     pub(in crate::depot) fn try_key<Tag>(
         core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
@@ -112,7 +130,7 @@ where
     ) -> Lookup<Self, Tag, MAX, M> {
         let slots = &core.slots;
         let Some(slot) = slots.get(key.index()) else {
-            return Err(key::Error::new(
+            return Err(Rejected::new(
                 key,
                 key::Observation::Index {
                     capacity: slots.count(),
@@ -124,7 +142,7 @@ where
             .state
             .get()
             .classify(actual, key.generation())
-            .map_err(|seen| key::Error::new(key, seen))?;
+            .map_err(|seen| Rejected::new(key, seen))?;
         Ok(Self { core, slot })
     }
 
@@ -134,10 +152,18 @@ where
 }
 
 impl<'a, T, const MAX: u32> Occupied<'a, T, MAX, entries::Exclusive<false>, 1> {
-    pub(in crate::depot) fn try_bound<Tag>(
-        proof: PhysicalSlot<'a, T, Tag, MAX>,
-    ) -> Result<Self, key::Stale<Tag, MAX>> {
-        let (core, key) = proof.into_inner();
+    /// # Safety
+    /// The key's index belongs to this original eager allocation.
+    pub(in crate::depot) unsafe fn try_bound<Tag>(
+        core: &'a entries::Core<T, MAX, entries::Exclusive<false>, 1>,
+        key: key::Handle<Tag, MAX>,
+    ) -> Result<
+        Self,
+        (
+            key::Handle<Tag, MAX>,
+            key::Observation<MAX, convert::Infallible, (), convert::Infallible>,
+        ),
+    > {
         let slots = core.slots.as_ref();
         // SAFETY: the retained bound selects this eager owner's initialized extent.
         let slot = unsafe { slots.get_unchecked(key.index() as usize) };
@@ -153,18 +179,12 @@ impl<'a, T, const MAX: u32> Occupied<'a, T, MAX, entries::Exclusive<false>, 1> {
 
 type Lookup<S, T, const MAX: u32, M> = Result<
     S,
-    key::Error<
-        T,
-        MAX,
-        <M as entries::Mode>::Busy,
-        <<M as entries::Mode>::Cycle as Policy>::Retired,
+    Rejected<
+        key::Handle<T, MAX>,
+        key::Observation<
+            MAX,
+            <M as entries::Mode>::Busy,
+            <<M as entries::Mode>::Cycle as Policy>::Retired,
+        >,
     >,
->;
-
-type PhysicalSlot<'a, T, Tag, const MAX: u32> = crate::depot::raw::Proof<
-    (
-        &'a entries::Core<T, MAX, entries::Exclusive<false>, 1>,
-        key::Handle<Tag, MAX>,
-    ),
-    Physical,
 >;

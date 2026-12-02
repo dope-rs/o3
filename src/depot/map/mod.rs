@@ -3,7 +3,7 @@ pub use plan::Plan;
 
 use crate::{
     alloc,
-    depot::{capacity, map},
+    depot::{capacity, map, queue::indexed::fifo::store},
 };
 
 mod hasher;
@@ -29,6 +29,23 @@ pub mod resident;
 pub enum Entry<O, V> {
     Occupied(O),
     Vacant(V),
+}
+
+impl<'a, P, const N: usize, const Q: usize>
+    Entry<store::Plane<'a, P, N, Q, true>, store::Plane<'a, P, N, Q, false>>
+{
+    pub fn link_back(self) {
+        if let Self::Vacant(vacant) = self {
+            vacant.link_back();
+        }
+    }
+
+    pub fn unlink(self) -> store::Plane<'a, P, N, Q, false> {
+        match self {
+            Self::Occupied(linked) => linked.unlink(),
+            Self::Vacant(vacant) => vacant,
+        }
+    }
 }
 
 impl Capacity {
