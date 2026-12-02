@@ -27,10 +27,6 @@ impl<T> Layout<T> {
         }
     }
 
-    pub(crate) const fn fits_after(prior: alloc::Layout, len: usize) -> bool {
-        Self::try_extend(prior, len).is_ok()
-    }
-
     /// # Safety
     /// This exact element count forms a representable array layout.
     pub(crate) const unsafe fn layout(len: usize) -> alloc::Layout {

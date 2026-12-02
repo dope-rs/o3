@@ -1,4 +1,4 @@
-use std::mem;
+use std::{convert::Infallible, mem};
 
 use crate::alloc::{Exhausted, Overflow};
 
@@ -24,8 +24,8 @@ impl From<Overflow> for Error {
     }
 }
 
-impl From<std::convert::Infallible> for Error {
-    fn from(value: std::convert::Infallible) -> Self {
+impl From<Infallible> for Error {
+    fn from(value: Infallible) -> Self {
         match value {}
     }
 }

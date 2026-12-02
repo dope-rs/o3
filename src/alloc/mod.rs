@@ -19,13 +19,6 @@ pub struct Exhausted;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overflow;
 
-/// Reserves one insertion before constructing its value.
-pub fn try_vacant<T>(values: &mut Vec<T>) -> Result<raw::Vacant<'_, T>, Error> {
-    VecExt::try_reserve(values, 1)?;
-    // SAFETY: successful reservation admits the exact retained next slot.
-    Ok(unsafe { raw::Vacant::new(values) })
-}
-
 /// Fallible allocation for one boxed value.
 pub trait BoxExt<T>: Sized {
     fn try_new(value: T) -> Result<Self, Exhausted>;
@@ -42,38 +35,38 @@ impl<T> BoxExt<T> for Box<T> {
     }
 }
 
-/// Fallible allocation for an uninitialized boxed slice.
-pub trait BoxUninitExt<T>: Sized {
-    fn try_uninit(len: usize) -> Result<Self, Error>;
-}
-
-impl<T> BoxUninitExt<T> for Box<[mem::MaybeUninit<T>]> {
-    fn try_uninit(len: usize) -> Result<Self, Error> {
-        let plan = crate::alloc::raw::Layout::<T>::try_layout(len)?;
-        let data = crate::alloc::raw::LayoutExt::try_allocate::<mem::MaybeUninit<T>>(plan)?;
-        let entries = ptr::slice_from_raw_parts_mut(data.as_ptr(), len);
-        // SAFETY: the allocation has this slice's exact layout; MaybeUninit
-        // carries the uninitialized state until the caller writes each entry.
-        Ok(unsafe { Box::from_raw(entries) })
-    }
-}
-
 /// Fallible allocation for an uninitialized boxed array of exact length.
 pub trait BoxArrayExt<T, const N: usize>: Sized {
-    fn try_uninit() -> Result<Self, Exhausted>;
+    fn try_uninit() -> Result<Box<[mem::MaybeUninit<T>; N]>, Exhausted>;
+
+    fn try_repeat(value: T) -> Result<Self, Exhausted>
+    where
+        T: Copy;
 }
 
-impl<T, const N: usize> BoxArrayExt<T, N> for Box<[mem::MaybeUninit<T>; N]> {
-    fn try_uninit() -> Result<Self, Exhausted> {
+impl<T, const N: usize> BoxArrayExt<T, N> for Box<[T; N]> {
+    fn try_uninit() -> Result<Box<[mem::MaybeUninit<T>; N]>, Exhausted> {
         let data = crate::alloc::raw::LayoutExt::try_allocate(Layout::new::<[T; N]>())?;
         // SAFETY: the allocation has this array's exact layout; MaybeUninit
         // carries the uninitialized state until the caller writes each row.
         Ok(unsafe { Box::from_raw(data.as_ptr()) })
     }
+
+    fn try_repeat(value: T) -> Result<Self, Exhausted>
+    where
+        T: Copy,
+    {
+        let mut rows = Self::try_uninit()?;
+        rows.fill(mem::MaybeUninit::new(value));
+        // SAFETY: every element of this exact allocation is now initialized.
+        Ok(unsafe { Box::from_raw(Box::into_raw(rows).cast::<[T; N]>()) })
+    }
 }
 
 /// Fallible allocation and initialization for one boxed slice.
 pub trait BoxSliceExt<T>: Sized {
+    fn try_uninit(len: usize) -> Result<Box<[mem::MaybeUninit<T>]>, Error>;
+
     fn try_copy(source: &[T]) -> Result<Self, Exhausted>
     where
         T: Copy;
@@ -95,6 +88,14 @@ pub trait BoxSliceExt<T>: Sized {
 }
 
 impl<T> BoxSliceExt<T> for Box<[T]> {
+    fn try_uninit(len: usize) -> Result<Box<[mem::MaybeUninit<T>]>, Error> {
+        let plan = raw::Layout::<T>::try_layout(len)?;
+        let data = raw::LayoutExt::try_allocate::<mem::MaybeUninit<T>>(plan)?;
+        let entries = ptr::slice_from_raw_parts_mut(data.as_ptr(), len);
+        // SAFETY: this allocation has the exact uninitialized slice layout.
+        Ok(unsafe { Box::from_raw(entries) })
+    }
+
     fn try_copy(source: &[T]) -> Result<Self, Exhausted>
     where
         T: Copy,
@@ -128,7 +129,7 @@ impl<T> BoxSliceExt<T> for Box<[T]> {
     }
 
     fn try_from_fn(len: usize, init: impl FnMut(usize) -> T) -> Result<Self, Error> {
-        let mut entries = Box::<[mem::MaybeUninit<T>]>::try_uninit(len)?;
+        let mut entries = Self::try_uninit(len)?;
         crate::alloc::raw::init(&mut entries, init);
         // SAFETY: the complete owned slice was initialized in index order.
         Ok(unsafe { entries.assume_init() })
@@ -143,6 +144,9 @@ pub trait VecExt<T>: Sized {
 
     /// Reserves additional elements with geometric capacity growth.
     fn try_reserve(&mut self, extra: usize) -> Result<(), Error>;
+
+    /// Reserves one insertion before constructing its value.
+    fn try_vacant(&mut self) -> Result<raw::Vacant<'_, T>, Error>;
 }
 
 /// Fallible ownership of an already validated UTF-8 string.
@@ -159,6 +163,12 @@ impl StrExt for str {
 }
 
 impl<T> VecExt<T> for Vec<T> {
+    fn try_vacant(&mut self) -> Result<raw::Vacant<'_, T>, Error> {
+        VecExt::try_reserve(self, 1)?;
+        // SAFETY: successful reservation admits the exact retained next slot.
+        Ok(unsafe { raw::Vacant::new(self) })
+    }
+
     fn try_new(cap: usize) -> Result<Self, Error> {
         Ok(array::Plan::try_new(cap)?.try_vec()?)
     }

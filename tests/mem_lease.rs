@@ -9,7 +9,7 @@ use o3::mem::{self, Lease};
 fn rejection_keeps_owner() {
     let drops = Cell::new(Some(0));
     {
-        let rejected = mem::Rejected::new(Counted(&drops), 7u8).map(Some);
+        let rejected = mem::Rejected::new(Some(Counted(&drops)), 7u8);
         assert_eq!(drops.get(), Some(0));
         let (owner, error) = rejected.into_parts();
         assert_eq!(error, 7);

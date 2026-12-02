@@ -44,7 +44,8 @@ fn gap_preserves_owners() {
                         drops: common::Counted(&drops),
                         value: 7,
                     })
-                    .expect_err("full vector returns ownership");
+                    .err()
+                    .expect("full vector returns ownership");
                 assert_eq!(rejected.value, 7);
                 assert_eq!(drops.get(), Some(0));
                 drop(rejected);
@@ -241,9 +242,9 @@ fn vacancy_keeps_owner() {
         values.push(common::Counted(&drops));
         let pointer = values.as_ptr();
         let ((), activity) = Tracker::measure(|| {
-            assert!(alloc::try_vacant(&mut values).is_ok());
+            assert!(alloc::VecExt::try_vacant(&mut values).is_ok());
             assert_eq!(values.len(), 1);
-            alloc::try_vacant(&mut values)
+            alloc::VecExt::try_vacant(&mut values)
                 .expect("existing slot")
                 .insert(common::Counted(&drops));
         });
@@ -266,13 +267,13 @@ fn vacancy_keeps_failures() {
         });
         let pointer = values.as_ptr();
         let (error, activity) =
-            Tracker::measure(|| Tracker::fail_after(0, || alloc::try_vacant(&mut values).err()));
+            Tracker::measure(|| Tracker::fail_after(0, || alloc::VecExt::try_vacant(&mut values).err()));
         assert_eq!(error, Some(Error::Exhausted));
         assert_eq!(activity, [0; 4]);
         assert_eq!(values.as_ptr(), pointer);
         assert_eq!(values.capacity(), 1);
         let failed: Result<(), alloc::Error> = Tracker::fail_after(1, || {
-            let vacant = alloc::try_vacant(&mut values)?;
+            let vacant = alloc::VecExt::try_vacant(&mut values)?;
             let value = BoxExt::try_new(2)?;
             vacant.insert(Owner {
                 drops: &drops,
@@ -293,10 +294,10 @@ fn vacancy_keeps_failures() {
 fn vacancy_zero_sized() {
     let mut values = vec![(); usize::MAX - 1];
     let (error, activity) = Tracker::measure(|| {
-        alloc::try_vacant(&mut values)
+        alloc::VecExt::try_vacant(&mut values)
             .expect("last zero-sized slot")
             .insert(());
-        alloc::try_vacant(&mut values).err()
+        alloc::VecExt::try_vacant(&mut values).err()
     });
     assert_eq!(values.len(), usize::MAX);
     assert_eq!(error, Some(Error::Overflow));

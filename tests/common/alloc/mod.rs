@@ -90,7 +90,7 @@ unsafe impl<R, T, E, L> alloc::raw::Shape for EmptyRows<R, T, E, L> {
 unsafe impl<R, T, E, L> alloc::raw::Rows for EmptyRows<R, T, E, L> {}
 
 pub struct Wrapped {
-    pub block: array::Block<mem::MaybeUninit<Box<u64>>, usize, (usize, usize)>,
+    pub block: array::raw::Block<mem::MaybeUninit<Box<u64>>, usize, (usize, usize)>,
 }
 
 impl Drop for Wrapped {

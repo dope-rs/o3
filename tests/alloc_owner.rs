@@ -90,7 +90,7 @@ fn array_uninit_keeps_rows() {
     let bytes = 3 * mem::size_of::<u32>();
     let (rows, cold) = Tracker::measure(|| {
         let rows: Result<Box<[mem::MaybeUninit<u32>; 3]>, alloc::Exhausted> =
-            alloc::BoxArrayExt::try_uninit();
+            <Box<[u32; 3]> as alloc::BoxArrayExt<_, 3>>::try_uninit();
         rows
     });
     assert_eq!(cold, [1, bytes, 0, 0]);
@@ -111,7 +111,7 @@ fn array_uninit_keeps_rows() {
 fn array_uninit_failure() {
     let (failed, activity) = Tracker::measure(|| {
         let rows: Result<Box<[mem::MaybeUninit<u8>; 4]>, alloc::Exhausted> =
-            Tracker::fail_after(0, alloc::BoxArrayExt::try_uninit);
+            Tracker::fail_after(0, <Box<[u8; 4]> as alloc::BoxArrayExt<_, 4>>::try_uninit);
         rows
     });
     assert!(matches!(failed, Err(alloc::Exhausted)));
@@ -228,7 +228,7 @@ fn init_releases_owners() {
 fn block_owns_elements() {
     let drops = cell::Cell::new(Some(0));
     let (block, activity) = Tracker::measure(|| {
-        array::Block::try_new(3_usize, Order(&drops, 4))
+        array::raw::Block::try_new(3_usize, Order(&drops, 4))
             .map(|block| block.init(|index| Order(&drops, index as u64 + 1)))
     });
     let mut block = block.expect("initialized element allocation");
@@ -248,7 +248,7 @@ fn block_owns_elements() {
 fn block_zero_size() {
     let mut calls = 0;
     let ((), activity) = Tracker::measure(|| {
-        let empty = array::Block::try_new(0_usize, ())
+        let empty = array::raw::Block::try_new(0_usize, ())
             .expect("empty allocation")
             .init(|_| {
                 calls += 1;
@@ -256,7 +256,7 @@ fn block_zero_size() {
             });
         assert!(empty.is_empty());
         assert_eq!(calls, 0);
-        let zst = array::Block::try_new(7_usize, ())
+        let zst = array::raw::Block::try_new(7_usize, ())
             .expect("zero-sized allocation")
             .init(|index| {
                 assert_eq!(index, calls);
@@ -273,7 +273,7 @@ fn block_zero_size() {
 #[test]
 fn block_vec_owners() {
     let drops = cell::Cell::new(Some(0));
-    let block = array::Block::try_new(3_usize, ())
+    let block = array::raw::Block::try_new(3_usize, ())
         .expect("owner allocation")
         .init(|index| Order(&drops, index as u64 + 1));
     let pointer = block.as_ptr();
@@ -290,7 +290,7 @@ fn block_vec_owners() {
 
 #[test]
 fn block_vec_layouts() {
-    let block = array::Block::try_new(3_usize, ())
+    let block = array::raw::Block::try_new(3_usize, ())
         .expect("aligned allocation")
         .init(|index| Aligned(index as u8));
     let pointer = block.as_ptr();
@@ -306,7 +306,7 @@ fn block_vec_layouts() {
     assert_eq!(released, [0, 0, 1, 3 * mem::size_of::<Aligned>()]);
 
     let ((), activity) = Tracker::measure(|| {
-        let empty = array::Block::try_new(0_usize, ())
+        let empty = array::raw::Block::try_new(0_usize, ())
             .expect("empty backing")
             .repeat_with(|| Aligned(0));
         let pointer = empty.as_ptr();
@@ -314,7 +314,7 @@ fn block_vec_layouts() {
         assert_eq!(empty.as_ptr(), pointer);
         assert_eq!((empty.len(), empty.capacity()), (0, 0));
 
-        let zst = array::Block::try_new(7_usize, ())
+        let zst = array::raw::Block::try_new(7_usize, ())
             .expect("zero-sized backing")
             .repeat_with(|| AlignedZst);
         let pointer = zst.as_ptr();
@@ -323,7 +323,7 @@ fn block_vec_layouts() {
         assert_eq!(zst.as_ptr().addr() % mem::align_of::<AlignedZst>(), 0);
         assert_eq!((zst.len(), zst.capacity()), (7, usize::MAX));
 
-        let maximum = array::Block::<mem::MaybeUninit<AlignedZst>, usize>::try_new(usize::MAX, ())
+        let maximum = array::raw::Block::<mem::MaybeUninit<AlignedZst>, usize>::try_new(usize::MAX, ())
             .expect("maximum zero-sized backing")
             .into_vec();
         assert_eq!(
