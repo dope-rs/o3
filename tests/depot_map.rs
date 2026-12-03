@@ -201,14 +201,14 @@ fn replaces_full_minimum() -> Result<(), alloc::Error> {
         assert!(table.try_insert(hash, value, |_| false).is_ok());
     }
 
-    let entry = table.entry_or_minimum::<u32>(hashes[3], |_| false);
+    let entry = table.entry_or_min::<u32>(hashes[3], |_| false);
     assert!(entry.is_err());
     drop(entry);
     for (hash, value) in hashes.into_iter().zip([9, 5, 5]) {
         assert_eq!(table.get(hash, |_| true), Some(&value));
     }
 
-    if let Err(victim) = table.entry_or_minimum::<u32>(hashes[3], |_| false) {
+    if let Err(victim) = table.entry_or_min::<u32>(hashes[3], |_| false) {
         assert_eq!(victim.get(), &5);
         victim.replace(hashes[3], 7);
     }
