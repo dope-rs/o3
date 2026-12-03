@@ -12,15 +12,9 @@ pub trait Mode {
 #[derive(Clone, Copy, Default)]
 pub struct Off;
 
-impl From<hold::Charge> for Off {
-    fn from(_: hold::Charge) -> Self {
-        Self
-    }
-}
-
 impl Mode for Off {
     const ENABLED: bool = false;
-    type Projection = Self;
+    type Projection = [hold::Charge; 0];
 }
 
 /// Preserves the exact physical-owner charge for evidence delivery.
@@ -28,7 +22,7 @@ pub enum On {}
 
 impl Mode for On {
     const ENABLED: bool = true;
-    type Projection = hold::Charge;
+    type Projection = [hold::Charge; 1];
 }
 
 const _: () = {

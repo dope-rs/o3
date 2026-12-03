@@ -112,7 +112,7 @@ fn moves_inline() -> Result<(), &'static str> {
             }
             None => assert!(expected.is_empty()),
         }
-        let mut copy = segments::raw::Normalize::new(retained);
+        let mut copy = segments::raw::Normalize::from(retained);
         let (done, activity) = Tracker::counts(|| {
             Tracker::fail_after(0, || {
                 copy.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY)
@@ -250,7 +250,7 @@ fn normalizes_bounded() -> Result<(), &'static str> {
             Data::try_extend(&mut source, Data::new(second).ok_or("second data")?)
                 .map_err(|_| "mixed")?;
             assert_eq!(budget.resident(), 6);
-            let mut copy = segments::raw::Normalize::new(source);
+            let mut copy = segments::raw::Normalize::from(source);
             let (failed, allocs) = Tracker::counts(|| {
                 Tracker::fail_after(0, || {
                     copy.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY)
@@ -294,7 +294,7 @@ fn normalizes_bounded() -> Result<(), &'static str> {
                 .map_err(|_| "cancel ranges")?
                 .try_retain()
                 .map_err(|_| "cancel owner")?;
-            let mut pending = segments::raw::Normalize::new(source);
+            let mut pending = segments::raw::Normalize::from(source);
             assert!(matches!(
                 pending.try_step::<true>(NonZero::<usize>::MIN, &segments::Count::EMPTY),
                 Ok(ControlFlow::Continue(()))

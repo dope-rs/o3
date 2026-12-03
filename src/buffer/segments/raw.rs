@@ -167,6 +167,14 @@ impl<'d, R: Copy> From<Part<'d, R>> for Data<'d, (), R> {
     }
 }
 
+impl<'a, 'd: 'a, I: Copy + 'a, R: Copy + 'a> From<slot::Occupied<'a, Option<Data<'d, I, R>>>>
+    for Option<Data<'d, I, R>>
+{
+    fn from(owner: slot::Occupied<'a, Self>) -> Self {
+        owner.into_inner()
+    }
+}
+
 impl<'d, R: Copy> Data<'d, (), R> {
     pub fn new(owner: storage::Shared<resident::State<'d>>) -> Option<Self> {
         storage::NonEmpty::try_new(owner).ok().map(Self::from)
@@ -2224,14 +2232,16 @@ pub struct Normalize<'d, R: Copy = ()> {
     progress: Progress,
 }
 
-impl<'d, R: Copy> Normalize<'d, R> {
-    pub fn new(source: Option<Data<'d, (), R>>) -> Self {
+impl<'d, R: Copy> From<Option<Data<'d, (), R>>> for Normalize<'d, R> {
+    fn from(source: Option<Data<'d, (), R>>) -> Self {
         Self {
             source,
             progress: Progress::Input,
         }
     }
+}
 
+impl<'d, R: Copy> Normalize<'d, R> {
     pub fn try_step<const RETAIN: bool>(
         &mut self,
         budget: NonZero<usize>,

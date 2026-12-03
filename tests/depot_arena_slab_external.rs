@@ -15,8 +15,8 @@ use o3::depot::{
     arena::slab::{
         self,
         external::{self, Exclusive, errors::Lookup, shared::Storage},
-        key::{self, Generation},
-        lookup,
+        key::Generation,
+        lookup, raw::Occupied,
     },
     capacity::{self, Count},
     index::Initialized,
@@ -484,7 +484,7 @@ fn advances_past_retired() {
         .expect("removing the first value vacates slot zero")
         .insert(2);
     assert_eq!(second.generation().get(), 2);
-    assert!(slab::Occupied::try_new(&mut slab, first).is_err());
+    assert!(Occupied::try_new(&mut slab, first).is_err());
     assert_eq!(slab.remove(second), Some(2));
     let third = slab::raw::Vacant::at(&mut slab, 0)
         .expect("removing the second value vacates slot zero")

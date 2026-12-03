@@ -11,7 +11,7 @@ use o3::depot::{
         self,
         external::{self, errors, shared},
         key::{self, Generation, Observation},
-        lookup,
+        lookup, raw::Occupied,
     },
     capacity,
 };
@@ -22,13 +22,13 @@ fn rejects_observed_state() {
     let mut table = slab::Store::<u32, (), 2>::try_new(capacity).expect("one slot");
     let actual = Generation::MIN;
     let first = key::Handle::from_parts(key::Parts::new(0, actual));
-    let free = slab::Occupied::try_new(&mut table, first)
+    let free = Occupied::try_new(&mut table, first)
         .err()
         .expect("free slot");
     assert_eq!(free.into_parts(), (first, Observation::Free { actual }));
     for index in [1, u32::MAX] {
         let outside = key::Handle::from_parts(key::Parts::new(index, actual));
-        let error = slab::Occupied::try_new(&mut table, outside)
+        let error = Occupied::try_new(&mut table, outside)
             .err()
             .expect("outside slab");
         assert_eq!(
@@ -41,20 +41,20 @@ fn rejects_observed_state() {
     assert_eq!(table.remove(first), Some(11));
     let second = table.insert(13).expect("recycled slot");
     let actual = second.generation();
-    let stale = slab::Occupied::try_new(&mut table, first)
+    let stale = Occupied::try_new(&mut table, first)
         .err()
         .expect("superseded key");
     assert_eq!(
         stale.into_parts(),
         (first, Observation::Generation { actual })
     );
-    let mut selected = slab::Occupied::try_new(&mut table, second).expect("current identity");
+    let mut selected = Occupied::try_new(&mut table, second).expect("current identity");
     assert_eq!(selected.get(), &13);
     *selected.get_mut() += 4;
     assert_eq!(selected.get(), &17);
     assert_eq!(selected.remove(), 17);
 
-    let retired = slab::Occupied::try_new(&mut table, second)
+    let retired = Occupied::try_new(&mut table, second)
         .err()
         .expect("retired slot");
     let key = retired.value();
@@ -98,7 +98,7 @@ fn retains_free_links() {
     assert!((table.len()) == (capacity::Count::new(8)));
     for index in [1, 6, 2, 5] {
         {
-            let selected = (slab::Occupied::try_new(&mut table, keys[index]))
+            let selected = (Occupied::try_new(&mut table, keys[index]))
                 .expect("slab key must retain its original slot observation");
 
             assert_eq!(selected.remove(), index as u32)
@@ -117,12 +117,12 @@ fn retains_free_links() {
             actual: keys[index].generation(),
         };
         assert!(
-            slab::Occupied::try_new(&mut table, old)
+            Occupied::try_new(&mut table, old)
                 .is_err_and(|error| error.into_parts() == (old, seen))
         );
     }
     for (index, key) in keys.into_iter().enumerate() {
-        assert!(matches!(slab::Occupied::try_new(&mut table, key),
+        assert!(matches!(Occupied::try_new(&mut table, key),
             Ok(entry) if *entry.get() == index as u32));
     }
 }

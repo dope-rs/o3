@@ -19,7 +19,7 @@ pub mod lookup;
 pub mod raw;
 
 mod entry;
-pub use entry::{anchor::Anchor, occupied::Occupied};
+pub use entry::anchor::Anchor;
 
 /// Why no identity can currently be reserved from a slab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,17 +188,17 @@ where
 }
 
 const _: () = {
-    assert!(size_of::<slab::Occupied<'_, u64>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Option<slab::Occupied<'_, u64>>>() == 2 * size_of::<usize>());
+    assert!(size_of::<raw::Occupied<'_, u64>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Option<raw::Occupied<'_, u64>>>() == 2 * size_of::<usize>());
     assert!(size_of::<Option<slab::raw::Vacant<'_, u64>>>() == 2 * size_of::<usize>());
     assert!(
         size_of::<
-            Option<slab::Occupied<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>>,
+            Option<raw::Occupied<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>>,
         >() == 2 * size_of::<usize>()
     );
     assert!(
-        size_of::<slab::Occupied<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, false>>()
-            == size_of::<slab::Occupied<'_, u64>>()
+        size_of::<raw::Occupied<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, false>>()
+            == size_of::<raw::Occupied<'_, u64>>()
     );
 };
 
@@ -270,7 +270,7 @@ where
 /// One distinct physical slot retained by exclusive iteration.
 pub enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
     Vacant(slab::raw::Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
-    Occupied(slab::Occupied<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
+    Occupied(raw::Occupied<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
 }
 
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
@@ -316,7 +316,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
             .filter_map(move |(index, slot)| {
                 match slot.metadata.state.get() {
                     slab::State::Occupied => {
-                        Some(slab::Entry::Occupied(slab::Occupied::new(entries::Entry {
+                        Some(slab::Entry::Occupied(raw::Occupied::new(entries::Entry {
                             core,
                             slot,
                         })))
@@ -413,13 +413,13 @@ where
     pub fn entry(
         &'a self,
         parts: key::Parts<MAX>,
-    ) -> Option<slab::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>> {
+    ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>> {
         let entry = entries::Occupied::key(&self.core, parts.index(), parts.generation())?;
-        Some(slab::Occupied::new(entry.take()))
+        Some(raw::Occupied::new(entry.take()))
     }
 
     pub fn try_entry(&'a self, key: key::Handle<Tag, MAX>) -> Lookup<'a, T, Tag, MAX, RECYCLE> {
-        Ok(slab::Occupied::new(
+        Ok(raw::Occupied::new(
             entries::Occupied::try_key(&self.core, key)?.take(),
         ))
     }
@@ -427,9 +427,9 @@ where
     pub fn entry_at(
         &'a self,
         index: u32,
-    ) -> Option<slab::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>> {
+    ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>> {
         let entry = entries::Occupied::at(&self.core, index)?;
-        Some(slab::Occupied::new(entry.take()))
+        Some(raw::Occupied::new(entry.take()))
     }
 }
 
@@ -454,7 +454,7 @@ impl<T, Tag, const MAX: u32> Cell<T, Tag, MAX, false> {
 }
 
 type Lookup<'a, T, Tag, const MAX: u32, const RECYCLE: bool> = Result<
-    slab::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>,
+    raw::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>,
     Rejected<
         key::Handle<Tag, MAX>,
         key::Observation<MAX, (), <cycle::Mode<RECYCLE> as Policy>::Retired>,
@@ -465,7 +465,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX, false> {
     /// Admits the original unborrowed slot.
     pub fn from_live<P>(
         live: crate::depot::raw::Proof<(&'a Self, links::Index), Unborrowed<P>>,
-    ) -> slab::Occupied<'a, T, Tag, MAX, entries::Interior> {
+    ) -> raw::Occupied<'a, T, Tag, MAX, entries::Interior> {
         let (owner, index) = live.into_inner();
         // SAFETY: the retained unborrowed predicate names this exact initialized slot.
         let slot = unsafe { owner.core.slots.as_ref().get_unchecked(index.get()) };
@@ -473,7 +473,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX, false> {
             core: &owner.core,
             slot,
         };
-        slab::Occupied::new(entry.take())
+        raw::Occupied::new(entry.take())
     }
 }
 

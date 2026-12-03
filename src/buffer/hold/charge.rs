@@ -10,6 +10,34 @@ pub struct Charge {
     pub owners: usize,
 }
 
+impl From<Charge> for [Charge; 0] {
+    fn from(_: Charge) -> Self {
+        []
+    }
+}
+
+impl From<Charge> for [Charge; 1] {
+    fn from(charge: Charge) -> Self {
+        [charge]
+    }
+}
+
+impl From<[Charge; 0]> for Charge {
+    fn from([]: [Charge; 0]) -> Self {
+        Self {
+            logical_bytes: 0,
+            resident_bytes: 0,
+            owners: 0,
+        }
+    }
+}
+
+impl From<[Charge; 1]> for Charge {
+    fn from([charge]: [Charge; 1]) -> Self {
+        charge
+    }
+}
+
 impl Charge {
     /// Constructs an exact delta already committed by an ownership authority.
     /// Partial deltas are valid because the authority has already proved them.
