@@ -10,10 +10,7 @@ use common::{
     buffer::{
         domain::Capacity,
         provided::Error,
-        provided::{
-            Item,
-            scope::{Context, Phase, Reuse, Terminal},
-        },
+        provided::{Item, scope::Context},
     },
 };
 use o3::buffer::{
@@ -532,35 +529,70 @@ fn keeps_registration() {
 
 #[test]
 fn reuses_last_registration() {
+    use common::buffer::provided::scope::Item;
+    use o3::base::cell::region;
+
     let drops = Cell::new(Some(0));
     let mut domain = resident::Domain::new();
     let mut arena =
         provided::raw::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN.saturating_add(1))
             .expect("two independent slots")
             .initialize(Context);
-    let mut terminal = Terminal {
-        phase: Phase::Active,
-        items: [None, None],
-        returned: 0,
-        error: None,
-    };
-    let (rejected, resident, returned) = arena
-        .run(
-            Pin::new(&mut domain),
-            1,
-            &mut terminal,
-            Reuse { drops: &drops },
-        )
-        .expect("registration remains charged until its last edge");
+    let mut state = (&mut arena, &mut domain);
+    let (rejected, resident, returned) =
+        region::Token::scope_pinned(Pin::new(&mut state), |token, state| {
+            let (arena, domain) = state.get_mut();
+            let budget = domain.try_budget(8, token.proof()).expect("fresh budget");
+            // SAFETY: this generation retains both the arena and its paying domain.
+            let root = unsafe { arena.enter(1) };
+            let first = root.try_vacant().expect("first resident slot");
+            let second = root.try_vacant().expect("second resident slot");
+            // SAFETY: Context projects each item's complete initialized four-byte extent.
+            let first = unsafe {
+                buffer::raw::Fixed::insert(first, Item(*b"held", common::Counted(&drops)))
+            }
+            .into_shared();
+            let second = unsafe {
+                buffer::raw::Fixed::insert(second, Item(*b"live", common::Counted(&drops)))
+            }
+            .into_shared();
+            let held = first.try_account(&budget).expect("first registration");
+            let alias = held
+                .try_clone()
+                .expect("second edge of the same registration");
+            let initial = second
+                .try_account(&budget)
+                .err()
+                .expect("one registration limit");
+            drop(held);
+            let retained = budget.resident();
+            let cloned = second
+                .try_account(&budget)
+                .err()
+                .expect("alias retains registration");
+            drop(alias);
+            let released = budget.resident();
+            let returned = root.has_returned();
+            let held = second
+                .try_account(&budget)
+                .expect("released registration reused");
+            let admitted = budget.resident();
+            drop(held);
+            (
+                [initial, cloned],
+                [retained, released, admitted, budget.resident()],
+                returned,
+            )
+        });
     assert_eq!(
         rejected,
         [provided::account::Cause::Exhausted { count: 1, limit: 1 }; 2]
     );
     assert_eq!(resident, [4, 0, 4, 0]);
     assert!(!returned, "unaccounted live owners retain their slots");
-    assert!(terminal.error.is_none(), "{:?}", terminal.error);
-    assert_eq!(terminal.returned, 2);
-    drop(terminal);
+    assert_eq!(drops.get(), Some(0));
+    // SAFETY: all generation loans ended; this exact paying domain remains live.
+    unsafe { arena.refund_ended() };
     assert_eq!(drops.get(), Some(2));
 }
 
@@ -609,7 +641,8 @@ fn bounds_nested_prefix() {
             let mut source = bounded::Value::from_raw(proof);
             let pointer = source.as_ref().as_ptr();
             let four = NonZero::<usize>::MIN.saturating_add(3);
-            let mut prefix = source.try_take(four).expect("four-byte prefix");
+            let mut prefix = provided::Mutable::try_take(&mut source, four)
+                .expect("four-byte prefix");
             let head = prefix
                 .try_take(NonZero::<usize>::MIN.saturating_add(2))
                 .expect("three-byte nested prefix");
@@ -620,7 +653,9 @@ fn bounds_nested_prefix() {
             let head = head.freeze();
             let held = head.try_account(&budget).expect("original registration");
             source.as_mut()[0] = b'T';
+            let source = source.freeze();
             assert_eq!(source.as_ref(), b"Tly");
+            assert_eq!(source.as_ref().as_ptr(), pointer.wrapping_add(4));
             assert_eq!(held.as_ref(), b"exa");
             assert_eq!(held.as_ref().as_ptr(), pointer);
             held

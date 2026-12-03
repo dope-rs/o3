@@ -46,16 +46,18 @@ impl<'a> TryFrom<&'a mut [MaybeUninit<u8>]> for Value<&'a mut [MaybeUninit<u8>]>
     }
 }
 
-impl<'d, L: provided::raw::Layout>
-    Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
+impl<'d, L: provided::raw::Layout> provided::Mutable<'d>
+    for Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
 {
-    pub fn try_take(
-        &mut self,
-        amount: NonZero<usize>,
-    ) -> Result<
-        Value<provided::raw::Slice<&'_ mut [u8], &'_ provided::raw::Owner<'d, L>>>,
-        consume::Error,
-    > {
+    type Account =
+        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
+    type Frozen = Value<storage::Shared<provided::raw::Owner<'d, L>>>;
+    type Prefix<'a>
+        = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
+    where
+        Self: 'a;
+
+    fn try_take(&mut self, amount: NonZero<usize>) -> Result<Self::Prefix<'_>, consume::Error> {
         Ok(Value(self.0.try_take(amount)?))
     }
 }

@@ -6,7 +6,20 @@ use crate::{
     depot::map::compact::{self, Found, Layout, Removed, Value},
 };
 
-mod simd;
+cfg_select! {
+    all(target_arch = "aarch64", target_feature = "neon") => {
+        mod aarch64;
+        use aarch64::group_masks;
+    }
+    all(target_arch = "x86_64", target_feature = "sse2") => {
+        mod x86_64;
+        use x86_64::group_masks;
+    }
+    _ => {
+        mod scalar;
+        use scalar::group_masks;
+    }
+}
 
 /// # Safety
 /// Layout and initialized storage, including mirrored controls, must stay stable.
@@ -381,7 +394,7 @@ impl<Q: compact::raw::Read> Iter<Q> {
                 .add(start)
                 .cast::<[u8; 32]>()
         };
-        let (vacant, matched) = simd::group_masks(bytes, (self.hash >> 57) as u8);
+        let (vacant, matched) = group_masks(bytes, (self.hash >> 57) as u8);
         self.bits = matched & (vacant.wrapping_sub(1) & !vacant);
         self.done = vacant != 0;
     }

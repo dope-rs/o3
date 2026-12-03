@@ -10,7 +10,7 @@ use common::{
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
-        provided::scope::{Context, Error, Item, Phase, Run, Terminal},
+        provided::scope::{Context, Item},
     },
 };
 use o3::{
@@ -20,7 +20,7 @@ use o3::{
         self, Residency as _,
         bytes::bounded,
         resident,
-        storage::{self, Owned, backing, provided},
+        storage::{self, Owned, backing, provided, provided::account},
         write::{self, Commit, Sink as _, SpareExt as _},
     },
 };
@@ -335,45 +335,51 @@ fn terminal_scope() {
     for limit in [0, 1, 2] {
         let drops = Cell::new(Some(0));
         let mut domain = resident::Domain::new();
-        let mut arena =
-            provided::raw::Arena::<_, _, ()>::try_allocate(num::NonZero::<u32>::MIN.saturating_add(1))
-                .expect("test precondition")
-                .initialize(Context);
-        {
-            let mut terminal = Terminal {
-                phase: Phase::Active,
-                items: [None, None],
-                returned: 0,
-                error: None,
-            };
-            let (result, activity) = Tracker::activity(|| {
-                arena.run(
-                    pin::Pin::new(&mut domain),
-                    limit,
-                    &mut terminal,
-                    Run { drops: &drops },
-                )
+        let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(
+            num::NonZero::<u32>::MIN.saturating_add(1),
+        )
+        .expect("test precondition")
+        .initialize(Context);
+        let (result, activity) = Tracker::activity(|| {
+            let mut state = (&mut arena, &mut domain);
+            let result = region::Token::scope_pinned(pin::Pin::new(&mut state), |token, state| {
+                let (arena, domain) = state.get_mut();
+                let budget = domain.try_budget(8, token.proof()).expect("fresh budget");
+                // SAFETY: this generation retains both the arena and its paying domain.
+                let root = unsafe { arena.enter(limit) };
+                for bytes in [*b"held", *b"live"] {
+                    let vacant = root.try_vacant().expect("two resident slots");
+                    let item = Item(bytes, Counted(&drops));
+                    // SAFETY: Context projects this item's initialized four-byte extent.
+                    let owner = unsafe { buffer::raw::Fixed::insert(vacant, item) };
+                    let held = owner
+                        .try_account(&budget)
+                        .map_err(|rejected| rejected.into_parts().1)?;
+                    mem::forget(held);
+                }
+                Ok::<_, account::Cause>(budget.resident())
             });
-            assert_eq!((activity.allocations, activity.deallocations), (0, 0));
-            match limit {
-                0 | 1 => assert!(matches!(
-                    result,
-                    Err(Error::Account(provided::account::Cause::Exhausted { count, limit: actual }))
-                        if count == limit && actual == limit
-                )),
-                _ => assert_eq!(result.expect("all fixed slots can be accounted"), (8, 0)),
-            }
-            assert!(terminal.error.is_none(), "{:?}", terminal.error);
-            assert_eq!(terminal.returned, (limit + 1).min(2) as usize);
             assert_eq!(drops.get(), Some(0));
-            region::Token::scope_pinned(pin::Pin::new(&mut domain), |token, domain| {
-                domain
-                    .get_mut()
-                    .try_budget(8, token.proof())
-                    .expect("required fixture outcome");
-            });
+            // SAFETY: all generation loans ended; this exact paying domain remains live.
+            unsafe { arena.refund_ended() };
+            result
+        });
+        assert_eq!((activity.allocations, activity.deallocations), (0, 0));
+        match limit {
+            0 | 1 => assert!(matches!(
+                result,
+                Err(provided::account::Cause::Exhausted { count, limit: actual })
+                    if count == limit && actual == limit
+            )),
+            _ => assert_eq!(result.expect("all fixed slots can be accounted"), 8),
         }
         assert_eq!(drops.get(), Some((limit + 1).min(2) as usize));
+        region::Token::scope_pinned(pin::Pin::new(&mut domain), |token, domain| {
+            domain
+                .get_mut()
+                .try_budget(8, token.proof())
+                .expect("every retained charge was refunded");
+        });
     }
 }
 
