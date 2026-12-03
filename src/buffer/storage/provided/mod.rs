@@ -2,7 +2,6 @@ use crate::buffer::{self, resident, write::consume};
 use std::num::NonZero;
 
 pub mod account;
-pub mod fixed;
 pub mod native;
 pub mod raw;
 mod sealed;

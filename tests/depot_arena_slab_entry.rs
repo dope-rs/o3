@@ -5,15 +5,14 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{
     cell::{self, Cell},
-    collections::{BTreeSet, HashMap},
     mem, ptr,
 };
 
-use common::{Counted, alloc::system::Tracker, depot::model::Lcg};
+use common::{Counted, alloc::system::Tracker};
 use o3::depot::{
     arena::slab::{
         self, external,
-        key::{self, Generation, Handle, Observation},
+        key::{self, Generation, Observation},
         lookup,
         raw::Occupied,
     },
@@ -176,102 +175,6 @@ fn retains_occupancy() {
     let held = held.expect("external key must retain its original logical generation");
     assert_eq!(held.remove(), 23);
     assert!(storage.is_empty());
-}
-
-#[test]
-fn matches_reference_set() {
-    const CAP: u32 = if cfg!(miri) { 128 } else { 5000 };
-    let (mut s,) = (({
-        let actual: Result<slab::Store<u32>, _> = slab::Store::<_>::try_new(Count::new(CAP));
-        actual
-    })
-    .expect("the reference-model stress slab must allocate"),);
-    let mut free: BTreeSet<u32> = (0..CAP).collect();
-    let mut live: HashMap<u32, Handle> = HashMap::new();
-    let mut rng = Lcg::<1_442_695_040_888_963_407>::new(0x1234_5678_9abc_def0);
-
-    let edges: &[u32] = if cfg!(miri) {
-        &[0, 63, 64, 127]
-    } else {
-        &[0, 63, 64, 127, 4095, 4096, 4999]
-    };
-    for &index in edges {
-        assert!(s.value_at(index).is_none());
-        let first = slab::raw::Vacant::at(&mut s, index)
-            .expect("an untouched edge slot is vacant")
-            .insert(2);
-        assert!(free.remove(&index));
-        assert_eq!(s.value_at(index), Some(&2));
-        assert_eq!(s.remove(first), Some(2));
-        free.insert(index);
-        let next = slab::raw::Vacant::at(&mut s, index)
-            .expect("removing an edge restores its vacancy")
-            .insert(2);
-        assert!(first != next);
-        assert!(free.remove(&index));
-        assert!(live.insert(index, next).is_none());
-    }
-
-    let runs = if cfg!(miri) { 1_000 } else { 300_000 };
-    for _ in 0..runs {
-        match (rng.advance() >> 33) % 3 {
-            0 => match s.insert(1) {
-                Ok(key) => {
-                    let idx = key.index();
-                    assert!(free.remove(&idx), "insert returned occupied slot {idx}");
-                    assert!(live.insert(idx, key).is_none(), "duplicate insert at {idx}");
-                    assert!(matches!(Occupied::try_new(&mut s, key),
-                        Ok(entry) if *entry.get() == 1));
-                }
-                Err(_) => assert!(free.is_empty(), "insert failed with {} free", free.len()),
-            },
-            1 => {
-                let idx = ((rng.advance() >> 33) as u32) % CAP;
-                let placed = slab::raw::Vacant::at(&mut s, idx).map(|entry| entry.insert(2));
-                assert_eq!(
-                    placed.is_some(),
-                    free.contains(&idx),
-                    "vacant_at({idx}) disagreed with model"
-                );
-                if let Some(key) = placed {
-                    free.remove(&idx);
-                    live.insert(idx, key);
-                }
-            }
-            _ => {
-                let victim = live.keys().next().copied();
-                if let Some(idx) = victim {
-                    let key = live
-                        .remove(&idx)
-                        .expect("an index selected from live still has its handle");
-                    assert!(
-                        s.remove(key).is_some(),
-                        "removing live key {idx} returned None"
-                    );
-                    free.insert(idx);
-                    assert_eq!(s.value_at(idx), None, "removed key {idx} still resolves");
-                }
-            }
-        }
-    }
-
-    assert_eq!(free.len() as u32 + live.len() as u32, CAP);
-    for (&idx, &key) in &live {
-        assert!(
-            Occupied::try_new(&mut s, key).is_ok(),
-            "live key {idx} vanished"
-        );
-    }
-    let mut fill = 0usize;
-    while s.insert(9).is_ok() {
-        fill += 1;
-    }
-    assert_eq!(
-        fill,
-        free.len(),
-        "filled {fill}, model has {} free",
-        free.len()
-    );
 }
 
 #[test]

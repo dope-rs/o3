@@ -120,7 +120,7 @@ fn prefix_length_bound() {
 #[test]
 fn splits_admitted_prefix() {
     // SAFETY: this unchanged literal has exactly the admitted five bytes.
-    const PREFIX: Prefix<'static, 5> = Prefix::from_raw(unsafe { Input::new(b"bytes") });
+    const PREFIX: Prefix<'static, 5> = unsafe { Input::<&[u8], 5>::new(b"bytes") }.into_prefix();
     let (first, rest) = PREFIX.split_first().expect("first byte");
     let (head, tail) = rest.split_array::<2>().expect("two byte header");
     let (last, empty) = tail.split_at(2).expect("complete tail");
