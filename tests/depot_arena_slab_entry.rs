@@ -6,19 +6,16 @@ static ALLOCATOR: Tracker = Tracker;
 use std::{
     cell::{self, Cell},
     collections::{BTreeSet, HashMap},
-    mem,
+    mem, ptr,
 };
 
-use common::{
-    Counted,
-    alloc::system::Tracker,
-    depot::model::Lcg,
-};
+use common::{Counted, alloc::system::Tracker, depot::model::Lcg};
 use o3::depot::{
     arena::slab::{
         self, external,
         key::{self, Generation, Handle, Observation},
         lookup,
+        raw::Occupied,
     },
     capacity::{self, Count},
 };
@@ -28,27 +25,27 @@ fn observes_physical_slots() {
     let mut table =
         (slab::Store::<u64, (), 2>::try_new(capacity::Count::new(1))).expect("slab allocation");
     assert_eq!(
-        slab::Occupied::try_at(&mut table, 1).err(),
+        Occupied::try_at(&mut table, 1).err(),
         Some(lookup::Error::Index {
             index: 1,
             capacity: Count::new(1)
         })
     );
     assert_eq!(
-        slab::Occupied::try_at(&mut table, 0).err(),
+        Occupied::try_at(&mut table, 0).err(),
         Some(lookup::Error::Free { index: 0 })
     );
     let first = (table.insert(7)).expect("first insertion");
     assert_eq!(table.remove(first), Some(7));
     assert!(
-        matches!(slab::Occupied::try_new(&mut table, first).map_err(o3::mem::Rejected::into_parts),
+        matches!(Occupied::try_new(&mut table, first).map_err(o3::mem::Rejected::into_parts),
                      Err((key, Observation::Free { actual })) if key == first && actual.get() == 2)
     );
     let second = (table.insert(11)).expect("second insertion");
-    let current = slab::Occupied::try_at(&mut table, 0).expect("occupied slot");
+    let current = Occupied::try_at(&mut table, 0).expect("occupied slot");
     assert_eq!((current.key(), current.remove()), (second, 11));
     assert_eq!(
-        slab::Occupied::try_at(&mut table, 0).err(),
+        Occupied::try_at(&mut table, 0).err(),
         Some(lookup::Error::Retired {
             index: 0,
             retired: ()
@@ -63,7 +60,7 @@ fn retains_reservations() {
     let key = key::Handle::from_parts(key::Parts::new(0, Generation::MIN));
     mem::forget(reserved);
     assert!(
-        slab::Occupied::try_new(&mut table, key).is_err_and(|error| error.into_parts()
+        Occupied::try_new(&mut table, key).is_err_and(|error| error.into_parts()
             == (
                 key,
                 Observation::Reserved {
@@ -72,7 +69,7 @@ fn retains_reservations() {
             ))
     );
     assert!(
-        (slab::Occupied::try_at(&mut table, key.index()).map(|entry| (*entry.get(), entry.key())))
+        (Occupied::try_at(&mut table, key.index()).map(|entry| (*entry.get(), entry.key())))
             == (Err(lookup::Error::Reserved { index: key.index() }))
     );
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
@@ -145,10 +142,9 @@ fn retains_occupancy() {
     use external::{errors, shared};
     use o3::depot::arena::slab::lookup;
 
-    let storage = shared::Storage::<usize, Generation<{ u8::MAX as u32 }>>::try_new(
-        capacity::Count::new(1),
-    )
-    .expect("shared storage allocation");
+    let storage =
+        shared::Storage::<usize, Generation<{ u8::MAX as u32 }>>::try_new(capacity::Count::new(1))
+            .expect("shared storage allocation");
     let vacant = (storage.vacancy()).expect("initial vacancy");
     let key = vacant.insert(11);
     let held = storage.try_entry(key);
@@ -224,7 +220,7 @@ fn matches_reference_set() {
                     let idx = key.index();
                     assert!(free.remove(&idx), "insert returned occupied slot {idx}");
                     assert!(live.insert(idx, key).is_none(), "duplicate insert at {idx}");
-                    assert!(matches!(slab::Occupied::try_new(&mut s, key),
+                    assert!(matches!(Occupied::try_new(&mut s, key),
                         Ok(entry) if *entry.get() == 1));
                 }
                 Err(_) => assert!(free.is_empty(), "insert failed with {} free", free.len()),
@@ -262,7 +258,7 @@ fn matches_reference_set() {
     assert_eq!(free.len() as u32 + live.len() as u32, CAP);
     for (&idx, &key) in &live {
         assert!(
-            slab::Occupied::try_new(&mut s, key).is_ok(),
+            Occupied::try_new(&mut s, key).is_ok(),
             "live key {idx} vanished"
         );
     }
@@ -288,7 +284,7 @@ fn restores_exact_identity() {
         (table.insert(37)).expect("three slots must insert"),
     );
     {
-        let entry = slab::Occupied::try_new(&mut table, middle)
+        let entry = Occupied::try_new(&mut table, middle)
             .expect("slab key must retain its original slot observation");
 
         let ((entry, prior), delta) = Tracker::measure(|| {
@@ -315,22 +311,26 @@ fn drop_retires_identity() {
     ))
     .expect("slab must allocate");
     let first = (table.insert(Counted(&drops))).expect("slab must retain capacity for this item");
-    {
+    let last = {
         let value = {
-            let entry = slab::Occupied::try_new(&mut table, first)
+            let mut entry = Occupied::try_new(&mut table, first)
                 .expect("slab key must retain its original slot observation");
-            let taken = entry.take();
-            taken.1
+            // SAFETY: move the value once before retiring its exact exclusive slot.
+            unsafe {
+                let value = ptr::read(entry.get_mut());
+                entry.release();
+                value
+            }
         };
         assert_eq!(value.0.get(), Some(0));
-        assert!(slab::Occupied::try_new(&mut table, first).is_err());
-    }
+        assert!(Occupied::try_new(&mut table, first).is_err());
+        (table.insert(Counted(&drops))).expect("slab must retain capacity for this item")
+    };
     assert_eq!(drops.get(), Some(1));
-    let last = (table.insert(Counted(&drops))).expect("slab must retain capacity for this item");
     assert_eq!(first.index(), last.index());
     assert!((first.generation()) != (last.generation()));
     {
-        let entry = slab::Occupied::try_new(&mut table, last)
+        let entry = Occupied::try_new(&mut table, last)
             .expect("slab key must retain its original slot observation");
         let taken = entry.take();
         assert_eq!(taken.1.0.get(), Some(1));
@@ -339,7 +339,7 @@ fn drop_retires_identity() {
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
     assert!(table.is_full());
     assert!(
-        slab::Occupied::try_new(&mut table, first)
+        Occupied::try_new(&mut table, first)
             .is_err_and(|error| matches!(error.error(), Observation::Retired { .. }))
     );
 }
@@ -355,13 +355,13 @@ fn forget_preserves_storage() {
             .expect("slab must allocate");
             let key =
                 (table.insert(Counted(&drops))).expect("slab must retain capacity for this item");
-            let entry = slab::Occupied::try_new(&mut table, key)
+            let entry = Occupied::try_new(&mut table, key)
                 .expect("slab key must retain its original slot observation");
 
             let (slot, value) = entry.take();
             mem::forget(slot);
             assert!(
-                slab::Occupied::try_new(&mut table, key)
+                Occupied::try_new(&mut table, key)
                     .is_err_and(|error| matches!(error.error(), Observation::Reserved { .. }))
             );
             assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);

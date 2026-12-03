@@ -1,4 +1,4 @@
-use std::{convert::Infallible, marker, mem, num, ptr};
+use std::{borrow::Borrow, convert::Infallible, marker, mem, num, ptr};
 
 use crate::{
     alloc,
@@ -411,7 +411,7 @@ impl<P> Table<P> {
     /// The unchanged directory retains at least one initialized payload.
     pub(in crate::depot::map) unsafe fn minimum<K: Ord + ?Sized>(&self) -> Occupied
     where
-        P: std::borrow::Borrow<K>,
+        P: Borrow<K>,
     {
         let mut index = 0;
         // SAFETY: an occupied bucket exists before the retained directory ends.
@@ -421,13 +421,11 @@ impl<P> Table<P> {
         let mut selected = unsafe { Occupied::new(index) };
         for index in index + 1..self.buckets {
             if unsafe { self.is_occupied(index) } {
-                let candidate = unsafe { Occupied::new(index) };
-                let value =
-                    <P as std::borrow::Borrow<K>>::borrow(unsafe { self.payload(&candidate) });
-                let minimum =
-                    <P as std::borrow::Borrow<K>>::borrow(unsafe { self.payload(&selected) });
+                let bucket = unsafe { Occupied::new(index) };
+                let value = <P as Borrow<K>>::borrow(unsafe { self.payload(&bucket) });
+                let minimum = <P as Borrow<K>>::borrow(unsafe { self.payload(&selected) });
                 if value < minimum {
-                    selected = candidate;
+                    selected = bucket;
                 }
             }
         }

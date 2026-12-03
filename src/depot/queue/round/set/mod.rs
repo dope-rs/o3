@@ -75,7 +75,7 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
     unsafe fn live<P>(&mut self, index: links::Index, phase: P) -> Occupied<'_, T, Tag, P, MAX> {
         // SAFETY: this original exclusive set loan retains its initialized resident.
         let live = unsafe { depot::raw::Proof::new((&mut self.values, index)) };
-        let entry = slab::Occupied::from_live::<P>(live).entry;
+        let entry = slab::raw::Occupied::from_live::<P>(live).entry;
         Occupied {
             entry,
             order: &self.order,
@@ -103,7 +103,7 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
         let (set, key) = proof.into_inner();
         let index = unsafe { links::Index::new_usize(key.index() as usize) };
         let entry =
-            slab::Occupied::try_from(unsafe { depot::raw::Proof::new((&mut set.values, key)) })?;
+            slab::raw::Occupied::try_from(unsafe { depot::raw::Proof::new((&mut set.values, key)) })?;
         Ok(Occupied {
             entry: entry.entry,
             order: &set.order,

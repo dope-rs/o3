@@ -12,6 +12,7 @@ use o3::depot::{
         self, entries,
         external::{self, shared},
         key::{Generation, Parts},
+        raw::Occupied,
     },
     capacity::{self, Count},
     index::Initialized,
@@ -65,7 +66,7 @@ fn reuse_and_capacity() {
     // SAFETY: this original table retains the admitted value unchanged.
     assert_eq!(unsafe { *value }, "B");
     {
-        let mut entry = slab::Occupied::at(&mut slab, last.index()).expect("last slot");
+        let mut entry = Occupied::at(&mut slab, last.index()).expect("last slot");
         assert_eq!(entry.key(), last);
         *entry.get_mut() = "C";
     }

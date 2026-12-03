@@ -11,7 +11,7 @@ use common::{
 };
 use o3::depot::{
     self,
-    arena::slab::{self, entries, key},
+    arena::slab::{self, entries, key, raw::Occupied},
     capacity,
     index::Access as _,
     queue::links,
@@ -42,8 +42,8 @@ fn identity_follows_insert() {
     let live = (table.insert(2)).expect("vacant slot after discarded staging");
     assert_eq!(stale.index(), live.index());
     assert_eq!(live.generation().get(), 3);
-    assert!(slab::Occupied::try_new(&mut table, stale).is_err());
-    assert!(matches!(slab::Occupied::try_new(&mut table, live), Ok(entry) if *entry.get() == 2));
+    assert!(Occupied::try_new(&mut table, stale).is_err());
+    assert!(matches!(Occupied::try_new(&mut table, live), Ok(entry) if *entry.get() == 2));
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn keeps_allocation_layout() {
     );
     assert_eq!(
         mem::size_of::<
-            slab::Occupied<'static, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>,
+            Occupied<'static, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>,
         >(),
         16
     );
@@ -179,8 +179,8 @@ fn keeps_disjoint_slots() {
         next
     });
     assert_eq!(hot, [0; 4]);
-    assert!(matches!(slab::Occupied::try_new(&mut table, old), Ok(entry) if *entry.get() == 22));
-    assert!(matches!(slab::Occupied::try_new(&mut table, next), Ok(entry) if *entry.get() == 33));
+    assert!(matches!(Occupied::try_new(&mut table, old), Ok(entry) if *entry.get() == 22));
+    assert!(matches!(Occupied::try_new(&mut table, next), Ok(entry) if *entry.get() == 33));
     table.insert(44).expect("returned reservation");
     table.insert(55).expect("returned reservation");
     assert_eq!(table.insert(66), Err(66));
@@ -232,29 +232,29 @@ fn retains_owner_and_plane() {
                 <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
             ))
         };
-        let mut slot: slab::Occupied<'_, u64> = slab::Occupied::from_live::<Sent>(live);
+        let mut slot: Occupied<'_, u64> = Occupied::from_live::<Sent>(live);
         assert_eq!(*slot.get(), 17);
         *slot.get_mut() = 43;
         context += 1;
         let observed = slot.key();
         let (vacant, value) = slot.take();
-        let slot: slab::Occupied<'_, u64> = vacant.occupy(value);
+        let slot: Occupied<'_, u64> = vacant.occupy(value);
         (slot.remove(), observed)
     });
     assert_eq!((value, context), (43, 30));
     assert!((observed) == (key));
     assert_eq!(delta, [0, 0, 0, 0]);
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
-    assert!(slab::Occupied::try_new(&mut table, key).is_err());
+    assert!(Occupied::try_new(&mut table, key).is_err());
     let reused = (table.insert(71)).expect("removal must release the slot");
     assert_eq!(reused.index(), key.index());
     assert!((reused.generation()) != (key.generation()));
-    assert!(matches!(slab::Occupied::try_new(&mut table, reused), Ok(entry) if *entry.get() == 71));
+    assert!(matches!(Occupied::try_new(&mut table, reused), Ok(entry) if *entry.get() == 71));
 }
 
 fn into_occupied<T>(
     entry: slab::Entry<'_, T>,
-) -> Option<slab::Occupied<'_, T, (), { u32::MAX }, entries::Exclusive, 1, false>> {
+) -> Option<Occupied<'_, T, (), { u32::MAX }, entries::Exclusive, 1, false>> {
     match entry {
         slab::Entry::Occupied(entry) => Some(entry),
         _ => None,

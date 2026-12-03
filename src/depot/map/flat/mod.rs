@@ -1,4 +1,4 @@
-use std::{marker, mem};
+use std::{borrow::Borrow, marker, mem};
 
 use crate::{
     alloc,
@@ -93,7 +93,7 @@ impl<V, C: depot::raw::Count> Table<V, C> {
     }
 
     /// Returns the minimum occupied entry when a new key exceeds logical capacity.
-    pub fn entry_or_minimum<K: Ord + ?Sized>(
+    pub fn entry_or_min<K: Ord + ?Sized>(
         &mut self,
         hash: u64,
         matches: impl Fn(&V) -> bool,
@@ -102,7 +102,7 @@ impl<V, C: depot::raw::Count> Table<V, C> {
         map::Found<&mut Self>,
     >
     where
-        V: std::borrow::Borrow<K>,
+        V: Borrow<K>,
     {
         const { assert!(C::MIN != 0) };
         // SAFETY: the nonzero logical capacity retains a spare physical bucket.
