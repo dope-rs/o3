@@ -9,9 +9,9 @@ use std::{
 
 use crate::{
     alloc::{self, tail},
-    base::cell::{brand, region},
+    base::cell::region,
     buffer::storage::{
-        provided::{self, account, fixed, view},
+        provided::{self, account, view},
         regions,
     },
     buffer::{self, bytes, resident, storage, write::consume},
@@ -45,6 +45,12 @@ struct Header<C, L: Layout, S = MaybeUninit<State<L>>> {
 pub struct Scope<'d, T, L: Layout> {
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
     slots: slice::Iter<'d, Slot<T, L>>,
+}
+
+/// All slots are occupied or awaiting return to this arena's free list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Full {
+    pub capacity: num::NonZero<u32>,
 }
 
 pub struct Allocation<T, C, L: Layout> {
@@ -84,7 +90,8 @@ impl<T, C, L: Layout> Arena<T, C, L> {
             let (arena, state) = input.get_mut();
             // SAFETY: the complete generative call borrows this inactive allocation;
             // the hidden scope reclaims every issued capability before it returns.
-            let (root, scope) = unsafe { arena.enter(arena.capacity().get(), resident) };
+            let root = unsafe { arena.prepare(arena.capacity().get(), resident) };
+            let scope = root.scope();
             let result = run(token, root, state.as_mut());
             for _item in scope {}
             result
@@ -105,31 +112,26 @@ impl<T, C, L: Layout> Allocation<T, C, L> {
 }
 
 impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
-    /// Limits distinct accounted slots to `accounts`, capped by this arena's capacity.
-    pub fn run<S, O: fixed::Operation<S, T, C>>(
-        &mut self,
-        state: pin::Pin<&mut S>,
-        accounts: u32,
-        terminal: &mut O::Terminal,
-        op: O,
-    ) -> O::Output {
+    /// # Safety
+    /// Retain this inactive arena for one generative scope. End all native and
+    /// issued access before reclaiming it, while every paying budget remains live.
+    pub unsafe fn enter(&mut self, accounts: u32) -> Root<'_, T, C, ()> {
         let resident = self.context().resident();
-        let mut input = (self, state, terminal);
-        brand::Identity::scope_pinned(pin::Pin::new(&mut input), |token, regions, input| {
-            let (arena, state, terminal) = input.get_mut();
-            // SAFETY: this sole generation borrow retains the allocation until
-            // the operation ends and the hidden scope reclaims every slot.
-            let (arena, scope) = unsafe { arena.enter(accounts, resident) };
-            let terminal = fixed::Loan {
-                target: &mut **terminal,
-                brand: regions.0.proof(),
-            };
-            let (output, mut end) = op.run(token, regions, arena, state.as_mut(), terminal);
-            for item in scope {
-                end.release(item.into_inner());
-            }
-            output
-        })
+        // SAFETY: the caller retains the generation; this exact context supplies its ceiling.
+        unsafe { self.prepare(accounts, resident) }
+    }
+
+    /// # Safety
+    /// Native completion ended every projection, account and root borrow from enter.
+    /// Reclaim once before reentry or release, with the original paying budgets live.
+    pub unsafe fn refund_ended(&mut self) {
+        let pointer = tail::View::new(&self.entries).as_ptr();
+        let root: Root<'_, T, C, ()> = Root {
+            // SAFETY: enter initialized this exact header and every slot; no access survives.
+            view: unsafe { tail::View::from_raw(pointer) },
+            slots: marker::PhantomData,
+        };
+        for _item in root.scope() {}
     }
 }
 
@@ -138,8 +140,7 @@ impl<'d, T, L: Layout> Iterator for Scope<'d, T, L> {
 
     fn next(&mut self) -> Option<Self::Item> {
         for slot in self.slots.by_ref() {
-            // SAFETY: the callback ended all issued access; budgets and the
-            // operation's final authority remain alive throughout reclamation.
+            // SAFETY: all issued access ended; original paying budgets remain live.
             if let Some(item) = unsafe { Entry::revoke(slot) } {
                 return Some(item);
             }
@@ -160,7 +161,8 @@ impl<T, C> Arena<T, C> {
     pub unsafe fn enter_scope(&mut self) -> (Root<'_, T, C>, Scope<'_, T, cell::Cell<u32>>) {
         // SAFETY: the caller retains this inactive arena and executes the
         // returned terminal after all issued access ends, before releasing it.
-        unsafe { self.enter(self.capacity().get(), ()) }
+        let root = unsafe { self.prepare(self.capacity().get(), ()) };
+        (root, root.scope())
     }
 
     pub fn scope<S, R>(
@@ -222,11 +224,7 @@ impl<T, C, L: Layout> Arena<T, C, L> {
     /// # Safety
     /// Retain this inactive arena until all issued access ends and the scope is fully consumed.
     /// Fixed `resident` equals this context's admitted ceiling; budgets outlive reclamation.
-    pub(super) unsafe fn enter<'d>(
-        &'d mut self,
-        limit: u32,
-        resident: L::Shared,
-    ) -> (Root<'d, T, C, L>, Scope<'d, T, L>) {
+    unsafe fn prepare<'d>(&'d mut self, limit: u32, resident: L::Shared) -> Root<'d, T, C, L> {
         const {
             assert!(size_of::<Header<C, L>>() == size_of::<Header<C, L, State<L>>>());
             assert!(align_of::<Header<C, L>>() == align_of::<Header<C, L, State<L>>>());
@@ -262,25 +260,23 @@ impl<T, C, L: Layout> Arena<T, C, L> {
             free = Some(entry);
         }
         header.state.free.set(free);
-        // SAFETY: every Entry is initialized; the remaining Slot fields are
-        // PhantomData and UnsafeCell<MaybeUninit<T>>, which admit uninitialized bytes.
-        let slots =
-            unsafe { slice::from_raw_parts(values.as_ptr().cast::<Slot<T, L>>(), values.len()) };
-        (
-            Root {
-                // SAFETY: this original allocation now contains the admitted active layout.
-                view: unsafe { tail::View::from_raw(pointer) },
-                slots: marker::PhantomData,
-            },
-            Scope {
-                scope: marker::PhantomData,
-                slots: slots.iter(),
-            },
-        )
+        Root {
+            // SAFETY: every Entry is initialized; the remaining Slot fields admit
+            // uninitialized bytes. This allocation retains its exact active layout.
+            view: unsafe { tail::View::from_raw(pointer) },
+            slots: marker::PhantomData,
+        }
     }
 }
 
 impl<'d, T, C, L: Layout> Root<'d, T, C, L> {
+    fn scope(self) -> Scope<'d, T, L> {
+        Scope {
+            scope: marker::PhantomData,
+            slots: self.view.as_slice().iter(),
+        }
+    }
+
     pub fn context(&self) -> &'d C {
         &self.view.header().context
     }
@@ -331,8 +327,8 @@ impl<'d, T, C> Root<'d, T, C> {
 }
 
 impl<'d, T, C> Root<'d, T, C, ()> {
-    pub fn try_vacant(&self) -> Result<Vacant<'d, T, (), &'d C>, fixed::Full> {
-        self.next_free(self.context()).ok_or(fixed::Full {
+    pub fn try_vacant(&self) -> Result<Vacant<'d, T, (), &'d C>, Full> {
+        self.next_free(self.context()).ok_or(Full {
             capacity: self.capacity(),
         })
     }

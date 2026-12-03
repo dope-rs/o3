@@ -577,19 +577,6 @@ pub struct Shared<'source, Tag = (), M = lease::Sealed> {
 }
 
 impl<'source, Tag, M> Shared<'source, Tag, M> {
-    pub fn reserve<SourceTag>(
-        source: &'source quota::Ledger<SourceTag>,
-        count: usize,
-    ) -> Option<Self> {
-        let source = &source.remaining;
-        source.reserve(count).ok()?;
-        Some(Self {
-            source,
-            remaining: quota::Ledger::new(count),
-            mode: marker::PhantomData,
-        })
-    }
-
     pub fn reserve_up<SourceTag>(source: &'source quota::Ledger<SourceTag>, limit: usize) -> Self {
         Self {
             source: &source.remaining,
@@ -611,7 +598,23 @@ impl<'source, Tag, M> Shared<'source, Tag, M> {
     }
 }
 
-impl<Tag> Shared<'_, Tag, lease::Open> {
+impl<'source, Tag> Shared<'source, Tag, lease::Open> {
+    /// Reserves `limit - 1` refundable units; `debit` charges one more unit.
+    pub fn reserve<SourceTag>(
+        source: &'source quota::Ledger<SourceTag>,
+        limit: NonZero<usize>,
+        debit: bool,
+    ) -> Option<Self> {
+        let unused = limit.get() - 1;
+        let source = &source.remaining;
+        source.reserve(unused + usize::from(debit)).ok()?;
+        Some(Self {
+            source,
+            remaining: quota::Ledger::new(unused),
+            mode: marker::PhantomData,
+        })
+    }
+
     /// # Safety
     /// `unused` is this reservation's exact unused quota, excluding outstanding debits.
     pub unsafe fn settle(&mut self, unused: usize) {

@@ -18,9 +18,6 @@ pub mod key;
 pub mod lookup;
 pub mod raw;
 
-mod entry;
-pub use entry::anchor::Anchor;
-
 /// Why no identity can currently be reserved from a slab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Vacancy {
@@ -104,10 +101,10 @@ where
 
     pub fn vacant(
         self: Pin<&mut Self>,
-    ) -> Option<slab::Anchor<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
+    ) -> Option<slab::raw::Anchor<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
         let store = self.into_ref().get_ref();
         // SAFETY: the retained store came from this exclusive pinned loan.
-        Some(unsafe { slab::Anchor::pinned(store.core.free()?) })
+        Some(unsafe { slab::raw::Anchor::pinned(store.core.free()?) })
     }
 
     pub fn anchor(

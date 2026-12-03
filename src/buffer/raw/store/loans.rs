@@ -1,4 +1,8 @@
-use crate::buffer::{self, bytes::bounded, storage::provided};
+use crate::buffer::{
+    self,
+    bytes::bounded,
+    storage::{self, provided},
+};
 
 // SAFETY: mutable access reborrows this exact slice while its slot edge remains in place.
 unsafe impl<O> buffer::raw::Mutable for provided::raw::Slice<&mut [u8], O> where
@@ -60,4 +64,23 @@ where
 unsafe impl<L: provided::raw::Layout> buffer::raw::Split
     for bounded::Value<provided::raw::Slice<&'_ mut [u8], &'_ provided::raw::Owner<'_, L>>>
 {
+}
+
+// SAFETY: the original slice admits the exact disjoint prefix while retaining
+// its owner and initialized suffix; the bound adds no extent or ownership change.
+unsafe impl<L: provided::raw::Layout> buffer::raw::Split
+    for bounded::Value<provided::raw::Slice<&'_ mut [u8], provided::raw::Owner<'_, L>>>
+{
+}
+
+// SAFETY: conversion moves the same bounded extent and provided owner without
+// allocating, copying bytes, cloning an edge or changing its return queue.
+unsafe impl<'d, L: provided::raw::Layout> buffer::raw::Freeze
+    for bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
+{
+    type Output = bounded::Value<storage::Shared<provided::raw::Owner<'d, L>>>;
+
+    fn freeze(self) -> Self::Output {
+        self.into()
+    }
 }

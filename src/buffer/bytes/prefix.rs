@@ -1,24 +1,21 @@
 use std::array;
 
 use crate::{
-    base::num::bounded::raw::U32,
-    buffer::{bytes::bounded, storage::inline, write::consume},
+    base::num::bounded,
+    buffer::{storage::inline, write::consume},
 };
 
 /// A borrowed byte prefix whose length is at most `MAX`.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Prefix<'a, const MAX: usize>(&'a [u8]);
+pub struct Prefix<'a, const MAX: usize>(pub(in crate::buffer::bytes) &'a [u8]);
 
 impl<'a, const MAX: usize> Prefix<'a, MAX> {
-    /// Retains the original source and its already established extent bound.
-    pub const fn from_raw(proof: bounded::raw::Input<&'a [u8], MAX>) -> Self {
-        Self(proof.into_slice())
-    }
-
     /// Preserves the prefix's static length bound without checking its value.
-    pub const fn len<const END: u32>(&self) -> U32<0, END> {
-        bounded::raw::Input::prefix(self)
+    pub const fn len<const END: u32>(&self) -> bounded::raw::U32<0, END> {
+        const { assert!(MAX <= END as usize) };
+        // SAFETY: this immutable prefix retains len <= MAX <= END.
+        unsafe { bounded::raw::U32::from_proven(self.0.len() as u32) }
     }
 
     pub fn try_new(bytes: &'a [u8]) -> Result<Self, consume::Error> {

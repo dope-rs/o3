@@ -26,8 +26,9 @@ impl<T, const MAX: usize> Input<T, MAX> {
 }
 
 impl<'a, const MAX: usize> Input<&'a [u8], MAX> {
-    pub(in crate::buffer) const fn into_slice(self) -> &'a [u8] {
-        self.0
+    /// Transfers the unchanged source and its admitted extent into a borrowed prefix.
+    pub const fn into_prefix(self) -> bytes::Prefix<'a, MAX> {
+        bytes::Prefix(self.0)
     }
 }
 
@@ -48,18 +49,6 @@ impl<T: AsRef<[u8]>> Input<T> {
         let len = value.as_ref().len();
         // SAFETY: admission proves this stable extent fits the signed byte count
         // domain, so conversion preserves the exact u32 value.
-        unsafe { bounded::raw::U32::from_proven(len as u32) }
-    }
-}
-
-impl Input<&[u8]> {
-    pub(in crate::buffer) const fn prefix<const MAX: usize, const END: u32>(
-        prefix: &bytes::Prefix<'_, MAX>,
-    ) -> bounded::raw::U32<0, END> {
-        const { assert!(MAX <= END as usize) };
-        let len = prefix.as_slice().len();
-        // SAFETY: the immutable prefix retains len <= MAX, and the const bound
-        // proves MAX <= END, so conversion preserves the exact u32 value.
         unsafe { bounded::raw::U32::from_proven(len as u32) }
     }
 }
