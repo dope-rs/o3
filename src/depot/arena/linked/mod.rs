@@ -27,19 +27,16 @@ impl<'a, T, Tag> Iter<'a, T, Tag> {
     /// # Safety
     /// Reachable nodes form one acyclic live partition of `store`; values remain
     /// shared and initialized and links unchanged for `'a`, even if the store outlives it.
-    pub(crate) unsafe fn new(
-        store: &'a raw::Store<T>,
-        current: raw::Index<Tag>,
-    ) -> Self {
+    pub(crate) unsafe fn new(store: &'a raw::Store<T>, current: raw::Index<Tag>) -> Self {
         Self { store, current }
     }
 
     /// # Safety
     /// The traversal's current index names a live node in its admitted partition.
     pub(crate) unsafe fn next_live(&mut self) -> &'a T {
-        let item = unsafe { self.store.value(self.current) };
-        self.current = unsafe { self.store.next(self.current) };
-        item
+        let slot = unsafe { self.store.slot(self.current.raw()) };
+        self.current = slot.next();
+        unsafe { &*slot.value_ptr() }
     }
 }
 

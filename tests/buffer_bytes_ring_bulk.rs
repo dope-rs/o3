@@ -13,7 +13,7 @@ fn bulk_wraps() {
     for capacity in 1..=13 {
         let capacity = NonZero::new(capacity).expect("nonzero capacity");
         let plan = reserve::Plan::<0>::new(capacity).expect("small allocation");
-        let mut ring = reserve::Ring::try_new(plan).expect("ring allocation");
+        let mut ring = reserve::raw::Ring::try_new(plan).expect("ring allocation");
         let mut model = VecDeque::with_capacity(capacity.get());
         let ((), activity) = Tracker::count(|| {
             for turn in 0..64 {

@@ -5,11 +5,7 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{cell::Cell, collections::VecDeque, mem, num};
 
-use common::{
-    Counted, Order,
-    alloc::system::Tracker,
-    depot::model::{Lcg, drops::Tracked},
-};
+use common::{Counted, Order, alloc::system::Tracker, depot::model::Lcg};
 use o3::depot::{
     capacity::Count,
     queue::ring::{self, inline},

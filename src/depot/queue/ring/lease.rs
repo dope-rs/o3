@@ -8,15 +8,27 @@ pub struct Lease<'a, T> {
 
 impl<T> Lease<'_, T> {
     pub fn push_back(self, value: T) {
-        let Self { pool } = self;
-        // SAFETY: this affine lease excludes one slot from every other reservation.
-        unsafe { crate::depot::raw::RingCell::insert::<false>(pool, value) };
+        self.pool.state.set(self.write::<false>(value));
     }
 
     pub fn push_front(self, value: T) {
-        let Self { pool } = self;
-        // SAFETY: this affine lease excludes one slot from every other reservation.
-        unsafe { crate::depot::raw::RingCell::insert::<true>(pool, value) };
+        self.pool.state.set(self.write::<true>(value));
+    }
+
+    fn write<const FRONT: bool>(&self, value: T) -> ring::State<u32> {
+        let pool = self.pool;
+        let mut state = pool.state.get();
+        // SAFETY: this affine lease owns one vacant slot; the pool lends no payload references.
+        let index = unsafe { state.push::<FRONT>(pool.capacity()) };
+        unsafe {
+            pool.block
+                .as_ptr()
+                .add(index)
+                .cast_mut()
+                .cast::<T>()
+                .write(value)
+        };
+        state
     }
 
     pub fn release(self) {

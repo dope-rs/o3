@@ -61,7 +61,7 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
     ) -> Self {
         let (owner, index) = live.into_inner();
         // SAFETY: this original proof retains the exclusive initialized stamped slot.
-        Self::new(unsafe { owner.inner.core.project(index) })
+        Self::new(unsafe { owner.core.project(index) })
     }
 
     pub fn is_full(&self) -> bool {
@@ -104,7 +104,7 @@ impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> 
 
     pub fn forget(self) {
         // SAFETY: this operation transfers payload destruction and retires its reservation.
-        drop(unsafe { self.entry.detach().phase::<false, true>() });
+        unsafe { self.entry.release() };
     }
 
     pub fn allocated(
@@ -116,7 +116,7 @@ impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> 
         let (owner, index) = proof.into_inner();
         // SAFETY: the original allocated proof retains this exact backing slot.
         Ok(Self::new(
-            unsafe { entries::Occupied::allocated(&owner.inner.core, index) }?.take(),
+            unsafe { entries::Occupied::allocated(&owner.core, index) }?.take(),
         ))
     }
 

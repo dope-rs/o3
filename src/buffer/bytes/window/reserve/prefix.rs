@@ -3,12 +3,12 @@ use crate::buffer::bytes::window::reserve;
 /// An unchanged, bounded prefix of one exclusively borrowed ring.
 #[must_use = "commit consumes the selected prefix; dropping it leaves the ring unchanged"]
 pub struct Prefix<'a, const N: usize> {
-    ring: &'a mut reserve::Ring<N>,
+    ring: &'a mut reserve::raw::Ring<N>,
     len: usize,
 }
 
 impl<'a, const N: usize> Prefix<'a, N> {
-    pub fn new(ring: &'a mut reserve::Ring<N>, max: usize) -> Self {
+    pub fn new(ring: &'a mut reserve::raw::Ring<N>, max: usize) -> Self {
         let len = ring.len().min(max);
         Self { ring, len }
     }
@@ -33,7 +33,7 @@ impl<'a, const N: usize> Prefix<'a, N> {
         self.len = self.len.min(max);
     }
 
-    pub fn commit(self) -> &'a mut reserve::Ring<N> {
+    pub fn commit(self) -> &'a mut reserve::raw::Ring<N> {
         self.ring.consume(self.len);
         self.ring
     }

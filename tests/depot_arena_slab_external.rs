@@ -501,8 +501,8 @@ fn advances_past_retired() {
     assert!(slab.is_full());
 
     let (slab,) = (({
-        let actual: Result<slab::Cell<u32, Short, 3, false>, _> =
-            slab::Cell::<u32, Short, 3, false>::try_new(Count::new(2));
+        let actual: Result<slab::Cell<u32, Short, 3>, _> =
+            slab::Cell::<u32, Short, 3>::try_new(Count::new(2));
         actual
     })
     .expect("the two-slot short-generation cell slab must allocate"),);

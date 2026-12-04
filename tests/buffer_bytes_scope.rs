@@ -16,7 +16,7 @@ use o3::{
         bytes::{
             scope,
             scope::Source as _,
-            window::reserve::{self, Append, Plan, Prefix, Ring},
+            window::reserve::{self, Append, Plan, Prefix, raw::Ring},
         },
         pool, resident, storage,
         write::consume,
@@ -312,7 +312,7 @@ fn clones_scoped_ranges() {
 fn finishes_in_place() {
     let plan = (reserve::Plan::<17>::new(NonZero::<usize>::MIN.saturating_add(31)))
         .expect("the ring plan must fit");
-    let mut ring = (reserve::Ring::try_new(plan))
+    let mut ring = (reserve::raw::Ring::try_new(plan))
         .expect("the ring must allocate before measuring publication");
     let (result, activity) = Tracker::activity(|| {
         reserve::Append::try_new(&mut ring, [&b"head"[..], &b"body"[..]], 32)?.commit();
@@ -332,10 +332,10 @@ fn allocates_one_buffer() {
     let plan = (reserve::Plan::<17>::new(NonZero::<usize>::MIN.saturating_add(31)))
         .expect("the ring plan must fit");
     let (failed, activity) =
-        Tracker::activity(|| Tracker::fail_after(0, || reserve::Ring::try_new(plan)));
+        Tracker::activity(|| Tracker::fail_after(0, || reserve::raw::Ring::try_new(plan)));
     assert!(matches!(failed, Err(alloc::Exhausted)));
     assert!(activity == Activity::default());
-    let (created, activity) = Tracker::activity(|| reserve::Ring::try_new(plan));
+    let (created, activity) = Tracker::activity(|| reserve::raw::Ring::try_new(plan));
     let ring = (created).expect("the ring must allocate after failure injection ends");
     assert_eq!(activity.allocations, 1);
     assert_eq!(activity.allocated_bytes, 49);

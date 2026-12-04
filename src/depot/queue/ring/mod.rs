@@ -123,7 +123,7 @@ impl<T> Fifo<T> {
             return None;
         }
         // SAFETY: this nonempty FIFO's shared borrow retains its initialized head.
-        Some(unsafe { &*self.block.as_ptr().add(self.state.head()).cast::<T>() })
+        Some(unsafe { crate::depot::raw::RingEdit::first(self) })
     }
 
     pub fn get(&self, index: usize) -> Option<&T> {
@@ -158,13 +158,7 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Front<'a, S> {
 
     pub fn get(&self) -> &S::Item {
         // SAFETY: Front retains the exact initialized head and original owner.
-        unsafe {
-            &*self
-                .source
-                .entries()
-                .add(self.source.state().head())
-                .cast::<S::Item>()
-        }
+        unsafe { self.source.first() }
     }
 
     pub fn get_mut(&mut self) -> &mut S::Item {
@@ -208,10 +202,6 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Front<'a, S> {
 }
 
 impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Vacant<'a, S> {
-    pub(in crate::depot) fn into_source(self) -> &'a mut S {
-        self.source
-    }
-
     /// # Safety
     /// This exact exclusive source retains one vacant slot.
     pub(in crate::depot) unsafe fn new(source: &'a mut S) -> Self {
@@ -219,11 +209,20 @@ impl<'a, S: crate::depot::raw::RingEdit + ?Sized> Vacant<'a, S> {
     }
 
     pub fn push_back(self, value: S::Item) {
-        crate::depot::raw::RingEdit::push::<false>(self, value);
+        self.slot::<false>().write(value);
     }
 
     pub fn push_front(self, value: S::Item) {
-        crate::depot::raw::RingEdit::push::<true>(self, value);
+        self.slot::<true>().write(value);
+    }
+
+    fn slot<const FRONT: bool>(self) -> &'a mut mem::MaybeUninit<S::Item> {
+        // SAFETY: the consumed vacancy retains this exclusive owner and one spare slot.
+        unsafe {
+            let (state, entries) = self.source.parts_mut();
+            let index = state.push::<FRONT>(entries.len());
+            entries.get_unchecked_mut(index)
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{mem, num::NonZero, ops};
+use std::{mem, num::NonZero, ops, ptr};
 
 use crate::{
     buffer::{self, resident, storage, storage::range, write::consume},
@@ -245,3 +245,72 @@ const _: () = {
             == size_of::<Input<&'static mut Vec<u8>, ops::Range<usize>>>()
     );
 };
+
+// SAFETY: admission retains this exact initialized slice exclusively.
+unsafe impl buffer::raw::Consume for &mut [u8] {
+    fn consume<const MAX: u32>(prefix: Input<&mut Self, Prefix<MAX>>) {
+        let (target, end) = prefix.into_parts();
+        let bytes = mem::take(target);
+        // SAFETY: the source-bound end is within this unchanged slice.
+        *target = unsafe { bytes.get_unchecked_mut(end.count().get() as usize..) };
+    }
+}
+
+// SAFETY: the stronger cursor contract requires this stable-source contract.
+unsafe impl<T: buffer::raw::Consume> buffer::raw::Source for T {}
+
+// SAFETY: this immutable borrow preserves the owner's visible range and contents.
+unsafe impl buffer::raw::Source for &storage::Shared {}
+
+// SAFETY: shared access through this exclusive loan preserves the owner's range and contents.
+unsafe impl buffer::raw::Source for &mut storage::Shared<resident::State<'_>> {}
+
+// SAFETY: shared access preserves the slice's exact range and contents.
+unsafe impl buffer::raw::Source for [u8] {}
+
+// SAFETY: shared access preserves the array's complete range and contents.
+unsafe impl<const N: usize> buffer::raw::Source for [u8; N] {}
+
+// SAFETY: the immutable borrow preserves the exact slice and its contents.
+unsafe impl buffer::raw::Source for &[u8] {}
+
+// SAFETY: the immutable borrow preserves the exact array and its contents.
+unsafe impl<const N: usize> buffer::raw::Source for &[u8; N] {}
+
+// SAFETY: shared access cannot mutate Vec; its Sink implementation only appends.
+unsafe impl buffer::raw::Source for Vec<u8> {}
+
+// SAFETY: Vec's byte projection returns its existing initialized range unchanged.
+unsafe impl buffer::raw::Mutable for Vec<u8> {}
+
+// SAFETY: reborrowing this exclusive slice preserves its descriptor and contents.
+unsafe impl buffer::raw::Mutable for &mut [u8] {}
+
+// SAFETY: the exclusive slice retains its initialized range and original borrow.
+unsafe impl buffer::raw::Store for &mut [u8] {
+    fn empty() -> Option<Self> {
+        Some(&mut [])
+    }
+
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>) {
+        let (target, range) = slice.into_parts();
+        let bytes = mem::take(target);
+        // SAFETY: this admitted range belongs to the unchanged exclusive slice.
+        *target = unsafe { bytes.get_unchecked_mut(range) };
+    }
+}
+
+// SAFETY: shared Vec access preserves its bytes; projection keeps its allocation.
+unsafe impl buffer::raw::Store for Vec<u8> {
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>) {
+        let (target, range) = slice.into_parts();
+        let len = range.end - range.start;
+        if range.start != 0 {
+            let pointer = target.as_mut_ptr();
+            // SAFETY: the retained selection proves this initialized range;
+            // copying to its prefix stays in the same allocation and may overlap.
+            unsafe { ptr::copy(pointer.add(range.start), pointer, len) };
+        }
+        target.truncate(len);
+    }
+}

@@ -1,5 +1,8 @@
 use std::num::NonZero;
 
+mod transfer;
+pub(in crate::buffer) use transfer::Transfer;
+
 use crate::mem::credit;
 use storage::{alloc, regions};
 

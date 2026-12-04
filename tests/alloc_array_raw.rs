@@ -13,6 +13,15 @@ use o3::alloc::{self, raw::Shape as _};
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
+fn releases_unpublished() {
+    let bytes = Rows.layout().size();
+    let ((), activity) = Tracker::measure(|| {
+        hint::black_box(alloc::raw::Uninit::try_new(Rows).expect("representable layout"));
+    });
+    assert_eq!(activity, [1, bytes, 1, bytes]);
+}
+
+#[test]
 fn planes_own_roots() {
     let drops = cell::Cell::new(Some(0));
     let calls = cell::Cell::new(0);

@@ -21,7 +21,7 @@ use o3::mem::slot;
 
 #[test]
 fn staging_is_unpublished() {
-    let slab = (slab::Cell::<u32, (), { u32::MAX }, false>::try_new(Count::new(1)))
+    let slab = (slab::Cell::<u32, (), { u32::MAX }>::try_new(Count::new(1)))
         .expect("the cell slab must admit one slot");
     assert_eq!(slab.capacity(), 1);
     let vacancy = (slab.vacancy()).expect("the initial slot is vacant");

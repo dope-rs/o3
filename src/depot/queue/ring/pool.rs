@@ -35,7 +35,14 @@ impl<T> Pool<T> {
 
     /// Transfers the front value and its capacity into a retained reservation.
     pub fn take_front(&self) -> Option<(T, ring::Lease<'_, T>)> {
-        let value = crate::depot::raw::RingCell::take_front(self)?;
+        let mut state = self.state.get();
+        if state.is_empty() {
+            return None;
+        }
+        // SAFETY: nonempty state admits this initialized front; no resident loan escapes the pool.
+        let index = unsafe { state.pop_front(self.capacity()) };
+        let value = unsafe { (*self.block.as_ptr().add(index)).assume_init_read() };
+        self.state.set(state);
         Some((value, ring::Lease { pool: self }))
     }
 

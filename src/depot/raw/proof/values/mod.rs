@@ -2,7 +2,7 @@ use std::cell;
 
 use crate::{
     base::num,
-    depot::{self, arena::slab::external, index, queue::links},
+    depot::{self, arena::slab::external, index, index::bitmap, queue::links},
     mem,
 };
 
@@ -162,5 +162,43 @@ unsafe impl<G: num::Step, Tag> crate::depot::raw::Address for external::Key<G, T
 unsafe impl crate::depot::raw::Address for links::Index {
     fn index(self) -> usize {
         self.get()
+    }
+}
+
+// SAFETY: the shared reference retains its source's exact stationary words and checked position.
+unsafe impl<W: bitmap::Width, S: depot::raw::Words<W>> depot::raw::Words<W> for &S {
+    type Plane = S::Plane;
+    type Size = S::Size;
+
+    fn shape(&self) -> bitmap::Shape<Self::Size, W> {
+        S::shape(self)
+    }
+
+    fn words(&self, plane: Self::Plane) -> &[bitmap::Word<W>] {
+        S::words(self, plane)
+    }
+
+    fn row(entry: bitmap::raw::Row<&Self, (), (), W>, plane: Self::Plane) -> &[bitmap::Word<W>] {
+        let source = unsafe { depot::raw::Proof::new((*entry.source, entry.position())) };
+        S::row(bitmap::raw::Row::from_source(source), plane)
+    }
+}
+
+// SAFETY: a shared reborrow of the exclusive source preserves its stationary words and position.
+unsafe impl<W: bitmap::Width, S: depot::raw::Words<W>> depot::raw::Words<W> for &mut S {
+    type Plane = S::Plane;
+    type Size = S::Size;
+
+    fn shape(&self) -> bitmap::Shape<Self::Size, W> {
+        S::shape(self)
+    }
+
+    fn words(&self, plane: Self::Plane) -> &[bitmap::Word<W>] {
+        S::words(self, plane)
+    }
+
+    fn row(entry: bitmap::raw::Row<&Self, (), (), W>, plane: Self::Plane) -> &[bitmap::Word<W>] {
+        let source = unsafe { depot::raw::Proof::new((&**entry.source, entry.position())) };
+        S::row(bitmap::raw::Row::from_source(source), plane)
     }
 }

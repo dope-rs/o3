@@ -83,7 +83,7 @@ fn rejects_observed_state() {
 
 #[test]
 fn retains_free_links() {
-    let result = slab::Store::<u32, (), 3, false, 2>::try_new(capacity::Count::new(8));
+    let result = slab::Store::<u32, (), 3, 2>::try_new(capacity::Count::new(8));
     let mut table = result.expect("required fixture outcome");
     let mut keys: [key::Handle<(), 3>; 8] = array::from_fn(|index| {
         key::Handle::from_parts(key::Parts::new(index as u32, Generation::MIN))

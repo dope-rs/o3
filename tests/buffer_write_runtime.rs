@@ -160,7 +160,7 @@ fn checks_slice_completion() {
 fn lent_progress() {
     let mut first = [MaybeUninit::uninit(); 8];
     first[0].write(b'p');
-    let mut written = 1;
+    let mut written = 1usize;
     let mut second = [MaybeUninit::uninit(); 8];
     {
         // SAFETY: this owner retains its initialized one-byte prefix.

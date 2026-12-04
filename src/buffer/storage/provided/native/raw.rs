@@ -104,23 +104,17 @@ impl<C: Context> Arena<C> {
         let resident = self.context().resident();
         let base = tail::View::new(&self.entries).as_ptr();
         let (header, entries) = self.entries.parts_mut();
-        let pointer = ptr::from_mut(header).cast::<Header<C, provided::raw::Domain<()>>>();
-        // SAFETY: repr(C) and identical Domain storage preserve context and issued offsets.
-        let header = unsafe {
-            (&raw mut (*pointer).domain).write(provided::raw::Domain::new(
-                resident,
-                accounts.min(u32::from(capacity.get())),
-            ));
-            &*pointer
-        };
+        header.domain.write(provided::raw::Domain::new(
+            resident,
+            accounts,
+            capacity.into(),
+        ));
         header.issued.set(0);
         for entry in entries {
-            // SAFETY: this generation initializes the exact Entry layout under its root borrow.
-            unsafe {
-                entry.as_mut_ptr().cast::<provided::raw::Entry<()>>().write(
-                    provided::raw::Entry::new(base.cast(), (), mem::MaybeUninit::uninit()),
-                )
-            };
+            entry.write(provided::raw::Entry::new(
+                base.cast(),
+                mem::MaybeUninit::uninit(),
+            ));
         }
         Root {
             // SAFETY: this original allocation now contains its admitted active layout.
@@ -156,7 +150,7 @@ impl<'d, C> Root<'d, C> {
     }
 
     pub fn has_returned(&self) -> bool {
-        self.view.header().domain.tail.get().is_some()
+        self.view.header().domain.returned.has_items()
     }
 
     /// # Safety
@@ -180,15 +174,11 @@ impl<'d, C> Root<'d, C> {
     }
 
     pub fn pop_returned(&self) -> Option<u16> {
-        let entry = self.view.header().domain.pop_returned()?;
+        let entry = self.view.header().domain.returned.pop()?;
         let pending: Pending<'d, C> = Pending {
             entry,
             context: marker::PhantomData,
         };
-        // SAFETY: every last edge ended before this slot entered the returned queue.
-        unsafe { entry.as_ref() }
-            .state
-            .set(provided::raw::Phase::Empty);
         self.view
             .header()
             .issued
@@ -250,21 +240,13 @@ impl<'d, C: Context> Pending<'d, C> {
         }
         // SAFETY: original BID identity, exclusivity and length were admitted once.
         let bytes = unsafe { root.context().project(bid, len) };
-        // SAFETY: this affine pending token owns the unoccupied native slot.
-        unsafe { self.entry.as_ref() }
-            .state
-            .set(provided::raw::Phase::Occupied);
+        // SAFETY: this affine pending token owns the native slot and its admitted disjoint bytes.
+        let loan = unsafe { provided::raw::Slice::publish(self.entry.as_ref(), bytes) };
         root.view
             .header()
             .issued
             .set(root.view.header().issued.get() + 1);
-        Ok(output.insert(provided::raw::Slice {
-            bytes,
-            owner: provided::raw::Owner {
-                entry: self.entry,
-                scope: marker::PhantomData,
-            },
-        }))
+        Ok(output.insert(loan))
     }
 }
 

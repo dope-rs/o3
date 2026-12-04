@@ -2,14 +2,29 @@ pub mod common;
 
 use std::{
     cell::Cell,
-    hint,
-    marker,
+    hint, marker,
     mem::{self, MaybeUninit},
     ptr,
 };
 
 use common::{Counted, Owner, mem::Pinned};
-use o3::mem::slot;
+use o3::{depot::array::init::IntoIter, mem::slot};
+
+#[test]
+fn drains_original_array() {
+    let drops = Cell::new(Some(0));
+    let mut backing = MaybeUninit::<[Counted<&Cell<Option<usize>>>; 2]>::uninit();
+    let base = backing.as_ptr().cast::<()>();
+    let mut items = IntoIter::from(
+        slot::raw::Vacant::new(&mut backing).insert([Counted(&drops), Counted(&drops)]),
+    );
+    assert_eq!(items.as_mut_slice().as_ptr().cast::<()>(), base);
+    let first = items.next().expect("first");
+    drop(items);
+    assert_eq!(drops.get(), Some(1));
+    drop(first);
+    assert_eq!(drops.get(), Some(2));
+}
 
 #[test]
 fn retains_or_forgets_owner() {

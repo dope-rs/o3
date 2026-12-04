@@ -1,6 +1,6 @@
 use std::{marker, mem};
 
-use crate::{buffer, buffer::storage::provided::view::LengthError};
+use crate::buffer::{self, storage::provided::view::LengthError};
 
 /// Resident byte ceiling supplied to one projection operation.
 #[derive(Clone, Copy, Eq, PartialEq)]
