@@ -46,7 +46,8 @@ impl<T, G: num::Step> Stamped<T, G> {
 
 /// Exclusive storage with non-wrapping logical identities.
 pub struct Exclusive<T, G: num::Step, Tag = (), const PARTITIONS: usize = 1> {
-    inner: slab::Store<Stamped<T, G>, Tag, 1, true, PARTITIONS>,
+    core: entries::Core<Stamped<T, G>, 1, entries::Exclusive<true>, PARTITIONS>,
+    tag: marker::PhantomData<fn() -> Tag>,
     next: Option<G>,
 }
 
@@ -97,12 +98,9 @@ impl<G: num::Step, Tag> Eq for Key<G, Tag> {}
 
 impl<T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
-        let inner = slab::Store {
+        Ok(Self {
             core: entries::Core::try_new(cap)?,
             tag: marker::PhantomData,
-        };
-        Ok(Self {
-            inner,
             next: Some(G::INITIAL),
         })
     }
@@ -124,15 +122,15 @@ impl<T, Tag, const PARTITIONS: usize> Exclusive<T, num::Epoch, Tag, PARTITIONS> 
 
 impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     pub fn capacity(&self) -> capacity::Count {
-        self.inner.core.slots.count()
+        self.core.slots.count()
     }
 
     pub fn len(&self) -> capacity::Count {
-        self.inner.len()
+        self.core.len()
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let core = &mut self.inner.core;
+        let core = &mut self.core;
         let slots = core.slots.as_ref();
         // SAFETY: this exclusive owner retains one distinct slot per live dense position.
         let dense = unsafe { core.slots.tail().get_unchecked(..core.len().get()) };
@@ -144,7 +142,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
     }
 
     pub fn get(&'a self, key: Key<G, Tag>) -> Option<&'a T> {
-        let stamp = self.inner.value_at(key.index())?;
+        let stamp = entries::Occupied::at(&self.core, key.index())?.read();
         (stamp.generation == key.generation()).then_some(&stamp.value)
     }
 
@@ -153,7 +151,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
     ) -> Option<Key<G, Tag>> {
         let (owner, index) = physical.into_inner();
         // SAFETY: the original physical proof covers this eager owner's initialized headers.
-        let stamp = unsafe { entries::Occupied::allocated(&owner.inner.core, index) }
+        let stamp = unsafe { entries::Occupied::allocated(&owner.core, index) }
             .ok()?
             .read();
         Some(Key::new(index, stamp.generation))
@@ -165,7 +163,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
     ) -> &'a T {
         let (owner, index) = live.into_inner();
         // SAFETY: the original initialized proof retains this stamped payload's loan.
-        &unsafe { owner.inner.core.read(index) }.value
+        &unsafe { owner.core.read(index) }.value
     }
 
     pub fn key_at(&'a self, index: u32) -> Option<Key<G, Tag>> {
@@ -184,7 +182,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
         key: Key<G, Tag>,
     ) -> Result<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>, errors::Lookup<G, Tag>>
     {
-        let entry = entries::Occupied::try_at(&self.inner.core, key.index())
+        let entry = entries::Occupied::try_at(&self.core, key.index())
             .map_err(|cause| errors::Lookup::Physical { key, cause })?
             .take();
         key.check(entry.value().generation)?;
@@ -195,7 +193,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
         &'a mut self,
         key: Key<G, Tag>,
     ) -> Option<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>> {
-        let entry = entries::Occupied::at(&self.inner.core, key.index())?.take();
+        let entry = entries::Occupied::at(&self.core, key.index())?.take();
         (entry.value().generation == key.generation()).then_some(Occupied::new(entry))
     }
 
@@ -205,7 +203,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
         index: u32,
     ) -> Option<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>> {
         Some(Occupied::new(
-            entries::Occupied::at(&self.inner.core, index)?.take(),
+            entries::Occupied::at(&self.core, index)?.take(),
         ))
     }
 }
@@ -213,7 +211,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
 impl<'a, T, G: num::Step, Tag, const N: usize> Exclusive<T, G, Tag, N> {
     pub fn try_grant(&'a mut self) -> Result<Grant<'a, T, G, Tag, N>, slab::Vacancy> {
         let epoch = self.next.ok_or(slab::Vacancy::IdentityExhausted)?;
-        let entry = self.inner.core.free().ok_or(slab::Vacancy::Full)?;
+        let entry = self.core.free().ok_or(slab::Vacancy::Full)?;
         Ok(Grant {
             entry,
             next: &mut self.next,
@@ -227,7 +225,7 @@ impl<'a, T, G: num::Step, Tag, const N: usize> Exclusive<T, G, Tag, N> {
         range: ops::Range<u32>,
     ) -> Result<Grant<'a, T, G, Tag, N>, slab::Vacancy> {
         let epoch = self.next.ok_or(slab::Vacancy::IdentityExhausted)?;
-        let entry = self.inner.core.in_range(range).ok_or(slab::Vacancy::Full)?;
+        let entry = self.core.in_range(range).ok_or(slab::Vacancy::Full)?;
         Ok(Grant {
             entry,
             next: &mut self.next,
@@ -242,8 +240,8 @@ impl<'a, T, G: num::Step, Tag, const N: usize> Exclusive<T, G, Tag, N> {
         range: ops::Range<u32>,
         excluded: u32,
     ) -> Result<Grant<'a, T, G, Tag, N>, slab::Vacancy> {
-        let free = entries::Free::in_range(&mut self.inner.core, range, excluded)
-            .ok_or(slab::Vacancy::Full)?;
+        let free =
+            entries::Free::in_range(&mut self.core, range, excluded).ok_or(slab::Vacancy::Full)?;
         let epoch = self.next.ok_or(slab::Vacancy::IdentityExhausted)?;
         Ok(Grant {
             entry: free.take(),

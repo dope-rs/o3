@@ -261,7 +261,7 @@ fn hot_paths_do_not_alloc() {
 fn keeps_spare_capacity() {
     let plan = (reserve::Plan::<17>::new(NonZero::<usize>::MIN.saturating_add(7)))
         .expect("the terminal and eight usable bytes must be representable");
-    let mut ring = (reserve::Ring::try_new(plan)).expect("the reserved ring must allocate");
+    let mut ring = (reserve::raw::Ring::try_new(plan)).expect("the reserved ring must allocate");
     reserve::Append::try_new(&mut ring, [&b"abcdefgh"[..]], usize::MAX)
         .map(reserve::Append::commit)
         .as_ref()
@@ -297,7 +297,7 @@ fn keeps_spare_capacity() {
 fn wraps_reserved_bytes() {
     let plan = (reserve::Plan::<17>::new(NonZero::<usize>::MIN.saturating_add(7)))
         .expect("the terminal and eight usable bytes must be representable");
-    let mut ring = (reserve::Ring::try_new(plan)).expect("the reserved ring must allocate");
+    let mut ring = (reserve::raw::Ring::try_new(plan)).expect("the reserved ring must allocate");
     reserve::Append::try_new(&mut ring, [&b"abcdefgh"[..]], 8)
         .map(reserve::Append::commit)
         .as_ref()
@@ -325,7 +325,7 @@ fn wraps_reserved_bytes() {
 fn admission_is_atomic() {
     let plan = (reserve::Plan::<17>::new(NonZero::<usize>::MIN.saturating_add(7)))
         .expect("the terminal and eight usable bytes must be representable");
-    let mut ring = (reserve::Ring::try_new(plan)).expect("the reserved ring must allocate");
+    let mut ring = (reserve::raw::Ring::try_new(plan)).expect("the reserved ring must allocate");
     let error = reserve::Append::try_new(&mut ring, [&b"abcde"[..], &b"fghi"[..]], 8)
         .err()
         .expect("every source must fit before the first write");
@@ -362,7 +362,7 @@ fn rejects_overflow() {
 fn owns_selected_prefix() {
     let plan = (reserve::Plan::<17>::new(NonZero::<usize>::MIN.saturating_add(7)))
         .expect("the ring plan must fit");
-    let mut ring = (reserve::Ring::try_new(plan)).expect("the ring must allocate");
+    let mut ring = (reserve::raw::Ring::try_new(plan)).expect("the ring must allocate");
     reserve::Append::try_new(&mut ring, [&b"abcdefgh"[..]], 8)
         .map(reserve::Append::commit)
         .as_ref()

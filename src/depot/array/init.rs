@@ -2,7 +2,10 @@
 
 use std::{iter, marker, mem, ops, ptr, slice};
 
-use crate::depot::{array, array::copy, capacity};
+use crate::{
+    depot::{array, array::copy, capacity},
+    mem::slot::Occupied,
+};
 
 /// A borrowed prefix whose initialized positions retain one invariant identity.
 pub struct Prefix<'a, 'id, T, const N: usize> {
@@ -170,7 +173,10 @@ impl<'a, 'source, T, V, const N: usize, const REVERSE: bool>
 {
     pub fn next_source(&mut self) -> Option<Row<'_, 'a, 'source, T, V, N, REVERSE>> {
         let source = self.phase.next()?;
-        Some(Row { source, guard: self })
+        Some(Row {
+            source,
+            guard: self,
+        })
     }
 
     pub fn finish(self) -> Guard<'a, T, N, REVERSE> {
@@ -178,9 +184,7 @@ impl<'a, 'source, T, V, const N: usize, const REVERSE: bool>
     }
 }
 
-impl<'source, T, V, const N: usize, const REVERSE: bool>
-    Row<'_, '_, 'source, T, V, N, REVERSE>
-{
+impl<'source, T, V, const N: usize, const REVERSE: bool> Row<'_, '_, 'source, T, V, N, REVERSE> {
     pub fn source(&self) -> &'source V {
         self.source
     }
@@ -330,6 +334,17 @@ impl<T, const REVERSE: bool> Iterator for IntoIter<'_, T, REVERSE> {
 }
 
 impl<T, const REVERSE: bool> ExactSizeIterator for IntoIter<'_, T, REVERSE> {}
+
+impl<'a, T, const N: usize> From<Occupied<'a, [T; N]>> for IntoIter<'a, T> {
+    fn from(owner: Occupied<'a, [T; N]>) -> Self {
+        let mut source = owner.into_uninit();
+        let base = source.get_mut().as_mut_ptr().cast::<mem::MaybeUninit<T>>();
+        // SAFETY: the consumed owner transfers its exclusive backing and all N initialized elements.
+        IntoIter {
+            entries: unsafe { slice::from_raw_parts_mut(base, N) },
+        }
+    }
+}
 
 impl<T, const REVERSE: bool> iter::FusedIterator for IntoIter<'_, T, REVERSE> {}
 

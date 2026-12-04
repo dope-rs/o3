@@ -1,9 +1,11 @@
 use std::{alloc, marker, mem, num::NonZero, ptr, slice};
 
+pub use bundle::Bundle;
 pub use extent::Extent;
 pub use layout::Layout;
 pub use rows::Rows;
 pub use shape::Shape;
+pub use uninit::Uninit;
 
 use crate::{
     alloc::{Exhausted, Overflow},
@@ -17,10 +19,12 @@ pub use resident::Resident;
 #[derive(Debug)]
 pub struct Initialized;
 
+mod bundle;
 mod extent;
 mod resident;
 mod rows;
 mod shape;
+mod uninit;
 
 /// One admitted insertion held by the original vector's exclusive loan.
 pub struct Vacant<'a, T>(&'a mut Vec<T>, ThreadBound);
@@ -254,119 +258,6 @@ pub(in crate::alloc) fn init<T>(
     }
 }
 
-/// Writes paired rows in order; the caller retains each plane's complete
-/// extent and initialization proof, including an uninitialized first plane.
-pub(in crate::alloc) fn pair<T, U>(
-    entries: &mut [mem::MaybeUninit<T>],
-    other: &mut [mem::MaybeUninit<U>],
-    make: impl Fn(usize) -> (mem::MaybeUninit<T>, U),
-) {
-    for (index, (first, second)) in entries.iter_mut().zip(other).enumerate() {
-        let (left, right) = make(index);
-        *first = left;
-        second.write(right);
-    }
-}
-
-#[repr(C)]
-pub struct Bundle<S> {
-    layout: alloc::Layout,
-    fields: S,
-}
-
-impl Bundle<()> {
-    /// Checks the complete field sequence declared by a Shape without creating
-    /// an instance that would already claim its allocation is representable.
-    pub const fn try_layout<S: Shape + ?Sized>(
-        len: usize,
-        tail_len: usize,
-    ) -> Result<alloc::Layout, Overflow> {
-        let layout = match Layout::<S::Root>::try_layout(len) {
-            Ok(layout) => layout,
-            Err(error) => return Err(error),
-        };
-        let layout = match Layout::<S::Tail>::try_extend(layout, tail_len) {
-            Ok((layout, _)) => layout,
-            Err(error) => return Err(error),
-        };
-        let layout = match Layout::<S::Extra>::try_extend(layout, len) {
-            Ok((layout, _)) => layout,
-            Err(error) => return Err(error),
-        };
-        let layout = match Layout::<S::Last>::try_extend(layout, len) {
-            Ok((layout, _)) => layout,
-            Err(error) => return Err(error),
-        };
-        Ok(layout.pad_to_align())
-    }
-
-    pub(crate) fn try_root<T>(len: usize) -> Result<Bundle<Layout<T>>, Overflow> {
-        Ok(Bundle {
-            layout: Layout::<T>::try_layout(len)?,
-            fields: Layout(marker::PhantomData),
-        })
-    }
-
-    /// # Safety
-    /// The caller carries a nominal proof that this exact array layout fits.
-    pub(crate) const unsafe fn root<T>(len: usize) -> Bundle<Layout<T>> {
-        Bundle {
-            layout: unsafe { Layout::<T>::layout(len) },
-            fields: Layout(marker::PhantomData),
-        }
-    }
-}
-
-impl<S> Bundle<S> {
-    pub(crate) const fn layout(&self) -> alloc::Layout {
-        self.layout.pad_to_align()
-    }
-
-    /// Allocates these exact fields and retains their layout for raw projection.
-    pub fn try_allocate(&self) -> Result<Fields<'_, S>, Exhausted> {
-        Ok(Fields {
-            fields: &self.fields,
-            pointer: LayoutExt::try_allocate(self.layout())?,
-        })
-    }
-
-    /// # Safety
-    /// `pointer` identifies a live allocation made with this exact bundle.
-    /// No owner or field projection may access the allocation after this call.
-    pub unsafe fn deallocate(&self, pointer: ptr::NonNull<u8>) {
-        unsafe { LayoutExt::deallocate(self.layout(), pointer) }
-    }
-}
-
-impl<S> Bundle<S> {
-    pub fn try_tail<T>(self, len: usize) -> Result<Bundle<Tail<S, T>>, Overflow> {
-        let (layout, offset) = Layout::<T>::try_extend(self.layout, len)?;
-        Ok(Bundle {
-            layout,
-            fields: Tail {
-                prior: self.fields,
-                offset,
-                value: marker::PhantomData,
-            },
-        })
-    }
-
-    /// # Safety
-    /// The caller carries a nominal proof that this exact extension fits.
-    pub unsafe fn tail<T>(self, len: usize) -> Bundle<Tail<S, T>> {
-        // SAFETY: the nominal proof covers this exact array extension.
-        let (layout, offset) = unsafe { Layout::<T>::extend(self.layout, len) };
-        Bundle {
-            layout,
-            fields: Tail {
-                prior: self.fields,
-                offset,
-                value: marker::PhantomData,
-            },
-        }
-    }
-}
-
 pub struct Fields<'a, S> {
     fields: &'a S,
     pointer: ptr::NonNull<u8>,
@@ -401,64 +292,6 @@ impl<S> Clone for Fields<'_, S> {
 
 impl<S> Copy for Fields<'_, S> {}
 
-/// An unpublished allocation whose planes can only be borrowed uninitialized.
-pub struct Uninit<E: Shape> {
-    memory: ptr::NonNull<u8>,
-    extent: E,
-}
-
-impl<E: Shape> Uninit<E> {
-    pub fn try_new(extent: E) -> Result<Self, Exhausted> {
-        let plan = extent.layout();
-        Ok(Self {
-            memory: LayoutExt::try_allocate(plan)?,
-            extent,
-        })
-    }
-
-    pub fn planes_mut(&mut self) -> Arrays<'_, E::Root, E::Tail, E::Extra, E::Last> {
-        let len = self.extent.len();
-        // SAFETY: Shape binds all four aligned, disjoint planes to this exact
-        // unpublished allocation; the exclusive owner borrow covers them all.
-        unsafe {
-            (
-                slice::from_raw_parts_mut(self.memory.cast().as_ptr(), len),
-                slice::from_raw_parts_mut(
-                    self.memory.add(self.extent.offset()).cast().as_ptr(),
-                    self.extent.tail_len(),
-                ),
-                slice::from_raw_parts_mut(
-                    self.memory.add(self.extent.extra()).cast().as_ptr(),
-                    len,
-                ),
-                slice::from_raw_parts_mut(self.memory.add(self.extent.last()).cast().as_ptr(), len),
-            )
-        }
-    }
-
-    /// # Safety
-    /// Root has R's exact layout and initialization, Tail is initialized, and
-    /// extra retains the auxiliary planes' locations and initialization states.
-    pub unsafe fn finish<S, X, R>(self, state: S, extra: X) -> Block<E, S, X, R> {
-        // SAFETY: the retained Shape proves the exact tail offset.
-        let tail = unsafe { self.memory.add(self.extent.offset()) }.cast();
-        Block {
-            root: self.memory.cast(),
-            tail,
-            extent: self.extent,
-            state,
-            extra,
-        }
-    }
-}
-
-type Arrays<'a, A, B, C, D> = (
-    &'a mut [mem::MaybeUninit<A>],
-    &'a mut [mem::MaybeUninit<B>],
-    &'a mut [mem::MaybeUninit<C>],
-    &'a mut [mem::MaybeUninit<D>],
-);
-
 /// One allocation retaining its plane initialization states and compact extent.
 #[derive(Debug)]
 #[repr(C)]
@@ -470,96 +303,12 @@ pub struct Block<E: Shape, S, X = (), R = mem::MaybeUninit<<E as Shape>::Root>> 
     extra: X,
 }
 
-impl<E: Rows> Uninit<E> {
-    pub(crate) fn try_fill<S>(
-        extent: E,
-        state: S,
-        init: impl Fn(usize) -> (mem::MaybeUninit<E::Root>, E::Tail),
-    ) -> Result<Block<E, S>, Exhausted> {
-        const { assert!(!mem::needs_drop::<E::Tail>()) };
-        let mut memory = Uninit::try_new(extent)?;
-        let (roots, tails, _, _) = memory.planes_mut();
-        pair(roots, tails, init);
-        // SAFETY: Rows gives equal lengths; the loop wrote every tail entry.
-        Ok(unsafe { memory.finish(state, ()) })
-    }
-}
-
-impl<E: Shape> Uninit<E> {
-    pub fn try_from_fn<S>(
-        extent: E,
-        state: S,
-        root: impl Fn(usize) -> E::Root,
-        tail: impl Fn(usize) -> E::Tail,
-    ) -> Result<Block<E, S, (), E::Root>, Exhausted> {
-        const { assert!(!mem::needs_drop::<E::Tail>()) };
-        let mut memory = Uninit::try_new(extent)?;
-        let (entries, heads, _, _) = memory.planes_mut();
-        init(entries, &root);
-        init(heads, tail);
-        // SAFETY: the separate loops initialized each complete plane, including
-        // Shapes whose root and tail lengths differ.
-        Ok(unsafe { memory.finish(state, ()) })
-    }
-}
-
-impl<E: Shape<Last = ()>> Uninit<E> {
-    /// Initializes each root and auxiliary row together, then the separate tail.
-    pub fn try_planes<S>(
-        extent: E,
-        state: S,
-        root: impl Fn(usize) -> (E::Root, E::Extra),
-        tail: impl Fn(usize) -> E::Tail,
-    ) -> Result<Block<E, S, Initialized, E::Root>, Exhausted> {
-        const {
-            assert!(!mem::needs_drop::<E::Tail>());
-            assert!(!mem::needs_drop::<E::Extra>());
-        };
-        let mut memory = Uninit::try_new(extent)?;
-        let (entries, heads, extra, _) = memory.planes_mut();
-        pair(entries, extra, |index| {
-            let (value, aux) = root(index);
-            (mem::MaybeUninit::new(value), aux)
-        });
-        init(heads, tail);
-        // SAFETY: all three complete planes are initialized; the marker retains
-        // auxiliary initialization while its location is reconstructed from Shape.
-        Ok(unsafe { memory.finish(state, Initialized) })
-    }
-}
-
 impl<E: Shape<Last = ()>, S> Block<E, S, Initialized, E::Root> {
     pub fn values(&self) -> &[E::Extra] {
         // SAFETY: Shape retains this initialized plane's complete allocation offset.
         let extra = unsafe { self.as_ptr().byte_add(self.extent.extra()).cast() };
         // SAFETY: the initialized plane has the exact root length and owner borrow.
         unsafe { slice::from_raw_parts(extra, self.extent.len()) }
-    }
-}
-
-impl<E: Rows<Tail = mem::MaybeUninit<T>>, T> Uninit<E> {
-    pub fn try_parts<S>(
-        extent: E,
-        state: S,
-        init: impl Fn(usize) -> (E::Extra, E::Last),
-    ) -> Result<Block<E, S, (ptr::NonNull<E::Extra>, ptr::NonNull<E::Last>)>, Exhausted> {
-        const {
-            assert!(!mem::needs_drop::<E::Extra>());
-            assert!(!mem::needs_drop::<E::Last>());
-        };
-        let mut memory = Uninit::try_new(extent)?;
-        let (_, _, extra, last) = memory.planes_mut();
-        pair(extra, last, |index| {
-            let (entry, value) = init(index);
-            (mem::MaybeUninit::new(entry), value)
-        });
-        let extra = (
-            ptr::NonNull::from(extra).cast(),
-            ptr::NonNull::from(last).cast(),
-        );
-        // SAFETY: both equal-length auxiliary planes were fully initialized;
-        // root and tail remain MaybeUninit and the pointers retain their owner.
-        Ok(unsafe { memory.finish(state, extra) })
     }
 }
 
@@ -619,7 +368,8 @@ impl<E: Shape, S, X, R> AsRef<[R]> for Block<E, S, X, R> {
 
 impl<E: Shape, S, X, R> AsMut<[R]> for Block<E, S, X, R> {
     fn as_mut(&mut self) -> &mut [R] {
-        self.parts_mut().1
+        // SAFETY: the exclusive borrow covers the initialized root plane.
+        unsafe { slice::from_raw_parts_mut(self.root.as_ptr(), self.extent.len()) }
     }
 }
 

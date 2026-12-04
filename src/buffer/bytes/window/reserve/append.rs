@@ -3,13 +3,13 @@ use crate::buffer::{bytes::window::reserve, write::consume::Error};
 /// Exact source slices admitted while preserving the ring's terminal state.
 #[must_use = "call commit to publish the admitted sources"]
 pub struct Append<'a, 'source, const N: usize, const S: usize> {
-    ring: &'a mut reserve::Ring<N>,
+    ring: &'a mut reserve::raw::Ring<N>,
     slices: [&'source [u8]; S],
 }
 
 impl<'a, 'source, const N: usize, const S: usize> Append<'a, 'source, N, S> {
     pub fn try_new(
-        ring: &'a mut reserve::Ring<N>,
+        ring: &'a mut reserve::raw::Ring<N>,
         slices: [&'source [u8]; S],
         limit: usize,
     ) -> Result<Self, Error> {

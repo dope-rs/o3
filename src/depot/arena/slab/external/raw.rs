@@ -118,6 +118,6 @@ impl<T, G: num::Step, Tag> Anchored<'_, T, G, Tag> {
     /// # Safety
     /// T's destruction is complete and no value borrow or pin obligation remains.
     pub unsafe fn release(self) {
-        drop(unsafe { self.entry.detach().phase::<false, true>() });
+        unsafe { self.entry.release() };
     }
 }

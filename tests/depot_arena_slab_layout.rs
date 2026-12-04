@@ -188,7 +188,7 @@ fn keeps_disjoint_slots() {
 
 #[test]
 fn remove_sees_busy_slot() {
-    let slab = slab::Cell::<u32, (), { u32::MAX }, false>::try_new(capacity::Count::new(1))
+    let slab = slab::Cell::<u32, (), { u32::MAX }>::try_new(capacity::Count::new(1))
         .expect("one slot");
     let key = slab.vacancy().expect("empty slab").insert(42);
     let address = {
