@@ -1,8 +1,8 @@
 //! Shared storage proofs and operations that consume their exact owning capabilities.
 
-use std::{cell, marker, mem, num::NonZero, ops, pin, ptr, slice};
+use std::{cell, marker, mem, num::NonZero, ops};
 
-use crate::alloc::{self, array};
+use crate::alloc::array;
 
 pub use proof::Proof;
 pub(in crate::depot) use proof::{ChainCount, Numeric, Sealed};
@@ -20,12 +20,7 @@ pub unsafe trait Project<K, P = ()> {
 
 use crate::depot::{
     arena::{
-        self,
-        linked::{
-            self,
-            fifo::{self, ends},
-            head,
-        },
+        linked::{self, head},
         pool::shared,
     },
     capacity,
@@ -33,7 +28,7 @@ use crate::depot::{
     queue::{
         indexed::keyed,
         links::{Hook, Index},
-        pool, ring, tagged,
+        pool, tagged,
     },
 };
 mod proof;
@@ -114,8 +109,6 @@ pub unsafe trait Word: Copy + Eq {
     unsafe fn from_offset(offset: usize) -> Self;
 }
 
-mod endpoint;
-pub(in crate::depot) use endpoint::{EndpointHook, Neighbor};
 /// # Safety
 /// Planes stay stationary and initialized with exact shapes, zero tail bits, and exact nonzero-child summaries.
 /// Mutation preserves this; projections return normally without mutation or reentry.
@@ -134,53 +127,6 @@ pub unsafe trait Words<W: bitmap::Width = usize> {
     }
 }
 
-// SAFETY: the borrow retains the same source, planes, and immutable shape.
-unsafe impl<W: bitmap::Width, S: Words<W>> Words<W> for &S {
-    type Plane = S::Plane;
-    type Size = S::Size;
-
-    fn shape(&self) -> bitmap::Shape<Self::Size, W> {
-        S::shape(self)
-    }
-
-    fn words(&self, plane: Self::Plane) -> &[bitmap::Word<W>] {
-        S::words(self, plane)
-    }
-    fn row(entry: bitmap::raw::Row<&Self, (), (), W>, plane: Self::Plane) -> &[bitmap::Word<W>] {
-        // SAFETY: dereferencing this borrow preserves its exact source and bound.
-        let position = entry.position();
-        S::row(
-            bitmap::raw::Row::from_source(unsafe {
-                crate::depot::raw::Proof::new((*entry.source, position))
-            }),
-            plane,
-        )
-    }
-}
-
-// SAFETY: the exclusive borrow retains the same stationary source and planes.
-unsafe impl<W: bitmap::Width, S: Words<W>> Words<W> for &mut S {
-    type Plane = S::Plane;
-    type Size = S::Size;
-
-    fn shape(&self) -> bitmap::Shape<Self::Size, W> {
-        S::shape(self)
-    }
-
-    fn words(&self, plane: Self::Plane) -> &[bitmap::Word<W>] {
-        S::words(self, plane)
-    }
-    fn row(entry: bitmap::raw::Row<&Self, (), (), W>, plane: Self::Plane) -> &[bitmap::Word<W>] {
-        // SAFETY: this reborrow retains the original exclusive owner's domain.
-        let position = entry.position();
-        S::row(
-            bitmap::raw::Row::from_source(unsafe {
-                crate::depot::raw::Proof::new((&**entry.source, position))
-            }),
-            plane,
-        )
-    }
-}
 mod hooks;
 pub use hooks::Hooks;
 
@@ -231,168 +177,8 @@ pub unsafe trait TagStore {
     /// The index names an initialized node in this exact owner.
     unsafe fn hook(&self, index: Index) -> &tagged::raw::Hook;
 }
-/// The exact backing and initialized logical range of one ring.
-/// # Safety
-/// State and backing agree: capacity fits Word, head is bounded, and `0..len` is initialized.
-pub unsafe trait RingStore {
-    type Item;
-    type Word: Word;
-    fn state(&self) -> ring::State<Self::Word>;
-    fn capacity(&self) -> usize;
-    fn entries(&self) -> *const mem::MaybeUninit<Self::Item>;
-}
-/// Exclusive access to the state and disjoint backing of one ring.
-/// # Safety
-/// Projection returns normally with this owner's exact state and complete backing of length RingStore::capacity.
-pub unsafe trait RingEdit: crate::depot::raw::RingStore {
-    /// Lends the two initialized runs under one exclusive owner loan.
-    /// # Safety
-    /// Preserve owner invariants after mutation, unless terminal ownership prevents reuse.
-    unsafe fn slices_mut(&mut self) -> (&mut [Self::Item], &mut [Self::Item]) {
-        // SAFETY: RingEdit retains the exact initialized logical range;
-        // the physical runs are disjoint under the complete exclusive owner loan.
-        unsafe {
-            let (state, entries) = self.parts_mut();
-            let (start, [front, back]) = state.prefix(entries.len(), state.len());
-            let entries = entries.as_mut_ptr().cast::<Self::Item>();
-            (
-                slice::from_raw_parts_mut(entries.add(start), front),
-                slice::from_raw_parts_mut(entries, back),
-            )
-        }
-    }
-
-    fn push<const FRONT: bool>(vacant: ring::Vacant<'_, Self>, value: Self::Item) {
-        // SAFETY: consuming vacancy retains the complete exclusive owner and one spare slot.
-        unsafe {
-            let (state, entries) = vacant.into_source().parts_mut();
-            let index = state.push::<FRONT>(entries.len());
-            (*entries.as_mut_ptr().add(index)).write(value);
-        }
-    }
-
-    /// # Safety
-    /// Preserve state, initialization, and ownership invariants unless terminal ownership prevents reuse.
-    unsafe fn parts_mut(
-        &mut self,
-    ) -> (
-        &mut ring::State<Self::Word>,
-        &mut [mem::MaybeUninit<Self::Item>],
-    );
-
-    /// # Safety
-    /// The caller retains an exclusive nonempty owner and must preserve its metadata.
-    /// Implementations must retain this exact owner and its initialized front.
-    unsafe fn front_raw(&mut self) -> ring::Front<'_, Self> {
-        unsafe { ring::Front::new(self) }
-    }
-
-    /// # Safety
-    /// The exclusive owner has spare capacity; the caller must preserve its metadata.
-    /// Implementations must retain this exact owner and its vacancy.
-    unsafe fn vacant_raw(&mut self) -> ring::Vacant<'_, Self> {
-        unsafe { ring::Vacant::new(self) }
-    }
-
-    /// # Safety
-    /// Consume both initialized runs once without outstanding loans or reentry.
-    /// Clear their state before reuse, or finish destruction without revisiting them.
-    unsafe fn drop_values(&mut self) {
-        if mem::needs_drop::<Self::Item>() {
-            // SAFETY: this exclusive owner retains both disjoint initialized runs.
-            let (front, back) = unsafe { self.slices_mut() };
-            unsafe {
-                ptr::drop_in_place(front);
-                ptr::drop_in_place(back);
-            }
-        }
-    }
-}
-/// # Safety
-/// Thread-confined projections/publication return normally without reentry; shared mutation lends no residents.
-pub unsafe trait RingCell: crate::depot::raw::RingStore {
-    /// # Safety
-    /// The state describes this exact backing's initialized range.
-    unsafe fn publish(&self, state: ring::State<Self::Word>);
-
-    fn take_front(&self) -> Option<Self::Item> {
-        let mut state = self.state();
-        if state.is_empty() {
-            return None;
-        }
-        let index = unsafe { state.pop_front(self.capacity()) };
-        let value = unsafe { self.entries().add(index).read().assume_init() };
-        unsafe { self.publish(state) };
-        Some(value)
-    }
-
-    /// # Safety
-    /// This operation owns one spare slot with no running in-place destructor
-    /// and cannot be reentered before publication.
-    unsafe fn insert<const FRONT: bool>(&self, value: Self::Item) {
-        let mut state = self.state();
-        let index = unsafe { state.push::<FRONT>(self.capacity()) };
-        unsafe {
-            self.entries()
-                .cast_mut()
-                .add(index)
-                .write(mem::MaybeUninit::new(value))
-        };
-        unsafe { self.publish(state) };
-    }
-}
-
-// SAFETY: state and backing are disjoint parts of this exact exclusive owner.
-unsafe impl<T> crate::depot::raw::RingEdit for ring::Fifo<T> {
-    unsafe fn parts_mut(&mut self) -> (&mut ring::State<u32>, &mut [mem::MaybeUninit<T>]) {
-        (&mut self.state, &mut self.block)
-    }
-}
-
-// SAFETY: operations publish synchronously and never lend resident references.
-unsafe impl<T> crate::depot::raw::RingCell for ring::Pool<T> {
-    unsafe fn publish(&self, state: ring::State<u32>) {
-        self.state.set(state);
-    }
-}
-
-// SAFETY: exclusive ownership rules out shared mutations of this disjoint state and backing.
-unsafe impl<T> crate::depot::raw::RingEdit for ring::Pool<T> {
-    unsafe fn parts_mut(&mut self) -> (&mut ring::State<u32>, &mut [mem::MaybeUninit<T>]) {
-        (self.state.get_mut(), &mut self.block)
-    }
-}
-
-// SAFETY: this owner initializes exactly its state's logical range in block.
-unsafe impl<T> crate::depot::raw::RingStore for ring::Fifo<T> {
-    type Item = T;
-    type Word = u32;
-
-    fn state(&self) -> ring::State<u32> {
-        self.state
-    }
-    fn capacity(&self) -> usize {
-        self.capacity()
-    }
-    fn entries(&self) -> *const mem::MaybeUninit<T> {
-        self.block.as_ptr()
-    }
-}
-
-// SAFETY: the shared cell owns exactly the initialized range described by state.
-unsafe impl<T> crate::depot::raw::RingStore for ring::Pool<T> {
-    type Item = T;
-    type Word = u32;
-    fn state(&self) -> ring::State<u32> {
-        self.state.get()
-    }
-    fn capacity(&self) -> usize {
-        self.capacity()
-    }
-    fn entries(&self) -> *const mem::MaybeUninit<T> {
-        self.block.as_ptr()
-    }
-}
+mod ringedit;
+pub use ringedit::RingEdit;
 
 /// Detaches one exact external head slot.
 /// # Safety
@@ -505,21 +291,22 @@ pub unsafe trait PoolInsert<'a, const TRACK: bool = true>: Sized {
     );
 }
 mod queues;
-pub(in crate::depot) use queues::{QueueBlock, QueueSlot};
-mod slabs;
+pub(in crate::depot) use queues::{LaneStore, QueueBlock, QueueSlot};
 mod slabslot;
 pub(in crate::depot) use slabslot::{SlabCapacity, SlabLinks, SlabSlot};
 mod indexed;
 pub(in crate::depot) use indexed::{IndexedBlock, IndexedHook, IndexedMeta, IndexedState};
-mod lanes;
-pub(in crate::depot) use lanes::LaneStore;
+mod arena;
+pub use arena::Arena;
+mod links;
+pub use links::Links;
+pub(in crate::depot) use links::{EndpointHook, Neighbor};
 
 /// A structurally pinned intrusive-list node and its caller-owned value.
 /// The list never moves or drops the value; remove it before owner movement.
 #[repr(C)]
 pub struct Entry<T> {
-    previous: cell::Cell<Option<ptr::NonNull<Entry<T>>>>,
-    next: cell::Cell<Option<ptr::NonNull<Entry<T>>>>,
+    links: Links<T>,
     value: T,
     pinned: marker::PhantomPinned,
 }
@@ -527,8 +314,7 @@ pub struct Entry<T> {
 impl<T> Entry<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            previous: cell::Cell::new(None),
-            next: cell::Cell::new(None),
+            links: Links::new(),
             value,
             pinned: marker::PhantomPinned,
         }
@@ -544,76 +330,6 @@ const _: () = {
     assert!(mem::size_of::<Entry<usize>>() == 3 * mem::size_of::<usize>());
 };
 
-/// Intrusive list links without length tracking.
-pub struct Links<T> {
-    head: cell::Cell<Option<ptr::NonNull<Entry<T>>>>,
-    tail: cell::Cell<Option<ptr::NonNull<Entry<T>>>>,
-}
-
-impl<T> Default for Links<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T> Links<T> {
-    pub const fn new() -> Self {
-        Self {
-            head: cell::Cell::new(None),
-            tail: cell::Cell::new(None),
-        }
-    }
-
-    pub fn front(&self) -> Option<pin::Pin<&Entry<T>>> {
-        self.head.get().map(|entry| {
-            // SAFETY: linked entries remain pinned and live until removal.
-            unsafe { pin::Pin::new_unchecked(entry.as_ref()) }
-        })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.head.get().is_none()
-    }
-
-    /// Links one pinned entry at the back.
-    /// # Safety
-    /// `entry` is unlinked; keep it pinned and live through removal and all borrows returned by `front`.
-    pub unsafe fn push_back(&self, entry: pin::Pin<&Entry<T>>) {
-        let node = entry.get_ref();
-        let entry = ptr::NonNull::from(node);
-        let previous = self.tail.get();
-        node.previous.set(previous);
-        node.next.set(None);
-        if let Some(previous) = previous {
-            unsafe { previous.as_ref() }.next.set(Some(entry));
-        } else {
-            self.head.set(Some(entry));
-        }
-        self.tail.set(Some(entry));
-    }
-
-    /// Unlinks without moving the value; insertion overwrites the unread detached links.
-    /// # Safety
-    /// `entry` is currently linked in this exact list.
-    pub unsafe fn remove(&self, entry: pin::Pin<&Entry<T>>) {
-        let node = entry.get_ref();
-        let previous = node.previous.get();
-        let next = node.next.get();
-        if let Some(previous) = previous {
-            unsafe { previous.as_ref() }.next.set(next);
-        } else {
-            self.head.set(next);
-        }
-        if let Some(next) = next {
-            unsafe { next.as_ref() }.previous.set(previous);
-        } else {
-            self.tail.set(previous);
-        }
-    }
-}
-
-const _: () = assert!(mem::size_of::<Links<usize>>() == 2 * mem::size_of::<usize>());
-
 /// Consumes a retained interior proof that already excludes live borrows.
 ///
 /// The predicate carries the exclusivity obligation, so interior admission
@@ -623,150 +339,6 @@ pub trait Admit {
 
     fn admit(self) -> Self::Output;
 }
-
-/// Fixed node arena for compact external list and FIFO owners.
-pub struct Arena<T, Tag = (), const TRACK: bool = true> {
-    pub(in crate::depot) inner: linked::raw::Store<T>,
-    domain: marker::PhantomData<fn(Tag) -> Tag>,
-}
-
-impl<T, Tag, const TRACK: bool> Arena<T, Tag, TRACK> {
-    pub fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
-        let capacity = linked::raw::Capacity::new(capacity)?;
-        let bundle = capacity.bundle();
-        let nodes = bundle.try_allocate()?.root();
-        Ok(Self {
-            inner: unsafe { capacity.bind(nodes) },
-            domain: marker::PhantomData,
-        })
-    }
-
-    pub fn value<'a, P>(live: Proof<(&'a Self, linked::raw::Index<Tag>), Initialized<P>>) -> &'a T {
-        let (arena, index) = live.into_inner();
-        unsafe { arena.inner.value(index) }
-    }
-}
-
-impl<T, const TRACK: bool> Arena<T, (), TRACK> {
-    /// # Safety
-    /// The ends retain one unchanged live partition in this arena for the borrow.
-    pub unsafe fn fifo_iter<'a>(
-        &'a self,
-        ends: &'a ends::Exclusive<linked::raw::Index>,
-    ) -> linked::Iter<'a, T> {
-        unsafe { linked::Iter::new(&self.inner, ends.head_raw()) }
-    }
-
-    /// # Safety
-    /// The ends retain one unchanged live partition in this arena for the borrow.
-    pub unsafe fn fifo_front<'a>(
-        &'a self,
-        ends: &'a ends::Exclusive<linked::raw::Index>,
-    ) -> Option<(linked::raw::Index, &'a T)> {
-        let index = ends.head()?;
-        Some((
-            index,
-            Self::value(unsafe { Proof::<_, Initialized<()>>::new((self, index)) }),
-        ))
-    }
-
-    pub fn fifo_detach<'a>(
-        proof: Proof<
-            (
-                (&'a Self, &mut ends::Exclusive<linked::raw::Index>),
-                linked::raw::Index,
-            ),
-            fifo::Detach,
-        >,
-    ) -> linked::raw::Live<T, linked::raw::Borrow<'a, T, TRACK>> {
-        let ((arena, ends), index) = proof.into_inner();
-        unsafe { ends.unlink(&arena.inner, index) };
-        unsafe { linked::raw::Live::detached(linked::raw::Borrow(&arena.inner), index) }
-    }
-
-    /// # Safety
-    /// One unused node in this exact arena remains reserved through this call.
-    /// When TRACK is false, its external credit outlives insertion or cancellation.
-    pub unsafe fn reserve(&self) -> linked::raw::Vacant<T, linked::raw::Borrow<'_, T, TRACK>> {
-        unsafe { linked::raw::Vacant::reserve(linked::raw::Borrow(&self.inner)) }
-    }
-}
-
-impl<T, Tag> Arena<T, Tag> {
-    pub fn available(&self) -> usize {
-        self.inner.available()
-    }
-
-    pub fn try_reserve(
-        &self,
-        count: capacity::Count,
-    ) -> Result<linked::raw::Reserve<T, &linked::raw::Store<T>, Tag>, capacity::Shortage> {
-        linked::raw::Reserve::try_new(&self.inner, count)
-    }
-
-    pub fn vacant(&self) -> Option<linked::raw::Vacant<T, &'_ linked::raw::Store<T>, Tag>> {
-        linked::raw::Vacant::try_new(&self.inner)
-    }
-
-    pub fn permit(&mut self) -> Option<linked::raw::Permit<'_, T, Tag>> {
-        linked::raw::Permit::try_new(&mut self.inner)
-    }
-
-    /// # Safety
-    /// `back` remains live in this exact node set.
-    pub unsafe fn back_mut(&mut self, back: fifo::Back<Tag>) -> &mut T {
-        unsafe { &mut *self.inner.value_ptr(back.into_index()) }
-    }
-
-    /// # Safety
-    /// `state` owns one acyclic live partition in this exact node set.
-    pub unsafe fn iter<'a>(&'a self, state: &'a head::List<Tag>) -> linked::Iter<'a, T, Tag> {
-        unsafe { state.iter(&self.inner) }
-    }
-
-    /// # Safety
-    /// `state` owns one acyclic live partition in this exact node set.
-    pub unsafe fn cursor<'a>(
-        &'a self,
-        state: &'a mut head::List<Tag>,
-    ) -> linked::raw::Cursor<'a, T, Tag> {
-        unsafe { state.cursor(&self.inner) }
-    }
-
-    /// # Safety
-    /// `state` owns one acyclic live partition in this exact node set.
-    pub unsafe fn front_entry<'a, 'b>(
-        &'a self,
-        state: &'b mut head::List<Tag>,
-    ) -> Option<linked::raw::Entry<'a, 'b, T, Tag>> {
-        unsafe { state.front_entry(&self.inner) }
-    }
-
-    /// # Safety
-    /// `state` owns one acyclic live partition in this exact node set.
-    pub unsafe fn pop_front(&self, state: &mut head::List<Tag>) -> Option<T> {
-        Some(unsafe { state.front_entry(&self.inner) }?.pop())
-    }
-
-    /// # Safety
-    /// `state` owns one acyclic live partition in this exact node set.
-    pub unsafe fn queue<'a>(
-        &'a self,
-        state: &'a mut fifo::Fifo<Tag>,
-    ) -> linked::raw::Bound<'a, T, Tag> {
-        unsafe { linked::raw::Bound::new(state, &self.inner) }
-    }
-}
-
-impl<T, Tag, const TRACK: bool> Drop for Arena<T, Tag, TRACK> {
-    fn drop(&mut self) {
-        unsafe { self.inner.drop_values() };
-        let bundle = self.inner.capacity().bundle();
-        unsafe { bundle.deallocate(self.inner.pointer().cast()) };
-    }
-}
-
-const _: [(); mem::size_of::<Arena<u64>>()] = [(); 3 * mem::size_of::<usize>()];
 
 /// One resident value paired with its stable compact hook.
 #[derive(Debug)]
@@ -807,7 +379,7 @@ pub enum StagedPhase {
 /// Raw fields governed by the original slot's initialization and exclusive loans.
 #[repr(C)]
 pub struct StagedNode<K, Q, P> {
-    value: cell::UnsafeCell<mem::MaybeUninit<arena::raw::StagedValue<K, Q, P>>>,
+    fields: queues::Fields<K, Q, P>,
     pub hook: Hook,
     pub phase: cell::Cell<StagedPhase>,
 }
@@ -825,7 +397,7 @@ impl<K, Q, P> StagedNode<K, Q, P> {
 
     pub fn write(storage: &mut mem::MaybeUninit<Self>, index: u32) -> &mut Self {
         let node = storage.as_mut_ptr();
-        // SAFETY: value is MaybeUninit; only the two metadata fields need initialization.
+        // SAFETY: both payload fields permit uninitialized bytes; only hook and phase need initialization.
         unsafe {
             (&raw mut (*node).hook).write(Hook::vacant(index, Index::END));
             (&raw mut (*node).phase).write(cell::Cell::new(StagedPhase::Vacant));
@@ -864,27 +436,19 @@ impl<K, Q, P> StagedNode<K, Q, P> {
         previous
     }
 
-    /// Projects storage; the original slot loan governs every access and consumption.
+    /// Projects the key under the original slot loan.
     pub fn key_ptr(&self) -> *mut K {
-        let payload = self.value.get().cast::<arena::raw::StagedValue<K, Q, P>>();
-        // SAFETY: this projects a field without borrowing an uninitialized key.
-        unsafe { (&raw mut (*payload).key).cast() }
-    }
-
-    fn value_ptr(&self) -> *mut arena::raw::Value<Q, P> {
-        let payload = self.value.get().cast::<arena::raw::StagedValue<K, Q, P>>();
-        // SAFETY: this projects the original union without selecting or borrowing a member.
-        unsafe { &raw mut (*payload).value }
+        self.fields.key.get().cast()
     }
 
     /// Projects Q storage; reads require initialized Q under the original slot loan.
     pub fn queued_ptr(&self) -> *mut Q {
-        self.value_ptr().cast()
+        self.fields.payload.get().cast()
     }
 
     /// Projects P storage; reads require initialized P under the original slot loan.
     pub fn parked_ptr(&self) -> *mut P {
-        self.value_ptr().cast()
+        self.fields.payload.get().cast()
     }
 
     /// # Safety

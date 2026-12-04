@@ -69,7 +69,7 @@ impl<'a, T, G: num::Step, Tag> Vacant<'a, T, G, Tag, entries::Interior<true>> {
         let (owner, index) = proof.into_inner();
         let epoch = owner.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
         // SAFETY: the original allocated proof retains this exact backing slot.
-        let entry = unsafe { owner.inner.core.allocated(index) }.ok_or(slab::Vacancy::Full)?;
+        let entry = unsafe { owner.core.allocated(index) }.ok_or(slab::Vacancy::Full)?;
         owner.next.set(epoch.next());
         Ok(Self::new(entry, epoch))
     }

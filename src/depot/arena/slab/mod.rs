@@ -1,16 +1,17 @@
 use crate::alloc;
-use crate::mem::Rejected;
-use std::{array, cell, convert, marker, mem, pin::Pin, slice};
-
-use cycle::Policy;
-
 use crate::depot::{
     arena::slab::{self, key::cycle},
     capacity,
-    capacity::Physical,
     index::{Initialized, Unborrowed},
     queue::links,
 };
+use crate::mem::Rejected;
+use std::{array, cell, marker, mem, slice};
+
+mod pinned;
+mod store;
+pub use pinned::Pinned;
+pub use store::Store;
 
 pub mod entries;
 pub mod external;
@@ -27,163 +28,6 @@ pub enum Vacancy {
     IdentityExhausted,
 }
 
-impl<T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, false, PARTITIONS> {
-    /// Reserves every slot and dense index entry transactionally.
-    pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
-        Ok(Self {
-            core: entries::Core::try_new(cap)?,
-            tag: marker::PhantomData,
-        })
-    }
-}
-
-/// Slot storage whose initialized values remain pinned at their original addresses.
-pub struct Pinned<
-    T,
-    Tag = (),
-    const MAX: u32 = { u32::MAX },
-    const RECYCLE: bool = false,
-    const PARTITIONS: usize = 1,
-    S = slab::Heap,
-> where
-    cycle::Mode<RECYCLE>: Policy,
-    S: slab::Storage,
-{
-    pub(in crate::depot) core: entries::Core<T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, S>,
-    _pin: marker::PhantomPinned,
-    tag: marker::PhantomData<fn() -> Tag>,
-}
-
-impl<T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, S>
-    Pinned<T, Tag, MAX, RECYCLE, PARTITIONS, S>
-where
-    cycle::Mode<RECYCLE>: Policy,
-    S: slab::Storage,
-    S::Plane<T, MAX, entries::Exclusive<RECYCLE>>:
-        slab::HeapPlane<T, MAX, entries::Exclusive<RECYCLE>>,
-{
-    /// Allocates one pinned heap extent under its slot initialization policy.
-    pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
-        Ok(Self {
-            core: entries::Core::try_new(cap)?,
-            _pin: marker::PhantomPinned,
-            tag: marker::PhantomData,
-        })
-    }
-}
-
-impl<T, Tag, const MAX: u32, const PARTITIONS: usize, const N: usize> Default
-    for Pinned<T, Tag, MAX, false, PARTITIONS, slab::Inline<N>>
-{
-    /// Builds the complete inline slot plane without allocating.
-    fn default() -> Self {
-        Self {
-            core: entries::Core::new(),
-            _pin: marker::PhantomPinned,
-            tag: marker::PhantomData,
-        }
-    }
-}
-
-impl<T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, S>
-    Pinned<T, Tag, MAX, RECYCLE, PARTITIONS, S>
-where
-    cycle::Mode<RECYCLE>: Policy,
-    S: slab::Storage,
-{
-    pub fn capacity(&self) -> usize {
-        self.core.slots.capacity()
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.core.is_full()
-    }
-
-    pub fn vacant(
-        self: Pin<&mut Self>,
-    ) -> Option<slab::raw::Anchor<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
-        let store = self.into_ref().get_ref();
-        // SAFETY: the retained store came from this exclusive pinned loan.
-        Some(unsafe { slab::raw::Anchor::pinned(store.core.free()?) })
-    }
-
-    pub fn anchor(
-        self: Pin<&mut Self>,
-        parts: key::Parts<MAX>,
-    ) -> Option<slab::raw::Anchored<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
-        let store = self.into_ref().get_ref();
-        let entry = entries::Occupied::key(&store.core, parts.index(), parts.generation())?;
-        // SAFETY: this live slot is borrowed from the original pinned store.
-        Some(unsafe { slab::raw::Anchored::pinned(entry.take()) })
-    }
-}
-
-impl<T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
-    slab::Store<T, Tag, MAX, RECYCLE, PARTITIONS>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    pub fn capacity(&self) -> usize {
-        self.core.slots.capacity()
-    }
-
-    /// Nonretired slots, including occupied slots and unpublished reservations.
-    pub fn remaining(&self) -> capacity::Count {
-        self.core.remaining()
-    }
-
-    pub fn len(&self) -> capacity::Count {
-        self.core.len()
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.core.is_full()
-    }
-
-    /// Checks temporary or permanent admission without reserving a slot.
-    pub fn try_ready(&self) -> Result<(), Vacancy> {
-        if self.core.is_full() {
-            Err(self.core.refusal())
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn insert(&mut self, value: T) -> Result<key::Handle<Tag, MAX>, T> {
-        let Some(pending) = self.core.free() else {
-            return Err(value);
-        };
-        Ok(slab::raw::Vacant::<_, Tag, MAX, _, PARTITIONS>::new(pending).insert(value))
-    }
-
-    /// Borrows occupied values in physical slot order from this exact shared owner.
-    pub fn values(&self) -> impl Iterator<Item = &T> {
-        (0..self.capacity()).filter_map(|index| {
-            entries::Occupied::at(&self.core, index as u32).map(entries::Occupied::read)
-        })
-    }
-
-    pub fn try_get_ptr(
-        &self,
-        key: key::Handle<Tag, MAX>,
-    ) -> Result<
-        *mut T,
-        Rejected<
-            key::Handle<Tag, MAX>,
-            key::Observation<MAX, convert::Infallible, <cycle::Mode<RECYCLE> as Policy>::Retired>,
-        >,
-    > {
-        let entry = entries::Occupied::try_key(&self.core, key)?;
-        // SAFETY: full key validation retains this exact initialized payload.
-        Ok(unsafe { entry.slot.value_ptr() })
-    }
-
-    pub fn remove(&mut self, key: key::Handle<Tag, MAX>) -> Option<T> {
-        let entry = entries::Occupied::key(&self.core, key.index(), key.generation())?;
-        Some(entry.take().remove())
-    }
-}
-
 const _: () = {
     assert!(size_of::<raw::Occupied<'_, u64>>() == 2 * size_of::<usize>());
     assert!(size_of::<Option<raw::Occupied<'_, u64>>>() == 2 * size_of::<usize>());
@@ -198,21 +42,6 @@ const _: () = {
             == size_of::<raw::Occupied<'_, u64>>()
     );
 };
-
-/// A branded exclusive slab owner with an explicit generation policy.
-pub struct Store<
-    T,
-    Tag = (),
-    const MAX: u32 = { u32::MAX },
-    const RECYCLE: bool = false,
-    const PARTITIONS: usize = 1,
-> where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    pub(in crate::depot::arena::slab) core:
-        entries::Core<T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS>,
-    pub(in crate::depot::arena::slab) tag: marker::PhantomData<fn() -> Tag>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State<B, R> {
@@ -243,107 +72,13 @@ impl<B, R> State<B, R> {
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
-    slab::Store<T, Tag, MAX, RECYCLE, PARTITIONS>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    /// Consumes an initialized-slot proof without repeating its lookup.
-    pub fn value<P>(
-        live: crate::depot::raw::Proof<
-            (
-                &'a slab::Store<T, Tag, MAX, RECYCLE, PARTITIONS>,
-                links::Index,
-            ),
-            Initialized<P>,
-        >,
-    ) -> &'a T {
-        let (owner, index) = live.into_inner();
-        // SAFETY: the original initialized proof retains this shared owner loan.
-        unsafe { owner.core.read(index) }
-    }
-}
-
 /// One distinct physical slot retained by exclusive iteration.
 pub enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
     Vacant(slab::raw::Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
     Occupied(raw::Occupied<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
 }
 
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize>
-    slab::Store<T, Tag, MAX, RECYCLE, PARTITIONS>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    pub fn value_ptr<P>(
-        live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>,
-    ) -> *mut T {
-        let (store, index) = live.into_inner();
-        unsafe {
-            store
-                .core
-                .slots
-                .as_ref()
-                .get_unchecked(index.get())
-                .value_ptr()
-        }
-    }
-
-    pub fn discard<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Unborrowed<P>>) {
-        let (store, index) = live.into_inner();
-        // SAFETY: the original unborrowed proof retains this initialized slot and plane P.
-        unsafe { store.core.project(index) }.discard();
-    }
-
-    /// Borrows the current value at a physical slot through the owner's shared loan.
-    /// Checks occupancy without matching a generation.
-    pub fn value_at(&'a self, index: u32) -> Option<&'a T> {
-        Some(entries::Occupied::at(&self.core, index)?.read())
-    }
-}
-
-impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
-    /// Borrows each usable physical slot once, retaining disjoint entry proofs.
-    pub fn entries(&'a mut self) -> impl Iterator<Item = slab::Entry<'a, T, Tag, MAX>> {
-        let core = &self.core;
-        core.slots
-            .as_ref()
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, slot)| {
-                match slot.metadata.state.get() {
-                    slab::State::Occupied => {
-                        Some(slab::Entry::Occupied(raw::Occupied::new(entries::Entry {
-                            core,
-                            slot,
-                        })))
-                    }
-                    slab::State::Free => {
-                        // SAFETY: this unique visit proved the original slot's free membership.
-                        let free = unsafe { entries::Free::new(core, slot, index as u32) };
-                        Some(slab::Entry::Vacant(slab::raw::Vacant::new(free.take())))
-                    }
-                    slab::State::Reserved | slab::State::Retired(()) => None,
-                }
-            })
-    }
-}
-
-impl<'a, T, Tag, const MAX: u32> slab::Store<T, Tag, MAX> {
-    pub(in crate::depot) fn contains(proof: PhysicalSlot<'a, T, Tag, MAX>) -> bool {
-        let (source, key) = proof.into_inner();
-        let slots = source.core.slots.as_ref();
-        // SAFETY: the retained bound selects this eager owner's initialized extent.
-        let slot = unsafe { slots.get_unchecked(key.index() as usize) };
-        slot.metadata.state.get() == slab::State::Occupied
-            && slot.metadata.generation.get() == key.generation()
-    }
-}
-
-type PhysicalSlot<'a, T, Tag, const MAX: u32> =
-    crate::depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>;
-
-impl<T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX, false> {
+impl<T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
     /// Reserves every slot and dense index entry transactionally.
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
@@ -351,30 +86,14 @@ impl<T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX, false> {
             tag: marker::PhantomData,
         })
     }
-}
 
-impl<T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX, true> {
-    pub(in crate::depot::arena::slab) fn try_new(
-        cap: capacity::Count,
-    ) -> Result<Self, crate::alloc::Error> {
-        Ok(Self {
-            core: entries::Core::try_new(cap)?,
-            tag: marker::PhantomData,
-        })
-    }
-}
-
-impl<T, Tag, const MAX: u32, const RECYCLE: bool> slab::Cell<T, Tag, MAX, RECYCLE>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
     pub fn capacity(&self) -> usize {
         self.core.slots.capacity()
     }
 
     /// Nonretired slots, including occupied slots and unpublished reservations.
     pub fn remaining(&self) -> capacity::Count {
-        self.core.remaining()
+        self.core.slots.remaining()
     }
 
     pub fn len(&self) -> capacity::Count {
@@ -389,33 +108,28 @@ where
         self.core.is_full()
     }
 
-    pub fn vacancy(
-        &self,
-    ) -> Option<slab::raw::Vacant<'_, T, Tag, MAX, entries::Interior<RECYCLE>>> {
+    pub fn vacancy(&self) -> Option<slab::raw::Vacant<'_, T, Tag, MAX, entries::Interior>> {
         Some(slab::raw::Vacant::new(self.core.free()?))
     }
 
     /// Reserves a slot or preserves the exact temporary or permanent refusal.
     pub fn try_vacancy(
         &self,
-    ) -> Result<slab::raw::Vacant<'_, T, Tag, MAX, entries::Interior<RECYCLE>>, slab::Vacancy> {
-        self.vacancy().ok_or_else(|| self.core.refusal())
+    ) -> Result<slab::raw::Vacant<'_, T, Tag, MAX, entries::Interior>, slab::Vacancy> {
+        Ok(slab::raw::Vacant::new(self.core.try_free()?))
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool> slab::Cell<T, Tag, MAX, RECYCLE>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
+impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
     pub fn entry(
         &'a self,
         parts: key::Parts<MAX>,
-    ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>> {
+    ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
         let entry = entries::Occupied::key(&self.core, parts.index(), parts.generation())?;
         Some(raw::Occupied::new(entry.take()))
     }
 
-    pub fn try_entry(&'a self, key: key::Handle<Tag, MAX>) -> Lookup<'a, T, Tag, MAX, RECYCLE> {
+    pub fn try_entry(&'a self, key: key::Handle<Tag, MAX>) -> Lookup<'a, T, Tag, MAX> {
         Ok(raw::Occupied::new(
             entries::Occupied::try_key(&self.core, key)?.take(),
         ))
@@ -424,22 +138,19 @@ where
     pub fn entry_at(
         &'a self,
         index: u32,
-    ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>> {
+    ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
         let entry = entries::Occupied::at(&self.core, index)?;
         Some(raw::Occupied::new(entry.take()))
     }
 }
 
 /// A branded slab owner with dynamically checked interior access.
-pub struct Cell<T, Tag = (), const MAX: u32 = { u32::MAX }, const RECYCLE: bool = false>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    pub(in crate::depot) core: entries::Core<T, MAX, entries::Interior<RECYCLE>>,
-    pub(in crate::depot::arena::slab) tag: marker::PhantomData<fn() -> Tag>,
+pub struct Cell<T, Tag = (), const MAX: u32 = { u32::MAX }> {
+    pub(in crate::depot) core: entries::Core<T, MAX, entries::Interior>,
+    tag: marker::PhantomData<fn() -> Tag>,
 }
 
-impl<T, Tag, const MAX: u32> Cell<T, Tag, MAX, false> {
+impl<T, Tag, const MAX: u32> Cell<T, Tag, MAX> {
     pub fn value_ptr<P>(
         proof: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>,
     ) -> *mut T {
@@ -450,15 +161,12 @@ impl<T, Tag, const MAX: u32> Cell<T, Tag, MAX, false> {
     }
 }
 
-type Lookup<'a, T, Tag, const MAX: u32, const RECYCLE: bool> = Result<
-    raw::Occupied<'a, T, Tag, MAX, entries::Interior<RECYCLE>>,
-    Rejected<
-        key::Handle<Tag, MAX>,
-        key::Observation<MAX, (), <cycle::Mode<RECYCLE> as Policy>::Retired>,
-    >,
+type Lookup<'a, T, Tag, const MAX: u32> = Result<
+    raw::Occupied<'a, T, Tag, MAX, entries::Interior>,
+    Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, (), ()>>,
 >;
 
-impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX, false> {
+impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
     /// Admits the original unborrowed slot.
     pub fn from_live<P>(
         live: crate::depot::raw::Proof<(&'a Self, links::Index), Unborrowed<P>>,
@@ -540,6 +248,21 @@ pub struct HeapEager<T, const MAX: u32, M: entries::Mode> {
     block: Ready<T, MAX, M>,
 }
 
+impl<T, const MAX: u32, M: entries::Mode> HeapEager<T, MAX, M> {
+    fn remaining(&self) -> capacity::Count {
+        capacity::Count::new(self.count().raw().wrapping_sub(self.block.state.get()))
+    }
+
+    fn refusal(&self) -> Vacancy {
+        let retired = self.block.state.get();
+        if retired != 0 && retired == self.count().raw() {
+            Vacancy::IdentityExhausted
+        } else {
+            Vacancy::Full
+        }
+    }
+}
+
 impl<T, const MAX: u32, M: entries::Mode> HeapPlane<T, MAX, M> for HeapEager<T, MAX, M> {
     fn try_alloc<const N: usize>(cap: capacity::Count) -> Result<Self, alloc::Error> {
         const { assert!(!mem::needs_drop::<Slot<T, MAX, M>>()) };
@@ -550,10 +273,7 @@ impl<T, const MAX: u32, M: entries::Mode> HeapPlane<T, MAX, M> for HeapEager<T, 
             block: crate::alloc::raw::Uninit::try_from_fn(
                 extent,
                 cell::Cell::new(0),
-                |index| {
-                    let links = entries::Core::<T, MAX, M, N>::links(index as u32, cap.get());
-                    crate::depot::raw::SlabSlot::free(epoch, links.next, links.prev)
-                },
+                |index| entries::Core::<T, MAX, M, N>::slot(index, cap.get(), epoch),
                 |_| cell::Cell::new(mem::MaybeUninit::uninit()),
             )?,
         })
@@ -649,8 +369,7 @@ impl<const N: usize, T, const MAX: u32, M: entries::Mode> InlineEager<N, T, MAX,
         let epoch: <M::Cycle as cycle::Policy>::Stored<MAX> = Default::default();
         Self {
             slots: array::from_fn(|index| {
-                let links = entries::Core::<T, MAX, M, PARTITIONS>::links(index as u32, N);
-                crate::depot::raw::SlabSlot::free(epoch, links.next, links.prev)
+                entries::Core::<T, MAX, M, PARTITIONS>::slot(index, N, epoch)
             }),
             cells: [const { cell::Cell::new(mem::MaybeUninit::uninit()) }; N],
         }

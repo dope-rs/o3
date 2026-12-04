@@ -284,6 +284,10 @@ unsafe impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u3
 unsafe impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32> map::raw::Shift
     for Table<T, H, MAX>
 {
+    fn directory(&self) -> &impl map::raw::Directory {
+        self
+    }
+
     unsafe fn shift(&mut self, hole: &map::raw::Vacant, next: &map::raw::Occupied, _: u64) {
         let raw = unsafe { *self.buckets.get_unchecked(next.index()) };
         unsafe {

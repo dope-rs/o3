@@ -1,6 +1,6 @@
 use crate::base::num;
 use crate::depot::arena::slab::external::errors;
-use std::{cell, convert};
+use std::{cell, convert, marker};
 
 use crate::depot::{
     arena::slab::{self, entries, external, lookup},
@@ -9,21 +9,23 @@ use crate::depot::{
 
 /// Interior-mutable storage with independent non-wrapping logical identities.
 pub struct Storage<T, G: num::Step, Tag = ()> {
-    pub(in crate::depot::arena::slab::external) inner:
-        slab::Cell<external::Stamped<T, G>, Tag, 1, true>,
+    pub(in crate::depot::arena::slab::external) core:
+        entries::Core<external::Stamped<T, G>, 1, entries::Interior<true>>,
+    tag: marker::PhantomData<fn() -> Tag>,
     pub(in crate::depot::arena::slab::external) next: cell::Cell<Option<G>>,
 }
 
 impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            inner: slab::Cell::<external::Stamped<T, G>, Tag, 1, true>::try_new(cap)?,
+            core: entries::Core::try_new(cap)?,
+            tag: marker::PhantomData,
             next: cell::Cell::new(Some(G::INITIAL)),
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.core.len() == capacity::Count::EMPTY
     }
 
     pub fn vacancy_at(
@@ -31,7 +33,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         index: u32,
     ) -> Result<external::Vacant<'_, T, G, Tag, entries::Interior<true>>, slab::Vacancy> {
         let epoch = self.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
-        let entry = self.inner.core.at(index).ok_or(slab::Vacancy::Full)?;
+        let entry = self.core.at(index).ok_or(slab::Vacancy::Full)?;
         self.next.set(epoch.next());
         Ok(external::Vacant::new(entry, epoch))
     }
@@ -40,7 +42,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         &self,
     ) -> Result<external::Vacant<'_, T, G, Tag, entries::Interior<true>>, slab::Vacancy> {
         let epoch = self.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
-        let entry = self.inner.core.free().ok_or(slab::Vacancy::Full)?;
+        let entry = self.core.free().ok_or(slab::Vacancy::Full)?;
         self.next.set(epoch.next());
         Ok(external::Vacant::new(entry, epoch))
     }
@@ -65,7 +67,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         lookup::Error<(), convert::Infallible>,
     > {
         Ok(external::Occupied::new(
-            entries::Occupied::try_at(&self.inner.core, index)?.take(),
+            entries::Occupied::try_at(&self.core, index)?.take(),
         ))
     }
 }

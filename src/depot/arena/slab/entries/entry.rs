@@ -83,44 +83,6 @@ impl<
         }
         self.core.live.set(tail);
     }
-
-    fn release(&mut self) {
-        let index = self.index().raw();
-        let head = self.core.partition(index).replace(index);
-        // SAFETY: the entry owns this non-value slot and the original free partition.
-        unsafe {
-            self.slot.set_links(crate::depot::raw::SlabLinks {
-                next: head,
-                prev: entries::NONE,
-            })
-        };
-        self.slot.metadata.state.set(slab::State::Free);
-        if head != entries::NONE {
-            // SAFETY: the previous head remains free in this exact owner.
-            unsafe {
-                self.core
-                    .slots
-                    .as_ref()
-                    .get_unchecked(head as usize)
-                    .set_prev(index)
-            };
-        }
-    }
-
-    fn retire(&mut self) {
-        match <M::Cycle as Policy>::next::<MAX>(self.slot.metadata.generation.get()) {
-            Ok(epoch) => {
-                self.slot.metadata.generation.set(epoch);
-                self.release();
-            }
-            Err(retired) => {
-                self.slot.metadata.state.set(slab::State::Retired(retired));
-                if let Some(count) = self.core.slots.retired() {
-                    count.set(count.get().wrapping_add(1));
-                }
-            }
-        }
-    }
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const ISSUED: bool>
@@ -154,9 +116,14 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     pub(in crate::depot) fn remove(self) -> T {
         // SAFETY: the consuming live entry owns the value and immediately retires its slot.
         let value = unsafe { self.slot.take_value() };
-        // SAFETY: consuming the detached slot retires this already-issued identity.
-        drop(unsafe { self.detach().phase::<false, true>() });
+        unsafe { self.release() };
         value
+    }
+
+    /// # Safety
+    /// The value was consumed in place and has no outstanding loans.
+    pub(in crate::depot::arena::slab) unsafe fn release(self) {
+        drop(unsafe { self.detach().phase::<false, true>() });
     }
 
     pub(in crate::depot) fn discard(self) {
@@ -181,6 +148,19 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
         let index = self.index();
         // SAFETY: this exact reserved value is initialized without outstanding loans.
         unsafe { self.publish(index) }
+    }
+
+    /// # Safety
+    /// The exact reserved value is initialized and unborrowed.
+    pub(in crate::depot::arena::slab) unsafe fn publish_key<Tag>(
+        self,
+    ) -> (
+        key::Handle<Tag, MAX>,
+        entries::Entry<'a, T, MAX, M, N, S, true, false>,
+    ) {
+        let index = self.index();
+        let key = key::Handle::new(index.raw(), self.generation());
+        (key, unsafe { self.publish(index) })
     }
 
     /// # Safety
@@ -233,17 +213,49 @@ impl<
 > Drop for Entry<'_, T, MAX, M, N, S, LIVE, ISSUED>
 {
     fn drop(&mut self) {
+        if !ISSUED && LIVE {
+            if M::REENTRANT {
+                self.slot.metadata.state.set(slab::State::Occupied);
+            }
+            return;
+        }
         if ISSUED {
             if LIVE {
                 // SAFETY: this terminal phase owns the initialized value's sole destruction.
                 unsafe { self.slot.drop_value() };
                 self.unlink_live();
             }
-            self.retire();
-        } else if !LIVE {
-            self.release();
-        } else if M::REENTRANT {
-            self.slot.metadata.state.set(slab::State::Occupied);
+            match <M::Cycle as Policy>::next::<MAX>(self.slot.metadata.generation.get()) {
+                Ok(epoch) => self.slot.metadata.generation.set(epoch),
+                Err(retired) => {
+                    self.slot.metadata.state.set(slab::State::Retired(retired));
+                    if let Some(count) = self.core.slots.retired() {
+                        count.set(count.get().wrapping_add(1));
+                    }
+                    return;
+                }
+            }
+        }
+
+        let index = self.index().raw();
+        let head = self.core.partition(index).replace(index);
+        // SAFETY: the entry owns this non-value slot and the original free partition.
+        unsafe {
+            self.slot.set_links(crate::depot::raw::SlabLinks {
+                next: head,
+                prev: entries::NONE,
+            })
+        };
+        self.slot.metadata.state.set(slab::State::Free);
+        if head != entries::NONE {
+            // SAFETY: the previous head remains free in this exact owner.
+            unsafe {
+                self.core
+                    .slots
+                    .as_ref()
+                    .get_unchecked(head as usize)
+                    .set_prev(index)
+            };
         }
     }
 }

@@ -203,3 +203,33 @@ fn projects_retained() -> Result<(), &'static str> {
     assert!(chain.is_none());
     Ok(())
 }
+
+#[test]
+fn joins_retained_chains() -> Result<(), &'static str> {
+    use o3::buffer::{hold::raw::Set, resident, segments::raw::Data};
+    use std::ptr;
+
+    let bytes = b"abcd_efg";
+    let page = storage::Shared::<resident::State<'_>>::from(bytes.as_slice());
+    let mut right = Set::try_new(page, &[(3u16, 4), (5, 6)], 2)
+        .map_err(|_| "ranges")?
+        .try_retain()
+        .map_err(|_| "retention")?;
+    let mut left = None;
+    for (chain, suffix) in [(&mut left, &bytes[..3]), (&mut right, &bytes[6..])] {
+        for byte in suffix.chunks(1) {
+            let part = Data::new(storage::Shared::<resident::State<'_>>::from(byte))
+                .ok_or("empty segment")?;
+            Data::try_extend(chain, part).map_err(|_| "append")?;
+        }
+    }
+    Data::try_extend(&mut left, right.ok_or("range chain")?).map_err(|_| "join")?;
+    let joined = left.as_ref().ok_or("joined chain")?;
+    let actual = joined.into_iter().flatten().map(ptr::from_ref);
+    let expected = bytes
+        .iter()
+        .filter(|byte| **byte != b'_')
+        .map(ptr::from_ref);
+    assert!(actual.eq(expected));
+    Ok(())
+}

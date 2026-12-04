@@ -49,30 +49,31 @@ where
         "slab partition count must be one or two"
     );
 
-    pub(in crate::depot::arena::slab) fn links(
-        index: u32,
+    pub(in crate::depot::arena::slab) fn slot(
+        index: usize,
         count: usize,
-    ) -> crate::depot::raw::SlabLinks {
+        epoch: <M::Cycle as Policy>::Stored<MAX>,
+    ) -> slab::Slot<T, MAX, M> {
         let () = Self::VALID_PARTITIONS;
         let boundary = count.div_ceil(PARTITIONS);
-        let index = index as usize;
         let (start, end) = if index < boundary {
             (0, boundary)
         } else {
             (boundary, count)
         };
-        crate::depot::raw::SlabLinks {
-            next: if index + 1 == end {
+        crate::depot::raw::SlabSlot::free(
+            epoch,
+            if index + 1 == end {
                 NONE
             } else {
                 index as u32 + 1
             },
-            prev: if index == start {
+            if index == start {
                 NONE
             } else {
                 index as u32 - 1
             },
-        }
+        )
     }
 
     fn from_slots(slots: S::Plane<T, MAX, M>) -> Self {
@@ -107,24 +108,10 @@ where
 }
 
 impl<T, const MAX: u32, M: Mode, const PARTITIONS: usize> Core<T, MAX, M, PARTITIONS> {
-    /// Each permanent retirement removes one distinct admitted heap slot.
-    pub(in crate::depot) fn remaining(&self) -> capacity::Count {
-        capacity::Count::new(
-            self.slots
-                .count()
-                .raw()
-                .wrapping_sub(self.slots.retired().map_or(0, cell::Cell::get)),
-        )
-    }
-
-    pub(in crate::depot) fn refusal(&self) -> slab::Vacancy {
-        if self.slots.count() != capacity::Count::EMPTY
-            && self.remaining() == capacity::Count::EMPTY
-        {
-            slab::Vacancy::IdentityExhausted
-        } else {
-            slab::Vacancy::Full
-        }
+    pub(in crate::depot::arena::slab) fn try_free(
+        &self,
+    ) -> Result<Entry<'_, T, MAX, M, PARTITIONS, slab::Heap, false, false>, slab::Vacancy> {
+        self.free().ok_or_else(|| self.slots.refusal())
     }
 }
 
@@ -206,16 +193,9 @@ where
     pub(in crate::depot) fn free(
         &'a self,
     ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
-        let raw = self.heads[0].get();
-        if raw != NONE {
-            // SAFETY: this current nonempty head belongs to this core.
-            return Some(unsafe { self.head_at(&self.heads[0], raw) });
-        }
-        if PARTITIONS == 2 {
-            let raw = self.heads[1].get();
-            if raw != NONE {
-                // SAFETY: this current nonempty head belongs to this core.
-                return Some(unsafe { self.head_at(&self.heads[1], raw) });
+        for head in &self.heads {
+            if let Some(entry) = self.pop_head(head) {
+                return Some(entry);
             }
         }
         if !S::LAZY {
@@ -227,6 +207,18 @@ where
         slot.metadata.state.set(slab::State::Reserved);
         let slot = self.slots.push(slot)?;
         Some(Entry { core: self, slot })
+    }
+
+    fn pop_head(
+        &'a self,
+        head: &cell::Cell<u32>,
+    ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
+        let index = head.get();
+        if index == NONE {
+            return None;
+        }
+        // SAFETY: the current nonempty head belongs to this core.
+        Some(unsafe { self.head_at(head, index) })
     }
 
     /// # Safety
@@ -265,22 +257,10 @@ where
         if PARTITIONS == 2 {
             let split = cap.div_ceil(2);
             if range == (0..split) {
-                let raw = self.heads[0].get();
-                return if raw == NONE {
-                    None
-                } else {
-                    // SAFETY: this current nonempty head belongs to this core.
-                    Some(unsafe { self.head_at(&self.heads[0], raw) })
-                };
+                return self.pop_head(&self.heads[0]);
             }
             if range == (split..cap) {
-                let raw = self.heads[1].get();
-                return if raw == NONE {
-                    None
-                } else {
-                    // SAFETY: this current nonempty head belongs to this core.
-                    Some(unsafe { self.head_at(&self.heads[1], raw) })
-                };
+                return self.pop_head(&self.heads[1]);
             }
         }
         Free::find(self, range, None).map(Free::take)

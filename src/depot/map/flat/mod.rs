@@ -25,7 +25,7 @@ impl<V, C: depot::raw::Count> Table<V, C> {
     ) -> (&mut V, D) {
         let (table, context) = source.into_inner();
         // SAFETY: the consumed admission retains logical and directory capacity.
-        let bucket = unsafe { table.table.vacant(hash) };
+        let bucket = unsafe { table.table.directory.vacant(hash) };
         let entry = map::Vacancy {
             owner: table,
             bucket,
@@ -57,7 +57,7 @@ impl<V, C: depot::raw::Count> Table<V, C> {
         let (table, context, hash, matches) = source.into_inner();
         // SAFETY: the same consumed proof binds this directory, hash, matcher and live context.
         let bucket = unsafe {
-            map::raw::member(&table.table, hash, |bucket| {
+            map::raw::member(&table.table.directory, hash, |bucket| {
                 matches(table.table.payload(&bucket))
             })
         };
@@ -268,7 +268,7 @@ impl<'a, V, C: depot::raw::Count> map::Found<&'a mut Table<V, C>> {
         let (map, bucket) = self.into_parts();
         drop(map.remove_at(bucket));
         // SAFETY: removal retained one logical and physical vacancy in this owner.
-        let bucket = unsafe { map.table.vacant(hash) };
+        let bucket = unsafe { map.table.directory.vacant(hash) };
         map::Vacancy {
             owner: map,
             bucket,
