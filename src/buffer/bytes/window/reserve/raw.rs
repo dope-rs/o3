@@ -3,7 +3,10 @@ use std::{marker, mem, num, slice};
 use crate::{
     alloc::{self, array},
     base::marker::ThreadBound,
-    buffer::{self, bytes::window::reserve::Plan},
+    buffer::{
+        self,
+        bytes::window::reserve::{Append, Plan},
+    },
     depot::queue::ring::State,
 };
 
@@ -39,6 +42,13 @@ impl<const N: usize> Ring<N> {
 
     pub fn as_slices(&self) -> (&[u8], &[u8]) {
         self.prefix(self.state.len())
+    }
+
+    /// # Safety
+    /// The sources together fit in the vacant bytes, excluding the open ring's
+    /// `N` terminal bytes. They are disjoint from both destination spans across wrap.
+    pub unsafe fn extend<const S: usize>(&mut self, slices: [&[u8]; S]) {
+        Append { ring: self, slices }.commit();
     }
 
     pub(super) fn prefix(&self, len: usize) -> (&[u8], &[u8]) {

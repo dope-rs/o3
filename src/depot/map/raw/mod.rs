@@ -8,11 +8,11 @@ mod table;
 pub use layout::Layout;
 pub use table::Table;
 
-pub(in crate::depot::map) fn scan<D: Directory, E, const SPARE: bool>(
+pub(in crate::depot::map) fn scan<D: Directory, E, O: Copy, const SPARE: bool>(
     owner: &D,
     hash: u64,
-    matches: impl Fn(Occupied) -> Result<bool, E>,
-) -> Result<Option<map::Entry<Occupied, Vacant>>, E> {
+    matches: impl Fn(D::Occupied) -> Result<Option<O>, E>,
+) -> Result<Option<map::Entry<O, Vacant>>, E> {
     let width = owner.buckets();
     if width == 0 {
         return Ok(None);
@@ -37,12 +37,12 @@ pub(in crate::depot::map) fn scan<D: Directory, E, const SPARE: bool>(
 
 /// # Safety
 /// The mask is the nonempty directory's bucket count minus one; it retains a vacancy.
-unsafe fn scan_spare<D: Directory, E>(
+unsafe fn scan_spare<D: Directory, E, O: Copy>(
     owner: &D,
     hash: u64,
     mask: usize,
-    matches: impl Fn(Occupied) -> Result<bool, E>,
-) -> Result<map::Entry<Occupied, Vacant>, E> {
+    matches: impl Fn(D::Occupied) -> Result<Option<O>, E>,
+) -> Result<map::Entry<O, Vacant>, E> {
     let mut index = hash as usize & mask;
     loop {
         if let Some(entry) = unsafe { at(owner, index, hash, &matches) }? {
@@ -54,18 +54,15 @@ unsafe fn scan_spare<D: Directory, E>(
 
 /// # Safety
 /// The index is in this directory.
-unsafe fn at<D: Directory, E>(
+unsafe fn at<D: Directory, E, O: Copy>(
     owner: &D,
     index: usize,
     hash: u64,
-    matches: &impl Fn(Occupied) -> Result<bool, E>,
-) -> Result<Option<map::Entry<Occupied, Vacant>>, E> {
+    matches: &impl Fn(D::Occupied) -> Result<Option<O>, E>,
+) -> Result<Option<map::Entry<O, Vacant>>, E> {
     Ok(match unsafe { owner.candidate(index, hash) } {
         Candidate::Vacant => Some(map::Entry::Vacant(unsafe { Vacant::new(index) })),
-        Candidate::Occupied => {
-            let bucket = unsafe { Occupied::new(index) };
-            matches(bucket)?.then_some(map::Entry::Occupied(bucket))
-        }
+        Candidate::Occupied(slot) => matches(slot)?.map(map::Entry::Occupied),
         Candidate::Skip => None,
     })
 }
@@ -75,16 +72,15 @@ unsafe fn at<D: Directory, E>(
 pub(in crate::depot::map) unsafe fn member<D: Directory>(
     owner: &D,
     hash: u64,
-    matches: impl Fn(map::raw::Occupied) -> bool,
+    matches: impl Fn(D::Occupied) -> bool,
 ) -> map::raw::Occupied {
     let mask = owner.buckets() - 1;
     let mut index = hash as usize & mask;
     loop {
-        if let Candidate::Occupied = unsafe { owner.candidate(index, hash) } {
-            let bucket = unsafe { Occupied::new(index) };
-            if matches(bucket) {
-                return bucket;
-            }
+        if let Candidate::Occupied(slot) = unsafe { owner.candidate(index, hash) }
+            && matches(slot)
+        {
+            return unsafe { Occupied::new(index) };
         }
         index = (index + 1) & mask;
     }
@@ -233,6 +229,8 @@ impl Vacant {
 /// # Safety
 /// The extent is zero or a power of two at most 2^31; occupied buckets retain initialized same-owner records and stable identities under shared loans. Hashes select placement, not initialization.
 pub(in crate::depot::map) unsafe trait Directory {
+    type Occupied: Copy;
+
     fn buckets(&self) -> usize;
 
     /// # Safety
@@ -242,11 +240,11 @@ pub(in crate::depot::map) unsafe trait Directory {
     /// Vacant names an empty bucket; Occupied and Skip name initialized same-owner records.
     /// # Safety
     /// The index is below the retained bucket count; Occupied may include hash false positives.
-    unsafe fn candidate(&self, index: usize, hash: u64) -> Candidate;
+    unsafe fn candidate(&self, index: usize, hash: u64) -> Candidate<Self::Occupied>;
 }
 
-pub(in crate::depot::map) enum Candidate {
-    Occupied,
+pub(in crate::depot::map) enum Candidate<O> {
+    Occupied(O),
     Vacant,
     Skip,
 }
@@ -273,10 +271,13 @@ pub(crate) unsafe fn spare<Q: map::raw::Query>(
     let buckets = &owner.table().directory;
     let entry = unsafe {
         scan_spare(buckets, hash, buckets.buckets() - 1, |bucket| {
-            Ok::<_, Infallible>(matches(Q::value(map::Found {
-                owner: &owner,
-                bucket,
-            })))
+            Ok::<_, Infallible>(
+                matches(Q::value(map::Found {
+                    owner: &owner,
+                    bucket,
+                }))
+                .then_some(bucket),
+            )
         })
     }
     .unwrap_or_else(|never| match never {});
@@ -299,15 +300,15 @@ fn query<Q: map::raw::Query, E>(
     matches: impl Fn(&Q::Value) -> Result<bool, E>,
 ) -> Result<Option<map::Entry<Occupied, Vacant>>, E> {
     let buckets = &owner.table().directory;
-    let matches = |bucket| matches(Q::value(map::Found { owner, bucket }));
+    let matches = |bucket| Ok(matches(Q::value(map::Found { owner, bucket }))?.then_some(bucket));
     if Q::NONEMPTY && Q::SPARE {
         // SAFETY: the same owner retains a nonempty directory and a physical vacancy.
         return unsafe { scan_spare(buckets, hash, buckets.buckets() - 1, matches) }.map(Some);
     }
     if Q::SPARE {
-        scan::<_, _, true>(buckets, hash, matches)
+        scan::<_, _, _, true>(buckets, hash, matches)
     } else {
-        scan::<_, _, false>(buckets, hash, matches)
+        scan::<_, _, _, false>(buckets, hash, matches)
     }
 }
 

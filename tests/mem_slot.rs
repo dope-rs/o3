@@ -8,14 +8,14 @@ use std::{
 };
 
 use common::{Counted, Owner, mem::Pinned};
-use o3::{depot::array::init::IntoIter, mem::slot};
+use o3::{depot::array::raw::Drain, mem::slot};
 
 #[test]
 fn drains_original_array() {
     let drops = Cell::new(Some(0));
     let mut backing = MaybeUninit::<[Counted<&Cell<Option<usize>>>; 2]>::uninit();
     let base = backing.as_ptr().cast::<()>();
-    let mut items = IntoIter::from(
+    let mut items = Drain::from(
         slot::raw::Vacant::new(&mut backing).insert([Counted(&drops), Counted(&drops)]),
     );
     assert_eq!(items.as_mut_slice().as_ptr().cast::<()>(), base);

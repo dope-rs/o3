@@ -3,7 +3,10 @@ pub mod common;
 use std::{cell::Cell, num::NonZero};
 
 use common::{Counted, alloc::system::Tracker};
-use o3::depot::queue::{indexed::fifo, pool};
+use o3::depot::{
+    map,
+    queue::{indexed::fifo, pool},
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -22,7 +25,7 @@ fn seeded_fifo_keeps_owner() {
         (queue.capacity(), queue.len(), drops.get()),
         (1, 1, Some(1))
     );
-    assert!(matches!(queue.entry(0), Some(fifo::Entry::Occupied(entry)) if entry.get().0 == 11));
+    assert!(matches!(queue.entry(0), Some(map::Entry::Occupied(entry)) if entry.get().0 == 11));
     drop(queue);
     assert_eq!(drops.get(), Some(2));
 }
@@ -50,7 +53,9 @@ fn drops_pool_values_once() {
         let mut arena = pool::Lanes::<_, ()>::try_new(plan).expect("lane allocation");
         let mut lane = arena.get_mut(0).expect("configured lane");
         for drops in &drops {
-            lane.push_back(Counted(drops)).expect("available slot");
+            lane.vacant()
+                .expect("available slot")
+                .append(Counted(drops));
         }
     }
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);

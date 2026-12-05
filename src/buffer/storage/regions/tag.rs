@@ -54,7 +54,8 @@ impl Tag {
                     .get() as usize
             }
             Kind::Vec => unsafe { pointer.cast::<Header>().as_ref() }.capacity(),
-            Kind::Pool => unsafe { owners::capacity_of::<owners::Plain>(pointer) }.get() as usize,
+            Kind::Pool => unsafe { owners::raw::Slot::<owners::Plain>::capacity(pointer.cast()) }
+                .get() as usize,
         }
     }
 
@@ -96,7 +97,7 @@ impl Drop for Tag {
         unsafe {
             match self.kind() {
                 Kind::Vec => Header::destroy(pointer.cast()),
-                Kind::Pool => owners::Slot::<owners::Plain>::destroy(pointer.cast()),
+                Kind::Pool => owners::raw::Slot::<owners::Plain>::destroy(pointer.cast()),
                 Kind::Allocation => crate::buffer::raw::Header::<()>::destroy(pointer.cast()),
             }
         }

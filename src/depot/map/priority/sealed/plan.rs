@@ -1,7 +1,7 @@
 use std::marker;
 
+use crate::depot::map::priority::sealed::Node;
 use depot::{capacity, map};
-use map::priority;
 
 use crate::{alloc, depot};
 
@@ -30,9 +30,7 @@ impl<K, P: Ord, V> Plan<K, P, V> {
         })
     }
 
-    pub(in crate::depot::map::priority) fn into_bundle(
-        self,
-    ) -> (alloc::raw::Bundle<Fields<K, P, V>>, usize) {
+    pub(super) fn into_bundle(self) -> (alloc::raw::Bundle<Fields<K, P, V>>, usize) {
         let table = self.table.layout();
         let buckets = table.buckets();
         // SAFETY: this value-bound plan admitted this exact field sequence.
@@ -47,7 +45,7 @@ impl<K, P: Ord, V> Plan<K, P, V> {
     ) -> impl alloc::raw::Recipe<Fields = Fields<K, P, V>> {
         use alloc::raw::Recipe as _;
 
-        alloc::raw::Recipe::tail::<priority::Node<K, V, P>>(table, capacity).tail::<u32>(capacity)
+        alloc::raw::Recipe::tail::<Node<K, V, P>>(table, capacity).tail::<u32>(capacity)
     }
 }
 
@@ -69,9 +67,6 @@ impl<K, P, V> Copy for Plan<K, P, V> {}
 type Tag<K, P, V> = marker::PhantomData<fn() -> (K, P, V)>;
 
 type Fields<K, P, V> = alloc::raw::Tail<
-    alloc::raw::Tail<
-        <map::raw::Layout<u32> as alloc::raw::Recipe>::Fields,
-        priority::Node<K, V, P>,
-    >,
+    alloc::raw::Tail<<map::raw::Layout<u32> as alloc::raw::Recipe>::Fields, Node<K, V, P>>,
     u32,
 >;

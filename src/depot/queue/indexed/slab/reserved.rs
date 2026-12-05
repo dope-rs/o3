@@ -107,9 +107,9 @@ impl<'a, T, Tag, const LANES: usize, const MAX: u32, C: crate::depot::raw::Count
     pub fn into_entry(
         self,
         lane: Index<LANES>,
-    ) -> slab::Vacant<'a, T, Tag, MAX, tagged::raw::Hook, LANES, C, phase::Target<LANES>> {
+    ) -> slab::raw::Vacant<'a, T, Tag, MAX, tagged::raw::Hook, LANES, C, phase::Target<LANES>> {
         let (core, [index]) = self.into_parts();
-        slab::Vacant {
+        slab::raw::Vacant {
             core,
             index,
             phase: phase::Vacant,

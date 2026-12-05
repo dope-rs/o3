@@ -142,9 +142,9 @@ pub unsafe trait Edge<W: Counter = u32> {
         self.count().value.set(W::ONE);
     }
 
-    /// Starts exactly two live owners in an exclusively held empty domain.
+    /// Publishes exactly two live edges.
     /// # Safety
-    /// The caller publishes exactly two edges and consumes the exclusive owner.
+    /// Consume exclusive ownership of the empty domain or its only live edge.
     unsafe fn start_pair(&self) {
         self.count().value.set(W::TWO);
     }

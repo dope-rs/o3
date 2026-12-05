@@ -191,15 +191,13 @@ pub unsafe trait Store: AsRef<[u8]> + Sized {
 /// Release the same backing once after all access ends; static dimensions match its Header/Slot geometry.
 /// COUNTED is true whenever a live Span can share its slot before consuming publication.
 pub unsafe trait Backing {
-    type Link: Clone;
-
     const COUNTED: bool = false;
     const SLOTS: Option<u32> = None;
     const CAPACITY: Option<NonZero<u32>> = None;
 
     /// # Safety
     /// `core` must be the terminal allocation edge for this backing kind.
-    unsafe fn release<S>(core: owners::Ptr<Self, S>)
+    unsafe fn release<S>(core: owners::raw::Ptr<Self, S>)
     where
         Self: Sized,
     {

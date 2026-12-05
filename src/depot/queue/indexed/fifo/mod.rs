@@ -1,6 +1,6 @@
 use std::{marker, mem, num::NonZero};
 
-pub use entry::Entry;
+use crate::depot::map::Entry;
 
 use crate::depot::{
     capacity,
@@ -12,7 +12,6 @@ use crate::depot::{
     },
 };
 
-mod entry;
 pub mod store;
 
 /// A fixed-capacity FIFO whose physical index is supplied by the caller.
@@ -46,11 +45,8 @@ impl<T> List<T> {
         let index = links::Index::from(NonZero::<u32>::MIN);
         // SAFETY: the retained nonzero count admits this initialized vacant slot.
         let entry = unsafe { queue.store.at(index.get()) };
-        Slot::<_, fifo::Vacant> {
-            entry,
-            phase: marker::PhantomData,
-        }
-        .push_back(first);
+        // SAFETY: construction leaves every plane vacant before this first publication.
+        unsafe { entry.write_back::<0, false>(first) };
         Ok(queue)
     }
 }
@@ -64,7 +60,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         count: C,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            store: store::Store::try_count(count.count(), |_| ())?,
+            store: store::Store::try_count(count.count(), |_index| ())?,
             index: marker::PhantomData,
         })
     }
@@ -74,11 +70,9 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
     }
 
     pub(in crate::depot::queue::indexed) fn pop_head(&mut self) -> Option<(links::Index, T)> {
-        let index = self.store.queue::<0>().chain().first()?;
+        let head = self.store.queue::<0>().head()?;
         // SAFETY: this exclusive loan retains the original initialized head.
-        Some((index, unsafe {
-            self.store.at(index.get()).take_head::<0>(index)
-        }))
+        Some((head.position(), unsafe { head.take::<0, true>() }))
     }
 
     pub fn len(&self) -> usize {
@@ -93,28 +87,19 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         self.store.queue::<0>().chain().is_empty()
     }
 
-    pub fn entry(&mut self, index: I) -> Option<Entry<'_, T, I>> {
-        let raw = index.into_raw();
-        let entry = self.store.get(raw as usize)?;
-        // SAFETY: the retained physical slot is below the compact sentinel.
-        Some(
-            if !entry.is_linked::<0>(unsafe { links::Index::new_raw(raw) }) {
-                Entry::Vacant(Slot {
-                    entry,
-                    phase: marker::PhantomData,
-                })
-            } else {
-                Entry::Occupied(Slot {
-                    entry,
-                    phase: marker::PhantomData,
-                })
-            },
-        )
+    pub fn entry(
+        &mut self,
+        index: I,
+    ) -> Option<Entry<store::Plane<'_, T, (), 1, 0, true>, store::Plane<'_, T, (), 1, 0, false>>>
+    {
+        let slot = self.store.get(index.into_raw() as usize)?;
+        // SAFETY: the original exclusive FIFO loan retains this plane until the result is consumed.
+        Some(unsafe { slot.classify::<0>() })
     }
 
-    pub fn vacant_entry(&mut self, index: I) -> Option<fifo::Slot<'_, T, fifo::Vacant, I>> {
+    pub fn vacant_entry(&mut self, index: I) -> Option<store::Plane<'_, T, (), 1, 0, false>> {
         match self.entry(index)? {
-            Entry::Vacant(entry) => Some(entry),
+            Entry::Vacant(slot) => Some(slot),
             Entry::Occupied(_) => None,
         }
     }
@@ -122,54 +107,11 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
 
 const _: () = {
     assert!(mem::size_of::<List<u64>>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<fifo::Slot<'_, u64, fifo::Vacant>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<fifo::Slot<'_, u64, fifo::Occupied>>() == 2 * mem::size_of::<usize>());
+    assert!(
+        mem::size_of::<store::Plane<'_, u64, (), 1, 0, false>>() == 2 * mem::size_of::<usize>()
+    );
+    assert!(mem::size_of::<store::Plane<'_, u64, (), 1, 0, true>>() == 2 * mem::size_of::<usize>());
 };
-
-/// One exclusive FIFO position with its occupied or vacant phase retained.
-#[must_use]
-pub struct Slot<'a, T, P, I: crate::depot::raw::Compact = u32> {
-    entry: store::Entry<'a, T>,
-    phase: Domain<'a, T, P, I>,
-}
-
-impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Vacant, I> {
-    pub fn push_back(self, value: T) {
-        // SAFETY: this exclusive capability retains the vacant slot and its exact owner.
-        unsafe {
-            self.entry
-                .write_back::<0, false>(self.entry.position(), value)
-        };
-    }
-}
-
-impl<'a, T, I: crate::depot::raw::Compact> Slot<'a, T, fifo::Occupied, I> {
-    pub fn get(&self) -> &T {
-        unsafe { (*self.entry.value::<0>()).assume_init_ref() }
-    }
-
-    pub fn remove(self) -> (Slot<'a, T, fifo::Vacant, I>, T) {
-        unsafe { self.entry.unlink::<0, false>(self.entry.position()) };
-        let value = unsafe { (*self.entry.value::<0>()).assume_init_read() };
-        (
-            Slot {
-                entry: self.entry,
-                phase: marker::PhantomData,
-            },
-            value,
-        )
-    }
-
-    pub fn clear(self) {
-        unsafe { self.entry.unlink::<0, false>(self.entry.position()) };
-        unsafe { (*self.entry.value::<0>()).assume_init_drop() };
-    }
-}
-
-pub enum Vacant {}
-pub enum Occupied {}
-
-type Domain<'a, T, P, I> = marker::PhantomData<(&'a mut T, fn(P, I) -> (P, I))>;
 
 impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
     pub fn sweep(&mut self, limit: usize) -> queue::Sweep<'_, Self> {

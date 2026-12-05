@@ -82,7 +82,7 @@ where
         parts: key::Parts<MAX>,
     ) -> Option<slab::raw::Anchored<'_, T, Tag, MAX, RECYCLE, PARTITIONS, S>> {
         let store = self.into_ref().get_ref();
-        let entry = entries::Occupied::key(&store.core, parts.index(), parts.generation())?;
+        let entry = slab::raw::Position::key(&store.core, parts.index(), parts.generation())?;
         // SAFETY: this live slot is borrowed from the original pinned store.
         Some(unsafe { slab::raw::Anchored::pinned(entry.take()) })
     }

@@ -4,10 +4,7 @@ use std::mem;
 
 pub use bounds::Bounds;
 
-use crate::depot::{
-    index::Initialized,
-    queue::{indexed::fifo, links},
-};
+use crate::depot::{index::Initialized, queue::indexed::fifo};
 
 mod bounds;
 
@@ -29,33 +26,27 @@ impl<'a, T: Copy + Eq, I: crate::depot::raw::Compact> Entry<'a, T, I> {
         (Self { owner, index }, context)
     }
 
-    fn position(&self) -> links::Index {
-        // SAFETY: admission retained this exact owner and represented identity.
-        unsafe { links::Index::new_raw(self.index.into_raw()) }
-    }
-
     pub fn schedule<const KEEP_EQUAL: bool>(&mut self, value: T) {
-        let index = self.position();
-        let entry = unsafe { self.owner.store.at(index.get()) };
-        if entry.is_linked::<0>(index) {
+        // SAFETY: admission retains this represented identity in the original FIFO.
+        let entry = unsafe { self.owner.store.at(self.index.into_raw() as usize) };
+        if entry.is_linked::<0>() {
             // SAFETY: the exclusive loan preserves the occupied slot across Eq.
             if KEEP_EQUAL && unsafe { (*entry.value::<0>()).assume_init_read() } == value {
                 return;
             }
-            unsafe { entry.write_back::<0, true>(index, value) };
+            unsafe { entry.write_back::<0, true>(value) };
         } else {
-            unsafe { entry.write_back::<0, false>(index, value) };
+            unsafe { entry.write_back::<0, false>(value) };
         }
     }
 
     pub fn unlink(&mut self, expected: T) {
-        let index = self.position();
-        let entry = unsafe { self.owner.store.at(index.get()) };
-        if entry.is_linked::<0>(index)
-            && unsafe { (*entry.value::<0>()).assume_init_read() } == expected
+        // SAFETY: admission retains this represented identity in the original FIFO.
+        let entry = unsafe { self.owner.store.at(self.index.into_raw() as usize) };
+        if entry.is_linked::<0>() && unsafe { (*entry.value::<0>()).assume_init_read() } == expected
         {
             // SAFETY: the exclusive loan prevents a replacement between Eq and removal.
-            unsafe { entry.unlink::<0, false>(index) };
+            unsafe { entry.unlink::<0, false>() };
         }
     }
 }

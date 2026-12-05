@@ -4,9 +4,7 @@
 pub use domain::Domain;
 pub use map::Map;
 
-/// The retained slot is a member of its resident hash index.
-pub enum Indexed {}
-
 mod domain;
+
 pub mod entry;
 mod map;

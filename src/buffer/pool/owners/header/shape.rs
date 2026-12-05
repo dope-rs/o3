@@ -26,7 +26,7 @@ impl<L: Into<pool::Layout>> Shape<owners::Plain<L>> {
     }
 }
 
-impl Shape<owners::Accounted> {
+impl Shape<owners::Resident<'_>> {
     pub(in crate::buffer::pool::owners) fn try_new(
         logical: pool::Tally,
     ) -> Result<Self, pool::LayoutError> {
@@ -35,7 +35,7 @@ impl Shape<owners::Accounted> {
         let capacity = public.capacity().get();
         let count = u128::from(slots);
         let bytes = count * u128::from(capacity);
-        let cells = count * size_of::<owners::Slot<owners::Resident<'_>>>() as u128;
+        let cells = count * size_of::<owners::raw::Slot<owners::Resident<'_>>>() as u128;
         let plain = size_of::<owners::Header>() as u128 + cells;
         let rooted = plain + size_of::<owners::Accounts>() as u128;
         let max = alloc::raw::Layout::<owners::Header>::MAX;
@@ -59,7 +59,7 @@ impl Shape<owners::Accounted> {
 }
 
 impl<K: crate::buffer::raw::Backing> Shape<K> {
-    pub(in crate::buffer::pool::owners) fn from_ptr<S>(core: owners::Ptr<K, S>) -> Self {
+    pub(in crate::buffer::pool::owners) fn from_ptr<S>(core: owners::raw::Ptr<K, S>) -> Self {
         Self {
             slots: core.slots() as u32,
             capacity: core.capacity(),
@@ -102,7 +102,7 @@ impl<K> Copy for Shape<K> {}
 const _: () = {
     let count = u32::MAX as u128;
     let rooted = size_of::<owners::Header>() as u128
-        + count * size_of::<owners::Slot<owners::Resident<'_>>>() as u128
+        + count * size_of::<owners::raw::Slot<owners::Resident<'_>>>() as u128
         + size_of::<owners::Accounts>() as u128;
     let items = count * size_of::<owners::Account>() as u128;
     assert!(rooted <= alloc::raw::Layout::<owners::Header>::MAX);

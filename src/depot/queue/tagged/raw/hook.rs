@@ -83,12 +83,19 @@ impl Hook {
     /// This hook is linked at index in this exclusively held root.
     /// Its reciprocal neighbors and endpoint domain remain unchanged.
     pub unsafe fn unlink<S: depot::raw::TagStore>(&self, store: &S, index: links::Index) {
-        let previous = unsafe { Self::resolve(self.previous.get(), store) };
-        let next = unsafe { Self::resolve(self.next.get(), store) };
         unsafe {
-            depot::raw::EndpointHook::detach(previous, next);
+            self.bypass(store);
             self.parts().clear(index);
         }
+    }
+
+    /// # Safety
+    /// This hook is linked in the exclusive store. Its owner must replace
+    /// its link words before exposing the detached slot.
+    pub(in crate::depot) unsafe fn bypass<S: depot::raw::TagStore>(&self, store: &S) {
+        let previous = unsafe { Self::resolve(self.previous.get(), store) };
+        let next = unsafe { Self::resolve(self.next.get(), store) };
+        unsafe { depot::raw::EndpointHook::detach(previous, next) };
     }
 
     /// # Safety

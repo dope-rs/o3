@@ -1,4 +1,4 @@
-use std::{cell::Cell, mem::MaybeUninit, num::NonZero, slice::from_raw_parts_mut};
+use std::{mem::MaybeUninit, num::NonZero, slice::from_raw_parts_mut};
 
 use crate::buffer::{
     self,
@@ -7,37 +7,27 @@ use crate::buffer::{
 };
 
 // SAFETY: Plain pool allocations contain no resident account table.
-unsafe impl buffer::raw::Backing for owners::Plain {
-    type Link = ();
-}
+unsafe impl buffer::raw::Backing for owners::Plain {}
 
 // SAFETY: Fixed admission binds both dimensions to this plain allocation.
 unsafe impl<const SLOTS: usize, const CAPACITY: usize> buffer::raw::Backing
     for owners::Plain<pool::Fixed<SLOTS, CAPACITY>>
 {
-    type Link = ();
-
     const SLOTS: Option<u32> = Some(SLOTS as u32);
     const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
 }
 
 // SAFETY: Width admission binds this capacity to every plain allocation it issues.
 unsafe impl<const CAPACITY: usize> buffer::raw::Backing for owners::Plain<pool::Width<CAPACITY>> {
-    type Link = ();
-
     const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
 }
 // SAFETY: Resident preserves the lifetime-bound form of an accounted pool.
 unsafe impl<'d> buffer::raw::Backing for owners::Resident<'d> {
-    type Link = Cell<u32>;
-
     const COUNTED: bool = true;
 
-    unsafe fn release<S>(core: owners::Ptr<Self, S>) {
-        // SAFETY: the terminal resident edge retains the exact table lifetime.
-        unsafe { core.uncharge() };
-        // SAFETY: the charge is returned before its terminal allocation is freed.
-        unsafe { core.deallocate() };
+    unsafe fn release<S>(core: owners::raw::Ptr<Self, S>) {
+        // SAFETY: the terminal edge transfers the allocation and its resident debit together.
+        unsafe { owners::Accounts::release(core) };
     }
 }
 

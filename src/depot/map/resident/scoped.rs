@@ -1,5 +1,3 @@
-use crate::base::num::bounded;
-
 use std::marker::PhantomData;
 
 use crate::{
@@ -14,7 +12,7 @@ type Brand<'id> = PhantomData<(fn(&'id mut ()) -> &'id mut (), ThreadBound)>;
 
 /// Retains the owner while published records cannot be retired.
 pub struct Scope<'a, 'id, T, H, const MAX: u32> {
-    table: &'a mut Table<T, H, MAX>,
+    pub(super) table: &'a mut Table<T, H, MAX>,
     brand: Brand<'id>,
 }
 
@@ -47,9 +45,7 @@ pub struct Vacant<'a, 'id, T, H, const MAX: u32> {
     brand: Brand<'id>,
 }
 
-impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
-    Scope<'a, 'id, T, H, MAX>
-{
+impl<'a, 'id, T, H: map::Hasher<resident::Id>, const MAX: u32> Scope<'a, 'id, T, H, MAX> {
     pub(super) fn new(table: &'a mut Table<T, H, MAX>) -> Self {
         Self {
             brand: PhantomData,
@@ -59,7 +55,7 @@ impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: 
 
     pub fn entry(
         &mut self,
-        id: bounded::U64<0, { u64::MAX >> 2 }>,
+        id: resident::Id,
     ) -> map::Entry<Occupied<'_, 'id, T, H, MAX>, Option<Vacant<'_, 'id, T, H, MAX>>> {
         match self.table.entry(id) {
             map::Entry::Occupied(mut entry) => {
@@ -79,7 +75,7 @@ impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: 
     pub fn exact(
         &mut self,
         key: Key<MAX>,
-        id: bounded::U64<0, { u64::MAX >> 2 }>,
+        id: resident::Id,
     ) -> Result<Occupied<'_, 'id, T, H, MAX>, &Table<T, H, MAX>> {
         match self.table.exact(key, id) {
             Ok(entry) => Ok(Occupied {
@@ -91,15 +87,7 @@ impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: 
     }
 
     pub fn get_mut(&mut self, lease: &Lease<'id, MAX>) -> &mut T {
-        // SAFETY: the same retained scope keeps this record live, and the
-        // projection borrows the scope exclusively for its entire lifetime.
-        unsafe {
-            self.table
-                .records
-                .get_unchecked_mut(lease.key.index() as usize)
-                .value
-                .assume_init_mut()
-        }
+        resident::raw::project(self, lease)
     }
 
     pub fn retire(self) -> Retirement<'a, 'id, T, H, MAX> {
@@ -110,9 +98,7 @@ impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: 
     }
 }
 
-impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
-    Vacant<'a, 'id, T, H, MAX>
-{
+impl<'a, 'id, T, H, const MAX: u32> Vacant<'a, 'id, T, H, MAX> {
     pub fn insert(self, value: T) -> Occupied<'a, 'id, T, H, MAX> {
         Occupied {
             entry: self.entry.insert(value),
@@ -121,10 +107,8 @@ impl<'a, 'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: 
     }
 }
 
-impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
-    Occupied<'_, '_, T, H, MAX>
-{
-    pub fn id(&self) -> bounded::U64<0, { u64::MAX >> 2 }> {
+impl<'id, T, H: map::Hasher<resident::Id>, const MAX: u32> Occupied<'_, 'id, T, H, MAX> {
+    pub fn id(&self) -> resident::Id {
         self.entry.id()
     }
 
@@ -134,20 +118,17 @@ impl<T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
 
     /// Unpublished new records have no outstanding lease; older records stay live.
     pub fn release(self) -> Option<T> {
-        self.entry.bucket.is_some().then(|| self.entry.remove())
+        self.entry.bucket?;
+        Some(self.entry.remove())
     }
-}
 
-impl<'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
-    Occupied<'_, 'id, T, H, MAX>
-{
     pub fn publish(self) -> (Lease<'id, MAX>, Option<Fresh<'id, MAX>>) {
         let key = self.entry.key();
         let lease = Lease {
             key,
             brand: self.brand,
         };
-        let fresh = self.entry.bucket.map(|_| Fresh {
+        let fresh = self.entry.bucket.is_some().then_some(Fresh {
             key,
             brand: self.brand,
         });
@@ -161,16 +142,14 @@ impl<const MAX: u32> Lease<'_, MAX> {
     }
 }
 
-impl<'id, T, H: map::Hasher<bounded::U64<0, { u64::MAX >> 2 }>>, const MAX: u32>
-    Retirement<'_, 'id, T, H, MAX>
-{
+impl<'id, T, H, const MAX: u32> Retirement<'_, 'id, T, H, MAX> {
     /// Published slots stay live in Scope, and affine Fresh tokens name distinct insertions.
     /// Consuming one token retains its original owner after prior retirements of other records.
     pub fn occupied(&mut self, fresh: Fresh<'id, MAX>) -> resident::Occupied<'_, T, H, MAX> {
         resident::Occupied {
             table: self.table,
             bucket: None,
-            index: fresh.key.slot(),
+            index: resident::raw::slot(fresh.key),
         }
     }
 }

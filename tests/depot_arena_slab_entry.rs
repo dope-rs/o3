@@ -78,10 +78,7 @@ fn retains_reservations() {
 fn drops_forgotten() {
     let count = Cell::new(Some(0));
     {
-        let table = (slab::Cell::<Counted<&Cell<Option<usize>>>, (), { u32::MAX }, false>::try_new(
-            capacity::Count::new(3),
-        ))
-        .expect("slab allocation");
+        let table = slab::Cell::<_>::try_new(capacity::Count::new(3)).expect("slab allocation");
         let vacancy = (table.vacancy()).expect("vacancy");
         mem::forget(vacancy.stage(Counted(&count)));
         let vacancy = (table.vacancy()).expect("second insertion");

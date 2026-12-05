@@ -9,13 +9,12 @@ use common::{Counted, alloc::system::Tracker};
 use o3::depot::{
     self,
     arena::slab::{
-        self, entries,
+        self,
         external::{self, shared},
         key::{Generation, Parts},
         raw::Occupied,
     },
     capacity::{self, Count},
-    index::Initialized,
 };
 use o3::mem::slot;
 
@@ -293,9 +292,7 @@ fn allocated_tracks_state() {
     let stored = shared::Storage::<u32, Generation>::try_new(capacity::Count::new(1))
         .expect("one physical slot");
     // SAFETY: stored owns the one-element allocation and zero selects its backing slot.
-    let place: depot::raw::Proof<_, Initialized<entries::Allocated>> =
-        unsafe { depot::raw::Proof::<(_, _), Initialized<entries::Allocated>>::new((&stored, 0)) }
-            .into();
+    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
     let vacant = stored.vacancy().expect("initial reservation");
     assert!(matches!(
         external::Occupied::allocated(place),
@@ -304,9 +301,7 @@ fn allocated_tracks_state() {
     let key = vacant.insert(31);
 
     // SAFETY: the same retained allocation still owns physical position zero.
-    let place: depot::raw::Proof<_, Initialized<entries::Allocated>> =
-        unsafe { depot::raw::Proof::<(_, _), Initialized<entries::Allocated>>::new((&stored, 0)) }
-            .into();
+    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
     let current = stored.try_entry(key).expect("live identity");
     assert!(matches!(
         external::Occupied::allocated(place),
@@ -318,16 +313,12 @@ fn allocated_tracks_state() {
     assert_eq!(current.remove(), 31);
 
     // SAFETY: removing the payload preserves stored's immutable backing allocation.
-    let place: depot::raw::Proof<_, Initialized<entries::Allocated>> =
-        unsafe { depot::raw::Proof::<(_, _), Initialized<entries::Allocated>>::new((&stored, 0)) }
-            .into();
+    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
     let fresh = external::Vacant::allocated(place)
         .expect("recycled physical position")
         .insert(47);
     // SAFETY: stored still owns the exact admitted position after logical replacement.
-    let place: depot::raw::Proof<_, Initialized<entries::Allocated>> =
-        unsafe { depot::raw::Proof::<(_, _), Initialized<entries::Allocated>>::new((&stored, 0)) }
-            .into();
+    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
     assert!(
         matches!(external::Occupied::try_bound(place, key.generation()),
             Err(external::errors::Lookup::Generation { key: old, actual })

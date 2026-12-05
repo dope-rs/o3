@@ -1,6 +1,9 @@
 use std::ops;
 
-use crate::depot::arena::slab::{self, Plane, entries};
+use crate::depot::{
+    arena::slab::{self, Plane, entries},
+    queue::links,
+};
 
 pub(in crate::depot::arena::slab) struct Free<
     'a,
@@ -13,8 +16,7 @@ pub(in crate::depot::arena::slab) struct Free<
     S: slab::Storage,
 {
     core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-    slot: &'a slab::Slot<T, MAX, M>,
-    index: u32,
+    index: links::Index,
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const PARTITIONS: usize, S>
@@ -23,13 +25,15 @@ where
     S: slab::Storage,
 {
     /// # Safety
-    /// `slot` is this core's free entry at `index`, with reciprocal free neighbors.
+    /// The index selects this core's free entry, with reciprocal free neighbors.
     pub(in crate::depot::arena::slab) unsafe fn new(
         core: &'a entries::Core<T, MAX, M, PARTITIONS, S>,
-        slot: &'a slab::Slot<T, MAX, M>,
         index: u32,
     ) -> Self {
-        Self { core, slot, index }
+        Self {
+            core,
+            index: unsafe { links::Index::new_raw(index) },
+        }
     }
 
     /// Selects an existing free member without reserving it; the exclusive loan
@@ -57,19 +61,21 @@ where
             if index == entries::NONE {
                 continue;
             }
-            // SAFETY: this nonempty head belongs to the original core's free chain.
-            let mut slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
             if index == excluded {
-                // SAFETY: free membership selects Links and proves its successor.
-                index = unsafe { slot.links().next };
+                // SAFETY: the free head belongs to this core, and its Links own the successor.
+                index = unsafe {
+                    core.slots
+                        .as_ref()
+                        .get_unchecked(index as usize)
+                        .links()
+                        .next
+                };
                 if index == entries::NONE {
                     continue;
                 }
-                // SAFETY: the same chain retains this distinct free successor.
-                slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
             }
             // SAFETY: this exclusive loan retains the head or its free successor.
-            return Some(unsafe { Self::new(core, slot, index) });
+            return Some(unsafe { Self::new(core, index) });
         }
         None
     }
@@ -83,30 +89,25 @@ where
         let slots = core.slots.as_ref();
         let start = range.start as usize;
         let end = (range.end as usize).min(slots.len());
-        if start >= end {
-            return None;
+        for (offset, slot) in slots.get(start..end)?.iter().enumerate() {
+            let index = (start + offset) as u32;
+            if excluded != Some(index) && slot.metadata.state.get() == slab::State::Free {
+                // SAFETY: the exclusive core loan retains the observed free member.
+                return Some(unsafe { Self::new(core, index) });
+            }
         }
-        slots
-            .get(start..end)?
-            .iter()
-            .enumerate()
-            .find_map(|(offset, slot)| {
-                let index = (start + offset) as u32;
-                // SAFETY: this initialized owner slice and state retain the
-                // free member at this index under the exclusive core loan.
-                (excluded != Some(index) && slot.metadata.state.get() == slab::State::Free)
-                    .then(|| unsafe { Self::new(core, slot, index) })
-            })
+        None
     }
 
     pub(in crate::depot::arena::slab) fn take(
         self,
-    ) -> entries::Entry<'a, T, MAX, M, PARTITIONS, S, false, false> {
-        // SAFETY: Free retains the active Links member and its original core.
-        let crate::depot::raw::SlabLinks { next, prev } = unsafe { self.slot.links() };
+    ) -> slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false> {
         let view = self.core.slots.as_ref();
+        // SAFETY: Free retains this initialized slot and its active Links member.
+        let slot = unsafe { view.get_unchecked(self.index.get()) };
+        let crate::depot::raw::SlabLinks { next, prev } = unsafe { slot.links() };
         if prev == entries::NONE {
-            self.core.partition(self.index).set(next);
+            self.core.partition(self.index.raw()).set(next);
         } else {
             // SAFETY: this retained free entry proves its predecessor's bounds and state.
             unsafe { view.get_unchecked(prev as usize).set_next(next) };
@@ -115,10 +116,8 @@ where
             // SAFETY: the same free membership retains its reciprocal successor.
             unsafe { view.get_unchecked(next as usize).set_prev(prev) };
         }
-        self.slot.metadata.state.set(slab::State::Reserved);
-        entries::Entry {
-            core: self.core,
-            slot: self.slot,
-        }
+        slot.metadata.state.set(slab::State::Reserved);
+        // SAFETY: removing this free position established the exclusive reservation.
+        unsafe { slab::raw::Entry::new(self.core, self.index) }
     }
 }

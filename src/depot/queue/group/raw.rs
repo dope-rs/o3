@@ -61,8 +61,11 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
                         ops::ControlFlow::Continue(slot) => slot,
                     };
                     let &(lane, key) = slot.get(&owners);
-                    let binding = match slot.zip(&owners).find(|(_, input)| input.1 == key) {
-                        Some((prior, _)) => map::Binding::existing(&prior.owner),
+                    let prior = slot
+                        .zip(&owners)
+                        .find_map(|(prior, input)| (input.1 == key).then_some(prior));
+                    let binding = match prior {
+                        Some(prior) => map::Binding::existing(&prior.owner),
                         None => match root.intern(key) {
                             Ok(binding) => binding,
                             Err(cause) => {
@@ -87,7 +90,7 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
         Ok(Self {
             ledger,
             indices,
-            lanes: owners.map(|(lane, _)| lane),
+            lanes: owners.map(|owner| owner.0),
             bindings,
         })
     }
@@ -110,10 +113,21 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
         }
     }
 
-    pub fn insert(mut self, values: [V; N]) {
+    pub fn insert(self, values: [V; N]) {
+        self.insert_with(values, |_lane, _value| {});
+    }
+
+    /// Visits each initialized destination in input order before publishing the batch.
+    pub fn insert_with<T: Into<V>>(
+        mut self,
+        values: [T; N],
+        mut stored: impl FnMut(Index<LANES>, &V),
+    ) {
         for (index, value) in values.into_iter().enumerate() {
-            // SAFETY: the complete array visits each of the N destinations once.
-            unsafe { self.value_ptr(index).as_ptr().write(value) };
+            let lane = self.lanes[index];
+            // SAFETY: the array visits each of these N exclusive vacancies exactly once.
+            let slot = unsafe { self.value_ptr(index).cast::<mem::MaybeUninit<V>>().as_mut() };
+            stored(lane, slot.write(value.into()));
         }
         // SAFETY: every reserved value was initialized exactly once above.
         unsafe { self.assume_init() };

@@ -158,17 +158,13 @@ fn outlives_pool() {
 fn transfers_cursor_owner() {
     let pool = (pool::Pool::try_new(1, 16)).expect("the cursor-transfer pool must allocate");
     let mut cursor = pool.view().expect("borrowed slot");
-    {
-        let mut spare = cursor.spare();
-        assert_eq!(spare.write(b"shared-body"), b"shared-body".len());
-        spare.commit();
-    }
+    assert_eq!(cursor.write(b"shared-body"), b"shared-body".len());
     let source = cursor.as_ref().as_ptr();
     let peer = {
         let shared = cursor.freeze();
         let peer = shared.try_clone().expect("asserted retained edge");
-        assert_eq!(shared.as_slice(), b"shared-body");
-        assert_eq!(shared.as_slice().as_ptr(), source);
+        assert_eq!(shared.as_ref(), b"shared-body");
+        assert_eq!(shared.as_ref().as_ptr(), source);
         assert_eq!(shared.resident(), 16);
         assert_eq!(pool.available(), 0);
         peer
@@ -176,7 +172,7 @@ fn transfers_cursor_owner() {
     assert_eq!(pool.available(), 0);
     {
         let peer = peer;
-        assert_eq!(peer.as_slice(), b"shared-body");
+        assert_eq!(peer.as_ref(), b"shared-body");
     }
     assert_eq!(pool.available(), 1);
 }

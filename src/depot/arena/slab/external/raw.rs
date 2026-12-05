@@ -1,12 +1,17 @@
 use crate::base::num;
 use crate::depot::{
-    arena::slab::{self, entries, external},
+    arena::slab::{self, entries, external, external::errors},
     index::Initialized,
     queue::links,
 };
-use std::{marker, mem::MaybeUninit, pin::Pin, ptr};
+use std::{
+    marker,
+    mem::{ManuallyDrop, MaybeUninit},
+    pin::Pin,
+    ptr,
+};
 pub struct Anchor<'a, T, G: num::Step, Tag = ()> {
-    pub(in crate::depot::arena::slab) entry: entries::Entry<
+    entry: slab::raw::Entry<
         'a,
         external::Stamped<T, G>,
         1,
@@ -16,13 +21,13 @@ pub struct Anchor<'a, T, G: num::Step, Tag = ()> {
         false,
         false,
     >,
-    pub(in crate::depot::arena::slab) next: &'a mut Option<G>,
-    pub(in crate::depot::arena::slab) generation: G,
-    pub(in crate::depot::arena::slab) tag: marker::PhantomData<fn() -> Tag>,
+    next: &'a mut Option<G>,
+    generation: G,
+    tag: marker::PhantomData<fn() -> Tag>,
 }
 
 pub struct Anchored<'a, T, G: num::Step, Tag = ()> {
-    pub(in crate::depot) entry: entries::Entry<
+    entry: slab::raw::Entry<
         'a,
         external::Stamped<T, G>,
         1,
@@ -36,8 +41,23 @@ pub struct Anchored<'a, T, G: num::Step, Tag = ()> {
 }
 
 impl<'a, T, G: num::Step, Tag> Anchor<'a, T, G, Tag> {
-    pub fn index(&self) -> u32 {
-        self.entry.index().raw()
+    pub(super) fn try_new(
+        owner: Pin<&'a mut external::Pinned<T, G, Tag>>,
+    ) -> Result<Self, slab::Vacancy> {
+        // SAFETY: only next is mutably borrowed; the pinned slot plane stays at its original address.
+        let owner = unsafe { owner.get_unchecked_mut() };
+        let epoch = owner.next.ok_or(slab::Vacancy::IdentityExhausted)?;
+        let entry = owner.core.free().ok_or(slab::Vacancy::Full)?;
+        Ok(Self {
+            entry,
+            next: &mut owner.next,
+            generation: epoch,
+            tag: marker::PhantomData,
+        })
+    }
+
+    pub fn index(&self) -> links::Index {
+        self.entry.index()
     }
 
     pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
@@ -59,58 +79,73 @@ impl<'a, T, G: num::Step, Tag> Anchor<'a, T, G, Tag> {
         let stamp = self.entry.uninit().as_mut_ptr();
         unsafe { ptr::addr_of_mut!((*stamp).generation).write(epoch) };
         let index = self.entry.index();
-        let entry = unsafe { self.entry.publish(index) };
+        let entry = unsafe { self.entry.publish() };
         *self.next = epoch.next();
-        (external::Key::new(index.raw(), epoch), unsafe {
-            Anchored::pinned(entry)
-        })
+        (
+            external::Key::new(index.raw(), epoch),
+            Anchored {
+                entry,
+                tag: marker::PhantomData,
+            },
+        )
     }
 }
 
 impl<'a, T, G: num::Step, Tag> Anchored<'a, T, G, Tag> {
+    pub(super) fn try_new(
+        owner: Pin<&'a mut external::Pinned<T, G, Tag>>,
+        key: external::Key<G, Tag>,
+    ) -> Result<Self, errors::Lookup<G, Tag>> {
+        let core = &owner.into_ref().get_ref().core;
+        let entry =
+            slab::raw::Position::stamped(key, slab::raw::Position::try_at(core, key.index()))?
+                .take();
+        Ok(Self {
+            entry,
+            tag: marker::PhantomData,
+        })
+    }
+
     /// # Safety
-    /// This exact initialized stamped slot retains its exclusive pinned store loan.
-    pub(in crate::depot) unsafe fn pinned(
-        entry: entries::Entry<
-            'a,
-            external::Stamped<T, G>,
-            1,
-            entries::Exclusive<true>,
-            1,
-            slab::Lazy,
-            true,
-            false,
-        >,
+    /// The index is live in this exact pinned owner and has no overlapping loan.
+    pub(in crate::depot) unsafe fn from_slot(
+        owner: Pin<&'a mut external::Pinned<T, G, Tag>>,
+        index: links::Index,
     ) -> Self {
+        let entry = unsafe { owner.into_ref().get_ref().core.project(index) };
         Self {
             entry,
             tag: marker::PhantomData,
         }
     }
 
+    pub fn index(&self) -> links::Index {
+        self.entry.index()
+    }
+
     pub fn value(&mut self) -> Pin<&mut T> {
         // SAFETY: this initialized stamp stays pinned under the original owner loan.
-        unsafe { Pin::new_unchecked(self.entry.value_mut()) }.pinned()
+        unsafe { Pin::new_unchecked(&mut self.entry.value_mut().value) }
     }
 
     pub fn into_value(self) -> Pin<&'a mut T> {
         // SAFETY: the original exclusive pinned owner loan outlives this projection.
-        unsafe { Pin::new_unchecked(self.entry.into_mut()) }.pinned()
+        unsafe { Pin::new_unchecked(&mut self.entry.into_mut().value) }
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut T {
         // SAFETY: the original pinned guard owns this stamped payload storage.
-        unsafe { ptr::addr_of_mut!((*self.entry.slot.value_ptr()).value) }
+        unsafe { ptr::addr_of_mut!((*self.entry.slot().value_ptr()).value) }
     }
 
     pub fn project<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>) -> &T {
         let (owner, index) = live.into_inner();
         // SAFETY: this initialized neighbor stays in the original pinned owner loan.
-        &unsafe { owner.entry.core.read(index) }.value
+        &unsafe { owner.entry.core().read(index) }.value
     }
 
     pub fn discard(self) {
-        self.entry.discard();
+        self.entry.issue();
     }
 }
 
@@ -119,5 +154,74 @@ impl<T, G: num::Step, Tag> Anchored<'_, T, G, Tag> {
     /// T's destruction is complete and no value borrow or pin obligation remains.
     pub unsafe fn release(self) {
         unsafe { self.entry.release() };
+    }
+}
+
+// SAFETY: the initialized proof retains this exact shared stamped payload.
+unsafe impl<'a, T, G: num::Step, Tag, const N: usize, P> crate::depot::raw::Project<links::Index, P>
+    for &'a external::Exclusive<T, G, Tag, N>
+{
+    type Output = &'a T;
+
+    unsafe fn project(self, index: links::Index) -> Self::Output {
+        &unsafe { self.core.read(index) }.value
+    }
+}
+
+/// A detached physical reservation whose drop destroys the payload while it is initialized.
+pub struct Withdrawn<'a, T, G: num::Step, const N: usize, const INITIALIZED: bool> {
+    entry: slab::raw::Entry<
+        'a,
+        external::Stamped<T, G>,
+        1,
+        entries::Exclusive<true>,
+        N,
+        slab::Heap,
+        false,
+        true,
+    >,
+}
+
+impl<'a, T, G: num::Step, const N: usize> Withdrawn<'a, T, G, N, true> {
+    pub(super) fn new<Tag>(
+        owner: external::Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>,
+    ) -> Self {
+        Self {
+            entry: owner.entry.withdraw(),
+        }
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        // SAFETY: the detached value is initialized and exclusively held.
+        unsafe { &mut (*self.entry.slot().value_ptr()).value }
+    }
+
+    /// Transfers payload destruction while retaining the same reservation.
+    pub fn into_uninit(self) -> Withdrawn<'a, T, G, N, false> {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the retained entry moves exactly once; the old destruction is disarmed.
+        Withdrawn {
+            entry: unsafe { ptr::read(&this.entry) },
+        }
+    }
+}
+
+impl<T, G: num::Step, const N: usize> Withdrawn<'_, T, G, N, false> {
+    pub fn get_mut(&mut self) -> &mut MaybeUninit<T> {
+        // SAFETY: only the possibly uninitialized field is borrowed; the reservation is still held.
+        unsafe {
+            &mut *ptr::addr_of_mut!((*self.entry.slot().value_ptr()).value).cast::<MaybeUninit<T>>()
+        }
+    }
+}
+
+impl<T, G: num::Step, const N: usize, const INITIALIZED: bool> Drop
+    for Withdrawn<'_, T, G, N, INITIALIZED>
+{
+    fn drop(&mut self) {
+        if INITIALIZED {
+            // SAFETY: this phase owns the initialized stamp's destruction before physical reuse.
+            unsafe { self.entry.slot().drop_value() };
+        }
     }
 }

@@ -8,13 +8,9 @@ use std::{array, cell, collections::BTreeMap, ptr, rc::Rc};
 use common::{
     Order,
     alloc::system::Tracker,
-    depot::{
-        arena::{Item, Member, Slot},
-        model::Random,
-    },
+    depot::{arena::Item, model::Random},
 };
 use o3::depot::{
-    self,
     arena::{
         hash::{
             self, errors,
@@ -22,9 +18,7 @@ use o3::depot::{
         },
         slab::key,
     },
-    index::Access as _,
     map,
-    queue::links,
 };
 
 #[test]
@@ -254,47 +248,33 @@ fn randomized_model_matches() {
 }
 
 #[test]
-fn retains_owner_context() {
-    let plan = (hash::Plan::new(1)).expect("capacity must fit");
-    let mut map = (runtime::Map::<u64>::try_new(plan)).expect("map must allocate");
-    let key = (map
-        .try_vacant(11, |value| *value == 11)
-        .map(|slot| slot.insert(11).key()))
-    .expect("hash key must own its original vacant slot");
-
-    let mut context = 17;
-    let ((observed, value), delta) = Tracker::measure(|| {
-        let live = unsafe { Slot::new(&mut map, key) }.into_live();
-        let (slot, key) = live.into_inner();
-        // SAFETY: this preserves the retained Map, exact slot, and indexed plane.
-        let live = unsafe {
-            depot::raw::Proof::new((
-                (slot.into_owner(), &mut context),
-                <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
-            ))
-        };
-        let (selected, context) = runtime::Map::bind(live);
-        let mut member = Member(selected);
-        let live = member.read();
-        let (owner, key) = live.into_inner();
-        // SAFETY: the guard is the same original owner of this initialized slot.
-        let live = unsafe {
-            depot::raw::Proof::new((
-                &owner.0,
-                <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
-            ))
-        };
-        let value = entry::Live::<_, (), entry::Occupied>::project_raw(live);
-        // SAFETY: the original indexed owner retains this initialized value.
-        assert_eq!(unsafe { *value }, 11);
-        let observed = member.0.key();
-        *member.0.get_mut() += 12;
-        *context += 1;
-        (observed, member.0.remove())
+fn projects_neighbors() {
+    let mut map =
+        runtime::Map::<u64>::try_new(hash::Plan::new(2).expect("two slots")).expect("map");
+    let first = map
+        .try_vacant(11, |_| false)
+        .expect("first vacancy")
+        .insert(11);
+    let first_id = first.key();
+    let first_at = first.slot_index();
+    let second = map
+        .try_vacant(29, |_| false)
+        .expect("second vacancy")
+        .insert(29);
+    let next_id = second.key();
+    let next_at = second.slot_index();
+    let (removed, allocs) = Tracker::measure(|| {
+        // SAFETY: both original rows remain live and indexed in this map.
+        let mut selected = unsafe { hash::raw::Core::bind(&mut map, first_at) };
+        let neighbor = unsafe { hash::raw::Core::project(&selected, next_at) };
+        assert_eq!(selected.key(), first_id);
+        assert_eq!(selected.as_ptr(), ptr::from_mut(selected.get_mut()));
+        assert_eq!(unsafe { *neighbor }, 29);
+        *selected.get_mut() += 12;
+        selected.remove()
     });
-    assert!((observed, value, context) == (key, 23, 18));
-    assert_eq!(delta, [0; 4]);
-    assert_eq!(map.len(), 0);
-    assert_eq!(map.get(key), None);
-    assert!((map::raw::Query::find(&map, 11, |_| true)).is_none());
+    assert_eq!(allocs, [0; 4]);
+    assert_eq!(removed, 23);
+    assert_eq!(map.get(next_id), Some(&29));
+    assert!(map.get(first_id).is_none());
 }
