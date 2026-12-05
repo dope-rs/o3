@@ -125,13 +125,13 @@ impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
         &'a self,
         parts: key::Parts<MAX>,
     ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
-        let entry = entries::Occupied::key(&self.core, parts.index(), parts.generation())?;
+        let entry = slab::raw::Position::key(&self.core, parts.index(), parts.generation())?;
         Some(raw::Occupied::new(entry.take()))
     }
 
     pub fn try_entry(&'a self, key: key::Handle<Tag, MAX>) -> Lookup<'a, T, Tag, MAX> {
         Ok(raw::Occupied::new(
-            entries::Occupied::try_key(&self.core, key)?.take(),
+            slab::raw::Position::try_key(&self.core, key)?.take(),
         ))
     }
 
@@ -139,7 +139,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
         &'a self,
         index: u32,
     ) -> Option<raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
-        let entry = entries::Occupied::at(&self.core, index)?;
+        let entry = slab::raw::Position::at(&self.core, index)?;
         Some(raw::Occupied::new(entry.take()))
     }
 }
@@ -173,11 +173,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
     ) -> raw::Occupied<'a, T, Tag, MAX, entries::Interior> {
         let (owner, index) = live.into_inner();
         // SAFETY: the retained unborrowed predicate names this exact initialized slot.
-        let slot = unsafe { owner.core.slots.as_ref().get_unchecked(index.get()) };
-        let entry = entries::Occupied {
-            core: &owner.core,
-            slot,
-        };
+        let entry = unsafe { raw::Position::new(&owner.core, index) };
         raw::Occupied::new(entry.take())
     }
 }
@@ -343,16 +339,17 @@ impl<T, const MAX: u32, M: entries::Mode> Plane<T, MAX, M> for HeapLazy<T, MAX, 
         self.built.get()
     }
 
-    fn push(&self, slot: Slot<T, MAX, M>) -> Option<&Slot<T, MAX, M>> {
+    fn push(&self, slot: Slot<T, MAX, M>) -> Option<links::Index> {
         let index = self.built();
         if index as usize >= self.capacity() {
             return None;
         }
         // SAFETY: this new slot is in bounds and outside every published prefix.
         // The allocation pointer writes only this slot without borrowing its neighbors.
-        let slot = unsafe { (&mut *self.block.as_ptr().add(index as usize)).write(slot) };
+        unsafe { (&mut *self.block.as_ptr().add(index as usize)).write(slot) };
         self.built.set(index + 1);
-        Some(slot)
+        // SAFETY: index is strictly below this u32 capacity.
+        Some(unsafe { links::Index::new_raw(index) })
     }
 }
 
@@ -413,7 +410,7 @@ pub trait Plane<T, const MAX: u32, M: entries::Mode>: Sized + entries::Sealed {
     }
 
     /// Constructs the next lazy slot; returns `None` for a complete or eager plane.
-    fn push(&self, _: Slot<T, MAX, M>) -> Option<&Slot<T, MAX, M>> {
+    fn push(&self, _: Slot<T, MAX, M>) -> Option<links::Index> {
         None
     }
 

@@ -2,7 +2,11 @@ use std::marker;
 
 use pool::state;
 
-use crate::buffer::{pool, pool::owners, write::consume::Error};
+use crate::buffer::{
+    pool,
+    pool::owners,
+    write::{Sink, consume::Error},
+};
 
 /// A target and its admitted remaining write budget.
 pub struct Limit<T, B> {
@@ -66,8 +70,10 @@ impl<L, M, B> Limit<pool::Span<owners::Plain<L>, M>, B>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    pub fn try_extend(&mut self, src: &[u8]) -> Result<(), Error> {
-        let input = owners::Measured::slice(src);
+    fn append<I: crate::buffer::raw::Transfer>(
+        &mut self,
+        input: owners::Measured<I>,
+    ) -> Result<(), Error> {
         Error::check(input.len(), self.remaining as usize)?;
         self.remaining -= input.len() as u32;
         pool::Append {
@@ -76,6 +82,21 @@ where
         }
         .commit();
         Ok(())
+    }
+}
+
+impl<L, M, B> Sink for Limit<pool::Span<owners::Plain<L>, M>, B>
+where
+    owners::Plain<L>: crate::buffer::raw::Backing,
+{
+    type Error = Error;
+
+    fn write_slice(&mut self, src: &[u8]) -> Result<(), Error> {
+        self.append(owners::Measured::slice(src))
+    }
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Error> {
+        self.append(owners::Measured::try_slices(slices, usize::MAX)?)
     }
 }
 

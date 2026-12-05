@@ -3,7 +3,7 @@ pub mod common;
 use std::mem;
 
 use common::depot::Index;
-use o3::depot::{array::bits, raw::BitIndex as _};
+use o3::depot::array::{bits, raw::BitIndex as _};
 
 #[test]
 fn retains_native_domain() {

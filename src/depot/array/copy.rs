@@ -1,25 +1,42 @@
 //! Fixed-capacity arrays specialized for [`Copy`] elements.
 
-use std::{mem, num, ops};
+use std::{mem, ops};
 
-use crate::depot::array::{self, Len, Vacancy, init};
+use crate::depot::array::{self, Len, Vacancy};
 
 /// An inline vector without drop glue.
-#[repr(C)]
 #[derive(Copy, Debug)]
+#[repr(C)]
 pub struct Vec<T, const N: usize> {
     pub(super) len: Len<N>,
     pub(super) entries: [mem::MaybeUninit<T>; N],
 }
 
 impl<T, const N: usize> Vec<T, N> {
-    pub(super) fn init(&mut self, len: Len<N>, mut f: impl FnMut(Vacancy<N>) -> T) {
-        for (index, entry) in len.prefix_mut(&mut self.entries).iter_mut().enumerate() {
-            // SAFETY: this position is below the bounded nonempty prefix end.
-            let next = unsafe { num::NonZero::new_unchecked(index as u32 + 1) };
-            entry.write(f(Vacancy(next)));
+    pub(super) const EMPTY: Self = Self {
+        len: Len::ZERO,
+        entries: [const { mem::MaybeUninit::uninit() }; N],
+    };
+
+    pub(super) fn init_array<const M: usize>(&mut self, values: [T; M]) {
+        self.fill(Len::exact::<M>(), values.into_iter());
+    }
+
+    pub(super) fn take_entries(&mut self) -> &mut [mem::MaybeUninit<T>] {
+        mem::replace(&mut self.len, Len::ZERO).prefix_mut(&mut self.entries)
+    }
+
+    fn fill(&mut self, len: Len<N>, values: impl Iterator<Item = T>) {
+        for (entry, value) in self.entries.iter_mut().zip(values) {
+            entry.write(value);
         }
         self.len = len;
+    }
+
+    pub(super) fn init(len: Len<N>, make: impl FnMut(Vacancy<N>) -> T) -> Self {
+        let mut prefix = Self::EMPTY;
+        prefix.fill(len, len.positions().map(make));
+        prefix
     }
 
     /// Maps one bounded source into this destination while retaining its borrow.
@@ -28,13 +45,13 @@ impl<T, const N: usize> Vec<T, N> {
         source: &'a Vec<U, N>,
         mut make: impl FnMut(Vacancy<N>, &'a U) -> T,
     ) {
-        drop(init::IntoIter::drain(self));
-        let values: &'a [U] = source;
-        self.init(source.extent(), |slot| {
-            // SAFETY: init issues exactly the positions in this initialized source prefix.
-            let value = unsafe { values.get_unchecked(slot.index()) };
-            make(slot, value)
-        });
+        drop(array::raw::Drain::take(self));
+        let values = source
+            .len
+            .positions()
+            .zip(&**source)
+            .map(|(slot, value)| make(slot, value));
+        self.fill(source.len, values);
     }
 
     pub fn vacancy(&mut self) -> Option<array::Vacant<'_, T, N>> {
@@ -58,9 +75,9 @@ impl<T: Copy, const N: usize> Clone for Vec<T, N> {
 #[derive(Debug)]
 #[repr(C)]
 pub struct IntoIter<T, const N: usize> {
-    pub(in crate::depot::array) entries: [mem::MaybeUninit<T>; N],
-    pub(in crate::depot::array) front: Len<N>,
-    pub(in crate::depot::array) back: Len<N>,
+    pub(super) entries: [mem::MaybeUninit<T>; N],
+    pub(super) front: Len<N>,
+    pub(super) back: Len<N>,
 }
 
 const _: () = {
@@ -71,49 +88,29 @@ const _: () = {
 
 impl<T: Copy, const N: usize> Vec<T, N> {
     pub const fn new() -> Self {
-        Self {
-            entries: [const { mem::MaybeUninit::uninit() }; N],
-            len: Len::ZERO,
-        }
+        Self::EMPTY
     }
 
     pub fn from_one(value: T) -> Self {
-        let len = Len::ONE;
-        let mut entries = [const { mem::MaybeUninit::uninit() }; N];
-        // SAFETY: Len::ONE proves N is nonzero at monomorphization.
-        entries[0].write(value);
-        Self { entries, len }
+        let mut prefix = Self::new();
+        prefix.init_array([value]);
+        prefix
     }
 
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let values: &mut [T] = self;
-        let Some(mut written) = values.iter().position(|value| !keep(value)) else {
-            return;
-        };
-        for read in written + 1..values.len() {
-            if keep(&values[read]) {
-                // SAFETY: the first hole and ordered scan keep written < read < values.len().
-                unsafe { *values.get_unchecked_mut(written) = values[read] };
-                written += 1;
-            }
-        }
-        self.len = Len(written as u32);
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        array::raw::retain(self, keep);
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        let last = num::NonZero::new(self.len.0)?;
-        let len = Len(last.get() - 1);
-        self.len = len;
-        Some(unsafe { self.entries.as_ptr().add(len.get()).read().assume_init() })
+        array::raw::pop(self)
     }
 }
 
 impl<T: Copy, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
-        Self {
-            entries: values.map(mem::MaybeUninit::new),
-            len: Len::MAX,
-        }
+        let mut prefix = Self::new();
+        prefix.init_array(values);
+        prefix
     }
 }
 
@@ -121,13 +118,13 @@ impl<T, const N: usize> ops::Deref for Vec<T, N> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
-        unsafe { self.len.prefix(&self.entries).assume_init_ref() }
+        array::raw::slice(self)
     }
 }
 
 impl<T, const N: usize> ops::DerefMut for Vec<T, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.len.prefix_mut(&mut self.entries).assume_init_mut() }
+        array::raw::slice_mut(self)
     }
 }
 
@@ -154,12 +151,7 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
-        if self.front == self.back {
-            return None;
-        }
-        let index = self.front.get();
-        self.front = Len(self.front.0.wrapping_add(1));
-        Some(unsafe { self.entries.get_unchecked(index).assume_init_read() })
+        array::raw::next(self)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

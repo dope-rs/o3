@@ -106,37 +106,39 @@ fn publishes_empty_batch() {
 fn publishes_linked_batch() {
     let capacity = capacity::Count::try_from(6).expect("tagged capacity");
     let mut ledger = Ledger::<usize, 2>::try_new(capacity).expect("ledger allocation");
+    let first = Index::at::<0>();
+    let second = Index::at::<1>();
     assert!(
-        (ledger.push_back(Index::at::<0>(), 9, 1)).is_ok(),
+        (ledger.push_back(first, 9, 1)).is_ok(),
         "required fixture outcome"
     );
+    let mut places = [(first, None); 4];
     let ((), activity) = Tracker::measure(|| {
-        let mut slots = group::Batch::new(&mut ledger)
+        let mut next = places.iter_mut();
+        group::Batch::new(&mut ledger)
             .expect("the prepared batch must be available")
-            .bind([
-                (Index::at::<0>(), 9),
-                (Index::at::<1>(), 2),
-                (Index::at::<0>(), 9),
-                (Index::at::<0>(), 3),
-            ])
-            .expect("the whole owner batch must bind");
-        for (index, value) in [2, 3, 4, 5].into_iter().enumerate() {
-            // SAFETY: this exact four-item array initializes the four admitted slots once.
-            unsafe { slots.value_ptr(index).as_ptr().write(value) };
-        }
-        // SAFETY: all four values are initialized and no value borrow escaped.
-        unsafe { slots.assume_init() };
+            .bind([(first, 9), (second, 2), (first, 9), (first, 3)])
+            .expect("the whole owner batch must bind")
+            .insert_with([2_u8, 3, 4, 5], |lane, value| {
+                *next.next().expect("one visit per slot") = (lane, Some(ptr::from_ref(value)));
+            });
     });
     assert_eq!(activity, [0; 4]);
-    assert!(
-        ledger
-            .iter_owner(9, Index::at::<0>())
-            .copied()
-            .eq([1, 2, 4])
+    let mut same = ledger.iter_owner(9, first);
+    assert_eq!(same.next(), Some(&1));
+    let rows = [
+        (first, same.next()),
+        (second, ledger.get(2, second)),
+        (first, same.next()),
+        (first, ledger.get(3, first)),
+    ];
+    assert_eq!(
+        places,
+        rows.map(|(lane, slot)| (lane, slot.map(ptr::from_ref)))
     );
-    assert!(ledger.pop_front(Index::at::<1>()) == Some((2, 3)));
+    assert!(ledger.pop_front(second) == Some((2, 3)));
     for expected in [(9, 1), (9, 2), (9, 4), (3, 5)] {
-        assert!(ledger.pop_front(Index::at::<0>()) == Some(expected));
+        assert!(ledger.pop_front(first) == Some(expected));
     }
     assert!(ledger.is_empty());
     assert_eq!(ledger.available(), 6);

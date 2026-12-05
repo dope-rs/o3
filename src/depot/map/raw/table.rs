@@ -22,7 +22,10 @@ impl Buckets {
         unsafe { self.control(index).read() != EMPTY }
     }
 
-    pub(super) unsafe fn vacate(&mut self, bucket: map::raw::Occupied) -> map::raw::Vacant {
+    pub(in crate::depot::map) unsafe fn vacate(
+        &mut self,
+        bucket: map::raw::Occupied,
+    ) -> map::raw::Vacant {
         let index = bucket.index();
         unsafe { self.control(index).write(EMPTY) };
         unsafe { map::raw::Vacant::new(index) }
@@ -57,6 +60,8 @@ impl Buckets {
 
 // SAFETY: a control is published only after its matching hash and payload.
 unsafe impl map::raw::Directory for Buckets {
+    type Occupied = map::raw::Occupied;
+
     fn buckets(&self) -> usize {
         self.controls.len()
     }
@@ -69,14 +74,14 @@ unsafe impl map::raw::Directory for Buckets {
         }
     }
 
-    unsafe fn candidate(&self, index: usize, hash: u64) -> map::raw::Candidate {
+    unsafe fn candidate(&self, index: usize, hash: u64) -> map::raw::Candidate<Self::Occupied> {
         let control = unsafe { self.control(index).read() };
         if control == EMPTY {
             map::raw::Candidate::Vacant
         } else if control == Self::tag(hash)
             && unsafe { self.hashes.add(index).read().assume_init() } == hash
         {
-            map::raw::Candidate::Occupied
+            map::raw::Candidate::Occupied(unsafe { map::raw::Occupied::new(index) })
         } else {
             map::raw::Candidate::Skip
         }

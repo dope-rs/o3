@@ -19,7 +19,7 @@ pub(in crate::buffer::pool) mod append;
 #[repr(C)]
 pub struct Span<K: crate::buffer::raw::Backing = owners::Plain, M = pool::Owned, S = state::Uninit>
 {
-    pub(in crate::buffer::pool) slots: owners::Ptr<K, S>,
+    pub(in crate::buffer::pool) slots: owners::raw::Ptr<K, S>,
     pub(in crate::buffer::pool) key: owners::Key,
     pub(in crate::buffer::pool) len: u32,
     pub(in crate::buffer::pool) root: M,
@@ -44,8 +44,10 @@ impl<'d> Span<owners::Resident<'d>> {
         let (pool, capacity, (first, second)) = reserve.into_parts();
         let len = first.len() + second.len();
         let layout = pool::NonEmpty::new(capacity);
-        let seed =
-            owners::Block::<owners::Accounted, state::Uninit>::try_seed(layout, pool.budget())?;
+        let seed = owners::raw::Block::<owners::Resident<'_>, state::Uninit>::try_seed(
+            layout,
+            pool.budget(),
+        )?;
         let span = seed.into_span();
         Ok(span.copy_in((first, second.into_input()), len))
     }
@@ -113,8 +115,9 @@ impl pool::Span<owners::Plain<pool::Layout>, pool::Owned, state::Uninit> {
     /// Allocates one independently owned writable slot.
     pub fn try_new(cap: usize) -> Result<Self, pool::CreateError> {
         let layout = pool::NonEmpty::one(cap).map_err(pool::CreateError::Layout)?;
-        let seed = owners::Block::<owners::Plain<pool::Layout>, state::Uninit>::try_seed(layout)
-            .map_err(pool::CreateError::Exhausted)?;
+        let seed =
+            owners::raw::Block::<owners::Plain<pool::Layout>, state::Uninit>::try_seed(layout)
+                .map_err(pool::CreateError::Exhausted)?;
         Ok(seed.into_span())
     }
 
@@ -215,7 +218,7 @@ impl<K: crate::buffer::raw::Backing, M, S> Span<K, M, S> {
 impl<K: crate::buffer::raw::Backing, M, S> Drop for Span<K, M, S> {
     fn drop(&mut self) {
         // SAFETY: dropping Span transfers its exact live slot edge once.
-        unsafe { owners::Slot::<K>::release(self.slots, self.key) };
+        unsafe { owners::raw::Slot::release(self.slots.ptr(self.key), self.slots, self.key) };
     }
 }
 

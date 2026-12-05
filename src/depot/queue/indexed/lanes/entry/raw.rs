@@ -42,7 +42,8 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize> Slot<'a, K, V, N, true> {
         // SAFETY: this row owns its original hook and current lane.
         let vacant = match node.lane.get() {
             Some(source) if source == target => {
-                return unsafe { queue.rotate(hooks, index, &node.hook, false) };
+                unsafe { queue.rotate(hooks, index, &node.hook, false) };
+                return;
             }
             Some(source) => {
                 let chain = source.get(&self.root.queues);

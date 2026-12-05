@@ -139,16 +139,6 @@ pub unsafe trait Count<I: Compact = u32>: Copy {
     fn count(self) -> capacity::Count;
 }
 
-/// Native positions in the fixed domain `0..N`.
-/// # Safety
-/// Values must identify positions below `N` bijectively; reconstruction is inverse.
-pub unsafe trait BitIndex<const N: usize>: Copy {
-    fn index(self) -> usize;
-    /// # Safety
-    /// The position must be below `N`, and `N` must be at most sixteen.
-    unsafe fn from_index(index: usize) -> Self;
-}
-
 /// A retained capability for one stationary set owner.
 /// # Safety
 /// Projections are pure; every projection and move retains the same live owner, extent, and lifetime.

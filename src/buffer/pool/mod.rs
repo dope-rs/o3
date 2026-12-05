@@ -24,7 +24,7 @@ pub mod state;
 
 #[repr(transparent)]
 pub struct Pool<S: state::State = state::Uninit, K: crate::buffer::raw::Backing = owners::Plain> {
-    core: owners::Ptr<K, S>,
+    core: owners::raw::Ptr<K, S>,
 }
 
 impl<S: state::State> Pool<S, owners::Plain<Layout>> {
@@ -36,11 +36,11 @@ impl<S: state::State> Pool<S, owners::Plain<Layout>> {
 
 impl<L: Into<Layout>, S: state::State> Pool<S, owners::Plain<L>>
 where
-    owners::Plain<L>: crate::buffer::raw::Backing<Link = ()>,
+    owners::Plain<L>: crate::buffer::raw::Backing,
 {
     pub fn try_from(layout: L) -> Result<Self, crate::alloc::Exhausted> {
         Ok(Self {
-            core: owners::Block::<owners::Plain<_>, S>::try_new(layout)?,
+            core: owners::raw::Block::<owners::Plain<_>, S>::try_new(layout)?,
         })
     }
 }
@@ -114,8 +114,7 @@ where
 
 impl<S: state::State, K: crate::buffer::raw::Backing> Drop for Pool<S, K> {
     fn drop(&mut self) {
-        owners::Header::detach(self.core);
-        owners::Header::retire(self.core);
+        self.core.release_root();
     }
 }
 
@@ -124,7 +123,8 @@ impl<'d> Pool<state::Uninit, owners::Resident<'d>> {
         tally: Tally,
         budget: resident::Budget<'d>,
     ) -> Result<Self, resident::AllocError> {
-        let core = owners::Block::<owners::Accounted, state::Uninit>::try_new(tally, budget)?;
+        let core =
+            owners::raw::Block::<owners::Resident<'_>, state::Uninit>::try_new(tally, budget)?;
         Ok(Self { core })
     }
 

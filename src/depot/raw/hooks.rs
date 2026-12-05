@@ -37,36 +37,6 @@ pub unsafe trait Hooks<const PLANE: usize = 0> {
     }
 
     /// # Safety
-    /// The index is this exact reciprocal cycle's live head.
-    /// Implementations preserve this exact cycle and hook store, returning its new live head.
-    unsafe fn cycle_step(&self, cycle: &links::Cycle, index: links::Index) -> links::Index {
-        unsafe { cycle.next_live::<PLANE, _>(self, index) }
-    }
-
-    /// # Safety
-    /// The cycle is reciprocal and this exact hook is exclusively detached.
-    /// Implementations preserve this exact cycle and hook store.
-    unsafe fn cycle_push(&self, cycle: &links::Cycle, index: links::Index) {
-        unsafe { cycle.push::<PLANE, _>(self, index) };
-    }
-
-    /// # Safety
-    /// The index is linked in this exact reciprocal cycle.
-    /// Implementations preserve this exact cycle and hook store.
-    unsafe fn cycle_unlink(&self, cycle: &links::Cycle, index: links::Index) {
-        unsafe { cycle.unlink_key::<PLANE, _>(self, index) };
-    }
-
-    /// # Safety
-    /// This exclusive free list is acyclic in this exact hook store.
-    /// Implementations detach its exact first hook and preserve the remaining list.
-    unsafe fn acquire(&self, free: &links::Free) -> Option<links::Index> {
-        let index = free.front()?;
-        let hook = unsafe { self.hook_raw(index) };
-        unsafe { free.acquire_hook::<true>(hook) };
-        Some(index)
-    }
-    /// # Safety
     /// The index is detached and absent from every list of this owner.
     /// Implementations return this exact hook to the owner's free list once.
     unsafe fn recycle(&self, free: &links::Free, index: links::Index) {

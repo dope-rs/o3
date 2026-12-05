@@ -1,4 +1,4 @@
-use std::{cell, mem};
+use std::{cell, mem, num::NonZero};
 
 use crate::depot::queue::links;
 #[repr(transparent)]
@@ -7,7 +7,7 @@ pub struct Free(cell::Cell<Option<links::Index>>);
 impl Free {
     pub fn seeded(cap: usize) -> Self {
         Self(cell::Cell::new(
-            (cap != 0).then_some(unsafe { links::Index::new_raw(0) }),
+            (cap != 0).then_some(links::Index::from(NonZero::<u32>::MIN)),
         ))
     }
 
@@ -16,15 +16,9 @@ impl Free {
     }
 
     /// # Safety
-    /// This is the exclusively retained free head. Without CLEAR, publication
-    /// overwrites its link before any observation or fallible operation.
-    pub(in crate::depot) unsafe fn acquire_hook<const CLEAR: bool>(&self, hook: &links::Hook) {
-        let next = if CLEAR {
-            hook.next.replace(links::Index::END)
-        } else {
-            hook.next.get()
-        };
-        self.0.set(links::Index::decode(next));
+    /// This hook is the free head. The caller overwrites its links before they are observed.
+    pub(in crate::depot) unsafe fn acquire_hook(&self, hook: &links::Hook) {
+        self.0.set(hook.next_index());
     }
 
     pub fn recycle(&self, vacant: links::Detached<'_>) {

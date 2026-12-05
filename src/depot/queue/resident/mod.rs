@@ -1,14 +1,11 @@
 //! Fixed-domain resident values scheduled through an insertion-ordered round-robin
 //! lane ring.
 
-use std::{cell, convert::Infallible, marker, mem, num, ptr};
+use std::{cell, convert::Infallible, marker, mem, num};
 
 use crate::{
     alloc,
-    depot::{
-        self, capacity,
-        queue::{links, round},
-    },
+    depot::{self, capacity, queue::links},
 };
 pub(super) use grant::Grant;
 pub use lanes::Lanes;
@@ -103,10 +100,6 @@ impl<T, L> Capacity<T, L> {
         let lanes = capacity::Count::try_nonzero(lanes.count()).map_err(Error::Capacity)?;
         Self::try_layout(count, lanes).map_err(Error::Overflow)
     }
-
-    const fn lanes(&self) -> num::NonZero<u32> {
-        self.lanes
-    }
 }
 
 impl<T, L, E> Capacity<T, L, E> {
@@ -120,23 +113,6 @@ impl<T, L, E> Capacity<T, L, E> {
             lanes,
             ownership: marker::PhantomData,
         })
-    }
-}
-
-// SAFETY: `try_layout` admits both extents against this exact Bundle layout once;
-// the retained count and lane count remain unchanged through allocation.
-unsafe impl<T, L, E> alloc::raw::Shape for Capacity<T, L, E> {
-    type Root = depot::raw::Node<T>;
-    type Tail = depot::raw::Node<links::raw::Chain>;
-    type Extra = E;
-    type Last = ();
-
-    fn len(&self) -> usize {
-        self.count.get()
-    }
-
-    fn tail_len(&self) -> usize {
-        self.lanes.get() as usize
     }
 }
 
@@ -162,53 +138,10 @@ impl<'a, T> Lane<'a, T> {
     }
 }
 
-impl<'a, W, L, G, P> Lane<'a, Lanes<W, L, G, P>> {
-    fn join(
-        self,
-    ) -> round::Join<'a, [depot::raw::Node<raw::Entry<W, G>>], [depot::raw::Node<links::raw::Chain>]>
-    {
-        let lanes = self.owner.storage.tail();
-        // SAFETY: this private lane retains its owner's immutable admitted extent.
-        let lane = unsafe { raw::View::new(lanes, self.index) };
-        round::Join {
-            hooks: self.owner.storage.as_ref(),
-            lanes,
-            entries: lane.into_ref(),
-            active: &self.owner.round,
-            index: self.index,
-        }
-    }
-
-    fn take_active<const ROTATE: bool>(owner: &'a Lanes<W, L, G, P>) -> Option<W> {
-        let lane = Self::new(owner, owner.round.first()?);
-        // SAFETY: the active front retains its reciprocal, nonempty resident FIFO.
-        let vacant = round::Join::active::<ROTATE>(unsafe { depot::raw::Proof::new(lane.join()) });
-        // SAFETY: this detached front belongs to the active lane and owns an initialized wake.
-        Some(unsafe { lane.finish::<false>(vacant).take() })
-    }
-
-    fn finish<const PARK: bool>(self, vacant: links::Detached<'a>) -> &'a raw::Entry<W, G> {
-        // SAFETY: removal from this lane detached a resident in its original store.
-        let entry = unsafe { raw::View::new(self.owner.storage.as_ref(), vacant.index()) };
-        if PARK {
-            vacant.park();
-        } else {
-            vacant.idle();
-        }
-        entry.into_ref()
-    }
-
-    fn pop<const PARK: bool>(self) -> Option<&'a raw::Entry<W, G>> {
-        // SAFETY: the admitted lane retains its reciprocal FIFO and exact active ring.
-        let vacant = round::Join::pop(unsafe { depot::raw::Proof::new(self.join()) })?;
-        Some(self.finish::<PARK>(vacant))
-    }
-
+impl<W, L, G, P> Lane<'_, Lanes<W, L, G, P>> {
     #[must_use = "a taken item remains caller-owned"]
     pub fn take_one(self) -> Option<W> {
-        let entry = self.pop::<false>()?;
-        // SAFETY: pop detached one initialized wake; its registration retains the slot.
-        Some(unsafe { entry.take() })
+        raw::Entry::take_front(self)
     }
 }
 
@@ -221,52 +154,7 @@ impl<'a, W, L, G, P: Grant> Lane<'a, Lanes<W, L, G, P>> {
         if self.owner.is_draining() {
             return Err(Reject::Draining { index });
         }
-        let view = match slot.active.as_mut() {
-            Some(binding) => {
-                let view = binding.view();
-                let same = ptr::eq(binding.owner, self.owner);
-                let linked = same && binding.index.is_linked(view.hook());
-                if !linked && let Some(index) = view.grant_index(index) {
-                    return Err(Reject::GrantPending { index });
-                }
-                if !same {
-                    return Err(Reject::Active { index });
-                }
-                if !linked || binding.lane != self.index {
-                    let vacant = if linked {
-                        // SAFETY: this lease still belongs to its previous lane.
-                        unsafe { binding.unlink() }
-                    } else {
-                        // SAFETY: the existing lease owns this detached, ungranted hook.
-                        unsafe { view.detached() }
-                    };
-                    self.push(vacant);
-                    binding.lane = self.index;
-                }
-                view
-            }
-            None => {
-                // SAFETY: the free list and nodes share this owner's immutable extent.
-                let view =
-                    unsafe { raw::View::acquire(&self.owner.free, self.owner.storage.as_ref()) }
-                        .ok_or(Reject::Full { index })?;
-                // SAFETY: acquisition transferred this hook out of the free list.
-                self.push(unsafe { view.detached() });
-                slot.active = Some(Binding {
-                    owner: self.owner,
-                    index: *view.key(),
-                    lane: self.index,
-                });
-                view
-            }
-        };
-        view.initialize(value);
-        Ok(())
-    }
-
-    fn push(self, vacant: links::Detached<'a>) {
-        // SAFETY: the source belongs to the same owner as this retained lane.
-        round::Join::push(unsafe { depot::raw::Proof::new((self.join(), vacant)) });
+        raw::Binding::keep(&mut slot.active, self, value)
     }
 }
 
@@ -275,60 +163,11 @@ impl<W, L, G> Lane<'_, Lanes<W, L, G, usize>> {
         if self.owner.is_draining() {
             return handoff::Offer::Draining(grant);
         }
-        let Some(entry) = self.pop::<true>() else {
-            return handoff::Offer::Empty(grant);
-        };
-        // SAFETY: park unlinked the initialized wake. Install its grant before returning.
-        let value = unsafe { entry.take() };
-        entry.write_grant(grant);
-        handoff::Offer::Value(value)
+        raw::Entry::offer(self, grant)
     }
 
     pub fn is_empty(self) -> bool {
-        let lanes = self.owner.storage.tail();
-        // SAFETY: this lane retains its owner's immutable admitted extent.
-        unsafe { raw::View::new(lanes, self.index) }.is_empty()
-    }
-}
-
-struct Binding<'a, T> {
-    owner: &'a T,
-    index: links::Index,
-    lane: links::Index,
-}
-
-impl<'a, W, L, G, P: Grant> Binding<'a, Lanes<W, L, G, P>> {
-    fn view(&self) -> raw::View<'a, raw::Entry<W, G>> {
-        // SAFETY: the active binding retains its exact owner's resident entry.
-        unsafe { raw::View::new(self.owner.storage.as_ref(), self.index) }
-    }
-
-    fn lane(&self) -> Lane<'a, Lanes<W, L, G, P>> {
-        Lane::new(self.owner, self.lane)
-    }
-
-    /// # Safety
-    /// This binding is currently linked in its recorded lane.
-    unsafe fn unlink(&self) -> links::Detached<'a> {
-        round::Join::remove(unsafe { depot::raw::Proof::new((self.lane().join(), self.index)) })
-    }
-
-    fn remove(&self) -> handoff::Cancel<&'a raw::Entry<W, G>> {
-        let view = self.view();
-        let (vacant, result) = if self.index.is_linked(view.hook()) {
-            // SAFETY: the live link retains this exact binding's current lane membership.
-            (unsafe { self.unlink() }, handoff::Cancel::Wake)
-        } else {
-            let result = if view.grant_index::<P>(self.lane.get()).is_some() {
-                handoff::Cancel::Grant(&**view.into_ref())
-            } else {
-                handoff::Cancel::Empty
-            };
-            // SAFETY: the unlinked binding owns this hook outside the FIFO and free list.
-            (unsafe { view.detached() }, result)
-        };
-        self.owner.free.recycle(vacant);
-        result
+        raw::View::join(self).entries.is_empty()
     }
 }
 
@@ -336,8 +175,8 @@ impl<'a, W, L, G, P: Grant> Binding<'a, Lanes<W, L, G, P>> {
 /// The invariant reference retains the original registration lifetime and !Sync.
 #[repr(transparent)]
 pub struct Lease<'a, W, L = num::NonZero<usize>, G = Infallible, P: Grant = Infallible> {
-    active: Option<Binding<'a, Lanes<W, L, G, P>>>,
-    target: marker::PhantomData<cell::Cell<Binding<'a, Lanes<W, L, G, P>>>>,
+    active: Option<raw::Binding<'a, Lanes<W, L, G, P>>>,
+    target: marker::PhantomData<cell::Cell<raw::Binding<'a, Lanes<W, L, G, P>>>>,
 }
 
 impl<'a, W, L, G, P: Grant> Lease<'a, W, L, G, P> {
@@ -357,11 +196,8 @@ impl<W, L, G, P: Grant> Default for Lease<'_, W, L, G, P> {
 
 impl<W, L, G, P: Grant> Drop for Lease<'_, W, L, G, P> {
     fn drop(&mut self) {
-        if let Some(binding) = &self.active
-            && let handoff::Cancel::Grant(entry) = binding.remove()
-        {
-            // SAFETY: this lease owns the parked grant. Move it before Drop can reenter.
-            drop(unsafe { entry.take_grant() });
+        if let Some(binding) = &self.active {
+            drop(binding.remove());
         }
     }
 }
@@ -375,8 +211,9 @@ impl<W, L> Lease<'_, W, L> {
     /// Draining retires without taking a successor.
     pub fn cancel(&mut self) -> Option<W> {
         let binding = self.active.take()?;
-        if matches!(binding.remove(), handoff::Cancel::Empty) && !binding.owner.is_draining() {
-            return binding.lane().take_one();
+        let lane = binding.lane();
+        if matches!(binding.remove(), handoff::Cancel::Empty) && !lane.owner.is_draining() {
+            return lane.take_one();
         }
         None
     }
@@ -388,28 +225,11 @@ impl<W, L, G> Lease<'_, W, L, G, usize> {
         let Some(binding) = self.active.take() else {
             return handoff::Cancel::Empty;
         };
-        match binding.remove() {
-            handoff::Cancel::Wake => handoff::Cancel::Wake,
-            // SAFETY: removing the parked registration returned its initialized grant.
-            handoff::Cancel::Grant(entry) => handoff::Cancel::Grant(unsafe { entry.take_grant() }),
-            handoff::Cancel::Empty => handoff::Cancel::Empty,
-        }
+        binding.remove()
     }
 
     pub fn take_grant(&mut self) -> handoff::Grant<G> {
-        let Some(binding) = &self.active else {
-            return handoff::Grant::Empty;
-        };
-        let view = binding.view();
-        if binding.index.is_linked(view.hook())
-            || view.grant_index::<usize>(binding.lane.get()).is_none()
-        {
-            return handoff::Grant::Pending;
-        }
-        // SAFETY: this active lease exclusively owns the parked, unlinked grant.
-        binding.owner.free.recycle(unsafe { view.detached() });
-        self.active = None;
-        handoff::Grant::Ready(unsafe { view.take_grant() })
+        raw::Binding::take_grant(&mut self.active)
     }
 }
 

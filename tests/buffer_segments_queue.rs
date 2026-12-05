@@ -348,6 +348,43 @@ fn restores_projection() -> Result<(), &'static str> {
 }
 
 #[test]
+fn replaces_full_partition() {
+    let pool = Header::try_new(segments::Plan {
+        segments: 3,
+        chains: 1,
+    })
+    .expect("three slots");
+    let mut body = segments::raw::Partition::new(pool.get());
+    let mut sibling = segments::raw::Partition::new(pool.get());
+    let owner =
+        |bytes: &'static [u8]| storage::NonEmpty::try_new(Shared::from(bytes)).expect("nonempty");
+    sibling
+        .try_replace(Some(owner(b"x")))
+        .expect("independent slot");
+    for bytes in [b"a", b"b"] {
+        body.try_push(owner(bytes)).expect("input slot");
+    }
+    let mut empty = segments::raw::Partition::new(pool.get());
+    let (output, error) = empty
+        .try_replace(Some(owner(b"decoded")))
+        .err()
+        .expect("no spare node")
+        .into_parts();
+    assert!(
+        matches!(error, segments::Error::SegmentCapacity(e) if e.requested.get() == 1 && e.available == 0)
+    );
+    body.try_replace(Some(output)).expect("reuse occupied tail");
+    assert_eq!(body.contiguous(), Some(b"decoded".as_slice()));
+    assert_eq!(pool.get().available().segments, 1);
+    assert_eq!(pool.get().available().chains, 1);
+    body.try_replace(None).expect("release the final node");
+    assert_eq!(body.count(), segments::Count::EMPTY);
+    assert_eq!(sibling.contiguous(), Some(b"x".as_slice()));
+    drop(sibling);
+    assert!(pool.get().available() == pool.get().capacity());
+}
+
+#[test]
 fn recycles_owner_slots() -> Result<(), &'static str> {
     let cap = queue::Capacity::new(Count::new(3), Count::new(2));
     let mut queue =

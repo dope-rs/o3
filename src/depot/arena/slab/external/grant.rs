@@ -7,7 +7,7 @@ use crate::depot::arena::slab::{entries, external};
 /// A physical reservation retaining an unspent logical identity.
 #[must_use = "a slab vacancy grant must be reserved or released"]
 pub struct Grant<'a, T, G: num::Step, Tag = (), const N: usize = 1> {
-    pub(in crate::depot::arena::slab::external) entry: entries::Entry<
+    pub(in crate::depot::arena::slab::external) entry: slab::raw::Entry<
         'a,
         external::Stamped<T, G>,
         1,

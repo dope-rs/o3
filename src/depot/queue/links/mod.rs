@@ -13,9 +13,6 @@ pub use hook::Hook;
 mod free;
 pub use free::Free;
 
-mod cycle;
-pub use cycle::Cycle;
-
 /// The retained hook and index are exclusively detached from every topology with no other capability.
 /// This authority holds until consumption; its borrowed outputs retain the same hook lifetime.
 #[derive(Debug)]

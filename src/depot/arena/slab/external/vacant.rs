@@ -18,14 +18,14 @@ pub struct Vacant<
     M: entries::Mode = entries::Exclusive<true>,
     const N: usize = 1,
 > {
-    entry: entries::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, false, false>,
+    entry: slab::raw::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, false, false>,
     generation: G,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
 impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Vacant<'a, T, G, Tag, M, N> {
     pub(in crate::depot::arena::slab) fn new(
-        entry: entries::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, false, false>,
+        entry: slab::raw::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, false, false>,
         epoch: G,
     ) -> Self {
         Self {
@@ -44,8 +44,7 @@ impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Vacant<'a, T, G
             generation: self.generation,
             value,
         };
-        // SAFETY: the unpublished phase owns the installed stamped value's destruction.
-        external::Staged::new(unsafe { self.entry.install(stamp).phase() })
+        external::Staged::new(self.entry.install(stamp))
     }
 }
 

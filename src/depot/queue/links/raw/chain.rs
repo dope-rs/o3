@@ -142,6 +142,7 @@ impl<C: depot::raw::ChainCount> Chain<C> {
         unsafe { links::Detached::new(hook, index) }
     }
 
+    /// Returns the former successor, or the same index if already last.
     /// # Safety
     /// This hook is linked at `index` in this chain; `front` may be true only at its head.
     pub unsafe fn rotate<const PLANE: usize, H: depot::raw::Hooks<PLANE> + ?Sized>(
@@ -150,15 +151,16 @@ impl<C: depot::raw::ChainCount> Chain<C> {
         index: links::Index,
         hook: &links::Hook,
         front: bool,
-    ) {
+    ) -> links::Index {
         let Some(next) = hook.next_index() else {
-            return;
+            return index;
         };
         // SAFETY: the successor proves a distinct live tail in this nonempty chain.
         let last = self.tail.get();
         let edge = &unsafe { hooks.hook_raw(links::Index::new_raw(last)) }.next;
         let vacant = unsafe { self.bypass::<PLANE, _>(hooks, index, hook, front, Some(next)) };
         unsafe { self.attach(vacant, (last, edge)) };
+        next
     }
 }
 

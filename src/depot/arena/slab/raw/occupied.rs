@@ -18,7 +18,7 @@ pub struct Occupied<
     const ROOT: bool = true,
     const OWNED: bool = false,
 > {
-    pub(in crate::depot) entry: entries::Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>,
+    pub(in crate::depot) entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -34,7 +34,7 @@ impl<
 > Occupied<'a, T, Tag, MAX, M, N, ROOT, OWNED>
 {
     pub(in crate::depot::arena::slab) fn new(
-        entry: entries::Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>,
+        entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>,
     ) -> Self {
         Self {
             entry,
@@ -77,11 +77,8 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
         T,
     ) {
         // SAFETY: this exclusive live loan owns the value's sole take authority.
-        let value = unsafe { self.entry.slot.take_value() };
-        let pending = self.entry.detach();
-        pending.slot.metadata.state.set(slab::State::Reserved);
-        // SAFETY: this withdrawn identity stays issued until restoration or retirement.
-        (slab::raw::Vacant::new(unsafe { pending.phase() }), value)
+        let value = unsafe { self.entry.slot().take_value() };
+        (slab::raw::Vacant::new(self.entry.withdraw()), value)
     }
 }
 
@@ -92,12 +89,14 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
     ) -> Result<Self, Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>>
     {
         Ok(Self::new(
-            entries::Occupied::try_key(&owner.core, key)?.take(),
+            slab::raw::Position::try_key(&owner.core, key)?.take(),
         ))
     }
 
     pub fn at(owner: &'a mut slab::Store<T, Tag, MAX, N>, index: u32) -> Option<Self> {
-        Some(Self::new(entries::Occupied::at(&owner.core, index)?.take()))
+        Some(Self::new(
+            slab::raw::Position::at(&owner.core, index)?.take(),
+        ))
     }
 
     pub fn try_at(
@@ -105,7 +104,7 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
         index: u32,
     ) -> Result<Self, lookup::Error<convert::Infallible, ()>> {
         Ok(Self::new(
-            entries::Occupied::try_at(&owner.core, index)?.take(),
+            slab::raw::Position::try_at(&owner.core, index)?.take(),
         ))
     }
 
@@ -123,7 +122,7 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
     pub fn project<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>) -> &T {
         let (owner, index) = live.into_inner();
         // SAFETY: this initialized neighbor stays in the same exclusive root loan.
-        unsafe { owner.entry.core.read(index) }
+        unsafe { owner.entry.core().read(index) }
     }
 }
 
@@ -149,7 +148,7 @@ impl<'a, T, Tag, const MAX: u32>
         let (owner, key) = proof.into_inner();
         // SAFETY: the original physical proof bounds this key in the same owner.
         Ok(Self::new(
-            unsafe { entries::Occupied::try_bound(&owner.core, key) }?.take(),
+            unsafe { slab::raw::Position::try_bound(&owner.core, key) }?.take(),
         ))
     }
 }
@@ -162,7 +161,7 @@ impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
     }
 
     pub fn discard(self) {
-        self.entry.discard();
+        self.entry.issue();
     }
 }
 
@@ -170,8 +169,7 @@ impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
     Occupied<'_, T, Tag, MAX, M, N, ROOT, true>
 {
     pub fn publish(self) {
-        // SAFETY: publication returns this initialized value to its original owner.
-        drop(unsafe { self.entry.phase::<true, false>() });
+        self.entry.commit();
     }
 }
 
@@ -179,7 +177,6 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
     Occupied<'a, T, Tag, MAX, entries::Exclusive, N, ROOT, true>
 {
     pub fn commit(self) -> Occupied<'a, T, Tag, MAX, entries::Exclusive, N, ROOT> {
-        // SAFETY: publication transfers this initialized slot into its live loan.
-        Occupied::new(unsafe { self.entry.phase() })
+        Occupied::new(self.entry.commit())
     }
 }

@@ -77,13 +77,12 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
         *mut T,
         Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>,
     > {
-        let entry = entries::Occupied::try_key(&self.core, key)?;
-        // SAFETY: full key validation retains this exact initialized payload.
-        Ok(unsafe { entry.slot.value_ptr() })
+        let entry = slab::raw::Position::try_key(&self.core, key)?;
+        Ok(entry.as_mut_ptr())
     }
 
     pub fn remove(&mut self, key: key::Handle<Tag, MAX>) -> Option<T> {
-        let entry = entries::Occupied::key(&self.core, key.index(), key.generation())?;
+        let entry = slab::raw::Position::key(&self.core, key.index(), key.generation())?;
         Some(entry.take().remove())
     }
 
@@ -116,13 +115,13 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
     pub fn discard<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Unborrowed<P>>) {
         let (store, index) = live.into_inner();
         // SAFETY: the original unborrowed proof retains this initialized slot and plane P.
-        unsafe { store.core.project(index) }.discard();
+        unsafe { store.core.project(index) }.issue();
     }
 
     /// Borrows the current value at a physical slot through the owner's shared loan.
     /// Checks occupancy without matching a generation.
     pub fn value_at(&'a self, index: u32) -> Option<&'a T> {
-        Some(entries::Occupied::at(&self.core, index)?.read())
+        Some(slab::raw::Position::at(&self.core, index)?.read())
     }
 }
 
@@ -137,11 +136,12 @@ impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX> {
             .filter_map(move |(index, slot)| {
                 match slot.metadata.state.get() {
                     slab::State::Occupied => Some(slab::Entry::Occupied(slab::raw::Occupied::new(
-                        entries::Entry { core, slot },
+                        // SAFETY: this exclusive iteration yields each occupied position once.
+                        unsafe { slab::raw::Entry::new(core, links::Index::new_usize(index)) },
                     ))),
                     slab::State::Free => {
                         // SAFETY: this unique visit proved the original slot's free membership.
-                        let free = unsafe { entries::Free::new(core, slot, index as u32) };
+                        let free = unsafe { slab::raw::Free::new(core, index as u32) };
                         Some(slab::Entry::Vacant(slab::raw::Vacant::new(free.take())))
                     }
                     slab::State::Reserved | slab::State::Retired(()) => None,

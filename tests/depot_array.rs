@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, hint, mem, ops, ptr};
+use std::{cell::Cell, hint, mem, ptr};
 
 use common::{Counted, Order, alloc::system::Tracker, depot::CompactBytes};
 use o3::depot::array::{self, Len, copy, init, sorted};
@@ -275,36 +275,6 @@ fn guard_large_zst() {
 }
 
 #[test]
-fn guard_maps_pairs() {
-    let counts = [const { Cell::new(Some(0)) }; 2];
-    let mut backing = mem::MaybeUninit::uninit();
-    let mut guard = init::Guard::<_, 2, true>::new(&mut backing);
-    let full = loop {
-        let vacant = match guard.next() {
-            ops::ControlFlow::Break(full) => break full,
-            ops::ControlFlow::Continue(vacant) => vacant,
-        };
-        let value = Counted(vacant.get(&counts));
-        guard = vacant.insert(value);
-    };
-    let mut calls = 0;
-    let mapped = full.map_with([7, 11], |value, pair| {
-        assert!(ptr::eq(value.0, &counts[calls]));
-        calls += 1;
-        if calls == 1 {
-            drop(value);
-            Err(pair)
-        } else {
-            Ok((pair, value))
-        }
-    });
-    assert!(matches!(&mapped, [Err(7), Ok((11, _))]));
-    assert_eq!(counts.each_ref().map(Cell::get), [1, 0].map(Some));
-    drop(mapped);
-    assert_eq!(counts.each_ref().map(Cell::get), [Some(1); 2]);
-}
-
-#[test]
 fn lifecycle_no_alloc() {
     let ((), allocs) = Tracker::measure(|| {
         let mut owned =
@@ -317,29 +287,12 @@ fn lifecycle_no_alloc() {
         let copied = copy::Vec::from([3_u64, 5]);
         assert_eq!(copied.into_iter().sum::<u64>(), 8);
 
-        let mut backing = mem::MaybeUninit::uninit();
-        let mut guard = init::Guard::<_, 4, false>::new(&mut backing);
-        let filled = loop {
-            let vacant = match guard.next() {
-                ops::ControlFlow::Break(values) => {
-                    break values.map_with([0, 1, 2, 3], |(), value| value);
-                }
-                ops::ControlFlow::Continue(vacant) => vacant,
-            };
-            guard = vacant.insert(());
-        };
-        assert_eq!(filled, [0, 1, 2, 3]);
         let mut backing = mem::MaybeUninit::<[(); 0]>::uninit();
         let empty = init::Guard::<_, 0>::new(&mut backing)
             .next()
             .break_value()
-            .expect("empty array");
-        let mut calls = 0;
-        let mapped = empty.map_with([], |(), ()| {
-            calls += 1;
-            calls
-        });
-        assert_eq!((mapped, calls), ([], 0));
+            .expect("zero capacity is full");
+        assert_eq!(empty.into_array(), []);
     });
     assert_eq!(allocs, [0; 4]);
 }

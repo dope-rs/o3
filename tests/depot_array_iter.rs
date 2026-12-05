@@ -14,9 +14,9 @@ fn guard_restores_prefix() {
     let mut values = counts.each_ref().map(|count| Some(Counted(count)));
     let mut backing = mem::MaybeUninit::uninit();
     let mut guard = init::Guard::<_, 3>::new(&mut backing);
-    for _ in 0..2 {
+    for input in &mut values[..2] {
         let vacant = guard.next().continue_value().expect("remaining position");
-        let value = vacant.get_mut(&mut values).take().expect("owned value");
+        let value = input.take().expect("owned value");
         guard = vacant.insert(value);
     }
     assert!(values[0].is_none() && values[1].is_none());

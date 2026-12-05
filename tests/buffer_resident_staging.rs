@@ -45,11 +45,14 @@ fn accounted_geometry() {
                             .write_slice(b"retained")
                             .as_ref()
                             .expect("required fixture outcome");
-                        bytes = (32 + 3 * 16 + 24 + 2 * 32 + 3 * 17_usize).next_multiple_of(8);
+                        bytes = (32 + 3 * 16 + 24 + 2 * 24 + 3 * 17_usize).next_multiple_of(8);
                         assert_eq!(build.allocated_bytes, bytes + 32);
                         assert_eq!(budget.resident(), 51);
                         let mut held =
                             MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+                        staging::Buf::try_retain(View::new(&window), &budget, &mut held)
+                            .expect("first account");
+                        drop(unsafe { held.assume_init_read() });
                         let (result, hot) = Tracker::activity(|| {
                             staging::Buf::try_retain(View::new(&window), &budget, &mut held)
                         });
@@ -57,6 +60,24 @@ fn accounted_geometry() {
                         retained = unsafe { held.assume_init() };
                         assert!(hot == Activity::default());
                         assert_eq!(retained.as_ref().as_ptr(), window.as_ref().as_ptr());
+                        {
+                            let mut other = staging::Buf::try_from(&pool).expect("second slot");
+                            other.write_slice(b"x").expect("second payload");
+                            let mut second =
+                                MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+                            assert!(
+                                staging::Buf::try_share(
+                                    View::new(&other),
+                                    &budget,
+                                    85,
+                                    &mut second
+                                )
+                                .expect("fresh entry after recycled entry")
+                            );
+                            let second = unsafe { second.assume_init() };
+                            assert_eq!(second.as_ref().as_ptr(), other.as_ref().as_ptr());
+                            assert_eq!(budget.resident(), 85);
+                        }
                         assert_eq!(budget.resident(), 68);
                         Tracker::begin()
                     };

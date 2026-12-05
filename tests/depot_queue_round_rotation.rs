@@ -201,7 +201,14 @@ fn retains_head() {
     assert_eq!((head.index(), head.get()), (1, 1));
     assert_eq!(group.active().map(|(_, value)| value), Some(2));
     assert_eq!(head.pop(), 1);
-    assert_eq!(group.next(), Some(2));
+    // SAFETY: lane 1 retains its sole resident throughout rotation.
+    let mut single = unsafe { Proof::<_, phase::Ready>::new(queue.try_lane(1).expect("lane")) }
+        .admit()
+        .expect("single resident in the leading lane");
+    single.rotate();
+    assert_eq!(single.index(), 2);
+    assert_eq!(group.active().map(|(_, value)| value), Some(0));
+    assert_eq!(single.pop(), 2);
     // SAFETY: no alias mutates membership until this admitted head is consumed.
     let mut head = unsafe { Proof::<_, phase::Ready>::new(queue.try_lane(0).expect("lane")) }
         .admit()

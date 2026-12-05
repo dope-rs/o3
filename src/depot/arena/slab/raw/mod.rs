@@ -7,8 +7,34 @@ use crate::depot::{
 };
 use crate::mem::Rejected;
 use std::{convert, marker, mem, ops, pin::Pin};
+mod entry;
+mod free;
 mod occupied;
+mod position;
+pub(in crate::depot) use entry::Entry;
+pub(in crate::depot::arena::slab) use free::Free;
 pub use occupied::Occupied;
+pub(in crate::depot) use position::Position;
+
+pub(in crate::depot::arena::slab) fn values_mut<
+    T,
+    const MAX: u32,
+    M: entries::Mode,
+    const N: usize,
+    S: slab::Storage,
+>(
+    core: &mut entries::Core<T, MAX, M, N, S>,
+) -> impl Iterator<Item = &mut T> {
+    use slab::Plane;
+    let slots = core.slots.as_ref();
+    // SAFETY: the exclusive core owns each initialized dense position exactly once.
+    let dense = unsafe { core.slots.tail().get_unchecked(..core.len().get()) };
+    dense.iter().map(move |position| unsafe {
+        &mut *slots
+            .get_unchecked(position.get().assume_init() as usize)
+            .value_ptr()
+    })
+}
 
 /// One unissued physical reservation.
 pub struct Vacant<
@@ -21,7 +47,7 @@ pub struct Vacant<
     const ROOT: bool = true,
     const ISSUED: bool = false,
 > {
-    pub(in crate::depot) entry: entries::Entry<'a, T, MAX, M, N, slab::Heap, false, ISSUED>,
+    pub(in crate::depot) entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, false, ISSUED>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -37,7 +63,7 @@ impl<
 > Vacant<'a, T, Tag, MAX, M, N, ROOT, ISSUED>
 {
     pub(in crate::depot::arena::slab) fn new(
-        entry: entries::Entry<'a, T, MAX, M, N, slab::Heap, false, ISSUED>,
+        entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, false, ISSUED>,
     ) -> Self {
         Self {
             entry,
@@ -63,15 +89,13 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: b
     }
 
     pub fn stage(self, value: T) -> Occupied<'a, T, Tag, MAX, M, N, ROOT, true> {
-        // SAFETY: the unpublished phase owns the installed value's sole destruction.
-        Occupied::new(unsafe { self.entry.install(value).phase() })
+        Occupied::new(self.entry.install(value))
     }
 }
 
 impl<'a, T, Tag, const MAX: u32> Vacant<'a, T, Tag, MAX, entries::Interior> {
     pub fn reserve(self) -> Vacant<'a, T, Tag, MAX, entries::Interior, 1, true, true> {
-        // SAFETY: issuance transfers this exact reservation's generation retirement.
-        Vacant::new(unsafe { self.entry.phase() })
+        Vacant::new(self.entry.issue())
     }
 
     pub fn occupy(self, value: T) -> Occupied<'a, T, Tag, MAX, entries::Interior> {
@@ -105,7 +129,7 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Vacant<'a, T, Tag, MAX, entries
         ),
         Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>,
     > {
-        let entry = entries::Occupied::try_key(self.entry.core, key)?;
+        let entry = slab::raw::Position::try_key(self.entry.core(), key)?;
         Ok((Vacant::new(self.entry), Occupied::new(entry.take())))
     }
 }
@@ -118,9 +142,7 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: b
     }
 
     pub fn occupy(self, value: T) -> Occupied<'a, T, Tag, MAX, M, N, ROOT> {
-        // SAFETY: installation continues this issued reservation without releasing its identity.
-        let pending = unsafe { self.entry.phase::<false, false>() };
-        Occupied::new(pending.install(value))
+        Occupied::new(self.entry.install(value))
     }
 }
 
@@ -179,7 +201,7 @@ pub struct Anchored<
     cycle::Mode<RECYCLE>: Policy,
 {
     pub(in crate::depot) entry:
-        entries::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>,
+        slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -192,7 +214,7 @@ where
     /// # Safety
     /// This initialized slot retains its original exclusive pinned store loan.
     pub(in crate::depot) unsafe fn pinned(
-        entry: entries::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>,
+        entry: slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>,
     ) -> Self {
         Self {
             entry,
@@ -215,7 +237,7 @@ where
     }
 
     pub fn discard(self) {
-        self.entry.discard();
+        self.entry.issue();
     }
 
     /// # Safety
@@ -238,7 +260,7 @@ pub struct Anchor<
     cycle::Mode<RECYCLE>: Policy,
 {
     pub(in crate::depot) entry:
-        entries::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, false, false>,
+        slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, false, false>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -251,7 +273,7 @@ where
     /// # Safety
     /// The original exclusive store loan remains pinned for this lifetime.
     pub(in crate::depot) unsafe fn pinned(
-        entry: entries::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, false, false>,
+        entry: slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, false, false>,
     ) -> Self {
         Self {
             entry,

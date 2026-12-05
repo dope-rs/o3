@@ -1,22 +1,23 @@
-use std::mem;
-
-use runtime::entry;
-
-use crate::depot::{
-    arena::hash::{self, runtime},
-    map,
-    queue::links,
+use crate::{
+    base::num::bounded,
+    depot::{
+        arena::hash::{self, runtime::entry},
+        map,
+        queue::links,
+    },
 };
+use std::mem;
 
 /// A vacant value and directory bucket belonging to one exclusive owner.
 pub struct Vacancy<'a, T, Tag> {
-    value: hash::Vacant<'a, T, Tag>,
-    bucket: map::raw::Vacant,
-    hash: u64,
+    pub(in crate::depot::arena::hash) core: &'a mut hash::raw::Core<T, Tag>,
+    pub(in crate::depot::arena::hash) index: bounded::raw::U32<0, { u32::MAX - 1 }>,
+    pub(in crate::depot::arena::hash) bucket: map::raw::Vacant,
+    pub(in crate::depot::arena::hash) hash: u64,
 }
 
 const _: () = {
-    assert!(mem::size_of::<Vacancy<'static, (), ()>>() == 4 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Vacancy<'static, (), ()>>() == mem::size_of::<(&(), u64, u32, u32)>());
     assert!(
         mem::size_of::<Option<Vacancy<'static, (), ()>>>()
             == mem::size_of::<Vacancy<'static, (), ()>>()
@@ -24,27 +25,15 @@ const _: () = {
 };
 
 impl<'a, T, Tag> Vacancy<'a, T, Tag> {
-    pub(in crate::depot) fn new(
-        entry: map::Vacancy<&'a mut hash::Core<T, Tag>>,
-        hash: u64,
-    ) -> Option<Self> {
-        let (core, bucket, ()) = entry.into_parts();
-        Some(Self {
-            value: hash::Vacant::new(core)?,
-            bucket,
-            hash,
-        })
-    }
-
     /// Returns the slot reserved for this insertion.
     ///
     /// This vacancy retains exclusive access until insertion or drop; the index
     /// alone does not establish an initialized value.
     pub fn index(&self) -> links::Index {
-        self.value.index.into()
+        self.index.into()
     }
 
     pub fn insert(self, value: T) -> entry::Live<'a, T, Tag, entry::Occupied> {
-        hash::Vacant::index(self.value.insert(value), self.bucket, self.hash).with_phase()
+        hash::raw::insert(self, value)
     }
 }

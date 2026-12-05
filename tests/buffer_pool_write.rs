@@ -8,9 +8,8 @@ use common::{
 };
 use o3::buffer::{
     self, bytes,
-    hold::Retained,
     pool,
-    write::{self, Sink, consume::Consume},
+    write::{self, Commit, Sink, consume::Consume},
 };
 
 #[global_allocator]
@@ -32,8 +31,8 @@ fn freeze_keeps_tail() {
 
     {
         let frozen = buffer.freeze();
-        assert_eq!(frozen.as_slice(), b"payload");
-        assert_eq!(frozen.as_slice().as_ptr(), ptr);
+        assert_eq!(frozen.as_ref(), b"payload");
+        assert_eq!(frozen.as_ref().as_ptr(), ptr);
         assert_eq!(pool.available(), 0);
     }
     assert_eq!(pool.available(), 1);
@@ -95,7 +94,7 @@ fn publishes_borrowed_input() {
     {
         let mut spare = cursor.spare();
         assert_eq!(spare.write(b"abcdefgh"), b"abcdefgh".len());
-        spare.commit();
+        Commit::commit(spare);
     }
     cursor
         .try_consume(6)
@@ -109,11 +108,11 @@ fn publishes_borrowed_input() {
     {
         let mut spare = cursor.spare();
         assert_eq!(spare.write(b"123456"), b"123456".len());
-        spare.commit();
+        Commit::commit(spare);
     }
     {
         let bytes = cursor.freeze();
-        assert_eq!(bytes.as_slice(), b"gh123456");
+        assert_eq!(bytes.as_ref(), b"gh123456");
         assert_eq!(pool.available(), 0);
     }
     assert_eq!(pool.available(), 1);
@@ -141,10 +140,10 @@ fn bounds_admitted_writes() {
         .map_err(|rejected| (rejected.1, rejected.2))
         .expect("five bytes fit the span's six-byte spare region");
     limit
-        .try_extend(b"ghi")
+        .write_slices([b"g", b"hi"])
         .as_ref()
         .expect("required fixture outcome");
-    let result = limit.try_extend(b"jkl");
+    let result = limit.write_slices([b"j", b"kl"]);
     let error = result
         .err()
         .expect("physical capacity does not authorize a larger quota");
@@ -194,15 +193,15 @@ fn admits_before_acquiring() {
         let mut limit = (Limit::try_acquire(&pool, 5, identity))
             .expect("the recycled slot must admit five bytes");
         assert_eq!(pool.available(), 0);
-        limit.try_extend(b"abc").expect("the first three bytes fit");
+        limit.write_slice(b"abc").expect("the first three bytes fit");
         let error = limit
-            .try_extend(b"def")
+            .write_slice(b"def")
             .err()
             .expect("the remaining quota is smaller than physical capacity");
         let (required, room) = error.into_parts();
         assert_eq!((required.get(), room), (3, 2));
         assert_eq!((limit.remaining(), limit.as_ref()), (2, &b"abc"[..]));
-        limit.try_extend(b"de").expect("the last two bytes fit");
+        limit.write_slice(b"de").expect("the last two bytes fit");
         assert_eq!(limit.remaining(), 0);
         let (span, identity) = limit.into_parts();
         assert_eq!(span.as_ref(), b"abcde");
@@ -289,7 +288,7 @@ fn fills_in_place() {
 
 #[test]
 fn retains_beyond_pool() {
-    use o3::buffer::{View, hold::raw::Retain};
+    use o3::buffer::{View, hold, storage::Shared};
 
     Capacity(0)
         .try_scope(|budget| {
@@ -302,15 +301,16 @@ fn retains_beyond_pool() {
                 let plan = View::new(&source).try_get(1..6).expect("range");
                 let pointer = plan.as_slice().as_ptr();
                 scope = Tracker::begin();
-                let mut retained = MaybeUninit::<Retained<'_>>::uninit();
-                Retain::try_retain(plan, &budget, &mut retained).expect("independent edge");
+                let mut retained = MaybeUninit::<Shared<hold::Owner<'_>>>::uninit();
+                hold::raw::Retain::try_retain(plan, &budget, &mut retained)
+                    .expect("independent edge");
                 let retained = unsafe { retained.assume_init() };
-                assert_eq!(retained.as_slice().as_ptr(), pointer);
+                assert_eq!(retained.as_ref().as_ptr(), pointer);
                 retained
             };
             assert!(scope.finish() == Activity::default());
             assert_eq!(budget.resident(), 0);
-            let ((), freed) = Tracker::activity(move || assert_eq!(retained.as_slice(), b"ayloa"));
+            let ((), freed) = Tracker::activity(move || assert_eq!(retained.as_ref(), b"ayloa"));
             assert_eq!(freed.allocations, 0);
             assert_eq!(freed.deallocations, 1);
         })

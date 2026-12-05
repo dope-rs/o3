@@ -1,4 +1,4 @@
-use o3::depot::{self, array::bits};
+use o3::depot::array::{self, bits};
 
 pub mod arena;
 pub mod compact;
@@ -34,7 +34,7 @@ impl Index {
     }
 }
 
-unsafe impl depot::raw::BitIndex<4> for Index {
+unsafe impl array::raw::BitIndex<4> for Index {
     fn index(self) -> usize {
         self.0
     }

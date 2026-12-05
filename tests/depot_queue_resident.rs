@@ -109,7 +109,7 @@ fn drains_and_reuses() {
     let ((), hot) = Tracker::measure(|| {
         let lane0 = queue.first();
         // SAFETY: this exact queue was created with two immutable lanes.
-        let lane1 = resident::Lanes::<_>::lane(unsafe { raw::Proof::new((&queue, 1)) });
+        let lane1 = resident::raw::View::lane(unsafe { raw::Proof::new((&queue, 1)) });
         let mut first = resident::Lease::new();
         let mut second = resident::Lease::new();
         let mut third = resident::Lease::new();
