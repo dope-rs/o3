@@ -2,10 +2,9 @@
 
 use crate::depot::queue::{indexed::shared, links};
 
-mod join;
 pub mod phase;
+pub mod raw;
 pub mod set;
-pub use join::Join;
 
 /// The first admission failed against this allocation's exact domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

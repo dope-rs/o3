@@ -13,13 +13,13 @@ pub struct Staged<
     M: entries::Mode = entries::Exclusive<true>,
     const N: usize = 1,
 > {
-    entry: entries::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, true, true>,
+    entry: slab::raw::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, true, true>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
 impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Staged<'a, T, G, Tag, M, N> {
     pub(in crate::depot::arena::slab) fn new(
-        entry: entries::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, true, true>,
+        entry: slab::raw::Entry<'a, external::Stamped<T, G>, 1, M, N, slab::Heap, true, true>,
     ) -> Self {
         Self {
             entry,
@@ -28,8 +28,7 @@ impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Staged<'a, T, G
     }
 
     pub fn publish(self) {
-        // SAFETY: publication returns this initialized stamped value to its owner.
-        drop(unsafe { self.entry.phase::<true, false>() });
+        self.entry.commit();
     }
 
     pub fn get_mut(&mut self) -> &mut T {
@@ -39,8 +38,7 @@ impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Staged<'a, T, G
 
 impl<'a, T, G: num::Step, Tag, const N: usize> Staged<'a, T, G, Tag, entries::Exclusive<true>, N> {
     pub fn commit(self) -> external::Occupied<'a, T, G, Tag, entries::Exclusive<true>, N> {
-        // SAFETY: publication transfers the same initialized slot into its live loan.
-        external::Occupied::new(unsafe { self.entry.phase() })
+        external::Occupied::new(self.entry.commit())
     }
 
     pub fn get(&self) -> &T {

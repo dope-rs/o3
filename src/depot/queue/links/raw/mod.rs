@@ -1,7 +1,9 @@
 mod chain;
+mod cycle;
 mod list;
 
 pub use chain::Chain;
+pub use cycle::Cycle;
 pub use list::List;
 
 #[derive(Debug)]

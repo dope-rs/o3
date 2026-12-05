@@ -17,49 +17,40 @@ type Block<T> =
 
 /// Closed ownership of resident payloads and insertion-ordered fair lanes.
 pub struct Values<T: Copy, const G: usize, const N: usize = 0> {
-    block: Block<T>,
-    groups: [links::Cycle; G],
+    pub(super) block: Block<T>,
+    pub(super) groups: [links::raw::Cycle; G],
 }
 
 /// One resident admitted by the owner that controls its initialization.
 pub struct Slot<'a, T: Copy, const G: usize, const N: usize = 0> {
-    owner: &'a Values<T, G, N>,
-    index: links::Index,
+    pub(super) owner: &'a Values<T, G, N>,
+    pub(super) index: links::Index,
 }
 
 /// One lane admitted against its original owner's extent.
 pub struct Lane<'a, T: Copy, const G: usize, const N: usize = 0> {
-    owner: &'a Values<T, G, N>,
-    index: links::Index,
+    pub(super) owner: &'a Values<T, G, N>,
+    pub(super) index: links::Index,
 }
 
 /// One fair group belonging to its original owner.
 pub struct Group<'a, T: Copy, const G: usize, const N: usize = 0> {
-    owner: &'a Values<T, G, N>,
-    index: usize,
-}
-
-/// One initialized front retained through its callback-free consumption.
-pub struct Head<'a, T: Copy, const G: usize, const N: usize = 0, const ACTIVE: bool = false> {
-    owner: &'a Values<T, G, N>,
-    position: round::Position,
+    pub(super) owner: &'a Values<T, G, N>,
+    pub(super) ring: &'a links::raw::Cycle,
 }
 
 /// An admitted resident and lane whose membership may change before use.
 pub struct Snapshot<'a, T: Copy, const G: usize, P, const N: usize = 0> {
-    owner: &'a Values<T, G, N>,
-    position: round::Position,
+    pub(super) owner: &'a Values<T, G, N>,
+    pub(super) position: round::Position,
     phase: PhantomData<P>,
 }
-
-#[derive(Debug)]
-pub struct Front;
 
 #[derive(Debug)]
 pub struct Place;
 
 #[derive(Debug)]
-pub struct Turn;
+pub struct Turn<const FAIR: bool = true>;
 
 impl<T: Copy, const G: usize> Values<T, G> {
     pub fn try_new(capacity: usize, lanes: NonZero<usize>) -> Result<Self, alloc::Error> {
@@ -81,18 +72,18 @@ impl<T: Copy, const G: usize> Values<T, G> {
             extent,
             (),
             |index| {
-                // SAFETY: the admitted extent bounds both initialized planes.
-                let key = unsafe { links::Index::new_usize(index) };
                 (
-                    depot::raw::Node::vacant(Cell::new(None), key.raw(), links::Index::END),
-                    Cell::new(unsafe { links::Index::new_usize(0) }),
+                    depot::raw::Node::vacant(Cell::new(None), index as u32, links::Index::END),
+                    Cell::new(links::Index::from(NonZero::<u32>::MIN)),
                 )
             },
-            |index| depot::raw::Node::vacant(links::raw::Chain::new(), index as u32, links::Index::END),
+            |index| {
+                depot::raw::Node::vacant(links::raw::Chain::new(), index as u32, links::Index::END)
+            },
         )?;
         Ok(Self {
             block,
-            groups: [const { links::Cycle::new() }; G],
+            groups: [const { links::raw::Cycle::new() }; G],
         })
     }
 }
@@ -106,14 +97,9 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
     }
 
     pub fn try_slot(&self, index: usize) -> Result<Slot<'_, T, G, N>, shared::Bounds> {
-        let capacity = self.block.as_ref().len();
-        if index >= capacity {
-            return Err(shared::Bounds { index, capacity });
-        }
         Ok(Slot {
             owner: self,
-            // SAFETY: the original extent admitted this resident.
-            index: unsafe { links::Index::new_usize(index) },
+            index: round::raw::Entry::try_index::<false>(self, index)?,
         })
     }
 
@@ -125,14 +111,11 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
     }
 
     pub fn try_lane(&self, index: usize) -> Result<Lane<'_, T, G, N>, round::Bounds> {
-        let capacity = self.block.tail().len();
-        if index >= capacity {
-            return Err(round::Bounds::Lane { index, capacity });
-        }
         Ok(Lane {
             owner: self,
-            // SAFETY: the original extent admitted this lane.
-            index: unsafe { links::Index::new_usize(index) },
+            index: round::raw::Entry::try_index::<true>(self, index).map_err(
+                |shared::Bounds { index, capacity }| round::Bounds::Lane { index, capacity },
+            )?,
         })
     }
 
@@ -140,8 +123,7 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
         const { assert!((MAX as usize) < N, "lane") };
         Lane {
             owner: self,
-            // SAFETY: the static lane extent bounds this original index.
-            index: unsafe { links::Index::new_usize(index.into_usize()) },
+            index: index.into(),
         }
     }
 
@@ -149,49 +131,12 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
         const { assert!(I < G, "round group index exceeds the group count") };
         Group {
             owner: self,
-            index: I,
+            ring: &self.groups[I],
         }
     }
 
     pub fn has_pending(&self) -> bool {
         self.groups.iter().any(|ring| !ring.is_empty())
-    }
-
-    /// # Safety
-    /// The index belongs to this owner's admitted lane extent.
-    unsafe fn join(
-        &self,
-        index: links::Index,
-    ) -> round::Join<'_, [depot::raw::Node<Cell<Option<T>>>], [depot::raw::Node<links::raw::Chain>]>
-    {
-        let lanes = self.block.tail();
-        round::Join {
-            hooks: self.block.as_ref(),
-            lanes,
-            entries: unsafe { lanes.get_unchecked(index.get()) },
-            active: &self.groups[index.get() % G],
-            index,
-        }
-    }
-
-    /// # Safety
-    /// The position and current membership belong to this unchanged owner.
-    unsafe fn push_from(&self, position: round::Position, lane: Option<links::Index>) {
-        let index = position.index;
-        let vacant = if let Some(lane) = lane {
-            round::Join::remove(unsafe { depot::raw::Proof::new((self.join(lane), index)) })
-        } else {
-            unsafe {
-                links::Detached::new(
-                    depot::raw::Hooks::hook_raw(self.block.as_ref(), index),
-                    index,
-                )
-            }
-        };
-        let target = unsafe { self.join(position.lane) };
-        // SAFETY: the detached resident and destination retain the same owner.
-        round::Join::push(unsafe { depot::raw::Proof::new((target, vacant)) });
-        unsafe { self.block.values().get_unchecked(index.get()) }.set(position.lane);
     }
 }
 
@@ -200,58 +145,30 @@ impl<'a, T: Copy, const G: usize, const N: usize> Slot<'a, T, G, N> {
         self.index
     }
 
-    fn cell(&self) -> &'a Cell<Option<T>> {
-        // SAFETY: this index retains its original initialized resident cell.
-        unsafe { self.owner.block.as_ref().get_unchecked(self.index.get()) }
-    }
-
-    fn linked_lane(&self) -> Option<links::Index> {
-        let node = unsafe { self.owner.block.as_ref().get_unchecked(self.index.get()) };
-        self.index.is_linked(node.hook()).then(|| {
-            // SAFETY: live membership retains a lane admitted against this same owner.
-            unsafe { self.owner.block.values().get_unchecked(self.index.get()) }.get()
-        })
-    }
-
-    fn clear(&self) -> &'a Cell<Option<T>> {
-        if let Some(lane) = self.linked_lane() {
-            // SAFETY: this retained slot owns the exact current membership.
-            round::Join::remove(unsafe {
-                depot::raw::Proof::new((self.owner.join(lane), self.index))
-            })
-            .idle();
-        }
-        self.cell()
-    }
-
     pub fn get(&self) -> Option<T> {
-        self.cell().get()
+        round::raw::Entry::cell::<false>(self).get()
     }
 
     pub fn write(&self, value: T) {
-        self.clear().set(Some(value));
+        round::raw::Entry::cell::<true>(self).set(Some(value));
     }
 
     pub fn take(&self) -> Option<T> {
-        self.clear().take()
+        round::raw::Entry::cell::<true>(self).take()
     }
 
     pub fn try_lane(&self, index: usize) -> Result<Snapshot<'a, T, G, Place, N>, round::Bounds> {
-        let lane = self.owner.try_lane(index)?;
-        Ok(Snapshot::new(
-            self.owner,
-            round::Position {
-                lane: lane.index,
-                index: self.index,
-            },
-        ))
+        Ok(self.place(self.owner.try_lane(index)?))
     }
 
     pub fn lane<const MAX: u32>(
         &self,
         index: bounded::raw::U32<0, MAX>,
     ) -> Snapshot<'a, T, G, Place, N> {
-        let lane = self.owner.lane(index);
+        self.place(self.owner.lane(index))
+    }
+
+    fn place(&self, lane: Lane<'a, T, G, N>) -> Snapshot<'a, T, G, Place, N> {
         Snapshot::new(
             self.owner,
             round::Position {
@@ -270,20 +187,6 @@ impl<'a, T: Copy, const G: usize, P, const N: usize> Snapshot<'a, T, G, P, N> {
             phase: PhantomData,
         }
     }
-
-    fn resolve<const FAIR: bool>(&self) -> Option<Head<'a, T, G, N, FAIR>> {
-        // SAFETY: this snapshot retains admission of its lane to this owner.
-        let lane = unsafe { self.owner.join(self.position.lane) };
-        if lane.entries.first() != Some(self.position.index) {
-            return None;
-        }
-        let head = Head {
-            owner: self.owner,
-            position: self.position,
-        };
-        // SAFETY: the live FIFO front retains its nonempty active lane.
-        (!FAIR || unsafe { lane.active.first_live() } == self.position.lane).then_some(head)
-    }
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, Place, N> {
@@ -295,150 +198,53 @@ impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, Place, N> {
     }
 
     pub fn insert(source: depot::raw::Proof<&Self, index::Initialized<Values<T, G, N>>>) {
-        let place = source.into_inner();
-        let lane = place.slot().linked_lane();
-        if lane == Some(place.position.lane) {
-            return;
-        }
-        // SAFETY: the same initialized resident and current membership are retained.
-        unsafe { place.owner.push_from(place.position, lane) };
+        round::raw::Entry::initialized(source).append::<false>();
     }
 
     pub fn push(&self, value: T) {
-        let slot = self.slot();
-        slot.cell().set(Some(value));
-        let lane = slot.linked_lane();
-        // SAFETY: the destination and newly initialized resident share this owner.
-        unsafe { self.owner.push_from(self.position, lane) };
+        round::raw::Entry::written(self, value).append::<true>();
     }
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> Lane<'a, T, G, N> {
-    fn head(&self) -> Option<Head<'a, T, G, N>> {
-        // SAFETY: this lane retains the original extent that admitted its index.
-        let track = unsafe { self.owner.block.tail().get_unchecked(self.index.get()) };
-        let index = track.first()?;
-        Some(Head {
-            owner: self.owner,
-            position: round::Position {
-                lane: self.index,
-                index,
-            },
-        })
-    }
-
-    pub fn front(&self) -> Option<(Snapshot<'a, T, G, Front, N>, T)> {
-        let head = self.head()?;
+    pub fn front(&self) -> Option<(Snapshot<'a, T, G, Turn<false>, N>, T)> {
+        let head = round::raw::Head::front(self)?;
         Some((Snapshot::new(head.owner, head.position), head.get()))
     }
 
     pub fn pop_front(&self) -> Option<T> {
-        Some(self.head()?.pop())
+        Some(round::raw::Head::front(self)?.pop())
     }
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> Group<'a, T, G, N> {
-    fn head(&self) -> Option<Head<'a, T, G, N, true>> {
-        // SAFETY: the static group index was admitted against this owner.
-        let ring = unsafe { self.owner.groups.get_unchecked(self.index) };
-        let lane = ring.first()?;
-        let track = unsafe { self.owner.block.tail().get_unchecked(lane.get()) };
-        // SAFETY: an active lane retains a nonempty FIFO until immediate consumption.
-        let index = unsafe { track.front_key() };
-        Some(Head {
-            owner: self.owner,
-            position: round::Position { lane, index },
-        })
-    }
-
     pub fn active(&self) -> Option<(Snapshot<'a, T, G, Turn, N>, T)> {
-        let head = self.head()?;
+        let head = round::raw::Head::active(self)?;
         Some((Snapshot::new(head.owner, head.position), head.get()))
     }
 
     pub fn next(&self) -> Option<T> {
-        let head = self.head()?;
-        Some(head.pop())
-    }
-}
-
-impl<T: Copy, const G: usize, const N: usize, const ACTIVE: bool> Head<'_, T, G, N, ACTIVE> {
-    pub const fn index(&self) -> usize {
-        self.position.index.get()
-    }
-
-    pub fn get(&self) -> T {
-        let value = Slot {
-            owner: self.owner,
-            index: self.position.index,
-        }
-        .get();
-        // SAFETY: the closed owner's live Head retains Some without intervening reentry.
-        unsafe { *crate::mem::raw::initialized(&value) }
-    }
-
-    pub fn pop(self) -> T {
-        let value = self.get();
-        // SAFETY: this exact Head retains its FIFO front; ACTIVE also retains
-        // the active-ring front and advances its turn on partial consumption.
-        unsafe {
-            self.owner
-                .join(self.position.lane)
-                .remove_front::<ACTIVE, ACTIVE>(self.position.index)
-        }
-        .idle();
-        Slot {
-            owner: self.owner,
-            index: self.position.index,
-        }
-        .cell()
-        .set(None);
-        value
-    }
-}
-
-impl<T: Copy, const G: usize, const N: usize> Head<'_, T, G, N> {
-    pub fn rotate(&mut self) {
-        // SAFETY: Head retains this exact lane and current front.
-        let lane = unsafe { self.owner.join(self.position.lane) };
-        let entries = lane.entries;
-        let vacant = round::Join::head::<true>(unsafe {
-            depot::raw::Proof::new((round::Join { ..lane }, self.position.index))
-        });
-        // SAFETY: the detached resident and destination retain the same owner.
-        round::Join::push(unsafe { depot::raw::Proof::new((lane, vacant)) });
-        // SAFETY: reinsertion retains this lane's nonempty FIFO.
-        self.position.index = unsafe { entries.front_key() };
+        Some(round::raw::Head::active(self)?.pop())
     }
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> depot::raw::Admit
     for depot::raw::Proof<Lane<'a, T, G, N>, phase::Ready>
 {
-    type Output = Option<Head<'a, T, G, N>>;
+    type Output = Option<round::raw::Head<'a, T, G, N>>;
 
     fn admit(self) -> Self::Output {
-        self.into_inner().head()
+        round::raw::Head::front(&self.into_inner())
     }
 }
 
-impl<'a, T: Copy, const G: usize, const N: usize> depot::raw::Admit
-    for depot::raw::Proof<Snapshot<'a, T, G, Front, N>, phase::Ready>
+impl<'a, T: Copy, const G: usize, const N: usize, const FAIR: bool> depot::raw::Admit
+    for depot::raw::Proof<Snapshot<'a, T, G, Turn<FAIR>, N>, phase::Ready>
 {
-    type Output = Option<Head<'a, T, G, N>>;
+    type Output = Option<round::raw::Head<'a, T, G, N, FAIR>>;
 
     fn admit(self) -> Self::Output {
-        self.into_inner().resolve::<false>()
-    }
-}
-
-impl<'a, T: Copy, const G: usize, const N: usize> depot::raw::Admit
-    for depot::raw::Proof<Snapshot<'a, T, G, Turn, N>, phase::Ready>
-{
-    type Output = Option<Head<'a, T, G, N, true>>;
-
-    fn admit(self) -> Self::Output {
-        self.into_inner().resolve::<true>()
+        round::raw::Head::resolve(self.into_inner())
     }
 }
 
@@ -450,5 +256,5 @@ const _: () = {
     assert!(mem::size_of::<Option<Snapshot<'_, (), 1, Place>>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Lane<'_, (), 1>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Lane<'_, (), 1>>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Head<'_, (), 1>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<round::raw::Head<'_, (), 1>>() == 2 * mem::size_of::<usize>());
 };

@@ -175,10 +175,6 @@ pub struct Charge<'d> {
 }
 
 impl<'d> Charge<'d> {
-    pub(in crate::buffer) const fn budget(&self) -> Budget<'d> {
-        self.budget
-    }
-
     pub const fn capacity(&self) -> usize {
         self.capacity
     }

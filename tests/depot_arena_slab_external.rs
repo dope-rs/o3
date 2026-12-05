@@ -45,7 +45,7 @@ fn pinned_issuance() {
         ));
         drop(owner.as_mut().try_grant().expect("cancelled preparation"));
         let grant = owner.as_mut().try_grant().expect("unspent identity");
-        assert_eq!(grant.index(), 0);
+        assert_eq!(grant.index().raw(), 0);
         let (first, value) = grant.occupy(Pinned::new(&drops));
         let value = value.into_value();
         let address = ptr::from_ref(value.as_ref().get_ref());
@@ -219,7 +219,7 @@ fn exclusive_cancel_epoch() {
         hint::black_box(key.index())
     };
     // SAFETY: the reservation came from this slab, whose physical extent survives cancellation.
-    assert!(Exclusive::current(unsafe { depot::raw::Proof::new((&slab, index)) }).is_none());
+    assert!(Option::<external::Key<_, _>>::from(unsafe { depot::raw::Proof::new((&slab, index)) }).is_none());
     assert!(slab.key_at(hint::black_box(2)).is_none());
 
     let key = (slab.try_grant_in(1..2)).expect("the cancelled reservation must restore its slot");
@@ -232,7 +232,7 @@ fn exclusive_cancel_epoch() {
     assert_eq!(key.generation().get(), 2);
     // SAFETY: replacing the occupant leaves the original slot in the same extent.
     assert_eq!(
-        Exclusive::current(unsafe { depot::raw::Proof::new((&slab, index)) }),
+        Option::<external::Key<_, _>>::from(unsafe { depot::raw::Proof::new((&slab, index)) }),
         Some(key)
     );
     let value = slab

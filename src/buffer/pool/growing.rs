@@ -105,7 +105,7 @@ impl Growing {
             let Some(layout) = self.plan.next(before as usize) else {
                 return Ok(None);
             };
-            let seed = owners::Block::<owners::Plain, state::Uninit>::try_seed(layout)?;
+            let seed = owners::raw::Block::<owners::Plain, state::Uninit>::try_seed(layout)?;
             let span = seed.take();
             let group = pool::Pool { core: span.slots };
             if self.allocated.get() != before {

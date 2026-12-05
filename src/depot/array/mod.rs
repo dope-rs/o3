@@ -1,6 +1,6 @@
 //! Fixed-capacity arrays whose initialized length is carried by [`Len`].
 
-use std::{mem, num, ops, ptr};
+use std::{mem, num, ops};
 
 use crate::{
     depot::capacity,
@@ -12,6 +12,7 @@ pub mod copy;
 mod index;
 pub use index::Index;
 pub mod init;
+pub mod raw;
 pub mod sorted;
 
 /// A length proven to fit the fixed capacity `N`.
@@ -78,20 +79,21 @@ impl<const N: usize> Len<N> {
         if self.0 >= N as u32 {
             return None;
         }
-        // SAFETY: the non-full bounded length is below u32::MAX.
-        Some(Vacancy(unsafe { num::NonZero::new_unchecked(self.0 + 1) }))
+        Some(Vacancy(num::NonZero::<u32>::MIN.saturating_add(self.0)))
+    }
+
+    fn positions(self) -> impl Iterator<Item = Vacancy<N>> {
+        (0..self.0).map(|index| Vacancy(num::NonZero::<u32>::MIN.saturating_add(index)))
     }
 
     /// Borrows the prefix bounded by this retained length.
     pub fn prefix<T>(self, values: &[T; N]) -> &[T] {
-        // SAFETY: every Len constructor proves this length is at most N.
-        unsafe { values.get_unchecked(..self.get()) }
+        raw::prefix(self, values)
     }
 
     /// Borrows the mutable prefix bounded by this retained length.
     pub fn prefix_mut<T>(self, values: &mut [T; N]) -> &mut [T] {
-        // SAFETY: every Len constructor proves this length is at most N.
-        unsafe { values.get_unchecked_mut(..self.get()) }
+        raw::prefix_mut(self, values)
     }
 }
 
@@ -125,8 +127,7 @@ impl<const N: usize> Vacancy<N> {
 
     /// Borrows the same admitted position in a complete array.
     pub fn get_mut<'a, T>(&self, values: &'a mut [T; N]) -> &'a mut T {
-        // SAFETY: this vacancy's position is strictly below its retained capacity N.
-        unsafe { values.get_unchecked_mut(self.index()) }
+        raw::at_mut(self, values)
     }
 
     /// Commits this vacancy and returns the resulting initialized length.
@@ -196,44 +197,27 @@ impl<T, const N: usize> crate::mem::Return for Withdrawn<'_, T, N> {
     type Item = T;
 
     fn return_item(self, item: T) {
-        let front = Len(self.source.raw.front.0.wrapping_sub(1));
-        // SAFETY: removal advanced this exact iterator once, and the exclusive
-        // loan retains its original vacant position until restoration.
-        unsafe {
-            self.source
-                .raw
-                .entries
-                .get_unchecked_mut(front.get())
-                .write(item)
-        };
-        self.source.raw.front = front;
+        raw::restore(self, item);
     }
 }
 
 impl<T, const N: usize> Vec<T, N> {
     pub const fn new() -> Self {
         Self {
-            raw: copy::Vec {
-                entries: [const { mem::MaybeUninit::uninit() }; N],
-                len: Len::ZERO,
-            },
+            raw: copy::Vec::EMPTY,
         }
     }
 
     pub fn from_one(value: T) -> Self {
-        let len = Len::ONE;
-        let mut entries = [const { mem::MaybeUninit::uninit() }; N];
-        // SAFETY: Len::ONE proves N is nonzero at monomorphization.
-        entries[0].write(value);
-        Self {
-            raw: copy::Vec { entries, len },
-        }
+        let mut owner = Self::new();
+        owner.raw.init_array([value]);
+        owner
     }
 
     pub fn from_fn(len: Len<N>, f: impl FnMut(Vacancy<N>) -> T) -> Self {
-        let mut values = Self::new();
-        values.raw.init(len, f);
-        values
+        Self {
+            raw: copy::Vec::init(len, f),
+        }
     }
 
     /// Maps one bounded source into this destination while retaining its borrow.
@@ -264,8 +248,8 @@ impl<T, const N: usize> Vec<T, N> {
     }
 
     /// Transfers the initialized prefix while retaining its original backing.
-    pub fn drain(&mut self) -> init::IntoIter<'_, T> {
-        init::IntoIter::drain(&mut self.raw)
+    pub fn drain(&mut self) -> raw::Drain<'_, T> {
+        raw::Drain::take(&mut self.raw)
     }
 
     pub fn as_slice(&self) -> &[T] {
@@ -281,12 +265,9 @@ impl<T, const N: usize> Default for Vec<T, N> {
 
 impl<T, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
-        Self {
-            raw: copy::Vec {
-                entries: values.map(mem::MaybeUninit::new),
-                len: Len::MAX,
-            },
-        }
+        let mut owner = Self::new();
+        owner.raw.init_array(values);
+        owner
     }
 }
 
@@ -308,11 +289,8 @@ impl<T, const N: usize> IntoIterator for Vec<T, N> {
     type IntoIter = IntoIter<T, N>;
     type Item = T;
 
-    fn into_iter(self) -> Self::IntoIter {
-        let owner = mem::ManuallyDrop::new(self);
-        // SAFETY: this consuming owner transition disables its drop and moves
-        // the initialized prefix exactly once into the unread-suffix owner.
-        let prefix = unsafe { ptr::read(&owner.raw) };
+    fn into_iter(mut self) -> Self::IntoIter {
+        let prefix = mem::replace(&mut self.raw, copy::Vec::EMPTY);
         IntoIter {
             raw: copy::IntoIter::new(prefix),
         }
@@ -327,7 +305,7 @@ impl<T, const N: usize> Drop for Vec<T, N> {
 
 impl<T, const N: usize> IntoIter<T, N> {
     pub fn remaining(&self) -> capacity::Count {
-        capacity::Count::new(self.raw.back.0.wrapping_sub(self.raw.front.0))
+        capacity::Count::new(self.raw.len() as u32)
     }
 
     /// Removes the next value under its exact return entitlement.
@@ -354,10 +332,6 @@ impl<T, const N: usize> ExactSizeIterator for IntoIter<T, N> {}
 
 impl<T, const N: usize> Drop for IntoIter<T, N> {
     fn drop(&mut self) {
-        let raw = &mut self.raw;
-        let start = raw.front.get();
-        let end = raw.back.get();
-        // SAFETY: this terminal iterator retains exactly its unread initialized suffix.
-        unsafe { raw.entries.get_unchecked_mut(start..end).assume_init_drop() };
+        raw::release(&mut self.raw);
     }
 }

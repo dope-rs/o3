@@ -1,10 +1,7 @@
-use std::mem;
 use std::{array, cell, convert, ops};
+use std::{mem, ptr};
 
 use cycle::Policy;
-pub(in crate::depot) use entry::Entry;
-pub(in crate::depot::arena::slab) use free::Free;
-pub(in crate::depot) use occupied::Occupied;
 
 use crate::{
     alloc,
@@ -19,10 +16,6 @@ use crate::{
     },
 };
 
-mod entry;
-mod free;
-mod occupied;
-
 pub(in crate::depot) const NONE: u32 = u32::MAX;
 
 pub(in crate::depot) struct Core<
@@ -36,7 +29,7 @@ pub(in crate::depot) struct Core<
 {
     pub(in crate::depot) slots: S::Plane<T, MAX, M>,
     pub(super) heads: [cell::Cell<u32>; PARTITIONS],
-    live: cell::Cell<u32>,
+    pub(super) live: cell::Cell<u32>,
     _thread: ThreadBound,
 }
 
@@ -110,7 +103,8 @@ where
 impl<T, const MAX: u32, M: Mode, const PARTITIONS: usize> Core<T, MAX, M, PARTITIONS> {
     pub(in crate::depot::arena::slab) fn try_free(
         &self,
-    ) -> Result<Entry<'_, T, MAX, M, PARTITIONS, slab::Heap, false, false>, slab::Vacancy> {
+    ) -> Result<slab::raw::Entry<'_, T, MAX, M, PARTITIONS, slab::Heap, false, false>, slab::Vacancy>
+    {
         self.free().ok_or_else(|| self.slots.refusal())
     }
 }
@@ -146,16 +140,9 @@ where
             return;
         }
 
-        // SAFETY: the consumed core owns this initialized dense prefix,
-        // including values whose interior borrow was deliberately forgotten.
-        let dense = unsafe { self.slots.tail().get_unchecked(..self.len().get()) };
-        for index in dense {
-            let slot = unsafe {
-                self.slots
-                    .as_ref()
-                    .get_unchecked(index.get().assume_init() as usize)
-            };
-            unsafe { slot.drop_value() };
+        // SAFETY: the consumed core owns sole destruction, including forgotten interior loans.
+        for value in slab::raw::values_mut(self) {
+            unsafe { ptr::drop_in_place(value) };
         }
     }
 }
@@ -177,9 +164,8 @@ where
     pub(in crate::depot) unsafe fn project(
         &self,
         index: links::Index,
-    ) -> Entry<'_, T, MAX, Exclusive<RECYCLE>, PARTITIONS, S, true, false> {
-        let slot = unsafe { self.slots.as_ref().get_unchecked(index.get()) };
-        Entry { core: self, slot }
+    ) -> slab::raw::Entry<'_, T, MAX, Exclusive<RECYCLE>, PARTITIONS, S, true, false> {
+        unsafe { slab::raw::Entry::new(self, index) }
     }
 }
 
@@ -192,7 +178,7 @@ where
 {
     pub(in crate::depot) fn free(
         &'a self,
-    ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
+    ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
         for head in &self.heads {
             if let Some(entry) = self.pop_head(head) {
                 return Some(entry);
@@ -205,14 +191,15 @@ where
         let epoch: <M::Cycle as Policy>::Stored<MAX> = Default::default();
         let slot = crate::depot::raw::SlabSlot::free(epoch, NONE, NONE);
         slot.metadata.state.set(slab::State::Reserved);
-        let slot = self.slots.push(slot)?;
-        Some(Entry { core: self, slot })
+        let index = self.slots.push(slot)?;
+        // SAFETY: push initialized this reserved physical slot in the same plane.
+        Some(unsafe { slab::raw::Entry::new(self, index) })
     }
 
     fn pop_head(
         &'a self,
         head: &cell::Cell<u32>,
-    ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
+    ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
         let index = head.get();
         if index == NONE {
             return None;
@@ -227,7 +214,7 @@ where
         &'a self,
         head: &cell::Cell<u32>,
         raw: u32,
-    ) -> Entry<'a, T, MAX, M, PARTITIONS, S, false, false> {
+    ) -> slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false> {
         // SAFETY: this retained nonempty head belongs to this core's free chain.
         let slot = unsafe { self.slots.as_ref().get_unchecked(raw as usize) };
         // SAFETY: free membership selects the Links union member.
@@ -243,13 +230,13 @@ where
         }
         head.set(next);
         slot.metadata.state.set(slab::State::Reserved);
-        Entry { core: self, slot }
+        unsafe { slab::raw::Entry::new(self, links::Index::new_raw(raw)) }
     }
 
     pub(in crate::depot) fn in_range(
         &'a mut self,
         range: ops::Range<u32>,
-    ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
+    ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
         let cap = self.slots.capacity() as u32;
         if range == (0..cap) {
             return self.free();
@@ -263,13 +250,13 @@ where
                 return self.pop_head(&self.heads[1]);
             }
         }
-        Free::find(self, range, None).map(Free::take)
+        slab::raw::Free::find(self, range, None).map(slab::raw::Free::take)
     }
 
     pub(in crate::depot) fn at(
         &'a self,
         index: u32,
-    ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
+    ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
         if index >= self.slots.built() {
             return None;
         }
@@ -282,13 +269,13 @@ where
     pub(in crate::depot) unsafe fn allocated(
         &'a self,
         index: u32,
-    ) -> Option<Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
+    ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
         let slot = unsafe { self.slots.as_ref().get_unchecked(index as usize) };
         if slot.metadata.state.get() != slab::State::Free {
             return None;
         }
         // SAFETY: this first lookup proved the physical slot's free membership.
-        let free = unsafe { Free::new(self, slot, index) };
+        let free = unsafe { slab::raw::Free::new(self, index) };
         Some(free.take())
     }
 }

@@ -1,12 +1,12 @@
 use std::{cell, mem, ptr};
 
-mod entry;
-pub use entry::Entry;
+mod sealed;
+pub use sealed::entries::{Entry, Plane, Resident};
 
 use crate::{
     alloc::array,
     depot::{
-        capacity, map,
+        capacity,
         queue::{indexed::shared, links},
     },
 };
@@ -23,32 +23,12 @@ pub struct Store<T, P = (), const N: usize = 1, C: crate::depot::raw::ChainCount
     block: array::raw::Block<Node<T, P, N>, capacity::Count, [links::raw::Chain<C>; N]>,
 }
 
-/// One admitted resident under its original exclusive root loan.
-pub struct Resident<'a, P, const N: usize> {
-    store: &'a mut Store<(), P, N>,
-    index: links::Index,
-}
-
-/// One plane loan; the resident field cannot be reached through it.
-pub struct Plane<
-    'a,
-    P,
-    const N: usize,
-    const Q: usize,
-    const LINKED: bool,
-    const FRONT: bool = false,
-> {
-    store: &'a Store<(), P, N>,
-    index: links::Index,
-}
-
 impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Default for Store<T, P, N, C> {
     fn default() -> Self {
         const { assert!(N > 0) };
         Self {
             block: array::raw::Block::empty(
-                // SAFETY: this Count has no nodes or payloads.
-                unsafe { crate::alloc::raw::Empty::assume(capacity::Count::EMPTY) },
+                crate::alloc::raw::Empty::EMPTY,
                 [const { links::raw::Chain::new() }; N],
             ),
         }
@@ -61,13 +41,11 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Store<T, P, N, C> {
         mut seed: impl FnMut(usize) -> P,
     ) -> Result<Self, crate::alloc::Error> {
         const { assert!(N > 0) };
-        let block =
-            array::raw::Block::try_new(count, [const { links::raw::Chain::new() }; N])?.init(|index| {
-                Node {
-                    state: seed(index),
-                    values: [const { cell::Cell::new(mem::MaybeUninit::uninit()) }; N],
-                    hooks: [(); N].map(|()| links::Hook::vacant(index as u32, links::Index::END)),
-                }
+        let block = array::raw::Block::try_new(count, [const { links::raw::Chain::new() }; N])?
+            .init(|index| Node {
+                state: seed(index),
+                values: [const { cell::Cell::new(mem::MaybeUninit::uninit()) }; N],
+                hooks: [(); N].map(|()| links::Hook::vacant(index as u32, links::Index::END)),
             });
         Ok(Self { block })
     }
@@ -79,26 +57,20 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Store<T, P, N, C> {
     }
 
     pub fn get(&self, index: usize) -> Option<Entry<'_, T, P, N, C>> {
-        Some(Entry {
-            store: self,
-            node: ptr::NonNull::from(self.block.get(index)?),
-        })
+        if index >= self.capacity() {
+            return None;
+        }
+        Some(Entry { store: self, index })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Entry<'_, T, P, N, C>> {
-        self.block.iter().map(|node| Entry {
-            store: self,
-            node: ptr::NonNull::from(node),
-        })
+        (0..self.capacity()).map(|index| Entry { store: self, index })
     }
 
     /// # Safety
     /// The index names an initialized physical slot in this allocation.
     pub(in crate::depot) unsafe fn at(&self, index: usize) -> Entry<'_, T, P, N, C> {
-        Entry {
-            store: self,
-            node: unsafe { ptr::NonNull::new_unchecked(self.block.as_ptr().add(index).cast_mut()) },
-        }
+        Entry { store: self, index }
     }
 }
 
@@ -129,7 +101,11 @@ unsafe impl<T, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: usi
 {
     unsafe fn hook_raw(&self, index: links::Index) -> &'_ links::Hook {
         const { assert!(Q < N) };
-        unsafe { self.0.at(index.get()).hook(Q) }
+        &Entry {
+            store: self.0,
+            index: index.get(),
+        }
+        .hooks()[Q]
     }
 }
 
@@ -140,7 +116,7 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Store<T, P, N, C> {
         &mut self,
         index: links::Index,
     ) -> *mut P {
-        let row = unsafe { self.block.as_mut_ptr().add(index.get()) };
+        let row = self.block.as_mut_ptr().wrapping_add(index.get());
         unsafe { ptr::addr_of_mut!((*row).state) }
     }
 }
@@ -157,11 +133,7 @@ impl<P, const N: usize> Store<(), P, N> {
     }
 
     pub fn get_mut(&mut self, index: usize) -> Option<&mut P> {
-        if index >= self.capacity() {
-            return None;
-        }
-        // SAFETY: the original exclusive root admitted this initialized resident.
-        Some(unsafe { &mut *self.resident_ptr(links::Index::new_usize(index)) })
+        Some(&mut self.block.get_mut(index)?.state)
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut P> {
@@ -172,80 +144,29 @@ impl<P, const N: usize> Store<(), P, N> {
         if index >= self.capacity() {
             return None;
         }
-        // SAFETY: the original root admitted this initialized physical slot.
-        Some(Resident {
-            store: self,
-            index: unsafe { links::Index::new_usize(index) },
-        })
+        Some(Resident { store: self, index })
     }
 
     pub fn front_entry<const Q: usize>(
         &mut self,
-    ) -> Option<(&mut P, Plane<'_, P, N, Q, true, true>)> {
+    ) -> Option<(&mut P, Plane<'_, (), P, N, Q, true, true>)> {
         let index = self.queue::<Q>().chain().first()?;
         let resident = unsafe { self.resident_ptr(index) };
         // SAFETY: this unchanged head and its disjoint resident retain the original loan.
-        Some((unsafe { &mut *resident }, Plane { store: self, index }))
+        Some((
+            unsafe { &mut *resident },
+            Plane(Entry {
+                store: self,
+                index: index.get(),
+            }),
+        ))
     }
 
     pub fn clear<const Q: usize>(&mut self) {
-        while let Some(index) = self.queue::<Q>().chain().first() {
-            // SAFETY: each iteration consumes the current head before selecting another.
-            unsafe { self.at(index.get()).unlink::<Q, true>(index) };
+        while let Some(head) = self.queue::<Q>().head() {
+            // SAFETY: each iteration consumes this current head before selecting another.
+            unsafe { head.unlink::<Q, true>() };
         }
-    }
-}
-
-impl<'a, P, const N: usize, const Q: usize, const FRONT: bool> Plane<'a, P, N, Q, true, FRONT> {
-    pub fn unlink(self) -> Plane<'a, P, N, Q, false> {
-        // SAFETY: this loan retains the exact membership and, when set, its head.
-        unsafe {
-            self.store
-                .at(self.index.get())
-                .unlink::<Q, FRONT>(self.index)
-        };
-        Plane {
-            store: self.store,
-            index: self.index,
-        }
-    }
-
-    pub fn move_to_back(self) {
-        let hooks = Lane::<_, _, N, u32, Q>(self.store);
-        // SAFETY: this membership cannot change during the consumed exclusive root loan.
-        unsafe {
-            hooks.chain().rotate::<0, _>(
-                &hooks,
-                self.index,
-                self.store.at(self.index.get()).hook(Q),
-                FRONT,
-            )
-        };
-    }
-}
-
-impl<P, const N: usize, const Q: usize> Plane<'_, P, N, Q, false> {
-    pub fn link_back(self) {
-        // SAFETY: this exact plane is vacant; unit publication has no user effect.
-        unsafe {
-            self.store
-                .at(self.index.get())
-                .write_back::<Q, false>(self.index, ())
-        };
-    }
-}
-
-impl<P, const N: usize> Resident<'_, P, N> {
-    pub fn get_mut(&mut self) -> &mut P {
-        // SAFETY: this shorter exclusive loan excludes all plane and resident borrows.
-        unsafe { &mut *self.store.resident_ptr(self.index) }
-    }
-
-    pub fn plane<const Q: usize>(
-        &mut self,
-    ) -> map::Entry<Plane<'_, P, N, Q, true>, Plane<'_, P, N, Q, false>> {
-        // SAFETY: the same exclusive root retains this slot; no resident loan escapes here.
-        unsafe { self.store.at(self.index.get()).classify::<Q>(self.index) }
     }
 }
 
@@ -257,7 +178,14 @@ struct Selected<'a, P, const N: usize> {
 // SAFETY: release supplies one plane below N in the same fixed allocation.
 unsafe impl<P, const N: usize> crate::depot::raw::Hooks for Selected<'_, P, N> {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        unsafe { self.store.at(index.get()).hook(self.plane) }
+        unsafe {
+            Entry {
+                store: self.store,
+                index: index.get(),
+            }
+            .hooks()
+            .get_unchecked(self.plane)
+        }
     }
 }
 
@@ -265,7 +193,7 @@ impl<T: Copy, P: Default, const N: usize> Store<T, P, N, ()> {
     pub fn try_new(capacity: usize) -> Result<Self, crate::alloc::Error> {
         Self::try_count(
             capacity::Count::try_count(capacity, crate::alloc::Error::Overflow)?,
-            |_| P::default(),
+            |_index| P::default(),
         )
     }
 }
@@ -293,6 +221,13 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: usize>
         &self.0.block.state()[Q]
     }
 
+    pub(in crate::depot::queue) fn head(&self) -> Option<Entry<'a, T, P, N, C>> {
+        Some(Entry {
+            store: self.0,
+            index: self.chain().first()?.get(),
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chain().is_empty()
     }
@@ -302,17 +237,15 @@ impl<'a, T: Copy, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: 
     Lane<'a, T, P, N, C, Q>
 {
     pub fn front(&self) -> Option<T> {
-        let index = self.chain().first()?;
+        let head = self.head()?;
         // SAFETY: the selected plane retains its initialized Copy payload.
-        Some(unsafe { (*self.0.at(index.get()).value::<Q>()).assume_init_read() })
+        Some(unsafe { (*head.value::<Q>()).assume_init_read() })
     }
 }
 
 impl<'a, P, const N: usize, const Q: usize> Lane<'a, (), P, N, u32, Q> {
     pub fn first(&self) -> Option<&'a P> {
-        let index = self.chain().first()?;
-        // SAFETY: the unchanged head belongs to this original resident allocation.
-        Some(unsafe { self.0.at(index.get()) }.state())
+        Some(self.head()?.state())
     }
 
     pub fn len(&self) -> usize {
@@ -323,20 +256,15 @@ impl<'a, P, const N: usize, const Q: usize> Lane<'a, (), P, N, u32, Q> {
 impl<'a, T: Copy, P, const N: usize, const Q: usize> Lane<'a, T, P, N, (), Q> {
     /// Removes one copied payload while retaining its physical slot and other planes.
     pub fn next(&self) -> Option<(Entry<'a, T, P, N, ()>, T)> {
-        let index = self.chain().first()?;
-        // SAFETY: the selected chain retains this head without user code before removal.
-        let slot = unsafe { self.0.at(index.get()) };
-        let value = unsafe { slot.take_head::<Q>(index) };
-        Some((slot, value))
+        let head = self.head()?;
+        // SAFETY: the selected chain retains this head through removal.
+        let value = unsafe { head.take::<Q, true>() };
+        Some((head, value))
     }
 
     pub fn pop_front(&self) -> Option<(usize, &'a P, T)> {
-        let index = self.chain().first()?;
-        // SAFETY: the original head keeps its selected physical position through removal.
-        let slot = unsafe { self.0.at(index.get()) };
-        Some((index.get(), slot.state(), unsafe {
-            slot.take_head::<Q>(index)
-        }))
+        let (head, value) = self.next()?;
+        Some((head.index(), head.state(), value))
     }
 }
 

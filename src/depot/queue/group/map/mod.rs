@@ -12,7 +12,7 @@ use crate::{
         array::Index,
         queue::{
             group::{self, capacity},
-            indexed::{slab, slab::phase},
+            indexed::slab,
             links,
         },
     },
@@ -179,7 +179,6 @@ impl<const LANES: usize> Tree<LANES> {
             // SAFETY: a retained branch keeps this tree's root initialized until unlink completes.
             let root = unsafe { self.root.assume_init_mut() };
             *root.edge(spare.core, parent, key) = removed.sibling(key);
-            drop(spare.into_phase(phase::Issued));
         }
         owner.bind(&mut self.map).detach().discard();
     }

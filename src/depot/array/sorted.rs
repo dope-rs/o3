@@ -1,8 +1,6 @@
 //! Fixed-capacity sets that retain their ordering through every insertion.
 
-use std::{mem, ptr};
-
-use crate::depot::array::copy;
+use crate::depot::array::{self, copy};
 
 /// An ordered inline set with no allocation or drop glue.
 #[repr(transparent)]
@@ -32,28 +30,6 @@ impl<T: Copy + Ord, const N: usize> Set<T, N> {
 
     /// Searches once and consumes the resulting position in this same owner.
     pub fn try_insert(&mut self, value: T) -> Result<(), Error<T>> {
-        let values: &[T] = &self.prefix;
-        let index = match values.binary_search(&value) {
-            Ok(index) => {
-                // SAFETY: binary_search selected an element of this exact slice.
-                let existing = unsafe { *values.get_unchecked(index) };
-                return Err(Error::Duplicate { value, existing });
-            }
-            Err(index) => index,
-        };
-        let next = self
-            .prefix
-            .len
-            .vacancy()
-            .ok_or(Error::Full { value, capacity: N })?;
-        // SAFETY: the search bounds index by the current initialized length;
-        // next proves room for the shifted suffix in this exclusively borrowed owner.
-        unsafe {
-            let start = self.prefix.entries.as_mut_ptr().add(index);
-            ptr::copy(start, start.add(1), self.prefix.len.get() - index);
-            start.write(mem::MaybeUninit::new(value));
-        }
-        self.prefix.len = next.commit();
-        Ok(())
+        array::raw::ordered(&mut self.prefix, value)
     }
 }

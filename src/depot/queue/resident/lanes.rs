@@ -4,7 +4,7 @@ use crate::{
     alloc,
     base::marker::ThreadBound,
     depot::{
-        self, capacity,
+        self,
         queue::{
             links,
             resident::{self, Bounds, Capacity, Error, Extent, Fixed, Lane, Storage, fifo},
@@ -16,7 +16,7 @@ use crate::{
 pub struct Lanes<W, L = num::NonZero<usize>, G = Infallible, P = Infallible> {
     pub(super) storage: Storage<resident::raw::Entry<W, G>, L>,
     thread: marker::PhantomData<(ThreadBound, P)>,
-    pub(super) round: links::Cycle,
+    pub(super) round: links::raw::Cycle,
     pub(super) free: links::Free,
     draining: cell::Cell<bool>,
 }
@@ -46,19 +46,10 @@ impl<W, L, G, P> Lanes<W, L, G, P> {
         Ok(Self {
             storage,
             thread: marker::PhantomData,
-            round: links::Cycle::new(),
+            round: links::raw::Cycle::new(),
             free: links::Free::seeded(capacity),
             draining: cell::Cell::new(false),
         })
-    }
-
-    fn try_at(&self, index: usize) -> Result<links::Index, Bounds<num::NonZero<u32>>> {
-        let lanes = self.storage.extent().lanes();
-        if index >= lanes.get() as usize {
-            return Err(Bounds::new(index, lanes));
-        }
-        // SAFETY: this original u32 lane extent proves the tail bound and excludes END.
-        Ok(unsafe { links::Index::new_usize(index) })
     }
 
     pub fn has_waiters(&self) -> bool {
@@ -79,7 +70,7 @@ impl<W, L, G, P> Lanes<W, L, G, P> {
         if !self.draining.get() {
             return None;
         }
-        let next = Lane::take_active::<false>(self);
+        let next = resident::raw::Entry::take_active::<false, _, _>(self);
         if next.is_none() {
             self.draining.set(false);
         }
@@ -97,13 +88,16 @@ impl<W, L> Lanes<W, L> {
         if self.is_draining() {
             return None;
         }
-        Lane::take_active::<true>(self)
+        resident::raw::Entry::take_active::<true, _, _>(self)
     }
 }
 
 impl<W> Lanes<W> {
     pub fn try_lane(&self, index: usize) -> Result<Lane<'_, Self>, Bounds<num::NonZero<u32>>> {
-        Ok(Lane::new(self, self.try_at(index)?))
+        Ok(Lane::new(
+            self,
+            resident::raw::View::try_index(self, index)?,
+        ))
     }
 
     /// Creates one FIFO and borrows its source under a fresh invariant scope.
@@ -120,15 +114,6 @@ impl<W> Lanes<W> {
         let fifo = Lanes::try_new(capacity, scope)?;
         Ok(run(&source, fifo))
     }
-
-    /// Borrows a lane in this exact owner's immutable lane extent.
-    pub fn lane<'a>(
-        source: depot::raw::Proof<(&'a Self, usize), capacity::Physical>,
-    ) -> Lane<'a, Self> {
-        let (owner, index) = source.into_inner();
-        // SAFETY: the physical lane proof retains this owner's admitted u32 extent.
-        Lane::new(owner, unsafe { links::Index::new_usize(index) })
-    }
 }
 
 impl<'scope, W> Lanes<W, fifo::Scope<'scope>> {
@@ -137,7 +122,7 @@ impl<'scope, W> Lanes<W, fifo::Scope<'scope>> {
         index: usize,
     ) -> Result<fifo::Index<'scope>, Bounds<num::NonZero<u32>>> {
         Ok(fifo::Index {
-            position: self.try_at(index)?.position(),
+            position: resident::raw::View::try_index(self, index)?.position(),
             brand: marker::PhantomData,
         })
     }

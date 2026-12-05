@@ -32,7 +32,7 @@ pub enum Entry<O, V> {
 }
 
 impl<'a, P, const N: usize, const Q: usize>
-    Entry<store::Plane<'a, P, N, Q, true>, store::Plane<'a, P, N, Q, false>>
+    Entry<store::Plane<'a, (), P, N, Q, true>, store::Plane<'a, (), P, N, Q, false>>
 {
     pub fn link_back(self) {
         if let Self::Vacant(vacant) = self {
@@ -40,7 +40,7 @@ impl<'a, P, const N: usize, const Q: usize>
         }
     }
 
-    pub fn unlink(self) -> store::Plane<'a, P, N, Q, false> {
+    pub fn unlink(self) -> store::Plane<'a, (), P, N, Q, false> {
         match self {
             Self::Occupied(linked) => linked.unlink(),
             Self::Vacant(vacant) => vacant,

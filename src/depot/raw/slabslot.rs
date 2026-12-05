@@ -1,4 +1,4 @@
-use std::{cell, convert, marker, mem, pin::Pin, ptr};
+use std::{cell, convert, marker, mem, pin::Pin};
 
 use cycle::Policy;
 
@@ -6,13 +6,8 @@ use crate::{
     alloc,
     base::num,
     depot::{
-        arena::slab::{
-            self, entries,
-            external::{self, shared},
-            key::cycle,
-        },
+        arena::slab::{self, entries, external, key::cycle},
         capacity,
-        index::Initialized,
         queue::links,
     },
 };
@@ -41,12 +36,6 @@ pub struct SlabSlot<T, G: Copy, B: Copy, R: Copy> {
 }
 
 impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
-    /// # Safety
-    /// This slot is an element of the original `slots`, whose length is at most `u32::MAX`.
-    pub(in crate::depot) unsafe fn index(&self, slots: &[Self]) -> links::Index {
-        unsafe { links::Index::new_usize(ptr::from_ref(self).offset_from_unsigned(slots.as_ptr())) }
-    }
-
     pub(in crate::depot) fn free(epoch: G, next: u32, prev: u32) -> Self {
         Self {
             metadata: SlabMetadata {
@@ -160,8 +149,8 @@ unsafe impl<'a, T, G: num::Step, Tag> crate::depot::raw::Project<u32>
     type Output = &'a T;
 
     unsafe fn project(self, index: u32) -> Self::Output {
-        // SAFETY: the underlying pinned owner retains the same initialized physical index.
-        &unsafe { (&self.inner).project(index) }.value
+        // SAFETY: this exact live index selects a stamped value in the original shared owner.
+        &unsafe { self.core.read(links::Index::new_raw(index)) }.value
     }
 }
 
@@ -172,9 +161,8 @@ unsafe impl<'a, T, G: num::Step, Tag> crate::depot::raw::Project<u32>
     type Output = external::raw::Anchored<'a, T, G, Tag>;
 
     unsafe fn project(self, index: u32) -> Self::Output {
-        let (_, inner) = self.split();
-        // SAFETY: the underlying pinned owner retains this same live slot and exclusive loan.
-        unsafe { external::raw::Anchored::pinned(inner.project(index).entry) }
+        // SAFETY: the live proof retains the exact non-sentinel index under this exclusive pin.
+        unsafe { external::raw::Anchored::from_slot(self, links::Index::new_raw(index)) }
     }
 }
 
@@ -213,19 +201,5 @@ where
         let entry = unsafe { store.core.project(index) };
         // SAFETY: the live projection retains the original exclusive pinned store loan.
         unsafe { slab::raw::Anchored::pinned(entry) }
-    }
-}
-
-// SAFETY: the allocated index retains this storage's exact physical extent.
-unsafe impl<'a, T, G: num::Step, Tag> crate::depot::raw::Project<u32, entries::Allocated>
-    for &'a shared::Storage<T, G, Tag>
-{
-    type Output = crate::depot::raw::Proof<
-        (&'a shared::Storage<T, G, Tag>, u32),
-        Initialized<entries::Allocated>,
-    >;
-
-    unsafe fn project(self, index: u32) -> Self::Output {
-        unsafe { crate::depot::raw::Proof::new((self, index)) }
     }
 }

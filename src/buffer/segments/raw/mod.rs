@@ -1,8 +1,9 @@
 use crate::{
     buffer::{self, resident, segments::Count, storage},
     depot::arena::linked,
+    mem::Rejected,
 };
-use std::{num::NonZero, ops::ControlFlow, ptr};
+use std::{convert::Infallible, mem::replace, num::NonZero, ops::ControlFlow, ptr};
 mod cursor;
 mod cut;
 mod data;
@@ -56,6 +57,76 @@ impl<'d, R: Copy> Normalize<'d, R> {
 type Run<'d> = storage::NonEmpty<storage::Shared<resident::State<'d>>>;
 type Plain<'d> = Header<Run<'d>>;
 type Ranged<'d> = Header<Part<'d>, NonZero<u32>>;
+
+/// One exclusively owned partition of a borrowed segment pool.
+pub struct Partition<'pool, 'd> {
+    root: &'pool Plain<'d>,
+    key: Key,
+}
+
+impl<'pool, 'd> Partition<'pool, 'd> {
+    pub fn new(root: &'pool Plain<'d>) -> Self {
+        Self {
+            root,
+            key: Key::EMPTY,
+        }
+    }
+
+    pub fn count(&self) -> Count {
+        unsafe { self.root.count(&self.key) }
+    }
+
+    pub fn contiguous(&self) -> Option<&[u8]> {
+        unsafe { self.root.contiguous(&self.key) }
+    }
+
+    pub fn len(&self) -> usize {
+        unsafe { self.root.len(&self.key) }
+    }
+
+    pub fn chunks(&self) -> Cursor<'_, 'd, Infallible> {
+        unsafe { Cursor::from_key(self.root, &self.key) }
+    }
+
+    pub fn try_push(&mut self, owner: Run<'d>) -> Result<(), Rejected<Run<'d>, super::Error>> {
+        unsafe { self.key.try_insert(self.root, owner) }
+    }
+
+    /// Reuses the last input slot when the replacement is nonempty.
+    pub fn try_replace(
+        &mut self,
+        owner: Option<Run<'d>>,
+    ) -> Result<(), Rejected<Run<'d>, super::Error>> {
+        let Some(owner) = owner else {
+            unsafe { replace(&mut self.key, Key::EMPTY).clear(self.root) };
+            return Ok(());
+        };
+        match self.key.state() {
+            None => return self.try_push(owner),
+            Some(Occupied::Single(index)) => unsafe { *self.root.nodes.value_ptr(index) = owner },
+            Some(Occupied::Multi(index)) => {
+                let row = unsafe { linked::raw::Live::detached(&self.root.rows, index) };
+                let mut head = row.get().links.head_raw();
+                let tail = row.get().links.tail_raw();
+                while head != tail {
+                    let node = unsafe { linked::raw::Live::detached(&self.root.nodes, head) };
+                    head = unsafe { self.root.nodes.next(head) };
+                    drop(node);
+                }
+                unsafe { *self.root.nodes.value_ptr(tail) = owner };
+                self.key = Key::single(tail);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Partition<'_, '_> {
+    fn drop(&mut self) {
+        // SAFETY: the original pool outlives the sole key and its last byte loan.
+        unsafe { self.key.clear(self.root) };
+    }
+}
 
 pub enum Progress {
     Input,

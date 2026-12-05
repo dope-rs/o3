@@ -5,7 +5,7 @@ pub(in crate::depot) use layouts::{IndexedMeta, IndexedState};
 use crate::depot::{
     arena::slab::key,
     capacity,
-    queue::{links, tagged},
+    queue::{indexed::slab::phase, links, tagged},
 };
 
 mod entries;
@@ -141,10 +141,10 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
     /// # Safety
     /// This exact metadata slot is unpublished. Its payload duty is already transferred
     /// or completed, and the retained exclusive loan prevents reuse while a payload loan remains.
-    pub(in crate::depot) unsafe fn release<const RETIRE: bool>(&mut self, index: links::Index) {
+    pub(in crate::depot) unsafe fn release<P: phase::State>(&mut self, index: links::Index) {
         // SAFETY: the admitted slot and allocation retain disjoint initialized metadata and state.
         let meta = unsafe { self.metadata.add(index.get()).as_mut() };
-        if RETIRE {
+        if P::RETIRE {
             match meta.generation.checked_add(1) {
                 Some(epoch) => meta.generation = epoch,
                 None => {

@@ -28,10 +28,10 @@ unsafe impl<
     C: crate::depot::raw::Count,
 > crate::depot::raw::Project<links::Index, H> for &'a mut slab::Slab<T, Tag, MAX, H, N, C>
 {
-    type Output = slab::Slot<'a, T, Tag, MAX, H, N, C>;
+    type Output = slab::raw::Slot<'a, T, Tag, MAX, H, N, C>;
 
     unsafe fn project(self, index: links::Index) -> Self::Output {
-        slab::Slot { core: self, index }
+        slab::raw::Slot { core: self, index }
     }
 }
 
@@ -49,6 +49,6 @@ unsafe impl<
     type Output = &'a T;
 
     unsafe fn project(self, index: links::Index) -> Self::Output {
-        unsafe { self.block.pair(index) }.1
+        unsafe { (&*self.block.value(index)).assume_init_ref() }
     }
 }

@@ -1,7 +1,10 @@
 pub mod common;
 
 use common::depot::map::{Aligned, AlignedSeed};
-use o3::depot::map::priority::{Entry, Min, Plan, errors::Full};
+use o3::depot::map::{
+    Entry,
+    priority::{Min, Plan, errors::Full},
+};
 
 #[test]
 fn retains_owned_key() {

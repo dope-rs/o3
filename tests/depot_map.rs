@@ -318,7 +318,7 @@ fn priority_drops_values() {
         let mut map = priority::Min::try_new(plan, Seed(0)).expect("map");
         for key in 0_u64..2 {
             let value = Tracked::try_new(key as u8, &drops).expect("counter");
-            let priority::Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
+            let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
                 panic!("occupied");
             };
             entry.insert(key, value);
@@ -339,7 +339,7 @@ fn moves_only_indices() {
 
     let ((), counts) = Tracker::measure(|| {
         for (key, rank, value) in [(10, 30, 100), (20, 20, 200)] {
-            let priority::Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
+            let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
                 panic!("occupied");
             };
             entry.insert(rank, value);
@@ -351,7 +351,7 @@ fn moves_only_indices() {
         assert_eq!(entry.priority(), &30);
         entry.set(5);
         assert_eq!(entry.priority(), &5);
-        let priority::Entry::Vacant(entry) = map.try_entry(40).expect("capacity") else {
+        let Entry::Vacant(entry) = map.try_entry(40).expect("capacity") else {
             panic!("occupied");
         };
         entry.insert(40, 400);
@@ -377,7 +377,7 @@ fn keeps_high_alignment() {
     let (result, counts) = Tracker::measure(|| priority::Min::try_new(plan, AlignedSeed));
     let mut map = result.expect("the aligned three-entry map must allocate");
     assert_eq!(counts, [1, BYTES, 0, 0]);
-    let Ok(priority::Entry::Vacant(entry)) = map.try_entry(Aligned(11)) else {
+    let Ok(Entry::Vacant(entry)) = map.try_entry(Aligned(11)) else {
         panic!("vacant");
     };
     entry.insert(Aligned(7), Aligned(13));
@@ -393,8 +393,6 @@ fn keeps_high_alignment() {
 
 #[test]
 fn matches_collision_churn() {
-    use priority::Entry;
-
     const CAPACITY: usize = 23;
     const STEPS: usize = 50_000;
 
@@ -500,7 +498,7 @@ fn packs_small_planes() {
         let mut map = (built).expect("the measured priority map must allocate");
         let ((), hot) = Tracker::measure(|| {
             for key in 1..=3 {
-                let priority::Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
+                let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
                     panic!("occupied");
                 };
                 entry.insert(4 - key, key * 10);

@@ -37,7 +37,7 @@ impl<T: Copy + Eq, I: crate::depot::raw::Compact> Sweep<'_, fifo::List<T, I>> {
         let owner = self.take()?;
         // SAFETY: admission retains every unvisited head; each loan changes only its own popped slot.
         let index = unsafe { owner.store.queue::<0>().chain().front_key() };
-        let value = unsafe { owner.store.at(index.get()).take_head::<0>(index) };
+        let value = unsafe { owner.store.at(index.get()).take::<0, true>() };
         // SAFETY: this physical identity belongs to the retained compact domain.
         let index = unsafe { I::from_raw(index.raw()) };
         Some((exact::Entry { owner, index }, value))

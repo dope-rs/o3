@@ -65,7 +65,7 @@ impl Layout {
 
     pub(in crate::buffer::pool) const fn offset(slots: u32) -> num::NonZero<usize> {
         let bytes =
-            mem::size_of::<owners::Header>() + slots as usize * mem::size_of::<owners::Slot>();
+            mem::size_of::<owners::Header>() + slots as usize * mem::size_of::<owners::raw::Slot>();
         // SAFETY: Header is nonempty and the const admission below bounds all u32 slot counts.
         unsafe { num::NonZero::new_unchecked(bytes) }
     }
@@ -143,9 +143,9 @@ impl From<staging::Layout> for Tally {
 
 const _: () = {
     let count = u32::MAX as u128;
-    let cells = count * size_of::<owners::Slot>() as u128;
+    let cells = count * size_of::<owners::raw::Slot>() as u128;
     assert!(count * count <= usize::MAX as u128);
-    assert!(cells <= alloc::raw::Layout::<owners::Slot>::MAX);
+    assert!(cells <= alloc::raw::Layout::<owners::raw::Slot>::MAX);
     assert!(
         size_of::<owners::Header>() as u128 + cells <= alloc::raw::Layout::<owners::Header>::MAX
     );

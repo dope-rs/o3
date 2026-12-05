@@ -166,7 +166,7 @@ impl<P: Ord, V> Entry<'_, P, V, false> {
         let hook = unsafe { &(*row.as_ptr()).hook };
         // SAFETY: no observer or fallible operation separates free removal and tail publication.
         unsafe {
-            owner.free.acquire_hook::<false>(hook);
+            owner.free.acquire_hook(hook);
             owner.ready.link_back::<0, _>(&owner.storage, index, hook);
         }
     }

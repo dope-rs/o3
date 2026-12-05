@@ -1,18 +1,18 @@
 //! Compact sets retaining their native index domain.
 
-use std::marker;
+use std::{marker, num::NonZero};
 
-use crate::{depot, depot::array};
+use crate::depot::array;
 
 /// At most sixteen members, retaining the native domain through every operation.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct Set<I: depot::raw::BitIndex<N>, const N: usize> {
+pub struct Set<I: array::raw::BitIndex<N>, const N: usize> {
     bits: u16,
     index: marker::PhantomData<fn() -> I>,
 }
 
-impl<I: depot::raw::BitIndex<N>, const N: usize> Set<I, N> {
+impl<I: array::raw::BitIndex<N>, const N: usize> Set<I, N> {
     pub const EMPTY: Self = {
         assert!(N <= u16::BITS as usize);
         Self {
@@ -33,32 +33,24 @@ impl<I: depot::raw::BitIndex<N>, const N: usize> Set<I, N> {
         self.bits & (1 << index.index()) != 0
     }
 
-    pub const fn union(self, other: Self) -> Self {
-        Self {
-            bits: self.bits | other.bits,
-            index: marker::PhantomData,
-        }
+    pub const fn union(mut self, other: Self) -> Self {
+        self.bits |= other.bits;
+        self
     }
 
-    pub const fn intersect(self, other: Self) -> Self {
-        Self {
-            bits: self.bits & other.bits,
-            index: marker::PhantomData,
-        }
+    pub const fn intersect(mut self, other: Self) -> Self {
+        self.bits &= other.bits;
+        self
     }
 
-    pub const fn without(self, other: Self) -> Self {
-        Self {
-            bits: self.bits & !other.bits,
-            index: marker::PhantomData,
-        }
+    pub const fn without(mut self, other: Self) -> Self {
+        self.bits &= !other.bits;
+        self
     }
 
-    pub const fn complement(self) -> Self {
-        Self {
-            bits: !self.bits & ((1_u32 << N) - 1) as u16,
-            index: marker::PhantomData,
-        }
+    pub const fn complement(mut self) -> Self {
+        self.bits = !self.bits & ((1_u32 << N) - 1) as u16;
+        self
     }
 
     pub const fn is_empty(self) -> bool {
@@ -70,9 +62,8 @@ impl<I: depot::raw::BitIndex<N>, const N: usize> Set<I, N> {
     }
 
     pub fn first(self) -> Option<I> {
-        let index = self.bits.lowest_one()?;
-        // SAFETY: insertion admits only I positions below N; set operations
-        // preserve that domain, and lowest_one returns only a set-bit index.
-        Some(unsafe { I::from_index(index as usize) })
+        let first = self.bits.lowest_one()?;
+        let slot = array::Vacancy::<N>(NonZero::<u32>::MIN.saturating_add(first));
+        Some(array::raw::bit_at(slot))
     }
 }

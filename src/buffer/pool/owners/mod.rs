@@ -1,43 +1,67 @@
-use std::{marker, num::NonZero, ptr::NonNull};
+use std::{cell, marker, ptr};
 
-pub(in crate::buffer) use account::{Account, Accounts};
-pub use edge::Edge;
+use crate::buffer::{self, pool, storage::regions};
+
 pub(in crate::buffer::pool) use header::Header;
 use header::Shape;
-use key::Free;
-pub(in crate::buffer::pool) use key::Key;
 pub(in crate::buffer) use measured::Measured;
-use ptr::Base;
-pub(in crate::buffer) use ptr::Ptr;
-pub(in crate::buffer::pool) use ptr::{Accounted, Any, Block};
-pub(in crate::buffer::pool) use slot::Seed;
-pub(in crate::buffer) use slot::Slot;
+use sealed::Free;
+pub(in crate::buffer::pool) use sealed::Key;
+pub(in crate::buffer) use sealed::account::{Account, Accounts};
 
-/// Capacity of the published pool allocation containing this live slot prefix.
-///
-/// # Safety
-/// `owner` must be the prefix address of one active slot in a published `K` pool.
-pub(in crate::buffer) unsafe fn capacity_of<K: crate::buffer::raw::Backing>(
-    owner: NonNull<()>,
-) -> NonZero<u32> {
-    // SAFETY: the caller proves this is one active pool-slot prefix, and the
-    // reconstruction reads only the immutable header geometry it retains.
-    unsafe { Ptr::<K, Any>::from_owner(owner) }.0.capacity()
-}
-
-mod account;
-mod edge;
 mod header;
-mod key;
 mod measured;
 
-mod ptr;
-mod slot;
+pub mod raw;
+mod sealed;
+
+/// One counted pool-slot edge retaining its original root mode.
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct Edge<K: crate::buffer::raw::Backing = Plain, M = pool::Owned> {
+    slot: crate::mem::raw::Owner<raw::Slot<K>>,
+    mode: marker::PhantomData<M>,
+}
+
+impl<K: crate::buffer::raw::Backing, M> Edge<K, M> {
+    pub(in crate::buffer) fn into_raw(self) -> ptr::NonNull<regions::Prefix> {
+        self.slot.into_raw().cast()
+    }
+}
+
+impl<K: crate::buffer::raw::Backing, M> buffer::Residency for Option<Edge<K, M>> {
+    fn resident(&self) -> usize {
+        self.as_ref().map_or(0, raw::Slot::resident)
+    }
+}
+
+impl<K: crate::buffer::raw::Backing, M, S> From<pool::Span<K, M, S>> for Edge<K, M> {
+    fn from(span: pool::Span<K, M, S>) -> Self {
+        raw::Slot::share(span)
+    }
+}
 
 #[derive(Debug)]
 pub struct Plain<L = super::Layout>(marker::PhantomData<fn() -> L>);
 
+impl<L> Default for Plain<L> {
+    fn default() -> Self {
+        Self(marker::PhantomData)
+    }
+}
+
 #[derive(Debug)]
+#[repr(transparent)]
 pub struct Resident<'d> {
+    account: cell::Cell<u32>,
     brand: marker::PhantomData<fn(&'d ()) -> &'d ()>,
+}
+
+impl Default for Resident<'_> {
+    fn default() -> Self {
+        Self {
+            account: cell::Cell::new(sealed::END),
+            brand: marker::PhantomData,
+        }
+    }
 }

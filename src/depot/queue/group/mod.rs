@@ -157,7 +157,7 @@ impl<V, const LANES: usize> Front<'_, V, LANES, true> {
         let front = mem::ManuallyDrop::new(self);
         // SAFETY: this transition consumes the record and transfers its sole physical return right.
         let ledger = unsafe { ptr::read(&front.ledger) };
-        slab::Slot {
+        slab::raw::Slot {
             core: &mut ledger.entries,
             index: front.entry.index(),
         }
@@ -170,7 +170,7 @@ impl<V, const LANES: usize> Front<'_, V, LANES, true> {
         // SAFETY: the consumed front transfers only its original physical return
         // right; the payload is deliberately neither read nor dropped.
         let ledger = unsafe { ptr::read(&front.ledger) };
-        slab::Slot {
+        slab::raw::Slot {
             core: &mut ledger.entries,
             index: front.entry.index(),
         }
@@ -181,7 +181,7 @@ impl<V, const LANES: usize> Front<'_, V, LANES, true> {
 impl<V, const LANES: usize, const OWNED: bool> Drop for Front<'_, V, LANES, OWNED> {
     fn drop(&mut self) {
         if OWNED {
-            slab::Slot {
+            slab::raw::Slot {
                 core: &mut self.ledger.entries,
                 index: self.entry.index(),
             }
@@ -198,7 +198,7 @@ struct Entry<V> {
 
 impl<V> Entry<V> {
     fn take<'a, const LANES: usize>(
-        slot: slab::Slot<
+        slot: slab::raw::Slot<
             'a,
             Self,
             EntryTag,
@@ -408,7 +408,7 @@ mod batch;
 
 /// One reserved slot retaining its admission or restoration phase.
 type Vacant<'a, V, const N: usize, P> =
-    slab::Vacant<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, P>;
+    slab::raw::Vacant<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, P>;
 
 type Entries<V, const N: usize> =
     slab::Slab<Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>>;

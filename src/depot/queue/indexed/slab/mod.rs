@@ -1,26 +1,22 @@
 //! Generation-keyed owned payloads with intrusive FIFO scheduling.
 
-use std::{mem, ops};
+use std::mem;
 
 pub use error::Error;
 pub use reserved::Reserved;
-pub use slot::Slot;
-pub use vacant::Vacant;
 
 use crate::depot::{
     arena::slab::key,
     array::Index,
     capacity,
-    index::Initialized,
     queue::{indexed::slab, links, tagged},
 };
 
 mod error;
 
 pub mod phase;
+pub mod raw;
 mod reserved;
-mod slot;
-mod vacant;
 
 pub struct Slab<
     T,
@@ -66,9 +62,9 @@ impl<
         self.block.state().available as usize
     }
 
-    pub fn vacant(&mut self) -> Option<slab::Vacant<'_, T, Tag, MAX, H, N, C>> {
+    pub fn vacant(&mut self) -> Option<raw::Vacant<'_, T, Tag, MAX, H, N, C>> {
         let (core, [index]) = Reserved::admit(self)?.into_parts();
-        Some(slab::Vacant {
+        Some(raw::Vacant {
             core,
             index,
             phase: phase::Vacant,
@@ -87,14 +83,14 @@ impl<
         &self,
         handle: key::Handle<Tag, MAX, true>,
     ) -> Result<&T, slab::Error<Tag, MAX, C>> {
-        Ok(Self::resolve(self, handle)?.into())
+        Ok(raw::resolve(self, handle)?.into())
     }
 
     pub fn try_entry(
         &mut self,
         key: key::Handle<Tag, MAX, true>,
-    ) -> Result<slab::Slot<'_, T, Tag, MAX, H, N, C>, slab::Error<Tag, MAX, C>> {
-        Ok(Self::resolve(self, key)?.into())
+    ) -> Result<raw::Slot<'_, T, Tag, MAX, H, N, C>, slab::Error<Tag, MAX, C>> {
+        Ok(raw::resolve(self, key)?.into())
     }
 }
 
@@ -102,8 +98,8 @@ impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count> Slab<T, Tag, MAX, link
     pub fn entry(
         &mut self,
         key: key::Handle<Tag, MAX, true>,
-    ) -> Option<slab::Slot<'_, T, Tag, MAX, links::Hook, 0, C>> {
-        Some(Self::resolve(self, key).ok()?.into())
+    ) -> Option<raw::Slot<'_, T, Tag, MAX, links::Hook, 0, C>> {
+        Some(raw::resolve(self, key).ok()?.into())
     }
 
     pub fn front_pair(&self) -> Option<(key::Handle<Tag, MAX, true>, &T)> {
@@ -118,19 +114,19 @@ impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
     pub fn select<I, const M: usize>(
         &mut self,
         order: [(Index<N>, I); M],
-    ) -> Option<(I, slab::Slot<'_, T, Tag, MAX, tagged::raw::Hook, N, C>)> {
+    ) -> Option<(I, raw::Slot<'_, T, Tag, MAX, tagged::raw::Hook, N, C>)> {
         for (lane, item) in order {
             // SAFETY: the admitted lane names this original head array.
-            let head = unsafe { self.block.heads().get_unchecked(lane.index()) };
+            let head = lane.get(self.block.heads());
             if let Some(index) = head.first() {
-                return Some((item, slab::Slot { core: self, index }));
+                return Some((item, raw::Slot { core: self, index }));
             }
         }
         None
     }
     pub fn front_pair(&self, lane: Index<N>) -> Option<(key::Handle<Tag, MAX, true>, &T)> {
         // SAFETY: the admitted lane names this original head array.
-        let head = unsafe { self.block.heads().get_unchecked(lane.index()) };
+        let head = lane.get(self.block.heads());
         let index = head.first()?;
         Some(unsafe { self.block.pair(index) })
     }
@@ -138,62 +134,7 @@ impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
 
 impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count> Slab<T, Tag, MAX, links::Hook, 0, C> {
     pub fn pop_front(&mut self) -> Option<T> {
-        let index = self.chain.first()?;
-        // SAFETY: this exclusive owner retains the selected reciprocal front
-        // in its original chain and initialized hook allocation through commit.
-        let detached =
-            unsafe { crate::depot::raw::Hooks::chain_pop(&self.block, &self.chain, index) };
-        detached.idle();
-        Some(slab::Slot { core: self, index }.read())
-    }
-}
-
-impl<
-    T,
-    Tag,
-    const MAX: u32,
-    H: crate::depot::raw::IndexedHook,
-    const N: usize,
-    C: crate::depot::raw::Count,
-> Slab<T, Tag, MAX, H, N, C>
-{
-    pub(in crate::depot) fn resolve<O>(
-        owner: O,
-        key: key::Handle<Tag, MAX, true>,
-    ) -> Result<crate::depot::raw::Proof<(O, links::Index), Initialized<H>>, Error<Tag, MAX, C>>
-    where
-        O: ops::Deref<Target = Self>,
-    {
-        let core = &*owner;
-        let index = key.index();
-        let ready = core.block.state().initialized;
-        if index >= ready {
-            let capacity = core.capacity();
-            return Err(if index as usize >= capacity.count().get() {
-                Error::Index { key, capacity }
-            } else {
-                Error::Uninitialized {
-                    key,
-                    initialized: ready,
-                }
-            });
-        }
-        // SAFETY: index lies in this retained block's initialized metadata prefix.
-        let meta = unsafe { core.block.metadata.add(index as usize).as_ref() };
-        let actual = meta.generation;
-        if !H::is_linked(&meta.hook, links::Index::from(key)) {
-            // SAFETY: this initialized unlinked hook retains its free/retired successor.
-            return Err(if unsafe { meta.hook.next() } == index {
-                Error::Retired { key, actual }
-            } else {
-                Error::Free { key, actual }
-            });
-        }
-        if actual != key.generation() {
-            return Err(Error::Generation { key, actual });
-        }
-        // SAFETY: the retained owner fixes this initialized, live generation and hook domain.
-        Ok(unsafe { crate::depot::raw::Proof::new((owner, links::Index::from(key))) })
+        Some(raw::pop(self)?.read())
     }
 }
 

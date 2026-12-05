@@ -54,9 +54,13 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         external::Occupied<'_, T, G, Tag, entries::Interior<true>>,
         errors::Lookup<G, Tag, ()>,
     > {
-        self.try_entry_at(key.index())
-            .map_err(|cause| errors::Lookup::Physical { key, cause })?
-            .try_key(key)
+        Ok(external::Occupied::new(
+            slab::raw::Position::stamped(
+                key,
+                slab::raw::Position::try_at(&self.core, key.index()),
+            )?
+            .take(),
+        ))
     }
 
     pub fn try_entry_at(
@@ -67,7 +71,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         lookup::Error<(), convert::Infallible>,
     > {
         Ok(external::Occupied::new(
-            entries::Occupied::try_at(&self.core, index)?.take(),
+            slab::raw::Position::try_at(&self.core, index)?.take(),
         ))
     }
 }
