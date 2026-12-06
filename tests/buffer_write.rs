@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, mem::forget};
+use std::cell::Cell;
 
 use common::{alloc::system::Tracker, buffer::scatter::Source};
 use o3::buffer::{
@@ -187,8 +187,6 @@ fn publishes_tail() -> Result<(), &'static str> {
             let mut spare = spare.tail(b"xy");
             spare.as_mut_slice().make_ascii_uppercase();
             write::Commit::commit(spare);
-        } else {
-            forget(spare);
         }
         assert_eq!(stage.len(), if publish { 4 } else { 0 });
     }

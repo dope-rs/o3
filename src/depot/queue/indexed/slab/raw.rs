@@ -5,9 +5,11 @@ use crate::depot::{
     arena::slab::key,
     array::Index,
     capacity,
-    index::Initialized,
     queue::{
-        indexed::slab::{self, Slab, phase},
+        indexed::{
+            Live,
+            slab::{self, Slab, phase},
+        },
         links, tagged,
     },
 };
@@ -401,7 +403,7 @@ pub(super) fn resolve<
 >(
     owner: O,
     key: key::Handle<Tag, MAX, true>,
-) -> Result<depot::raw::Proof<(O, links::Index), Initialized<H>>, slab::Error<Tag, MAX, C>>
+) -> Result<Live<O, links::Index, H>, slab::Error<Tag, MAX, C>>
 where
     O: ops::Deref<Target = Slab<T, Tag, MAX, H, N, C>>,
 {

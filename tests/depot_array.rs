@@ -10,9 +10,10 @@ static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn copy_shape() {
-    let copied = copy::Vec::from([3_u64, 5, 11, 13]);
-    assert_eq!(&*copied.clone(), [3, 5, 11, 13]);
-    assert!(copied.extent().is_full());
+    let original = copy::Vec::from([3_u64, 5, 11, 13]);
+    let copied = original;
+    assert_eq!(&*copied, [3, 5, 11, 13]);
+    assert!(original.extent().is_full());
     assert!(copy::Vec::<u64, 0>::new().is_empty());
     assert!(copy::Vec::from([(), ()]).extent().is_full());
     assert!(!mem::needs_drop::<copy::Vec<u64, 4>>());
@@ -30,7 +31,7 @@ fn copy_shape() {
 #[test]
 fn length_overflow() {
     for actual in [3, usize::MAX] {
-        let error = Len::<2>::try_from(actual).err().expect("oversized length");
+        let error = Len::<2>::try_from(actual).expect_err("oversized length");
         assert_eq!(
             error,
             array::Error {

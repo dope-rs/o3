@@ -4,8 +4,7 @@ use std::{num::NonZero, ops::ControlFlow};
 
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::buffer::{
-    self, Residency as _,
-    hold,
+    self, Residency as _, hold,
     raw::{Chunks as _, Scatter as _},
     resident,
     segments::{self, raw::Data, scatter},

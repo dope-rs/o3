@@ -1,11 +1,6 @@
 use std::{pin::pin, ptr};
 
-use o3::depot::{
-    self,
-    arena::slab,
-    capacity::Count,
-    index::Initialized,
-};
+use o3::depot::{self, arena::slab, capacity::Count, index::Initialized};
 
 #[test]
 fn rollback_before_growth() {
@@ -23,9 +18,8 @@ fn rollback_before_growth() {
     assert_ne!(second.index(), index);
     second.insert(9);
     // SAFETY: this index remains occupied in this exact owner across the second slot's growth.
-    let live = unsafe {
-        depot::raw::Proof::<_, Initialized<()>>::new((store.as_ref().get_ref(), index))
-    };
+    let live =
+        unsafe { depot::raw::Proof::<_, Initialized<()>>::new((store.as_ref().get_ref(), index)) };
     let value = live.into();
     assert_eq!(*value, 7);
     assert!(ptr::eq(value, retained));

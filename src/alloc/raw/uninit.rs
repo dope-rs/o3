@@ -148,8 +148,7 @@ impl<E: alloc::raw::Rows<Tail = mem::MaybeUninit<T>>, T> Uninit<E> {
         extent: E,
         state: S,
         init: impl Fn(usize) -> (E::Extra, E::Last),
-    ) -> Result<alloc::raw::Block<E, S, (ptr::NonNull<E::Extra>, ptr::NonNull<E::Last>)>, Exhausted>
-    {
+    ) -> Result<alloc::raw::Parts<E, S>, Exhausted> {
         const {
             assert!(!mem::needs_drop::<E::Extra>());
             assert!(!mem::needs_drop::<E::Last>());

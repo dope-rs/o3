@@ -33,7 +33,7 @@ impl<Q> Sweep<'_, Q> {
 }
 
 impl<T: Copy + Eq, I: crate::depot::raw::Compact> Sweep<'_, fifo::List<T, I>> {
-    pub fn next(&mut self) -> Option<(exact::Entry<'_, T, I>, T)> {
+    pub fn pop_front(&mut self) -> Option<(exact::Entry<'_, T, I>, T)> {
         let owner = self.take()?;
         // SAFETY: admission retains every unvisited head; each loan changes only its own popped slot.
         let index = unsafe { owner.store.queue::<0>().chain().front_key() };

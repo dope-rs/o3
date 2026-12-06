@@ -7,8 +7,7 @@ use common::{
     buffer::domain::Capacity,
 };
 use o3::buffer::{
-    self, bytes,
-    pool,
+    self, bytes, pool,
     write::{self, Commit, Sink, consume::Consume},
 };
 
@@ -144,9 +143,7 @@ fn bounds_admitted_writes() {
         .as_ref()
         .expect("required fixture outcome");
     let result = limit.write_slices([b"j", b"kl"]);
-    let error = result
-        .err()
-        .expect("physical capacity does not authorize a larger quota");
+    let error = result.expect_err("physical capacity does not authorize a larger quota");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (3, 2));
     assert_eq!(limit.remaining(), 2);
@@ -193,11 +190,12 @@ fn admits_before_acquiring() {
         let mut limit = (Limit::try_acquire(&pool, 5, identity))
             .expect("the recycled slot must admit five bytes");
         assert_eq!(pool.available(), 0);
-        limit.write_slice(b"abc").expect("the first three bytes fit");
+        limit
+            .write_slice(b"abc")
+            .expect("the first three bytes fit");
         let error = limit
             .write_slice(b"def")
-            .err()
-            .expect("the remaining quota is smaller than physical capacity");
+            .expect_err("the remaining quota is smaller than physical capacity");
         let (required, room) = error.into_parts();
         assert_eq!((required.get(), room), (3, 2));
         assert_eq!((limit.remaining(), limit.as_ref()), (2, &b"abc"[..]));
@@ -245,9 +243,7 @@ fn appends_in_place() {
         .try_consume(8)
         .expect("the initialized head and body must fit");
     let result = cursor.try_consume(usize::MAX);
-    let error = result
-        .err()
-        .expect("an oversized consume must preserve the initialized suffix");
+    let error = result.expect_err("an oversized consume must preserve the initialized suffix");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (usize::MAX, 4));
     assert_eq!(cursor.as_ref(), b"tail");

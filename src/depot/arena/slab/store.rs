@@ -12,7 +12,7 @@ use std::{convert, marker};
 
 /// Exclusive slots with bounded, non-wrapping generations.
 pub struct Store<T, Tag = (), const MAX: u32 = { u32::MAX }, const PARTITIONS: usize = 1> {
-    pub(in crate::depot::arena::slab) core: entries::Core<T, MAX, entries::Exclusive, PARTITIONS>,
+    pub(in crate::depot::arena::slab) core: slab::raw::Core<T, MAX, entries::Exclusive, PARTITIONS>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -20,7 +20,7 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
     /// Reserves every slot and dense index entry transactionally.
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            core: entries::Core::try_new(cap)?,
+            core: slab::raw::Core::try_new(cap)?,
             tag: marker::PhantomData,
         })
     }
@@ -141,8 +141,10 @@ impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX> {
                     ))),
                     slab::State::Free => {
                         // SAFETY: this unique visit proved the original slot's free membership.
-                        let free = unsafe { slab::raw::Free::new(core, index as u32) };
-                        Some(slab::Entry::Vacant(slab::raw::Vacant::new(free.take())))
+                        let entry = unsafe {
+                            slab::raw::Free::new(core, links::Index::new_usize(index)).unlink(slot)
+                        };
+                        Some(slab::Entry::Vacant(slab::raw::Vacant::new(entry)))
                     }
                     slab::State::Reserved | slab::State::Retired(()) => None,
                 }

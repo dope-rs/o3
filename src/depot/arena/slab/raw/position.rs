@@ -24,7 +24,7 @@ pub(in crate::depot) struct Position<
     S: slab::Storage = slab::Heap,
     const LIVE: bool = true,
 > {
-    core: &'a entries::Core<T, MAX, M, N, S>,
+    core: &'a slab::raw::Core<T, MAX, M, N, S>,
     index: links::Index,
 }
 
@@ -34,13 +34,13 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
     /// # Safety
     /// The index selects an initialized slot in this core, in the specified phase.
     pub(in crate::depot::arena::slab) unsafe fn new(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         index: links::Index,
     ) -> Self {
         Self { core, index }
     }
 
-    pub(in crate::depot) fn core(&self) -> &'a entries::Core<T, MAX, M, N, S> {
+    pub(in crate::depot) fn core(&self) -> &'a slab::raw::Core<T, MAX, M, N, S> {
         self.core
     }
 
@@ -71,7 +71,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     }
 
     pub(in crate::depot) fn try_at(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         index: u32,
     ) -> Result<Self, lookup::Error<M::Busy, <M::Cycle as Policy>::Retired>> {
         let slots = &core.slots;
@@ -92,7 +92,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     /// # Safety
     /// Index names an initialized backing slot in this retained owner.
     pub(in crate::depot) unsafe fn allocated(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         index: u32,
     ) -> Result<Self, lookup::Error<M::Busy, <M::Cycle as Policy>::Retired>> {
         let slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
@@ -106,7 +106,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     }
 
     pub(in crate::depot) fn at(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         index: u32,
     ) -> Option<Self> {
         let slot = core.slots.get(index)?;
@@ -118,7 +118,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     }
 
     pub(in crate::depot) fn key(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         index: u32,
         epoch: key::Generation<MAX>,
     ) -> Option<Self> {
@@ -127,7 +127,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     }
 
     pub(in crate::depot) fn try_key<Tag>(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         key: key::Handle<Tag, MAX>,
     ) -> Lookup<Self, Tag, MAX, M> {
         if key.index() >= core.slots.built() {
@@ -145,15 +145,9 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     /// # Safety
     /// The key's physical position belongs to this core's initialized backing.
     pub(in crate::depot) unsafe fn try_bound<Tag, C>(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         key: key::Handle<Tag, MAX>,
-    ) -> Result<
-        Self,
-        (
-            key::Handle<Tag, MAX>,
-            key::Observation<MAX, M::Busy, <M::Cycle as Policy>::Retired, C>,
-        ),
-    > {
+    ) -> Result<Self, BoundError<Tag, MAX, M, C>> {
         let index = key.index();
         let slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
         let actual = <M::Cycle as Policy>::generation(slot.metadata.generation.get());
@@ -200,14 +194,12 @@ impl<'a, T, G: Step, M: entries::Mode<Cycle = cycle::Mode<true>>, const N: usize
     }
 }
 
-type Lookup<S, T, const MAX: u32, M> = Result<
-    S,
-    Rejected<
-        key::Handle<T, MAX>,
-        key::Observation<
-            MAX,
-            <M as entries::Mode>::Busy,
-            <<M as entries::Mode>::Cycle as Policy>::Retired,
-        >,
-    >,
+type Observed<const MAX: u32, M, C> = key::Observation<
+    MAX,
+    <M as entries::Mode>::Busy,
+    <<M as entries::Mode>::Cycle as Policy>::Retired,
+    C,
 >;
+type BoundError<Tag, const MAX: u32, M, C> = (key::Handle<Tag, MAX>, Observed<MAX, M, C>);
+pub(super) type Lookup<S, Tag, const MAX: u32, M> =
+    Result<S, Rejected<key::Handle<Tag, MAX>, Observed<MAX, M, crate::depot::capacity::Count>>>;

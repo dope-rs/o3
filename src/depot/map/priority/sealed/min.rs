@@ -14,6 +14,8 @@ use crate::{
     },
 };
 
+type Entry<'a, K, P, V> = map::Entry<Occupied<'a, K, P, V>, Vacant<'a, K, P, V>>;
+
 /// A fixed-capacity map whose entries are ordered by minimum priority.
 pub struct Min<K, P: Ord, V, H> {
     core: Core<K, V, P>,
@@ -72,10 +74,7 @@ impl<K: Eq, P: Ord, V, H: map::Hasher<K>> Min<K, P, V, H> {
     pub fn try_entry(
         &mut self,
         key: K,
-    ) -> Result<
-        map::Entry<Occupied<'_, K, P, V>, Vacant<'_, K, P, V>>,
-        crate::mem::Rejected<K, errors::Full>,
-    > {
+    ) -> Result<Entry<'_, K, P, V>, crate::mem::Rejected<K, errors::Full>> {
         let hash = self.hasher.hash(&key);
         let core = &mut self.core;
         match core.probe(hash, &key) {

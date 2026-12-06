@@ -141,4 +141,4 @@ mod values;
 mod count;
 pub(in crate::depot) use count::ChainCount;
 
-type Domain<S, P> = marker::PhantomData<fn(S, P) -> (S, P)>;
+pub(in crate::depot) type Domain<S, P> = marker::PhantomData<fn(S, P) -> (S, P)>;

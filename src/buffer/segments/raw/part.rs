@@ -100,9 +100,8 @@ fn reclaim<'d, T>(mut nodes: linked::raw::Drain<'_, T>, total: &mut Charge)
 where
     for<'a> Group<'a, 'd>: From<&'a T>,
 {
-    while let Some(node) = nodes.next() {
+    for node in nodes.by_ref() {
         Group::from(node.get()).charge(total);
-        drop(node);
     }
     forget(nodes);
 }
@@ -233,18 +232,17 @@ impl<'d, R: Copy> Part<'d, R> {
     }
 }
 
+pub(super) type Frozen<'a, 'd, N> = base::Either<
+    super::Run<'d>,
+    buffer::raw::Input<mem::raw::Owner<ranges::raw::Header<'d>>, &'a [(N, N)]>,
+>;
+
 impl<'d> Part<'d> {
     pub(super) unsafe fn freeze<'a, N: buffer::raw::Length>(
         page: &mut storage::Owned,
         spans: &'a [(N, N)],
         logical: NonZero<u32>,
-    ) -> Result<
-        base::Either<
-            super::Run<'d>,
-            buffer::raw::Input<mem::raw::Owner<ranges::raw::Header<'d>>, &'a [(N, N)]>,
-        >,
-        alloc::Error,
-    > {
+    ) -> Result<Frozen<'a, 'd, N>, alloc::Error> {
         Ok(if logical.get() == 1 {
             // SAFETY: the Set admitted this sole nonempty range.
             let &(start, end) = unsafe { &*spans.as_ptr() };

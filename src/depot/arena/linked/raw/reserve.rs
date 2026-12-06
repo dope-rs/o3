@@ -9,7 +9,7 @@ use std::{marker, mem};
 pub struct Reserve<T, H: linked::Source<T>, Tag = ()> {
     pub(in crate::depot::arena::linked) owner: H,
     pub(in crate::depot::arena::linked) remaining: u32,
-    domain: marker::PhantomData<fn(T, Tag) -> (T, Tag)>,
+    domain: depot::raw::Domain<T, Tag>,
 }
 
 impl<T, H: linked::Source<T>, Tag> Reserve<T, H, Tag> {

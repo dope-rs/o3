@@ -29,7 +29,7 @@ fn keeps_element_bounds() {
         priority::Plan::<u8, u8, u8>::new(limit)
             .as_ref()
             .expect("required fixture outcome");
-        let expected = Plan::new(excess).err().expect("domain rejection");
+        let expected = Plan::new(excess).expect_err("domain rejection");
         assert_eq!(expected.requested(), excess);
         assert!(
             matches!(priority::Plan::<u8, u8, u8>::new(excess), Err(map::Capacity::Domain(error)) if error == expected)
@@ -219,7 +219,7 @@ fn replaces_full_minimum() -> Result<(), alloc::Error> {
 #[test]
 fn reuses_wrapped_clusters() {
     let plan = Plan::fixed::<8>();
-    let error = Plan::new(usize::MAX).err().expect("index domain overflow");
+    let error = Plan::new(usize::MAX).expect_err("index domain overflow");
     assert_eq!(error.requested(), usize::MAX);
     assert!((plan.capacity()) == (Count::new(8)));
     let mut table = (map::raw::Flat::<(u32, u32)>::try_new(plan))

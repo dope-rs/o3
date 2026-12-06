@@ -1,8 +1,8 @@
 use std::{iter, mem, num::NonZero};
 
+use crate::buffer::storage;
 pub use prefix::Prefix;
 pub(crate) use retain::Retain;
-use crate::buffer::storage;
 
 pub mod bounded;
 mod prefix;

@@ -29,7 +29,8 @@ fn identity_follows_insert() {
     assert_eq!(first.generation().get(), 1);
     assert_eq!(table.remove(first), Some(1));
 
-    let vacant = (slab::raw::Vacant::try_new(&mut table)).expect("the removed slot must be reusable");
+    let vacant =
+        (slab::raw::Vacant::try_new(&mut table)).expect("the removed slot must be reusable");
     let epoch =
         (first.generation().checked_add(1)).expect("the discarded staging generation must exist");
     let stale = key::Handle::from_parts(key::Parts::new(first.index(), epoch));
@@ -51,19 +52,22 @@ fn keeps_allocation_layout() {
     assert_eq!(mem::size_of::<slab::Store<u64>>(), 32);
     assert_eq!(mem::size_of::<Option<slab::Store<u64>>>(), 32);
     assert_eq!(mem::size_of::<slab::raw::Vacant<'static, u64>>(), 16);
-    assert_eq!(mem::size_of::<Option<slab::raw::Vacant<'static, u64>>>(), 16);
+    assert_eq!(
+        mem::size_of::<Option<slab::raw::Vacant<'static, u64>>>(),
+        16
+    );
     assert_eq!(
         mem::size_of::<slab::raw::Vacant<'static, u64, (), { u32::MAX }, entries::Interior>>(),
         16
     );
     assert_eq!(
-        mem::size_of::<Option<slab::raw::Vacant<'static, u64, (), { u32::MAX }, entries::Interior>>>(),
+        mem::size_of::<Option<slab::raw::Vacant<'static, u64, (), { u32::MAX }, entries::Interior>>>(
+        ),
         16
     );
     assert_eq!(
-        mem::size_of::<
-            Occupied<'static, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>,
-        >(),
+        mem::size_of::<Occupied<'static, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>>(
+        ),
         16
     );
     assert_eq!(mem::size_of::<slab::Entry<'static, u64>>(), 24);
@@ -188,8 +192,8 @@ fn keeps_disjoint_slots() {
 
 #[test]
 fn remove_sees_busy_slot() {
-    let slab = slab::Cell::<u32, (), { u32::MAX }>::try_new(capacity::Count::new(1))
-        .expect("one slot");
+    let slab =
+        slab::Cell::<u32, (), { u32::MAX }>::try_new(capacity::Count::new(1)).expect("one slot");
     let key = slab.vacancy().expect("empty slab").insert(42);
     let address = {
         let mut entry = slab.entry(key.parts()).expect("inserted slot");

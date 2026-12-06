@@ -95,7 +95,7 @@ fn transfers_unique() {
                 let pointer = owner.as_ref().as_ptr();
                 let sibling = owner.try_clone().expect("shared edge");
                 let (owner, activity) = Tracker::measure(|| owner.try_owned());
-                let owner = owner.err().expect("a shared resident stays bound");
+                let owner = owner.expect_err("a shared resident stays bound");
                 assert_eq!(activity, [0; 4]);
                 assert_eq!(budget.resident(), 8);
                 assert_eq!(owner.as_ref().as_ptr(), pointer);
@@ -185,9 +185,7 @@ fn rejects_resident_pool() {
 
             let (detached, count) = Tracker::count(|| shared.try_detach());
             assert_eq!(count, 0);
-            let shared = detached
-                .err()
-                .expect("resident ownership must reject zero-copy detachment");
+            let shared = detached.expect_err("resident ownership must reject zero-copy detachment");
             let (result, count) = Tracker::count(|| storage::Shared::try_copy(shared.as_ref()));
             let escaped = result.expect("resident bytes must copy into plain storage");
 
@@ -212,9 +210,7 @@ fn rejects_reuse() {
         region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
             let domain = domain.get_mut();
             let result = domain.try_budget(capacity, token.proof());
-            let cause = result
-                .err()
-                .expect("a forgotten charge must prevent domain reuse");
+            let cause = result.expect_err("a forgotten charge must prevent domain reuse");
             assert_eq!(
                 cause,
                 resident::Reuse {
@@ -240,9 +236,7 @@ fn rejects_growth() {
                 let second = (budget.try_charge(3)).expect("the remaining three bytes must fit");
                 assert_eq!(second.capacity(), 3);
                 let result = first.try_resize(8);
-                let error = result
-                    .err()
-                    .expect("an additional byte must exceed the full budget");
+                let error = result.expect_err("an additional byte must exceed the full budget");
                 assert_eq!(error.into_parts(), (num::NonZero::<usize>::MIN, 0));
                 assert_eq!((first.capacity(), budget.resident()), (7, 10));
             }

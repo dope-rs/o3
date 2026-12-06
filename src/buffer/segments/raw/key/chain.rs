@@ -6,10 +6,8 @@ use crate::{
 use std::{num::NonZero, ptr};
 
 unsafe fn grow_fresh<S, T: From<S>, L, K, const FRONT: bool>(
-    root: &mut mem::raw::Owner<segments::raw::Header<T, K>>,
-    target: &mut segments::raw::Key,
+    target: &mut Chain<'_, T, K>,
     origin: &mut mem::raw::Owner<segments::raw::Header<S, L>>,
-    left: &segments::raw::Occupied,
     right: &segments::raw::Occupied,
     counts: (NonZero<u32>, NonZero<u32>),
     total: segments::raw::Totals<K>,
@@ -21,17 +19,17 @@ unsafe fn grow_fresh<S, T: From<S>, L, K, const FRONT: bool>(
     let (mut first, last) = if FRONT {
         (
             unsafe { super::move_owner(output, origin, right, counts.1) },
-            unsafe { super::move_owner::<T, T, K, K>(output, root, left, counts.0) },
+            unsafe { super::move_owner::<T, T, K, K>(output, target.root, &target.held, counts.0) },
         )
     } else {
         (
-            unsafe { super::move_owner::<T, T, K, K>(output, root, left, counts.0) },
+            unsafe { super::move_owner::<T, T, K, K>(output, target.root, &target.held, counts.0) },
             unsafe { super::move_owner(output, origin, right, counts.1) },
         )
     };
     unsafe { first.append_chain(&output.nodes, last) };
-    *target = unsafe { output.publish(first, total, None) };
-    unsafe { ptr::write(root, fresh) };
+    *target.key = unsafe { output.publish(first, total, None) };
+    unsafe { ptr::write(target.root, fresh) };
     Ok(())
 }
 
@@ -105,10 +103,8 @@ where
     let Err(rejected) = result else { return Ok(()) };
     unsafe {
         grow_fresh::<_, _, _, _, false>(
-            left.root,
-            left.key,
+            &mut left,
             right.root,
-            &left.held,
             &right.held,
             (prior.nodes, added.nodes),
             total,
@@ -123,9 +119,9 @@ pub(in crate::buffer::segments::raw) unsafe fn grow_converted<'d, const FRONT: b
     origin: &mut mem::raw::Owner<segments::raw::Plain<'d>>,
     incoming: &segments::raw::Key,
 ) -> Result<(), assembly::Error> {
-    let left = unsafe { target.occupied() };
+    let mut left = unsafe { Chain::new(root, target) };
     let right = unsafe { incoming.occupied() };
-    let prior = unsafe { root.get().totals(&left) };
+    let prior = unsafe { left.root.get().totals(&left.held) };
     let added = segments::raw::Totals::<NonZero<u32>>::from(unsafe { origin.get().totals(&right) });
     let total = if FRONT {
         added.try_join(prior)
@@ -134,13 +130,13 @@ pub(in crate::buffer::segments::raw) unsafe fn grow_converted<'d, const FRONT: b
     }
     .map_err(assembly::Error::Total)?;
     let counts = (prior.nodes, added.nodes);
-    let output = unsafe { &*ptr::from_ref(root.get()) };
+    let output = unsafe { &*ptr::from_ref(left.root.get()) };
     let rejected = match unsafe {
         super::try_existing::<_, _, _, _, 1, FRONT>(
             output,
-            target,
+            left.key,
             origin,
-            &left,
+            &left.held,
             &right,
             [capacity::Count::new(counts.1.get())],
             total,
@@ -149,11 +145,7 @@ pub(in crate::buffer::segments::raw) unsafe fn grow_converted<'d, const FRONT: b
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    unsafe {
-        grow_fresh::<_, _, _, _, FRONT>(
-            root, target, origin, &left, &right, counts, total, rejected,
-        )
-    }
+    unsafe { grow_fresh::<_, _, _, _, FRONT>(&mut left, origin, &right, counts, total, rejected) }
 }
 
 pub(in crate::buffer::segments::raw) unsafe fn grow_inline<

@@ -61,12 +61,8 @@ fn projects_suffixes() -> Result<(), &'static str> {
     let empty = queue.prefix(usize::MAX).get(0..0).expect("empty range");
     // SAFETY: the empty key and uninitialized edge are the final destination of this slice.
     unsafe {
-        pool.get().try_bound(
-            &empty,
-            &retain,
-            hold::Policy::compact(),
-            &mut held,
-        )
+        pool.get()
+            .try_bound(&empty, &retain, hold::Policy::compact(), &mut held)
     }
     .expect("empty projection needs no copy authority");
     assert_eq!(held.count(), segments::Count::EMPTY);
@@ -103,12 +99,9 @@ fn projects_suffixes() -> Result<(), &'static str> {
         .expect("insufficient metadata");
         // SAFETY: failed admission leaves this empty key and uninitialized edge unchanged.
         let error = unsafe {
-            short.get().try_bound(
-                &suffix,
-                &retain,
-                hold::Policy::compact(),
-                &mut held,
-            )
+            short
+                .get()
+                .try_bound(&suffix, &retain, hold::Policy::compact(), &mut held)
         }
         .err()
         .ok_or("segment shortage precedes descriptor and copy failures")?;
@@ -120,12 +113,8 @@ fn projects_suffixes() -> Result<(), &'static str> {
         assert!(short.get().available() == short.get().capacity());
         // SAFETY: the preceding failure did not initialize the destination.
         let error = unsafe {
-            pool.get().try_bound(
-                &suffix,
-                &retain,
-                hold::Policy::compact(),
-                &mut held,
-            )
+            pool.get()
+                .try_bound(&suffix, &retain, hold::Policy::compact(), &mut held)
         }
         .err()
         .ok_or("nonempty copy requires authority")?;
@@ -176,12 +165,8 @@ fn projects_mixed_owners() {
     let mut held = Retained::new();
     // SAFETY: this valid nonempty slice publishes into its empty final fields.
     unsafe {
-        pool.get().try_bound(
-            &slice,
-            &retain,
-            hold::Policy::new(1, 2),
-            &mut held,
-        )
+        pool.get()
+            .try_bound(&slice, &retain, hold::Policy::new(1, 2), &mut held)
     }
     .expect("share small owner and copy large projection");
     assert!(held.chunks().flatten().eq(b"abxx"));
@@ -245,12 +230,8 @@ fn restores_projection() -> Result<(), &'static str> {
             let mut held = Retained::new();
             // SAFETY: this valid slice publishes only to the empty key and uninitialized edge.
             let error = unsafe {
-                pool.get().try_bound(
-                    &slice,
-                    &retain,
-                    hold::Policy::new(8, 2),
-                    &mut held,
-                )
+                pool.get()
+                    .try_bound(&slice, &retain, hold::Policy::new(8, 2), &mut held)
             }
             .err()
             .ok_or("second copy exceeds the unchanged budget")?;
@@ -314,8 +295,7 @@ fn replaces_full_partition() {
     let mut empty = segments::raw::Partition::new(pool.get());
     let (output, error) = empty
         .try_replace(Some(owner(b"decoded")))
-        .err()
-        .expect("no spare node")
+        .expect_err("no spare node")
         .into_parts();
     assert!(
         matches!(error, segments::Error::SegmentCapacity(e) if e.requested.get() == 1 && e.available == 0)

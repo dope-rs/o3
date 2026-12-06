@@ -82,7 +82,7 @@ impl<T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
     /// Reserves every slot and dense index entry transactionally.
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            core: entries::Core::try_new(cap)?,
+            core: raw::Core::try_new(cap)?,
             tag: marker::PhantomData,
         })
     }
@@ -146,7 +146,7 @@ impl<'a, T, Tag, const MAX: u32> slab::Cell<T, Tag, MAX> {
 
 /// A branded slab owner with dynamically checked interior access.
 pub struct Cell<T, Tag = (), const MAX: u32 = { u32::MAX }> {
-    pub(in crate::depot) core: entries::Core<T, MAX, entries::Interior>,
+    pub(in crate::depot) core: raw::Core<T, MAX, entries::Interior>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -269,7 +269,7 @@ impl<T, const MAX: u32, M: entries::Mode> HeapPlane<T, MAX, M> for HeapEager<T, 
             block: crate::alloc::raw::Uninit::try_from_fn(
                 extent,
                 cell::Cell::new(0),
-                |index| entries::Core::<T, MAX, M, N>::slot(index, cap.get(), epoch),
+                |index| raw::Core::<T, MAX, M, N>::slot(index, cap.get(), epoch),
                 |_| cell::Cell::new(mem::MaybeUninit::uninit()),
             )?,
         })
@@ -366,7 +366,7 @@ impl<const N: usize, T, const MAX: u32, M: entries::Mode> InlineEager<N, T, MAX,
         let epoch: <M::Cycle as cycle::Policy>::Stored<MAX> = Default::default();
         Self {
             slots: array::from_fn(|index| {
-                entries::Core::<T, MAX, M, PARTITIONS>::slot(index, N, epoch)
+                raw::Core::<T, MAX, M, PARTITIONS>::slot(index, N, epoch)
             }),
             cells: [const { cell::Cell::new(mem::MaybeUninit::uninit()) }; N],
         }

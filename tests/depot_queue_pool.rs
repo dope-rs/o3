@@ -417,8 +417,8 @@ fn reports_layout() {
     for count in [0, 3] {
         let count = hint::black_box(count);
         let ((layout, _arena), activity) = Tracker::measure(|| {
-            let layout = Layout::array::<Node<Aligned<'_>>>(count)
-                .expect("representable node layout");
+            let layout =
+                Layout::array::<Node<Aligned<'_>>>(count).expect("representable node layout");
             let arena = depot::raw::Arena::<Aligned<'_>>::try_new(count).expect("node allocation");
             (layout, arena)
         });

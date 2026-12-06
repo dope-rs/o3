@@ -64,24 +64,24 @@ fn sweeps_original_heads() {
     {
         let mut pass = queue.sweep(2);
         for step in 0..2 {
-            let (mut entry, value) = pass.next().expect("initial cardinality");
+            let (mut entry, value) = pass.pop_front().expect("initial cardinality");
             assert_eq!((entry.index().raw(), value), (step, step));
             if step == 0 {
                 entry.schedule::<false>(10);
             }
         }
-        assert!(pass.next().is_none());
+        assert!(pass.pop_front().is_none());
     }
     {
         let mut pass = queue.sweep(usize::MAX);
         assert_eq!(pass.len(), 2);
-        let (mut entry, value) = pass.next().expect("partial pass");
+        let (mut entry, value) = pass.pop_front().expect("partial pass");
         assert_eq!((entry.index().raw(), value), (2, 2));
         entry.schedule::<false>(22);
     }
     assert_eq!(queue.pop_front(), Some(10));
     assert_eq!(queue.pop_front(), Some(22));
-    assert!(queue.sweep(1).next().is_none());
+    assert!(queue.sweep(1).pop_front().is_none());
 }
 
 #[test]

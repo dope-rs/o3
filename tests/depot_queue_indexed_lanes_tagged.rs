@@ -75,8 +75,8 @@ fn retains_lane_payloads() {
         assert_eq!(heads[0].front(), Some(2));
         assert_eq!(heads[1].front(), Some(1));
         // SAFETY: this is the represented source head in this exclusively owned queue.
-        let front = unsafe { tagged::raw::Head::pop_front(&heads[0], &queue, source) }
-            .expect("front");
+        let front =
+            unsafe { tagged::raw::Head::pop_front(&heads[0], &queue, source) }.expect("front");
         assert_eq!(front, indices[2]);
         // SAFETY: removal transferred the sole initialized payload duty to this caller.
         drop(unsafe { (*queue.nodes()[front.get()].value.get()).assume_init_read() });

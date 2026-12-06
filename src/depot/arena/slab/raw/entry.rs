@@ -57,7 +57,7 @@ impl<
     /// # Safety
     /// This position belongs to the original core and is exclusively held in the specified phase.
     pub(in crate::depot::arena::slab) unsafe fn new(
-        core: &'a entries::Core<T, MAX, M, N, S>,
+        core: &'a slab::raw::Core<T, MAX, M, N, S>,
         index: links::Index,
     ) -> Self {
         Self {

@@ -87,9 +87,7 @@ impl<L: depot::raw::Link> Exclusive<L> {
         Front::new(cell::Cell::from_mut(&mut self.0))
     }
 
-    pub fn push_back(
-        proof: depot::raw::Proof<(&mut Self, L::Item, Option<L::Item>), fifo::Insert<false>>,
-    ) {
+    pub fn push_back(proof: fifo::Insertion<&mut Self, L::Item, false>) {
         let (owner, link, empty) = depot::raw::inserted::<L, _, false>(proof);
         publish::<false, _>(cell::Cell::from_mut(&mut owner.0), link, link, empty);
     }
@@ -122,21 +120,17 @@ impl<L: depot::raw::Link> Cell<L> {
         Front::new(&self.0)
     }
 
-    pub fn push_front(
-        proof: depot::raw::Proof<(&Self, L::Item, Option<L::Item>), fifo::Insert<true>>,
-    ) {
+    pub fn push_front(proof: fifo::Insertion<&Self, L::Item, true>) {
         let (owner, link, empty) = depot::raw::inserted::<L, _, true>(proof);
         publish::<true, _>(&owner.0, link, link, empty);
     }
 
-    pub fn push_back(
-        proof: depot::raw::Proof<(&Self, L::Item, Option<L::Item>), fifo::Insert<false>>,
-    ) {
+    pub fn push_back(proof: fifo::Insertion<&Self, L::Item, false>) {
         let (owner, link, empty) = depot::raw::inserted::<L, _, false>(proof);
         publish::<false, _>(&owner.0, link, link, empty);
     }
 
-    pub fn append(proof: depot::raw::Proof<(&Self, L, L, Option<L::Item>), fifo::Join>) {
+    pub fn append(proof: fifo::Joined<&Self, L>) {
         let (owner, head, tail, previous) = proof.into_inner();
         publish::<false, _>(&owner.0, head, tail, previous.is_none());
     }

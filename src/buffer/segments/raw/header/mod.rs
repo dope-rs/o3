@@ -273,13 +273,13 @@ impl<'d> Header<super::Run<'d>> {
     }
 }
 
+type Fields<T, L> = alloc::raw::Tail<
+    alloc::raw::Tail<alloc::raw::Layout<Header<T, L>>, linked::raw::Node<T>>,
+    linked::raw::Node<super::Descriptor<L>>,
+>;
+
 struct Allocation<T, L> {
-    bundle: alloc::raw::Bundle<
-        alloc::raw::Tail<
-            alloc::raw::Tail<alloc::raw::Layout<Header<T, L>>, linked::raw::Node<T>>,
-            linked::raw::Node<super::Descriptor<L>>,
-        >,
-    >,
+    bundle: alloc::raw::Bundle<Fields<T, L>>,
     pub(super) nodes: linked::raw::Capacity<T>,
     pub(super) rows: linked::raw::Capacity<super::Descriptor<L>>,
 }
