@@ -3,10 +3,7 @@ use std::{cell, ptr};
 use crate::depot::{
     array::Index,
     map::direct,
-    queue::{
-        indexed::lanes::{self, table},
-        links,
-    },
+    queue::{indexed::lanes, links},
 };
 
 /// One direct row and its topology retained by the original exclusive table loan.
@@ -56,7 +53,7 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize> Slot<'a, K, V, N, true> {
     }
 
     pub fn move_all(&mut self, source: Index<N>, target: Index<N>) -> usize {
-        table::move_all(&self.root.values, &self.root.queues, source, target)
+        self.root.move_all(source, target)
     }
 
     pub fn unlink<const RETIRE: bool>(self) {

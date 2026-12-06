@@ -1,4 +1,4 @@
-use std::{marker, mem, ptr, slice};
+use std::{array, marker, mem, ptr, slice};
 
 pub(in crate::depot) use layouts::{IndexedMeta, IndexedState};
 
@@ -119,6 +119,48 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
         self.shape.capacity().count().get()
     }
 
+    pub(in crate::depot) fn claim_one(&mut self) -> Option<links::Index> {
+        if self.state().available == 0 {
+            return None;
+        }
+        // SAFETY: this exclusive allocation retains an unclaimed slot.
+        let [index] = unsafe { self.claim() };
+        Some(index)
+    }
+
+    /// # Safety
+    /// The exclusive block has at least M available slots. Each returned slot
+    /// must be published or released according to its generation and payload phase.
+    pub(in crate::depot) unsafe fn claim<const M: usize>(&mut self) -> [links::Index; M] {
+        let metadata = self.metadata;
+        let indices = array::from_fn(|_offset| {
+            // SAFETY: requesting an element excludes the immutable zero-capacity block.
+            let state = unsafe { self.state_mut() };
+            if let Some(index) = links::Index::decode(state.free) {
+                // SAFETY: this free-list head is initialized and detached.
+                let slot = unsafe { metadata.add(index.get()).as_mut() };
+                state.free = unsafe { slot.hook.next() };
+                slot.hook = H::new(index, None);
+                index
+            } else {
+                // SAFETY: with no free head, the admitted vacancy is the next unused cell.
+                let index = unsafe { links::Index::new_raw(state.initialized) };
+                let slot = IndexedMeta {
+                    generation: key::Generation::MIN,
+                    hook: H::new(index, None),
+                };
+                unsafe { metadata.add(index.get()).write(slot) };
+                state.initialized += 1;
+                index
+            }
+        });
+        if M != 0 {
+            // SAFETY: positive admission excludes the immutable empty block and fits in u32.
+            unsafe { self.state_mut() }.available -= M as u32;
+        }
+        indices
+    }
+
     /// # Safety
     /// This block retains an allocated region, excluding the empty zero-lane case.
     pub(in crate::depot) unsafe fn values(&self) -> ptr::NonNull<mem::MaybeUninit<T>> {
@@ -133,7 +175,10 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
 
     /// # Safety
     /// This index belongs to the block's initialized metadata prefix.
-    pub(in crate::depot) unsafe fn key(&self, index: links::Index) -> key::Handle<Tag, MAX, true> {
+    pub(in crate::depot) unsafe fn key(
+        &self,
+        index: links::Index,
+    ) -> key::Handle<Tag, MAX, links::Index> {
         let epoch = unsafe { self.metadata.add(index.get()).as_ref() }.generation;
         key::Handle::from_index(index, epoch)
     }
@@ -166,7 +211,7 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
     pub(in crate::depot) unsafe fn pair(
         &self,
         index: links::Index,
-    ) -> (key::Handle<Tag, MAX, true>, &T) {
+    ) -> (key::Handle<Tag, MAX, links::Index>, &T) {
         let value = unsafe { (&*self.value(index)).assume_init_ref() };
         (unsafe { self.key(index) }, value)
     }

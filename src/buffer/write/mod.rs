@@ -16,6 +16,12 @@ pub trait Sink {
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
 
+    /// Appends two successive writes, retaining the first if the second fails.
+    fn write_pair(&mut self, first: &[u8], second: &[u8]) -> Result<(), Self::Error> {
+        self.write_slice(first)?;
+        self.write_slice(second)
+    }
+
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error>;
 
     /// Copies exactly `source` into an empty owner, returning that owner on either outcome.
@@ -38,6 +44,12 @@ pub trait Init: Sink {
     /// Initializes one complete source after capacity admission. A shortfall
     /// leaves the destination unchanged and does not call the initializer.
     fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error>;
+}
+
+impl<W: raw::Writer> Init for W {
+    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
+        raw::initialize(self, source)
+    }
 }
 
 /// Failure to copy an exact source into an empty destination.

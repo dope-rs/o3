@@ -1,14 +1,10 @@
 use std::{cell, marker, mem, ops, pin, ptr};
 
 use crate::{
-    alloc::tail,
-    depot::{
-        arena::pool::{
-            self,
-            recycle::{self, release},
-            shared::{Initialized, Resident},
-        },
-        capacity,
+    depot::arena::pool::{
+        self,
+        recycle::{self, release},
+        shared::{Initialized, Resident},
     },
     mem::rc,
 };
@@ -211,8 +207,8 @@ impl<'a, T> Shared<'a, T> {
 
 impl<'owner, T> Unique<'owner, Resident<T>> {
     pub fn begin(mut self, value: T) -> Unique<'owner, Resident<T>, (), Initialized> {
-        let resident = self.get_mut();
-        unsafe { resident.value.get().write(mem::MaybeUninit::new(value)) };
+        // SAFETY: this unique reservation owns the vacant value field until publication.
+        unsafe { self.entry.as_mut() }.value.value.write(value);
         let this = mem::ManuallyDrop::new(self);
         Unique {
             entry: this.entry,
@@ -229,13 +225,13 @@ impl<T> ops::Deref for Unique<'_, Resident<T>, (), Initialized> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        unsafe { (*self.get().value.get()).assume_init_ref() }
+        unsafe { self.get().get_ref().value.assume_init_ref() }
     }
 }
 
 impl<T> ops::DerefMut for Unique<'_, Resident<T>, (), Initialized> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { (*self.get().value.get()).assume_init_mut() }
+        unsafe { self.entry.as_mut().value.value.assume_init_mut() }
     }
 }
 
@@ -307,36 +303,6 @@ impl<'a, T, C> Terminal<'a, T, C> {
 }
 
 impl<T, C> Entry<T, C> {
-    pub(crate) fn try_new(
-        capacity: capacity::Count,
-        context: C,
-        mut init: impl FnMut(u32) -> T,
-    ) -> Result<tail::raw::Block<recycle::Header<T, C>, Self, capacity::Count>, crate::alloc::Error>
-    {
-        let mut block = tail::Plan::try_new(capacity)?
-            .try_allocate()?
-            .init(recycle::Header {
-                free: cell::Cell::new(ptr::null_mut()),
-                context: mem::ManuallyDrop::new(context),
-            });
-        let indices = 0..capacity.raw();
-        let (header, entries) = block.parts_mut();
-        let mut free: *mut Self = ptr::null_mut();
-        for (index, slot) in indices.zip(entries) {
-            let entry: *mut Self = slot.as_mut_ptr();
-            // SAFETY: this exclusive final slot admits both fields and initializes T once.
-            unsafe {
-                ptr::addr_of_mut!((*entry).value).write(init(index));
-                ptr::addr_of_mut!((*entry).state).write(cell::Cell::new(free.cast()));
-            }
-            free = entry;
-        }
-        // SAFETY: each initialized slot belongs to this retained pinned owner.
-        header.free.set(free);
-        // SAFETY: every admitted slot was initialized once in index order.
-        Ok(unsafe { block.assume_init() })
-    }
-
     pub(in crate::depot::arena::pool) unsafe fn recycle(
         entry: ptr::NonNull<Self>,
         free: &cell::Cell<*mut Self>,

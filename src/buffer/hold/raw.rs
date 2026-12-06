@@ -14,7 +14,7 @@ use crate::{
         segments::{self, ranges},
         storage::{self, Owned, Shared, provided},
     },
-    mem::Rejected,
+    mem::{Rejected, slot},
 };
 
 /// # Safety
@@ -48,6 +48,21 @@ pub unsafe trait Retain<'d>: AsRef<[u8]> + Residency {
         place: &mut MaybeUninit<T>,
     ) -> Result<(), hold::Error> {
         Self::try_copy(view, budget, place)
+    }
+
+    fn try_hold<'a>(
+        view: buffer::View<'_, Self>,
+        budget: &resident::Budget<'d>,
+        policy: hold::Policy,
+        mut place: slot::raw::Vacant<'a, Shared<resident::State<'d>>>,
+    ) -> Result<slot::Occupied<'a, Shared<resident::State<'d>>>, hold::Error> {
+        if policy.can_share(view.len(), &view) {
+            Self::try_retain(view, budget, place.get_mut())?;
+        } else {
+            Self::try_copy(view, budget, place.get_mut())?;
+        }
+        // SAFETY: both Retain operations initialize the supplied slot once on success.
+        Ok(unsafe { place.assume_init() })
     }
 
     fn try_share<T: From<Shared<Owner<'d>>>>(
@@ -259,23 +274,52 @@ impl<'ranges, S: buffer::raw::Source, N: buffer::raw::Length> Set<'ranges, S, N>
 impl<N: buffer::raw::Length> Set<'_, &storage::Shared, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<Option<segments::raw::Data<'d>>, retain::Error> {
-        // SAFETY: this Set admitted the ranges against the owner's full visible extent.
-        unsafe {
-            retain::collect(
-                buffer::View::new(self.source),
-                self.ranges,
-                self.count(),
-                self.len,
-            )
+        Set {
+            source: buffer::View::new(self.source),
+            ranges: self.ranges,
+            len: self.len,
+            thread: self.thread,
         }
+        .try_retain()
     }
 }
 
 impl<N: buffer::raw::Length> Set<'_, buffer::View<'_, storage::Shared>, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<Option<segments::raw::Data<'d>>, retain::Error> {
-        // SAFETY: the Set's offsets start at this view, which borrows exactly this owner.
-        unsafe { retain::collect(self.source, self.ranges, self.count(), self.len) }
+        match self.ranges {
+            [] => Ok(None),
+            &[(start, end)] => {
+                let mut view = self.source;
+                // SAFETY: Set admitted this nonempty subrange of the unchanged view.
+                view.proof = unsafe {
+                    view.proof
+                        .get_unchecked(start.into_usize()..end.into_usize())
+                };
+                let owner: storage::Shared<resident::State<'d>> =
+                    view.try_clone().map_err(retain::Error::Retain)?.into();
+                // SAFETY: retaining the selected range preserves its nonempty extent.
+                Ok(Some(unsafe { storage::raw::present(owner) }.into()))
+            }
+            ranges => {
+                // SAFETY: the set admits at most u32::MAX ranges, and at least two remain.
+                let count = unsafe { NonZero::new_unchecked(self.count().into_raw()) };
+                let block =
+                    ranges::raw::Header::allocate(count).map_err(retain::Error::Metadata)?;
+                let owner = self
+                    .source
+                    .try_clone()
+                    .map_err(retain::Error::Retain)?
+                    .into();
+                // SAFETY: the retained owner has the same origin used to admit all ranges.
+                Ok(Some(
+                    unsafe {
+                        ranges::raw::Owned::initialize(block, owner, ranges, count, self.len)
+                    }
+                    .into(),
+                ))
+            }
+        }
     }
 }
 

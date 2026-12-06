@@ -1,12 +1,6 @@
 //! Allocation accounting tied to a stable generative lifetime root.
 
-use std::{
-    convert::Infallible,
-    mem::{ManuallyDrop, MaybeUninit},
-    num,
-    ops::ControlFlow,
-    ptr::NonNull,
-};
+use std::{convert::Infallible, mem::ManuallyDrop, num, ops::ControlFlow};
 
 use crate::{
     base::cell::region,
@@ -133,10 +127,10 @@ impl<'d> Budget<'d> {
         &self,
         source: &impl bounded::Source,
     ) -> Result<storage::Shared<State<'d>>, alloc::Error<credit::Error>> {
-        let mut owner = MaybeUninit::<storage::Shared<State<'d>>>::uninit();
-        storage::Owned::try_copy(source, self, &mut owner)?;
-        // SAFETY: the original copy initializer wrote this exact output after successful admission.
-        Ok(unsafe { owner.assume_init() })
+        match crate::buffer::raw::Slices::from_source(source) {
+            Some(slices) => Ok(slices.try_init(*self)?.into_buf().into()),
+            None => Ok(storage::Shared::<State<'d>>::new()),
+        }
     }
 
     pub const fn charge(self) -> Charge<'d> {
@@ -208,16 +202,14 @@ impl<'d> Charge<'d> {
 
     pub(in crate::buffer) fn truncate(&mut self, capacity: usize) {
         let capacity = capacity.min(self.capacity);
-        // SAFETY: this charge transfers only its released debit.
-        unsafe { self.budget.release(self.capacity - capacity) };
+        self.budget.core().resident.refund(self.capacity - capacity);
         self.capacity = capacity;
     }
 }
 
 impl Drop for Charge<'_> {
     fn drop(&mut self) {
-        // SAFETY: dropping this charge transfers its complete remaining debit.
-        unsafe { self.budget.release(self.capacity) };
+        self.truncate(0);
     }
 }
 
@@ -229,33 +221,6 @@ impl<'d> From<Charge<'d>> for Budget<'d> {
 
 const _: () = assert!(size_of::<Charge<'static>>() == size_of::<usize>() * 2);
 const _: () = assert!(size_of::<Option<Charge<'static>>>() == size_of::<Charge<'static>>());
-
-impl<'d> crate::buffer::raw::Policy for Budget<'d> {
-    type Failure = credit::Error;
-    type Debit = Charge<'d>;
-
-    fn available(self) -> usize {
-        self.capacity() - self.resident()
-    }
-
-    fn try_acquire(self, amount: num::NonZero<u32>) -> Result<Self::Debit, Self::Failure> {
-        let core = self.core();
-        let amount = num::NonZero::<usize>::MIN.saturating_add(amount.get() as usize - 1);
-        core.resident.try_acquire(amount, core.capacity)?;
-        Ok(Charge {
-            budget: self,
-            capacity: amount.get(),
-        })
-    }
-
-    unsafe fn deallocate(self, pointer: NonNull<u8>, capacity: num::NonZero<u32>) {
-        // SAFETY: terminal ownership transfers this policy's exact debit and allocation once.
-        unsafe {
-            Budget::release(self, capacity.get() as usize);
-            crate::buffer::raw::Header::<Self>::free(pointer.cast(), capacity);
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocError {

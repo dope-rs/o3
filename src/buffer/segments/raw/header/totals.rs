@@ -25,6 +25,8 @@ pub(in crate::buffer::segments::raw) trait Logical: Copy {
         left: &Totals<Self>,
         right: &Totals<Self>,
     ) -> Result<(NonZero<u32>, Self), total::Error>;
+
+    unsafe fn remaining(self, removed: NonZero<u32>) -> Self;
 }
 impl Logical for () {
     fn counts(
@@ -32,6 +34,10 @@ impl Logical for () {
         right: &Totals<Self>,
     ) -> Result<(NonZero<u32>, Self), total::Error> {
         Ok((checked_count(left.nodes, right.nodes)?, ()))
+    }
+
+    unsafe fn remaining(self, _: NonZero<u32>) -> Self {
+        self
     }
 }
 impl Logical for NonZero<u32> {
@@ -43,6 +49,11 @@ impl Logical for NonZero<u32> {
         // SAFETY: each node contributes at least one of the admitted logical spans.
         let nodes = unsafe { NonZero::new_unchecked(left.nodes.get() + right.nodes.get()) };
         Ok((nodes, logical))
+    }
+
+    unsafe fn remaining(self, removed: Self) -> Self {
+        // SAFETY: at least one logical span remains in the partition.
+        unsafe { NonZero::new_unchecked(self.get() - removed.get()) }
     }
 }
 impl From<&segments::raw::Part<'_>> for Totals<NonZero<u32>> {
@@ -82,7 +93,8 @@ impl<L> Descriptor<L> {
         len: usize,
         resident: usize,
     ) {
-        self.totals.nodes = segments::Plural(self.totals.nodes).tail();
+        // SAFETY: this detached head has a live successor in the same partition.
+        self.totals.nodes = unsafe { NonZero::new_unchecked(self.totals.nodes.get() - 1) };
         self.totals.len = unsafe { NonZero::new_unchecked(self.totals.len.get() - len) };
         self.totals.resident -= resident;
         self.links = unsafe { ends::Exclusive::from_ends(next, self.links.tail_raw()) };

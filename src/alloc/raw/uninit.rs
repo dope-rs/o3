@@ -87,21 +87,6 @@ type Arrays<'a, A, B, C, D> = (
     &'a mut [mem::MaybeUninit<D>],
 );
 
-impl<E: alloc::raw::Rows> Uninit<E> {
-    pub(crate) fn try_fill<S>(
-        extent: E,
-        state: S,
-        init: impl Fn(usize) -> (mem::MaybeUninit<E::Root>, E::Tail),
-    ) -> Result<alloc::raw::Block<E, S>, Exhausted> {
-        const { assert!(!mem::needs_drop::<E::Tail>()) };
-        let mut memory = Uninit::try_new(extent)?;
-        // SAFETY: Rows gives equal lengths; the first plane accepts MaybeUninit<Root>.
-        unsafe { memory.write_pair(0, memory.extent.offset(), init) };
-        // SAFETY: Rows gives equal lengths; the loop wrote every tail entry.
-        Ok(unsafe { memory.finish(state, ()) })
-    }
-}
-
 impl<E: alloc::raw::Shape> Uninit<E> {
     pub fn try_from_fn<S>(
         extent: E,

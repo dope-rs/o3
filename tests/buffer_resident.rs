@@ -94,15 +94,17 @@ fn transfers_unique() {
                     .expect("projected extent");
                 let pointer = owner.as_ref().as_ptr();
                 let sibling = owner.try_clone().expect("shared edge");
-                let (owner, activity) = Tracker::measure(|| owner.try_owned());
-                let owner = owner.expect_err("a shared resident stays bound");
-                assert_eq!(activity, [0; 4]);
+                let (owner, activity) = Tracker::activity(|| owner.try_owned());
+                let Err(owner) = owner else {
+                    panic!("a shared resident stays bound");
+                };
+                activity.assert_idle();
                 assert_eq!(budget.resident(), 8);
                 assert_eq!(owner.as_ref().as_ptr(), pointer);
                 drop(sibling);
-                let (owner, activity) = Tracker::measure(|| owner.try_owned());
+                let (owner, activity) = Tracker::activity(|| owner.try_owned());
                 let owner = owner.expect("sole resident transfers");
-                assert_eq!(activity, [0; 4]);
+                activity.assert_idle();
                 assert_eq!(budget.resident(), 0);
                 assert_eq!(owner.as_ref().as_ptr(), pointer);
                 assert_eq!(owner.as_ref(), b"od");
@@ -185,7 +187,9 @@ fn rejects_resident_pool() {
 
             let (detached, count) = Tracker::count(|| shared.try_detach());
             assert_eq!(count, 0);
-            let shared = detached.expect_err("resident ownership must reject zero-copy detachment");
+            let Err(shared) = detached else {
+                panic!("resident owner was detached");
+            };
             let (result, count) = Tracker::count(|| storage::Shared::try_copy(shared.as_ref()));
             let escaped = result.expect("resident bytes must copy into plain storage");
 
@@ -209,15 +213,13 @@ fn rejects_reuse() {
     for capacity in [0, 4, 16] {
         region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
             let domain = domain.get_mut();
-            let result = domain.try_budget(capacity, token.proof());
-            let cause = result.expect_err("a forgotten charge must prevent domain reuse");
             assert_eq!(
-                cause,
-                resident::Reuse {
+                domain.try_budget(capacity, token.proof()).err(),
+                Some(resident::Reuse {
                     retained: num::NonZero::<usize>::MIN.saturating_add(7),
                     previous: 8,
                     requested: capacity,
-                }
+                })
             );
         });
     }
@@ -235,9 +237,8 @@ fn rejects_growth() {
             {
                 let second = (budget.try_charge(3)).expect("the remaining three bytes must fit");
                 assert_eq!(second.capacity(), 3);
-                let result = first.try_resize(8);
-                let error = result.expect_err("an additional byte must exceed the full budget");
-                assert_eq!(error.into_parts(), (num::NonZero::<usize>::MIN, 0));
+                assert!(matches!(first.try_resize(8), Err(error) if
+                    error.into_parts() == (num::NonZero::<usize>::MIN, 0)));
                 assert_eq!((first.capacity(), budget.resident()), (7, 10));
             }
             assert_eq!(first.try_resize(9), Ok(()));
@@ -343,12 +344,12 @@ fn response_retains_source() {
                             let pointer = source.as_ref().as_ptr();
                             let mut retained =
                                 mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-                            let (result, activity) = Tracker::measure(|| {
+                            let (result, activity) = Tracker::activity(|| {
                                 staging::Buf::try_retain(View::new(&source), &budget, &mut retained)
                             });
                             result.expect("retain exact response source");
                             let retained = unsafe { retained.assume_init() };
-                            assert_eq!(activity, [0; 4]);
+                            activity.assert_idle();
                             assert_eq!(retained.as_ref().as_ptr(), pointer);
                             source.clear();
                             (retained, pointer)

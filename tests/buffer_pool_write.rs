@@ -2,10 +2,7 @@ pub mod common;
 
 use std::mem::MaybeUninit;
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    buffer::domain::Capacity,
-};
+use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::buffer::{
     self, bytes, pool,
     write::{self, Commit, Sink, consume::Consume},
@@ -142,10 +139,7 @@ fn bounds_admitted_writes() {
         .write_slices([b"g", b"hi"])
         .as_ref()
         .expect("required fixture outcome");
-    let result = limit.write_slices([b"j", b"kl"]);
-    let error = result.expect_err("physical capacity does not authorize a larger quota");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (3, 2));
+    Capacity(2).rejects(limit.write_slices([b"j", b"kl"]), 3);
     assert_eq!(limit.remaining(), 2);
     drop(pool);
     let (mut span, identity) = limit.into_parts();
@@ -193,11 +187,7 @@ fn admits_before_acquiring() {
         limit
             .write_slice(b"abc")
             .expect("the first three bytes fit");
-        let error = limit
-            .write_slice(b"def")
-            .expect_err("the remaining quota is smaller than physical capacity");
-        let (required, room) = error.into_parts();
-        assert_eq!((required.get(), room), (3, 2));
+        Capacity(2).rejects(limit.write_slice(b"def"), 3);
         assert_eq!((limit.remaining(), limit.as_ref()), (2, &b"abc"[..]));
         limit.write_slice(b"de").expect("the last two bytes fit");
         assert_eq!(limit.remaining(), 0);
@@ -242,10 +232,7 @@ fn appends_in_place() {
     cursor
         .try_consume(8)
         .expect("the initialized head and body must fit");
-    let result = cursor.try_consume(usize::MAX);
-    let error = result.expect_err("an oversized consume must preserve the initialized suffix");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (usize::MAX, 4));
+    Capacity(4).rejects(cursor.try_consume(usize::MAX), usize::MAX);
     assert_eq!(cursor.as_ref(), b"tail");
     cursor.as_mut().copy_from_slice(b"TAIL");
     let append = (cursor.try_append(b"0123456789ab"))
@@ -258,7 +245,7 @@ fn appends_in_place() {
     cursor
         .write_slice(b"new")
         .expect("the empty cursor must fit three bytes");
-    assert!(scope.finish() == Activity::default());
+    scope.finish().assert_idle();
     assert_eq!(cursor.as_ref(), b"new");
 }
 
@@ -276,7 +263,7 @@ fn fills_in_place() {
         fill.finish(bytes::Prefix::from(&source));
         head[0] = b'H';
     }
-    assert!(scope.finish() == Activity::default());
+    scope.finish().assert_idle();
     assert_eq!(&cursor.as_ref()[..4], b"Head");
     assert_eq!(&cursor.as_ref()[4..31], &[b's'; 27]);
     assert_eq!(cursor.as_ref()[31], b'T');
@@ -304,7 +291,7 @@ fn retains_beyond_pool() {
                 assert_eq!(retained.as_ref().as_ptr(), pointer);
                 retained
             };
-            assert!(scope.finish() == Activity::default());
+            scope.finish().assert_idle();
             assert_eq!(budget.resident(), 0);
             let ((), freed) = Tracker::activity(move || assert_eq!(retained.as_ref(), b"ayloa"));
             assert_eq!(freed.allocations, 0);

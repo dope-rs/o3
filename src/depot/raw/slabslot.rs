@@ -91,6 +91,17 @@ impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
     }
 }
 
+impl<T, G: Copy, R: Copy> SlabSlot<T, G, convert::Infallible, R> {
+    /// # Safety
+    /// The exact shared store loan keeps this slot's occupied value immutable for the returned borrow.
+    pub(in crate::depot) unsafe fn occupied(&self) -> Option<&T> {
+        match self.metadata.state.get() {
+            slab::State::Occupied => Some(unsafe { self.value() }),
+            _ => None,
+        }
+    }
+}
+
 pub(in crate::depot) struct SlabCapacity<T, G: Copy, B: Copy, R: Copy> {
     pub(in crate::depot) count: capacity::Count,
     slot: SlotMarker<SlabSlot<T, G, B, R>>,
@@ -182,26 +193,5 @@ where
         let index = unsafe { links::Index::new_raw(index) };
         // SAFETY: the original projection retains this initialized slot's shared loan.
         unsafe { self.core.read(index) }
-    }
-}
-
-// SAFETY: the exact exclusive pinned loan remains in Anchored until its consuming transition.
-unsafe impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, S>
-    crate::depot::raw::Project<u32>
-    for Pin<&'a mut slab::Pinned<T, Tag, MAX, RECYCLE, PARTITIONS, S>>
-where
-    cycle::Mode<RECYCLE>: Policy,
-    S: slab::Storage,
-{
-    type Output = slab::raw::Anchored<'a, T, Tag, MAX, RECYCLE, PARTITIONS, S>;
-
-    unsafe fn project(self, index: u32) -> Self::Output {
-        // SAFETY: a live slot is below the retained capacity, which excludes the sentinel.
-        let index = unsafe { links::Index::new_raw(index) };
-        let store = self.into_ref().get_ref();
-        // SAFETY: the original projection retains this exclusive pinned slot.
-        let entry = unsafe { store.core.project(index) };
-        // SAFETY: the live projection retains the original exclusive pinned store loan.
-        unsafe { slab::raw::Anchored::pinned(entry) }
     }
 }

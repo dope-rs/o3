@@ -2,10 +2,7 @@ use std::ops;
 
 use crate::{
     base::num::bounded,
-    buffer::{
-        self,
-        bytes::{self, bounded::Value},
-    },
+    buffer::{self, bytes},
 };
 
 /// An unchecked value awaiting its caller-owned extent proof.
@@ -42,13 +39,10 @@ impl<S: ?Sized> Input<buffer::View<'_, S>> {
     }
 }
 
-impl<T: AsRef<[u8]>> Input<T> {
-    pub(in crate::buffer) fn count(
-        value: &Value<T>,
-    ) -> bounded::raw::U32<0, { super::MAX as u32 }> {
-        let len = value.as_ref().len();
-        // SAFETY: admission proves this stable extent fits the signed byte count
-        // domain, so conversion preserves the exact u32 value.
-        unsafe { bounded::raw::U32::from_proven(len as u32) }
-    }
+pub(in crate::buffer::bytes) const fn count<const MAX: usize, const END: u32>(
+    prefix: bytes::Prefix<'_, MAX>,
+) -> bounded::raw::U32<0, END> {
+    const { assert!(MAX <= END as usize) };
+    // SAFETY: the immutable prefix retains len <= MAX <= END.
+    unsafe { bounded::raw::U32::from_proven(prefix.as_slice().len() as u32) }
 }

@@ -10,9 +10,11 @@ pub trait Ext<T> {
 
 impl<T> Ext<T> for [T] {
     fn split_while(&self, mut test: impl FnMut(&T) -> bool) -> (&[T], &[T]) {
-        let end = self.iter().take_while(|value| test(value)).count();
-        // SAFETY: this traversal counts a prefix of this unchanged borrowed slice.
-        unsafe { self.split_at_unchecked(end) }
+        let end = self
+            .iter()
+            .position(|value| !test(value))
+            .unwrap_or(self.len());
+        self.split_at(end)
     }
 
     fn copy_tail(&mut self, start: usize) -> Option<&mut [T]>

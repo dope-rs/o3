@@ -1,12 +1,32 @@
 use std::{num::NonZero, ops};
 
 use crate::base::{marker::ThreadBound, num::bounded};
+use crate::buffer::{self, bytes::scope};
 
 /// # Safety
 /// Self must be invariant in `'id` and bind its bounds to that exact source.
 /// Every matching view keeps its origin and extent, with `start <= end <= source.len()`.
 pub unsafe trait Select<'id>: Sized {
     fn bounds(self) -> ops::Range<usize>;
+}
+
+pub(super) fn get<'a, 'id>(
+    source: scope::View<'a, 'id>,
+    proof: impl Select<'id>,
+) -> (&'a [u8], scope::Range<'id>) {
+    let bounds = proof.bounds();
+    // SAFETY: Select binds the bounds to this exact immutable source identity.
+    let bytes = unsafe { source.bytes.get_unchecked(bounds.clone()) };
+    (bytes, scope::Range::new(source, bounds))
+}
+
+pub(super) fn project<'id, S: buffer::raw::Store>(
+    mut owner: scope::Owner<'id, S>,
+    range: scope::Range<'id>,
+) -> S {
+    // SAFETY: the generative identity pairs this selection with its original exclusive storage.
+    S::project(unsafe { buffer::raw::Input::from_parts(&mut owner.storage, range.into_inner()) });
+    owner.storage
 }
 
 /// One exclusive source with an admitted first byte, fixed window and trailing sample.

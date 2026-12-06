@@ -5,10 +5,7 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{cell::Cell, num::NonZero};
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    buffer::Counted,
-};
+use common::{alloc::system::Tracker, buffer::Counted};
 use o3::buffer::{
     self, Residency as _,
     hold::{Charge, Overflow},
@@ -32,8 +29,7 @@ fn validates_at_source() {
     assert_eq!(source.reads.get(), Some(2));
     assert_eq!(plan.as_slice(), b"abc");
     assert_eq!(plan.as_slice().as_ptr(), source.bytes.as_ptr());
-    let (split, activity) = Tracker::activity(|| plan.try_split::<2>());
-    assert!(activity == Activity::default());
+    let split = Tracker::assert_idle(|| plan.try_split::<2>());
     let (head, tail) = split.expect("the two-byte header fits");
     assert_eq!(head, b"ab");
     assert_eq!(head.as_ptr(), source.bytes.as_ptr());
@@ -85,7 +81,7 @@ fn consume_own_prefix() {
         Ok::<_, scope::Error>(())
     });
     result.as_ref().expect("required fixture outcome");
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     assert_eq!(source.as_ref(), b"def");
     assert_eq!(source.as_ref().as_ptr(), start.wrapping_add(3));
 
@@ -111,7 +107,7 @@ fn consume_keeps_source() {
     let mut view = buffer::View::new(&source)
         .try_get(1..5)
         .expect("the middle four bytes fit");
-    let ((), activity) = Tracker::activity(|| {
+    Tracker::assert_idle(|| {
         view.try_consume(1)
             .expect("one byte fits the selected view");
         let result = view.try_consume(usize::MAX);
@@ -126,7 +122,6 @@ fn consume_keeps_source() {
             .expect("an empty view admits an empty prefix");
         assert!(view.is_empty());
     });
-    assert!(activity == Activity::default());
     assert_eq!(source.as_ref(), b"abcdef");
 }
 

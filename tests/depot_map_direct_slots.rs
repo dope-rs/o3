@@ -23,7 +23,7 @@ fn keeps_allocation_bounds() {
 
     let first = Handle::from_parts(Parts::new(0, Generation::MIN));
     let last = Handle::from_parts(Parts::new(256, Generation::MIN));
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for (key, value) in [(first, 3), (last, 7)] {
             slots
                 .select(key)
@@ -49,7 +49,6 @@ fn keeps_allocation_bounds() {
             3
         );
     });
-    assert_eq!(counts, [0; 4]);
 
     let ((), counts) = Tracker::measure(move || {
         assert_eq!(slots.len(), 1);
@@ -57,12 +56,11 @@ fn keeps_allocation_bounds() {
     });
     assert_eq!(counts, [0, 0, 1, bytes]);
 
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let empty = Table::<Handle, u64>::try_new(capacity::Count::EMPTY).expect("empty table");
         assert!(empty.is_empty());
         assert_eq!(empty.capacity(), 0);
     });
-    assert_eq!(counts, [0; 4]);
 }
 
 #[test]
@@ -80,7 +78,7 @@ fn retains_removed_slot() {
         .and_then(ControlFlow::continue_value)
         .expect("the selected slot must be vacant")
         .insert(Counted(&drops));
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let occupied = (slots.select(key).ok().and_then(ControlFlow::break_value))
             .expect("the inserted key must remain occupied");
         let (vacant, value) = occupied.take();
@@ -88,7 +86,6 @@ fn retains_removed_slot() {
         assert_eq!(drops.get(), Some(0));
         vacant.insert(value);
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(slots.len(), 1);
     assert!(slots.get(key).is_some());
     slots.clear();
@@ -234,7 +231,8 @@ fn matches_churn_model() {
         );
     }
 
-    for (index, expected) in model.iter().enumerate() {
-        assert!(slots.entry_at(index).map(|(key, value)| (key, *value)) == *expected);
-    }
+    let keys = (0..CAPACITY).map(|index| slots.key_at(index));
+    assert!(keys.eq(model.iter().map(|slot| slot.map(|entry| entry.0))));
+    let values = model.iter().flatten().map(|(_, value)| value);
+    assert!(slots.values().eq(values));
 }

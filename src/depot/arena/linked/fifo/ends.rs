@@ -2,7 +2,10 @@
 
 use std::{cell, mem};
 
-use crate::depot::{self, arena::linked::fifo};
+use crate::depot::{
+    self,
+    arena::linked::fifo::{self, sealed},
+};
 
 /// Move-only ownership of one external forward chain.
 #[repr(transparent)]
@@ -88,7 +91,7 @@ impl<L: depot::raw::Link> Exclusive<L> {
     }
 
     pub fn push_back(proof: fifo::Insertion<&mut Self, L::Item, false>) {
-        let (owner, link, empty) = depot::raw::inserted::<L, _, false>(proof);
+        let (owner, link, empty) = sealed::inserted::<L, _, false>(proof);
         publish::<false, _>(cell::Cell::from_mut(&mut owner.0), link, link, empty);
     }
 }
@@ -121,12 +124,12 @@ impl<L: depot::raw::Link> Cell<L> {
     }
 
     pub fn push_front(proof: fifo::Insertion<&Self, L::Item, true>) {
-        let (owner, link, empty) = depot::raw::inserted::<L, _, true>(proof);
+        let (owner, link, empty) = sealed::inserted::<L, _, true>(proof);
         publish::<true, _>(&owner.0, link, link, empty);
     }
 
     pub fn push_back(proof: fifo::Insertion<&Self, L::Item, false>) {
-        let (owner, link, empty) = depot::raw::inserted::<L, _, false>(proof);
+        let (owner, link, empty) = sealed::inserted::<L, _, false>(proof);
         publish::<false, _>(&owner.0, link, link, empty);
     }
 

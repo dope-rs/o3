@@ -3,7 +3,7 @@ use std::{mem, num::NonZero, ops};
 use crate::{
     alloc,
     buffer::{
-        self, pool, resident, segments, storage,
+        self, pool, resident, storage,
         write::{self, Append, Sink as _, consume},
     },
     mem::{Rejected, rc},
@@ -164,8 +164,11 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
         NonEmpty(buffer::View::new(&self.0)).try_retain()
     }
 
-    pub(in crate::buffer) fn tail(&mut self, amount: usize) -> Option<segments::Tail<'_, T>> {
-        segments::Tail::new(&mut self.0, amount)
+    pub(in crate::buffer) fn tail(
+        &mut self,
+        amount: usize,
+    ) -> Option<buffer::raw::Input<&mut T, ops::RangeTo<usize>>> {
+        buffer::raw::strict_prefix(&mut self.0, amount)
     }
 }
 

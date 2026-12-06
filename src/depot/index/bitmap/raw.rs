@@ -45,8 +45,12 @@ impl<W: bitmap::Width, S: crate::depot::raw::Words<W>> Row<S, (), (), W> {
     pub(in crate::depot) unsafe fn new(source: S, index: usize) -> Self {
         // SAFETY: the retained u32 domain bounds the nonzero encoded position.
         let index = unsafe { NonZero::new_unchecked(index as u32 + 1) };
-        // SAFETY: the same retained domain admits this one-based row position.
-        Self::from_source(unsafe { crate::depot::raw::Proof::new((source, index)) })
+        Self {
+            source,
+            index,
+            plane: (),
+            phase: marker::PhantomData,
+        }
     }
 }
 
@@ -97,12 +101,7 @@ impl<'a, W: bitmap::Width, S: crate::depot::raw::Bitmap<W>> Row<&'a mut S, (), (
         self,
         plane: S::Plane,
     ) -> Result<Mutable<'a, S, Occupied, W>, Mutable<'a, S, Absent, W>> {
-        let entry: Row<_, _, (), W> = Row {
-            source: self.source,
-            index: self.index,
-            plane,
-            phase: marker::PhantomData,
-        };
+        let entry = self.with_plane(plane);
         if entry.contains(plane) {
             Ok(entry.with_phase())
         } else {
@@ -127,7 +126,16 @@ impl<S, P, M, W> Row<S, P, M, W> {
         self.index
     }
 
-    pub(in crate::depot) fn with_phase<N>(self) -> Row<S, P, N, W> {
+    pub(in crate::depot::index) fn with_plane<N>(self, plane: N) -> Row<S, N, (), W> {
+        Row {
+            source: self.source,
+            index: self.index,
+            plane,
+            phase: marker::PhantomData,
+        }
+    }
+
+    pub(in crate::depot::index) fn with_phase<N>(self) -> Row<S, P, N, W> {
         Row {
             source: self.source,
             index: self.index,
@@ -163,6 +171,25 @@ pub struct Absent;
 
 /// A completed removal retaining its original bounded row and source plane.
 pub struct Removed;
+
+pub(in crate::depot::index) fn pop_from<W: bitmap::Width, S: crate::depot::raw::Words<W>>(
+    source: S,
+    plane: S::Plane,
+    start: usize,
+) -> Option<Row<S, S::Plane, Removed, W>> {
+    let level = Level::new(&source, plane);
+    let (index, current) = level
+        .find(start)
+        .or_else(|| if start == 0 { None } else { level.find(0) })?;
+    // SAFETY: find returned this exact leaf; the source cannot change before the write.
+    unsafe { level.write::<false>(index.get() as usize - 1, current) };
+    Some(Row {
+        source,
+        index,
+        plane,
+        phase: marker::PhantomData,
+    })
+}
 
 pub(in crate::depot::index::bitmap) struct Level<'a, W: bitmap::Width> {
     words: &'a [bitmap::Word<W>],
@@ -240,11 +267,7 @@ impl<'a, W: bitmap::Width> Level<'a, W> {
 
     /// # Safety
     /// `index` belongs to this exact source and `current` is its unchanged leaf word.
-    pub(in crate::depot::index::bitmap) unsafe fn write<const SET: bool>(
-        &self,
-        mut index: usize,
-        mut current: W,
-    ) {
+    unsafe fn write<const SET: bool>(&self, mut index: usize, mut current: W) {
         let mut words = self.words;
         // SAFETY: a retained row is strictly below bits, so the domain is nonempty.
         let mut count = unsafe { NonZero::new_unchecked(self.bits) };

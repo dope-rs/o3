@@ -1,6 +1,21 @@
 use std::num::NonZero;
 
-use crate::depot::arena::linked;
+use crate::{
+    buffer::{self, segments::scatter::Take},
+    depot::arena::linked,
+};
+
+pub(super) fn next<'data, C: buffer::raw::Scatter<'data>, const MAX: usize>(
+    take: &mut Take<'_, 'data, C, MAX>,
+) -> Option<buffer::raw::Chunk<'data, MAX>> {
+    const { assert!(MAX > 0) };
+    let cap = NonZero::new(take.remaining.min(MAX))?;
+    // SAFETY: the exclusive cursor borrow retains this admitted prefix.
+    // Exact advancement consumes at most cap, which fits both remaining counts.
+    let chunk = unsafe { take.cursor.advance(cap) };
+    take.remaining -= chunk.len().get();
+    Some(chunk)
+}
 
 /// A movable traversal checkpoint containing no borrowed addresses.
 /// Prefix removal requires rebasing before the same source is resumed.

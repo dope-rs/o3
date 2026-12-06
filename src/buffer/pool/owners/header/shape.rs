@@ -1,4 +1,4 @@
-use std::{alloc::Layout, marker, num};
+use std::{marker, num};
 
 use crate::{
     alloc,
@@ -20,7 +20,7 @@ impl<L: Into<pool::Layout>> Shape<owners::Plain<L>> {
         Self {
             slots: public.slots(),
             capacity: public.capacity(),
-            data_offset: pool::Layout::offset(public.slots()),
+            data_offset: pool::Layout::offset::<owners::Plain>(public.slots()),
             kind: marker::PhantomData,
         }
     }
@@ -35,13 +35,12 @@ impl Shape<owners::Resident<'_>> {
         let capacity = public.capacity().get();
         let count = u128::from(slots);
         let bytes = count * u128::from(capacity);
-        let cells = count * size_of::<owners::raw::Slot<owners::Resident<'_>>>() as u128;
-        let plain = size_of::<owners::Header>() as u128 + cells;
-        let rooted = plain + size_of::<owners::Accounts>() as u128;
+        let cells = pool::Layout::offset::<owners::Resident<'_>>(slots);
+        let accounts =
+            size_of::<owners::Accounts>() + tally as usize * size_of::<owners::Account>();
+        let offset = cells.saturating_add(accounts);
         let max = alloc::raw::Layout::<owners::Header>::MAX;
-        let items = u128::from(tally) * size_of::<owners::Account>() as u128;
-        let offset = rooted + items;
-        if offset + bytes > max {
+        if offset.get() as u128 + bytes > max {
             return Err(pool::LayoutError::AccountedData {
                 slots,
                 capacity,
@@ -51,8 +50,7 @@ impl Shape<owners::Resident<'_>> {
         Ok(Self {
             slots,
             capacity: public.capacity(),
-            // SAFETY: the validated extent includes its nonempty Header prefix.
-            data_offset: unsafe { num::NonZero::new_unchecked(offset as usize) },
+            data_offset: offset,
             kind: marker::PhantomData,
         })
     }
@@ -70,14 +68,6 @@ impl<K: crate::buffer::raw::Backing> Shape<K> {
 }
 
 impl<K> Shape<K> {
-    pub(in crate::buffer::pool::owners) const fn allocation(&self) -> Layout {
-        let bytes = self.slots as usize * self.capacity.get() as usize;
-        let align = num::NonZero::<usize>::MIN.saturating_add(align_of::<owners::Header>() - 1);
-        // SAFETY: the closed constructors admit the complete slot product,
-        // metadata extent and padded Header alignment together.
-        unsafe { alloc::raw::Layout::<u8>::at(self.data_offset.get(), bytes, align).pad_to_align() }
-    }
-
     pub(in crate::buffer::pool::owners) const fn slots(&self) -> u32 {
         self.slots
     }

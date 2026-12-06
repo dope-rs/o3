@@ -25,7 +25,7 @@ impl<T, E: alloc::raw::Extent> Plan<T, E> {
         state: S,
     ) -> Result<array::raw::Block<mem::MaybeUninit<T>, E, S>, alloc::Exhausted> {
         Ok(array::raw::Block {
-            pointer: alloc::raw::LayoutExt::try_allocate(self.layout())?,
+            pointer: alloc::raw::LayoutExt::try_allocate(array::raw::layout(&self))?,
             extent: self.extent,
             state,
         })
@@ -33,11 +33,6 @@ impl<T, E: alloc::raw::Extent> Plan<T, E> {
 
     pub const fn extent(&self) -> &E {
         &self.extent
-    }
-
-    fn layout(&self) -> Layout {
-        // SAFETY: admission proves this exact T and immutable extent fit.
-        unsafe { alloc::raw::Layout::<T>::layout(self.extent.len()) }
     }
 }
 
@@ -68,18 +63,14 @@ impl<T> Plan<T, usize> {
 
     /// Allocates an empty vector while retaining this plan's checked capacity.
     pub fn try_vec(self) -> Result<Vec<T>, alloc::Exhausted> {
-        let pointer = alloc::raw::LayoutExt::try_allocate::<T>(self.layout())?;
-        // SAFETY: this exact T and extent were validated; Vec receives the
-        // sole allocation with no initialized elements, including for a ZST.
-        Ok(unsafe { Vec::from_raw_parts(pointer.as_ptr(), 0, self.extent) })
+        self.try_allocate(()).map(array::raw::spare)
     }
 }
 
 impl Plan<u8, usize> {
     /// Allocates an empty UTF-8 string with the already checked byte capacity.
     pub fn try_string(self) -> Result<String, alloc::Exhausted> {
-        // SAFETY: try_vec transfers an empty vector, which is valid UTF-8.
-        Ok(unsafe { String::from_utf8_unchecked(self.try_vec()?) })
+        self.try_allocate(()).map(array::raw::empty)
     }
 }
 

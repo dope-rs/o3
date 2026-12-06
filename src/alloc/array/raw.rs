@@ -1,4 +1,4 @@
-use std::{mem, ops, ptr, slice};
+use std::{alloc::Layout, mem, ops, ptr, slice};
 
 use crate::alloc::{self, array};
 
@@ -40,8 +40,10 @@ impl<T, E: alloc::raw::Extent, S> Block<mem::MaybeUninit<T>, E, S> {
     }
 
     /// Initializes every element without requiring its storage index.
-    pub fn repeat_with(self, mut make: impl FnMut() -> T) -> Block<T, E, S> {
-        self.init(|_| make())
+    pub fn repeat_with(mut self, mut make: impl FnMut() -> T) -> Block<T, E, S> {
+        self.fill_with(|| mem::MaybeUninit::new(make()));
+        // SAFETY: the generator initialized the entire owned extent.
+        unsafe { self.assume_init() }
     }
 }
 
@@ -97,13 +99,76 @@ impl<T> Block<T, usize, ()> {
 
     /// Transfers the initialized allocation without copying its elements.
     pub fn into_vec(self) -> Vec<T> {
-        let block = mem::ManuallyDrop::new(self);
-        let len = *block.extent();
-        // SAFETY: the consumed block owns exactly len initialized T values in
-        // the standard allocator's matching array layout. Its unit state has
-        // no drop obligation; empty and zero-sized arrays retain aligned storage.
-        unsafe { Vec::from_raw_parts(block.pointer.as_ptr(), len, len) }
+        let slice = into_slice(self);
+        // SAFETY: this exact allocation's complete initialized length is also its capacity.
+        unsafe { Vec::from_raw_parts(slice.cast(), slice.len(), slice.len()) }
     }
+}
+
+pub(in crate::alloc) fn boxed<T>(block: Block<T, usize, ()>) -> Box<[T]> {
+    // SAFETY: the unit-state block transfers its entire initialized allocation,
+    // including the aligned empty representation, to its matching Box layout.
+    unsafe { Box::from_raw(into_slice(block)) }
+}
+
+fn into_slice<T>(block: Block<T, usize, ()>) -> *mut [T] {
+    let block = mem::ManuallyDrop::new(block);
+    ptr::slice_from_raw_parts_mut(block.pointer.as_ptr(), block.extent)
+}
+
+pub(super) fn layout<T, E: alloc::raw::Extent>(plan: &array::Plan<T, E>) -> Layout {
+    // SAFETY: the typed plan retains the checked array layout for its immutable extent.
+    unsafe { alloc::raw::Layout::<T>::layout(plan.extent().len()) }
+}
+
+pub(super) fn spare<T>(block: Block<mem::MaybeUninit<T>, usize>) -> Vec<T> {
+    let slice = into_slice(block);
+    // SAFETY: the whole typed allocation is spare capacity with zero published elements.
+    unsafe { Vec::from_raw_parts(slice.cast(), 0, slice.len()) }
+}
+
+pub(super) fn empty(block: Block<mem::MaybeUninit<u8>, usize>) -> String {
+    // SAFETY: the reserved vector publishes no bytes, which is valid UTF-8.
+    unsafe { String::from_utf8_unchecked(spare(block)) }
+}
+
+pub(in crate::alloc) fn try_uninit<T>() -> Result<Box<mem::MaybeUninit<T>>, alloc::Exhausted> {
+    let data = alloc::raw::LayoutExt::try_allocate(Layout::new::<T>())?;
+    // SAFETY: the allocation has T's exact layout, including an aligned dangling pointer for a ZST.
+    Ok(unsafe { Box::from_raw(data.as_ptr()) })
+}
+
+pub(in crate::alloc) fn try_fixed<T, const N: usize>()
+-> Result<Box<[mem::MaybeUninit<T>; N]>, alloc::Exhausted> {
+    let data = try_uninit::<[mem::MaybeUninit<T>; N]>()?;
+    // SAFETY: every element of this fixed array may remain uninitialized.
+    Ok(unsafe { data.assume_init() })
+}
+
+pub(in crate::alloc) fn try_repeat<T: Copy, const N: usize>(
+    value: T,
+) -> Result<Box<[T; N]>, alloc::Exhausted> {
+    let mut data = try_fixed::<T, N>()?;
+    data.fill(mem::MaybeUninit::new(value));
+    // SAFETY: all N elements are initialized in the allocation with the same layout as [T; N].
+    Ok(unsafe { Box::from_raw(Box::into_raw(data).cast::<[T; N]>()) })
+}
+
+pub(in crate::alloc) fn try_copy<T: Copy>(
+    source: &[T],
+) -> Result<Block<T, usize>, alloc::Exhausted> {
+    let mut block = array::Plan::from_slice(source).try_allocate(())?;
+    if mem::size_of_val(source) != 0 {
+        block.write_copy_of_slice(source);
+    }
+    // SAFETY: the slice's plan supplied the exact extent and the copy initialized it in full.
+    Ok(unsafe { block.assume_init() })
+}
+
+pub(in crate::alloc) fn try_string(source: &str) -> Result<String, alloc::Exhausted> {
+    let bytes = try_copy(source.as_bytes())?.into_vec();
+    // SAFETY: the complete allocation is an exact copy of this valid UTF-8 string.
+    Ok(unsafe { String::from_utf8_unchecked(bytes) })
 }
 
 impl<T, E: alloc::raw::Extent, S> ops::Deref for Block<T, E, S> {

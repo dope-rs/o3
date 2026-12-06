@@ -289,7 +289,7 @@ pub struct Cursor<'a, T, Tag> {
 impl<'a, T, Tag> Cursor<'a, T, Tag> {
     /// # Safety
     /// The state owns one acyclic live partition in this exact store.
-    pub(in crate::depot::arena::linked) const unsafe fn new(
+    pub(in crate::depot) const unsafe fn new(
         store: &'a Store<T>,
         state: &'a mut head::List<Tag>,
     ) -> Self {
@@ -377,12 +377,13 @@ pub struct Entry<'a, 'b, T, Tag> {
 
 impl<'a, 'b, T, Tag> Entry<'a, 'b, T, Tag> {
     /// # Safety
-    /// The state owns a nonempty acyclic live partition in this exact store.
-    pub(in crate::depot::arena::linked) const unsafe fn new(
+    /// The state owns one acyclic live partition in this exact store.
+    pub(in crate::depot) unsafe fn new(
         store: &'a Store<T>,
         state: &'b mut head::List<Tag>,
-    ) -> Self {
-        Self { store, state }
+    ) -> Option<Self> {
+        state.head.get()?;
+        Some(Self { store, state })
     }
 
     pub fn get(&self) -> &T {

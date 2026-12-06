@@ -1,12 +1,15 @@
 use std::{marker, mem};
 
-use crate::depot::{arena::slab::key, queue::links};
+use crate::depot::{
+    arena::slab::key,
+    queue::{indexed::keyed, links},
+};
 
 /// One independently linkable hook tied to a complete generation-bearing key.
 #[repr(transparent)]
 pub struct Link<K: crate::depot::raw::Address, P = ()> {
     pub(super) raw: links::Hook,
-    invariant: Domain<K, P>,
+    invariant: keyed::Domain<K, P>,
 }
 
 impl<K: crate::depot::raw::Address, P> Link<K, P> {
@@ -28,5 +31,3 @@ impl<K: crate::depot::raw::Address, P> From<links::Index> for Link<K, P> {
 const _: () = {
     assert!(mem::size_of::<Link<key::Handle>>() == 2 * mem::size_of::<u32>());
 };
-
-type Domain<K, P> = marker::PhantomData<fn(K, P) -> (K, P)>;

@@ -1,4 +1,4 @@
-use std::{ptr, slice};
+use std::{cell, ptr, slice};
 
 use crate::{
     alloc,
@@ -28,9 +28,7 @@ impl<T, S, C: crate::depot::raw::Count> QueueBlock<T, S, C> {
             .bundle()
             .try_tail::<crate::depot::raw::QueueSlot<S>>(counted.get())?;
         let fields = bundle.try_allocate()?;
-        for index in 0..counted.raw() {
-            // SAFETY: the exclusive u32 count keeps every lane below the END sentinel.
-            let index = unsafe { links::Index::new_usize(index as usize) };
+        for index in links::Index::positions(counted.raw()) {
             let state = init(index);
             // SAFETY: every lane is initialized once before this owner is published.
             unsafe {
@@ -52,6 +50,12 @@ impl<T, S, C: crate::depot::raw::Count> QueueBlock<T, S, C> {
     }
     pub(in crate::depot) const fn count(&self) -> C {
         self.lanes
+    }
+
+    pub(in crate::depot) fn cells(&self) -> &[cell::UnsafeCell<crate::depot::raw::QueueSlot<S>>] {
+        // SAFETY: these initialized slots retain their transparent cell layout.
+        // A fair lane lends a slot's contents only under its matching region token.
+        unsafe { slice::from_raw_parts(self.slots.as_ptr().cast(), self.lanes.count().get()) }
     }
 
     pub(in crate::depot) fn slots(&self) -> &[crate::depot::raw::QueueSlot<S>] {

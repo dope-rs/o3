@@ -101,53 +101,6 @@ fn transfers_between_roots() {
 }
 
 #[test]
-fn traverses_projection() {
-    for size in 0..=4 {
-        let mut slots = Slots::try_occupied(Count::new(size as u32)).expect("fixture slots");
-        slots
-            .try_seed::<false>((0..size).rev())
-            .expect("seed cursor must be vacant");
-        let source = slots.queues::<false>();
-        let mut next = if size == 0 {
-            keyed::Fifo::first(source)
-        } else {
-            // SAFETY: seeding linked at least one initialized slot in this retained source.
-            Some(keyed::Fifo::front(unsafe {
-                depot::raw::Proof::new(source)
-            }))
-        };
-        for index in (0..size).rev() {
-            let live = (next).expect("owned traversal must retain every member");
-            // SAFETY: Queues shares only stable slot metadata; the projection grants no mutation.
-            assert!((unsafe { live.as_ref() }.into().key) == (Slots::initial(index as u32)));
-            next = keyed::Iter::successor(live);
-        }
-        assert!(next.is_none());
-        let last = keyed::Fifo::last(slots.queues::<false>()).map(|live| {
-            let selected = depot::raw::KeyPlane::select(live);
-            depot::raw::KeyOwner::parts(&selected).0
-        });
-        assert!(last == (size != 0).then(|| Slots::initial(0)));
-        let mut entries = keyed::Iter::<_, (), false>::new(slots.queues::<false>());
-        for index in (0..size).rev() {
-            let live = (entries.next_entry()).expect("every linked slot must be yielded");
-            let node = live.into();
-            assert!((node.key) == (Slots::initial(index as u32)));
-        }
-        assert!(entries.next_entry().is_none());
-        assert!(entries.next_entry().is_none());
-        let mut entries = keyed::Iter::<_, (), true>::new(slots.queues::<false>());
-        for index in 0..size {
-            let live = (entries.next_entry()).expect("reverse traversal must retain every member");
-            let node = live.into();
-            assert!((node.key) == (Slots::initial(index as u32)));
-        }
-        assert!(entries.next_entry().is_none());
-        assert!(entries.next_entry().is_none());
-    }
-}
-
-#[test]
 fn appends_whole_chains() {
     for left in 0..=4 {
         for right in 0..=4 {

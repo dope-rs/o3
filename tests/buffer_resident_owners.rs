@@ -2,10 +2,7 @@ pub mod common;
 
 use std::{mem::MaybeUninit, num::NonZero, pin::Pin};
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    buffer::domain::Capacity,
-};
+use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
     base::cell::region,
     buffer::{
@@ -36,17 +33,16 @@ fn keeps_copy_authority() {
         let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
         let (empty, activity) = Tracker::activity(|| retain.try_copy(&[]));
         assert!(empty.expect("empty copy needs no authority").is_empty());
-        assert_eq!(activity, Activity::default());
+        activity.assert_idle();
         assert!(matches!(
             retain.try_copy(b"body"),
             Err(hold::CopyError::Authority(resident::BindError::Unbound))
         ));
-        let ((), activity) = Tracker::activity(|| {
+        Tracker::assert_idle(|| {
             retain.try_bind(first).expect("first binding");
             retain.try_bind(first).expect("same binding");
             assert_eq!(retain.try_bind(second), Err(resident::BindError::Foreign));
         });
-        assert_eq!(activity, Activity::default());
         assert_eq!((first.resident(), second.resident()), (0, 0));
         let copy = retain
             .try_copy(b"body")
@@ -65,14 +61,11 @@ fn preserves_copy_failure() {
             let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
             retain.try_bind(budget).expect("copy authority");
             let copy = retain.try_copy(b"abc").expect("initial copy");
-            let failure = retain.try_copy(b"de").expect_err("resident limit");
-            let cause = match failure {
-                hold::CopyError::Resident(resident::AllocError::Budget(cause)) => Some(cause),
-                _ => None,
-            }
-            .expect("resident budget failure");
-            let (required, free) = cause.into_parts();
-            assert_eq!((required.get(), free), (2, 1));
+            assert!(matches!(
+                retain.try_copy(b"de"),
+                Err(hold::CopyError::Resident(resident::AllocError::Budget(cause)))
+                    if cause.into_parts() == (NonZero::<usize>::MIN.saturating_add(1), 1)
+            ));
             let failed = Tracker::fail_after(0, || retain.try_copy(b"d"));
             assert!(matches!(
                 failed,
@@ -125,9 +118,8 @@ fn narrows_owned() {
     let ptr = bytes.as_ref().as_ptr();
     Capacity(0)
         .try_scope(|budget| {
-            let (scoped, activity) =
-                Tracker::activity(|| storage::Shared::<resident::State<'_>>::from(bytes));
-            assert_eq!(activity, Activity::default());
+            let scoped =
+                Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(bytes));
             assert_eq!(scoped.as_ref(), b"topology");
             assert_eq!(scoped.as_ref().as_ptr(), ptr);
             assert_eq!(scoped.resident(), b"topology".len());
@@ -145,10 +137,9 @@ fn narrows_borrowed_bytes() {
     let ptr = bytes.as_ptr();
     Capacity(0)
         .try_scope(|budget| {
-            let (scoped, activity) = Tracker::activity(|| {
+            let scoped = Tracker::assert_idle(|| {
                 storage::Shared::<resident::State<'_>>::from(bytes.as_slice())
             });
-            assert_eq!(activity, Activity::default());
             assert_eq!(scoped.as_ref(), b"borrowed-scoped");
             assert_eq!(scoped.as_ref().as_ptr(), ptr);
             assert_eq!(scoped.resident(), 0);
@@ -161,7 +152,9 @@ fn narrows_borrowed_bytes() {
                 .expect("borrowed projection must fit");
             assert_eq!(part.as_ref(), b"scoped");
             assert_eq!(part.resident(), 0);
-            let scoped = scoped.try_detach().expect_err("borrowed owner stays bound");
+            let Err(scoped) = scoped.try_detach() else {
+                panic!("borrowed owner stays bound");
+            };
             assert_eq!(scoped.as_ref().as_ptr(), ptr);
             let owner = storage::Shared::try_copy(scoped.as_ref()).expect("copy borrowed owner");
             assert_eq!(owner.as_ref(), bytes);

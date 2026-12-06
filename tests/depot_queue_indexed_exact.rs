@@ -172,7 +172,7 @@ fn exact_allocates_once() {
     let freed = {
         let mut queue = created.expect("four exact slots");
         assert_eq!(cold, [1, 64, 0, 0]);
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             let mut entry = queue.try_entry(2).expect("admitted slot");
             for value in 0..1_000 {
                 entry.schedule::<true>(value);
@@ -191,16 +191,7 @@ fn exact_allocates_once() {
             let error = queue.try_entry(4).err().expect("out of bounds");
             assert_eq!((error.index, error.capacity), (4, 4));
         });
-        assert_eq!(hot, [0; 4]);
         Tracker::begin()
     };
-    assert_eq!(
-        freed.finish(),
-        common::alloc::system::Activity {
-            allocations: 0,
-            allocated_bytes: 0,
-            deallocations: 1,
-            deallocated_bytes: 64
-        }
-    );
+    freed.assert_freed(1, 64);
 }

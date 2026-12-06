@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::alloc::system::Tracker;
+use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::buffer::{
     Residency as _,
     pool::{self, CreateError, LayoutError, borrowed, state},
@@ -54,11 +54,7 @@ fn prefix_keeps_spare() {
             let mut edit = lease.try_prefix::<2>(1).expect("interior prefix fits");
             edit.prefix().copy_from_slice(b"XY");
             edit.write_slice(b"gh").expect("staged bytes fit");
-            let error = edit
-                .write_slice(b"too-long")
-                .expect_err("staged suffix exceeds the remaining spare capacity");
-            let (required, spare) = error.into_parts();
-            assert_eq!((required.get(), spare), (8, 4));
+            Capacity(4).rejects(edit.write_slice(b"too-long"), 8);
             assert_eq!(edit.len(), 2);
             assert_eq!(edit.prefix(), b"XY");
         }
@@ -89,16 +85,7 @@ fn prefix_keeps_spare() {
 #[test]
 fn copies_with_ownership() {
     let pool = (pool::Pool::try_new(1, 4)).expect("the single-slot copy pool must allocate");
-    let error = pool
-        .try_copy(b"large")
-        .expect_err("a five-byte source must not fit the four-byte slot");
-    assert_eq!(
-        {
-            let (required, spare) = error.into_parts();
-            (required.get(), spare)
-        },
-        (5, 4)
-    );
+    Capacity(4).rejects(pool.try_copy(b"large"), 5);
     assert_eq!(pool.available(), 1);
 
     {
@@ -196,7 +183,7 @@ fn builds_from_layout() {
 fn source_reuses_range() {
     let pool = pool::Pool::<state::Initialized>::try_new(1, 32);
     let pool = pool.expect("required fixture outcome");
-    let source = borrowed::Source::<0>::try_new(&pool, 16, 8);
+    let source = borrowed::Source::<4>::try_new(&pool, 16, 8);
     let source = source.expect("required fixture outcome");
     let ((), counts) = Tracker::usage(|| {
         let mut previous = None;
@@ -211,9 +198,12 @@ fn source_reuses_range() {
                 previous = Some(pointer);
                 assert_eq!(slot.len(), 16);
                 assert_eq!(slot.resident(), 32);
-                slot.as_mut_slice().fill(0x42);
+                let (prefix, suffix) = slot.split_mut();
+                prefix.fill(b'B');
+                *suffix = *b"tail";
                 assert!(source.acquire().is_none());
-                assert_eq!(slot.as_slice(), [0x42; 16]);
+                let slot = slot.into_whole();
+                assert_eq!(slot.as_slice(), b"BBBBBBBBBBBBtail");
                 assert_eq!(slot.as_slice().as_ptr(), pointer);
                 assert_eq!(pool.available(), 0);
             }

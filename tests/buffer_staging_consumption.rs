@@ -42,9 +42,7 @@ fn preserves_owner_policy() {
                             .expect("source fits");
                         let before = budget.resident();
                         let pointer = source.as_ref().as_ptr();
-                        let (rejected, activity) =
-                            Tracker::measure(|| source.try_consume(capacity + 1));
-                        assert_eq!(activity, [0; 4]);
+                        let rejected = Tracker::assert_idle(|| source.try_consume(capacity + 1));
                         assert!(matches!(rejected, Err(error)
                         if error.into_parts() == (
                             NonZero::new(capacity + 1).expect("positive excess"), capacity,
@@ -71,13 +69,12 @@ fn preserves_owner_policy() {
                         assert_eq!(budget.resident(), before - usize::from(released) * capacity);
                         source.try_reserve(capacity).expect("empty reservation");
                         let before = budget.resident();
-                        let ((), activity) = Tracker::measure(|| {
+                        Tracker::assert_idle(|| {
                             source.try_consume(0).expect("empty prefix");
                             assert_eq!(source.consume_max(0), 0);
                             assert_eq!(source.consume_max(usize::MAX), 0);
                             drop(Input::from(&mut source));
                         });
-                        assert_eq!(activity, [0; 4]);
                         assert_eq!(source.resident(), capacity);
                         assert_eq!(budget.resident(), before);
                         source
@@ -123,7 +120,7 @@ fn retains_ranges() {
                         let pointer = source.as_ref().as_ptr().wrapping_add(2);
                         let mut retained =
                             MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-                        let (result, activity) = Tracker::measure(|| {
+                        let result = Tracker::assert_idle(|| {
                             let view = View::new(&source)
                                 .try_get(1..4)
                                 .expect("checked source range");
@@ -135,7 +132,6 @@ fn retains_ranges() {
                             assert!(o3::buffer::Residency::resident(&tail) == capacity);
                             hold::raw::Retain::try_retain(tail, &budget, &mut retained)
                         });
-                        assert_eq!(activity, [0; 4]);
                         result.expect("retain checked backing without copying");
                         let retained = unsafe { retained.assume_init() };
                         let (head, tail) = View::new(&source)
@@ -145,15 +141,14 @@ fn retains_ranges() {
                         assert_eq!(tail.as_slice(), b"");
                         assert!(o3::buffer::Residency::resident(&tail) == 0);
                         let mut output = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-                        let (result, activity) = Tracker::measure(|| {
+                        let result = Tracker::assert_idle(|| {
                             hold::raw::Retain::try_retain(tail, &budget, &mut output)
                         });
-                        assert_eq!(activity, [0; 4]);
                         assert!(match result {
                             Ok(()) => unsafe { output.assume_init() }.as_ref().is_empty(),
                             Err(_) => false,
                         });
-                        let ((), activity) = Tracker::measure(|| {
+                        Tracker::assert_idle(|| {
                             let selected = Input::from(&mut source)
                                 .try_prefix::<1>(0, NonZero::<usize>::MIN)
                                 .expect("source-bound partial consumption");
@@ -166,7 +161,6 @@ fn retains_ranges() {
                             assert_eq!(selected.view().as_slice(), b"bcd");
                             selected.commit();
                         });
-                        assert_eq!(activity, [0; 4]);
                         empty(&source, &budget);
                         source.clear();
                         empty(&source, &budget);
@@ -185,7 +179,7 @@ fn empty<'d>(source: &staging::Buf<'d>, budget: &resident::Budget<'d>) {
     use o3::buffer::hold;
 
     let before = budget.resident();
-    let ((), activity) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let view = View::new(source);
         assert!(view.is_empty());
         assert_eq!(view.resident(), 0);
@@ -195,7 +189,6 @@ fn empty<'d>(source: &staging::Buf<'d>, budget: &resident::Budget<'d>) {
         assert!(retained.is_empty());
         assert_eq!(retained.resident(), 0);
     });
-    assert_eq!(activity, [0; 4]);
     assert_eq!(budget.resident(), before);
 }
 

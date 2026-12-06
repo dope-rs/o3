@@ -44,10 +44,10 @@ fn retains_copy_charge() {
                 assert_eq!(budget.resident(), 4);
                 let pointer = copied.as_ref().as_ptr();
                 let (selected, hot) =
-                    Tracker::measure(|| copied.try_clone().expect("retained edge").project(1..3));
+                    Tracker::activity(|| copied.try_clone().expect("retained edge").project(1..3));
                 let selected = selected.expect("buffer transition accepted");
 
-                assert_eq!(hot, [0; 4]);
+                hot.assert_idle();
                 (selected, pointer)
             };
             assert_eq!(selected.as_ref(), b"od");
@@ -91,10 +91,10 @@ fn empty_copy() {
         .try_scope(|budget| {
             let source = bounded::Value::new(*b"");
             let source = source.view();
-            let (copied, activity) = Tracker::measure(|| budget.try_copy(&source));
+            let (copied, activity) = Tracker::activity(|| budget.try_copy(&source));
             let copied = copied.expect("empty copy needs no credit");
             assert!(copied.is_empty());
-            assert_eq!(activity, [0; 4]);
+            activity.assert_idle();
             assert_eq!(budget.resident(), 0);
         })
         .expect("resident domain");
@@ -138,11 +138,11 @@ fn splits_admitted_prefix() {
 fn admitted_owner() {
     let bytes = Vec::from(&b"bounded"[..]);
     let pointer = bytes.as_ptr();
-    let (owner, activity) = Tracker::measure(|| bounded::Value::try_new(bytes));
+    let (owner, activity) = Tracker::activity(|| bounded::Value::try_new(bytes));
     let owner = owner
         .map_err(|rejected| rejected.into_parts().1)
         .expect("the owned bytes fit the signed count");
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(owner.as_ref(), b"bounded");
     assert_eq!(owner.as_ref().as_ptr(), pointer);
 }

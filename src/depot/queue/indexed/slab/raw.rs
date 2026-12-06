@@ -71,7 +71,7 @@ impl<
 impl<'a, T, Tag, const MAX: u32, H: depot::raw::IndexedHook, const N: usize, C: depot::raw::Count>
     Slot<'a, T, Tag, MAX, H, N, C>
 {
-    pub fn key(&self) -> key::Handle<Tag, MAX, true> {
+    pub fn key(&self) -> key::Handle<Tag, MAX, links::Index> {
         // SAFETY: the occupied row retains its generation in this owner.
         unsafe { self.core.block.key(self.index) }
     }
@@ -183,7 +183,7 @@ impl<'a, T, Tag, const MAX: u32, C: depot::raw::Count> Slot<'a, T, Tag, MAX, lin
 
 fn endpoint<const N: usize>(lane: Index<N>) -> NonZero<u32> {
     // SAFETY: every admitted fixed lane is below u8::MAX.
-    unsafe { NonZero::new_unchecked(u32::MAX - lane.index() as u32) }
+    unsafe { links::Index::new_usize(lane.index()) }.endpoint()
 }
 
 impl<'a, T, Tag, const MAX: u32, const N: usize, C: depot::raw::Count>
@@ -256,7 +256,7 @@ impl<
         unsafe { self.core.block.value(self.index) }
     }
 
-    pub(in crate::depot) fn handle(&self) -> key::Handle<Tag, MAX, true> {
+    pub(in crate::depot) fn handle(&self) -> key::Handle<Tag, MAX, links::Index> {
         // SAFETY: the reserved row retains initialized metadata and its generation.
         unsafe { self.core.block.key(self.index) }
     }
@@ -290,13 +290,13 @@ impl<'a, T, Tag, const MAX: u32, H: depot::raw::IndexedHook, const N: usize, C: 
     }
 }
 
+type Issuance<'a, T, Tag, const MAX: u32, C> = (
+    key::Handle<Tag, MAX, links::Index>,
+    Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Issued>,
+);
+
 impl<'a, T, Tag, const MAX: u32, C: depot::raw::Count> Vacant<'a, T, Tag, MAX, links::Hook, 0, C> {
-    pub fn key(
-        self,
-    ) -> (
-        key::Handle<Tag, MAX, true>,
-        Vacant<'a, T, Tag, MAX, links::Hook, 0, C, phase::Issued>,
-    ) {
+    pub fn key(self) -> Issuance<'a, T, Tag, MAX, C> {
         (self.handle(), self.into_phase(phase::Issued))
     }
 
@@ -402,13 +402,14 @@ pub(super) fn resolve<
     O,
 >(
     owner: O,
-    key: key::Handle<Tag, MAX, true>,
+    key: key::Handle<Tag, MAX, links::Index>,
 ) -> Result<Live<O, links::Index, H>, slab::Error<Tag, MAX, C>>
 where
     O: ops::Deref<Target = Slab<T, Tag, MAX, H, N, C>>,
 {
     let core = &*owner;
-    let index = key.index();
+    let at = key.index();
+    let index = at.raw();
     let ready = core.block.state().initialized;
     if index >= ready {
         let capacity = core.capacity();
@@ -424,7 +425,7 @@ where
     // SAFETY: index lies in this retained block's initialized metadata prefix.
     let meta = unsafe { core.block.metadata.add(index as usize).as_ref() };
     let actual = meta.generation;
-    if !H::is_linked(&meta.hook, links::Index::from(key)) {
+    if !H::is_linked(&meta.hook, at) {
         // SAFETY: this initialized unlinked hook retains its free/retired successor.
         return Err(if unsafe { meta.hook.next() } == index {
             slab::Error::Retired { key, actual }
@@ -436,7 +437,7 @@ where
         return Err(slab::Error::Generation { key, actual });
     }
     // SAFETY: the retained owner fixes this initialized, live generation and hook domain.
-    Ok(unsafe { depot::raw::Proof::new((owner, links::Index::from(key))) })
+    Ok(unsafe { depot::raw::Proof::new((owner, at)) })
 }
 pub(super) fn pop<T, Tag, const MAX: u32, C: depot::raw::Count>(
     core: &mut Slab<T, Tag, MAX, links::Hook, 0, C>,
@@ -457,3 +458,20 @@ const _: () = {
         ) == 2 * size_of::<usize>()
     );
 };
+
+pub(super) fn front<T, Tag, const MAX: u32, C: depot::raw::Count>(
+    core: &Slab<T, Tag, MAX, links::Hook, 0, C>,
+) -> Option<(key::Handle<Tag, MAX, links::Index>, &T)> {
+    let index = core.chain.first()?;
+    // SAFETY: this exact slab's chain retains both the live generation and initialized payload.
+    Some(unsafe { core.block.pair(index) })
+}
+
+pub(super) fn front_in<T, Tag, const MAX: u32, const N: usize, C: depot::raw::Count>(
+    core: &Slab<T, Tag, MAX, tagged::raw::Hook, N, C>,
+    lane: Index<N>,
+) -> Option<(key::Handle<Tag, MAX, links::Index>, &T)> {
+    let index = lane.get(core.block.heads()).first()?;
+    // SAFETY: the selected endpoint belongs to this block and its head owns the live row.
+    Some(unsafe { core.block.pair(index) })
+}

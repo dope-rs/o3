@@ -5,6 +5,7 @@ use std::mem;
 use crate::depot::{self, arena::linked, capacity};
 
 pub mod ends;
+mod sealed;
 
 /// Compact counted FIFO state stored outside its linked node arena.
 #[repr(C)]
@@ -74,8 +75,7 @@ pub enum Detach {}
 #[derive(Debug)]
 pub enum Insert<const FRONT: bool> {}
 
-pub(in crate::depot) type Insertion<O, I, const FRONT: bool> =
-    depot::raw::Proof<(O, I, Option<I>), Insert<FRONT>>;
+type Insertion<O, I, const FRONT: bool> = depot::raw::Proof<(O, I, Option<I>), Insert<FRONT>>;
 
 /// The exact endpoints delimit a stable nonempty source disjoint from the destination.
 /// Its ownership transfers to that destination in the same store.

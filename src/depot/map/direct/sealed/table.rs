@@ -84,9 +84,11 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
         (slot.key == key.into_raw()).then(|| unsafe { slot.value.assume_init_ref() })
     }
 
-    pub fn entry_at(&self, index: usize) -> Option<(K, &V)> {
-        let row = self.block.get(index)?;
-        Some((row.key()?, unsafe { row.value.assume_init_ref() }))
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        let occupied = self.block.iter().filter(|row| row.key != K::VACANT);
+        occupied
+            .take(self.len())
+            .map(|row| unsafe { row.value.assume_init_ref() })
     }
 
     pub(in crate::depot) fn entry_row(

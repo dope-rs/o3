@@ -13,7 +13,10 @@ use std::{
     pin::Pin,
 };
 
-use common::{alloc::system::Tracker, buffer::provided::Item};
+use common::{
+    alloc::system::Tracker,
+    buffer::{domain::Capacity, provided::Item},
+};
 use o3::{
     alloc,
     buffer::{
@@ -41,9 +44,7 @@ fn fills_at_capacity() {
     assert_eq!(size_of::<Bytes>(), CAPACITY + 1);
     assert!(Bytes::<CAPACITY>::from_slice(&[0; CAPACITY + 1]).is_err());
 
-    let error = inline.write_byte(0).expect_err("full inline buffer");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (1, 0));
+    Capacity(0).rejects(inline.write_byte(0), 1);
 }
 
 #[test]
@@ -53,14 +54,7 @@ fn converts_bounded_prefix() {
     let inline = Bytes::<3>::from(prefix);
     assert_eq!(inline.as_ref(), b"abc");
 
-    let error = Prefix::<2>::try_new(b"abc").expect_err("oversized prefix");
-    assert_eq!(
-        {
-            let (required, room) = error.into_parts();
-            (required.get(), room)
-        },
-        (3, 2)
-    );
+    Capacity(2).rejects(Prefix::<2>::try_new(b"abc"), 3);
 
     let bytes = *b"0123456789abcdef\r\n";
     for skip in 0..=bytes.len() {
@@ -68,8 +62,7 @@ fn converts_bounded_prefix() {
         if skip != 0 {
             assert!(source.nth(skip - 1).is_some());
         }
-        let (value, activity) = Tracker::measure(|| Bytes::<18, u16>::from(Prefix::from(&source)));
-        assert_eq!(activity, [0; 4]);
+        let value = Tracker::assert_idle(|| Bytes::<18, u16>::from(Prefix::from(&source)));
         assert_eq!(value.as_ref(), &bytes[skip..]);
     }
 }
@@ -191,7 +184,9 @@ fn reuses_rejected_slot() {
         let (rejected, stats) = Tracker::activity(|| vacant.try_insert(buffer, 2));
         assert_eq!(stats.allocations, 0);
         assert_eq!(stats.deallocations, 0);
-        let rejected = rejected.expect_err("four bytes exceed the two-byte ceiling");
+        let Err(rejected) = rejected else {
+            panic!("two-byte ceiling");
+        };
         let (buffer, error) = rejected.into_parts();
         assert_eq!(error.projected(), 4);
         assert_eq!(error.resident(), 2);

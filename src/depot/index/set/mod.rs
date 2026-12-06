@@ -1,10 +1,10 @@
 //! Fixed-domain sets with retained bounds and membership ownership.
 
-use std::{array::from_fn, cell, marker};
+use std::{array::from_fn, marker};
 
 use bitmap::Error;
-pub use entry::Entry;
 pub use id::Id;
+pub use sealed::entry::Entry;
 
 use crate::{
     alloc::{self, array},
@@ -14,17 +14,14 @@ use crate::{
     },
 };
 
-mod entry;
-mod extent;
 mod id;
-mod views;
-pub(in crate::depot::index::set) use extent::Extent;
-pub(in crate::depot::index::set) use views::NonEmpty;
-pub(in crate::depot) use views::View;
+mod sealed;
+pub(in crate::depot) use sealed::View;
+use sealed::{Extent, NonEmpty};
 pub mod view;
 
 pub struct State<Tag = (), Raw = usize, const N: usize = 1, M = set::Planar> {
-    block: array::raw::Block<cell::Cell<usize>, set::Extent<Tag, Raw, N>>,
+    block: array::raw::Block<bitmap::Word, set::Extent<Tag, Raw, N>>,
     mode: marker::PhantomData<fn(M) -> M>,
 }
 
@@ -63,7 +60,7 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N> 
     /// Clears every plane and cursor in one pass over the packed storage.
     pub fn clear(&self) {
         for word in self.block.as_ref() {
-            word.set(0);
+            word.value.set(0);
         }
     }
 

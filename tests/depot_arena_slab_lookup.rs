@@ -154,7 +154,7 @@ fn splits_disjoint_slots() {
         );
         assert!((table.len()) == (capacity::Count::new(1)));
     }
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let vacant =
             slab::raw::Vacant::try_new(&mut table).expect("unissued reservation remains reusable");
         let (vacant, mut held) =
@@ -171,7 +171,6 @@ fn splits_disjoint_slots() {
         let restored = vacant.occupy(value + 1);
         assert_eq!(restored.remove(), 24);
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
 }
 
@@ -231,7 +230,7 @@ fn excludes_before_identity() {
     let mut finite =
         external::Exclusive::<(), Generation<3>, (), 2>::try_new(capacity::Count::new(2))
             .expect("two partitioned slots");
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for (range, excluded, expected) in [
             (0..5, 0, 1),
             (0..3, 1, 0),
@@ -286,5 +285,4 @@ fn excludes_before_identity() {
             Err(slab::Vacancy::IdentityExhausted)
         ));
     });
-    assert_eq!(counts, [0; 4]);
 }

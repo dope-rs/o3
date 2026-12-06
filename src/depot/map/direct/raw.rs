@@ -7,7 +7,7 @@ use crate::depot::{index::Stored, map::direct};
 pub(in crate::depot) struct Entry<K: crate::depot::raw::Key, V> {
     pub(in crate::depot) key: K::Raw,
     pub(in crate::depot) value: mem::MaybeUninit<V>,
-    domain: crate::depot::raw::KeyDomain<K>,
+    domain: marker::PhantomData<Stored<K>>,
 }
 
 impl<K: crate::depot::raw::Key, V> Entry<K, V> {

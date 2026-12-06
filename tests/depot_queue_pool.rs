@@ -13,7 +13,7 @@ use o3::{
     depot::{
         self,
         arena::linked::{self, fifo, fifo::ends, raw::Node},
-        capacity, index,
+        array, capacity, index,
         queue::pool,
         raw::Proof,
     },
@@ -90,48 +90,30 @@ fn admission_is_atomic() {
     let plan = pool::Plan::new(4, 2).expect("four slots and two lanes");
     let mut queues = pool::Lanes::<_>::try_new(plan).expect("queue allocation");
     {
+        let count = capacity::Count::new(3);
+        queues.check(count).expect("first flight fits");
         let mut lanes = queues.iter_mut();
         let mut first = lanes.next().expect("first lane");
         let mut second = lanes.next().expect("second lane");
-        let reserved = first
-            .borrow_mut()
-            .try_reserve(capacity::Count::new(3))
-            .expect("first flight fits");
-        let input = [20, 21];
-        let cause = second
-            .borrow_mut()
-            .try_reserve(capacity::Count::new(2))
-            .err()
-            .expect("whole flight must remain blocked");
-        assert_eq!(cause.requested.get(), 2);
-        assert_eq!(cause.available, 1);
-        assert_eq!(input, [20, 21]);
+        // SAFETY: neither lane has consumed any of the three admitted slots.
+        let reserved = unsafe { first.borrow_mut().reserve(count) };
+        let mut input = array::Vec::from([20, 21]).into_iter();
+        assert!(matches!(
+            second.borrow_mut().try_extend(&mut input),
+            Err(cause) if cause.requested.get() == 2 && cause.available == 1
+        ));
+        assert_eq!(input.len(), 2);
         drop(reserved);
-        let reserved = first
+        let mut initial = array::Vec::from([10, 11, 12]).into_iter();
+        first
             .borrow_mut()
-            .try_reserve(capacity::Count::new(3))
+            .try_extend(&mut initial)
             .expect("cancellation refunded the first flight");
-        let mut reserved = mem::ManuallyDrop::new(reserved);
-        for value in [10, 11, 12] {
-            linked::raw::Reserve::append(
-                // SAFETY: each original item consumes one of the three admitted debits.
-                unsafe { Proof::new(&mut reserved) },
-                value,
-            );
-        }
         assert_eq!(first.pop_front(), Some(10));
-        let reserved = second
+        second
             .borrow_mut()
-            .try_reserve(capacity::Count::new(2))
+            .try_extend(&mut input)
             .expect("released slot admits the flight");
-        let mut reserved = mem::ManuallyDrop::new(reserved);
-        for value in input {
-            linked::raw::Reserve::append(
-                // SAFETY: this unchanged input consumes the two original admitted debits.
-                unsafe { Proof::new(&mut reserved) },
-                value,
-            );
-        }
         assert_eq!([first.pop_front(), first.pop_front()], [Some(11), Some(12)]);
         assert_eq!(
             [second.pop_front(), second.pop_front()],
@@ -214,7 +196,7 @@ fn rejects_missing_lanes() {
 fn reuses_bound_lane() {
     let plan = pool::Plan::new(3, 2).expect("two lanes");
     let mut lanes = pool::Lanes::<u64, u64>::try_new(plan).expect("allocated lanes");
-    let ((), delta) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut lane = lanes.try_bind_mut(1).expect("last lane");
         *lane.state_mut() = 10;
         lane.vacant().expect("free node").append(3);
@@ -235,7 +217,6 @@ fn reuses_bound_lane() {
         let state = pool::View::from(lane).state();
         assert_eq!(*state, 13);
     });
-    assert_eq!(delta, [0; 4]);
     assert_eq!(lanes.available(), 3);
     assert_eq!(*lanes.try_bind(0).expect("first lane").state(), 0);
 }
@@ -436,7 +417,7 @@ fn fifos_share_nodes() {
     let arena = result.expect("the four-node FIFO arena must allocate");
     assert_eq!(build, [1, BYTES, 0, 0]);
 
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         {
             let mut second = pool::Fifo::new(&arena);
             {
@@ -490,7 +471,6 @@ fn fifos_share_nodes() {
         }
         assert!(reused.vacant().is_none());
     });
-    assert_eq!(hot, [0; 4]);
 }
 
 #[test]
@@ -505,7 +485,7 @@ fn lanes_pack_states() {
     let mut lanes = result.expect("the four-node two-lane arena must allocate");
     assert_eq!(build, [1, BYTES, 0, 0]);
 
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut first = (lanes.get_mut(0)).expect("the first lane must exist");
         first.vacant().expect("free node").append([1, 0, 0]);
         let vacant = (first.vacant()).expect("the first lane has a spare slot");
@@ -518,7 +498,6 @@ fn lanes_pack_states() {
         let front = (first.front_entry()).expect("the original lane must retain the second value");
         assert_eq!(front.pop(), [1, 0, 0]);
     });
-    assert_eq!(hot, [0; 4]);
 
     let ((), teardown) = Tracker::measure(move || drop(lanes));
     assert_eq!(teardown, [0, 0, 1, BYTES]);

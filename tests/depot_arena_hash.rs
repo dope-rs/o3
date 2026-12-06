@@ -132,8 +132,7 @@ fn rejects_unproved_keys() {
     assert!(
         matches!(map.entry(first), Err(errors::Lookup::Generation { key, actual }) if key == first && actual == second.generation())
     );
-    let (selected, delta) = Tracker::measure(|| map.entry(second));
-    assert_eq!(delta, [0; 4]);
+    let selected = Tracker::assert_idle(|| map.entry(second));
     let mut selected = (selected).expect("hash key must retain its original generation");
 
     *selected.get_mut() += 2;
@@ -154,12 +153,12 @@ fn rejects_before_create() {
     assert_eq!(*live.get(), 7);
     *live.get_mut() = 3;
     let first = live.key();
-    let (clash, delta) = Tracker::measure(|| map.try_vacant(3, |value| *value == 3));
+    let (clash, delta) = Tracker::activity(|| map.try_vacant(3, |value| *value == 3));
     assert!(matches!(clash, Err(errors::Create::Occupied { key }) if key == first));
-    assert_eq!(delta, [0; 4]);
-    let (full, delta) = Tracker::measure(|| map.try_vacant(5, |value| *value == 5));
+    delta.assert_idle();
+    let (full, delta) = Tracker::activity(|| map.try_vacant(5, |value| *value == 5));
     assert!(matches!(full, Err(errors::Create::Full { capacity: 1 })));
-    assert_eq!(delta, [0; 4]);
+    delta.assert_idle();
     assert_eq!(map.len(), 1);
     assert_eq!(map.get(first), Some(&3));
     assert!(map::raw::Query::find(&map, 3, |value| *value == 3) == Some(first));
@@ -263,7 +262,7 @@ fn projects_neighbors() {
         .insert(29);
     let next_id = second.key();
     let next_at = second.slot_index();
-    let (removed, allocs) = Tracker::measure(|| {
+    let removed = Tracker::assert_idle(|| {
         // SAFETY: both original rows remain live and indexed in this map.
         let mut selected = unsafe { hash::raw::Core::bind(&mut map, first_at) };
         let neighbor = unsafe { hash::raw::Core::project(&selected, next_at) };
@@ -273,7 +272,6 @@ fn projects_neighbors() {
         *selected.get_mut() += 12;
         selected.remove()
     });
-    assert_eq!(allocs, [0; 4]);
     assert_eq!(removed, 23);
     assert_eq!(map.get(next_id), Some(&29));
     assert!(map.get(first_id).is_none());

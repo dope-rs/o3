@@ -131,6 +131,14 @@ impl<P> Table<P> {
         unsafe { (&*self.payloads.as_ptr().add(index)).assume_init_ref() }
     }
 
+    pub(in crate::depot::map) fn value<Q: map::raw::Query<Payload = P>>(
+        entry: map::Found<&Q>,
+    ) -> &P {
+        let (owner, bucket) = entry.into_parts();
+        // SAFETY: the retained owner admitted this occupied bucket in its own table.
+        unsafe { owner.table().payload(&bucket) }
+    }
+
     /// # Safety
     /// The unchanged directory retains at least one initialized payload.
     pub(in crate::depot::map) unsafe fn minimum<K: Ord + ?Sized>(&self) -> map::raw::Occupied

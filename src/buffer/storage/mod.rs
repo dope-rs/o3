@@ -1,4 +1,4 @@
-use std::{convert, num, ops, vec};
+use std::{convert, ops, vec};
 
 pub use owned::{Owned, exact::Exact, nonempty::NonEmpty};
 pub use str::Str;
@@ -35,6 +35,30 @@ pub struct Zero;
 pub struct Shared<O = Option<raw::Tag>> {
     owner: O,
     bytes: raw::Extent,
+}
+
+impl<O> AsRef<[u8]> for Shared<O> {
+    fn as_ref(&self) -> &[u8] {
+        raw::Extent::bytes(self)
+    }
+}
+
+impl<O: range::End> Shared<O> {
+    pub fn try_split<const N: usize>(self) -> Result<([u8; N], Self), consume::Error> {
+        raw::Extent::split(self)
+    }
+}
+
+impl buffer::View<'_, Shared<resident::State<'_>>> {
+    pub fn try_own(self) -> Result<Option<Shared>, rc::Error> {
+        raw::Extent::try_own(self)
+    }
+}
+
+impl<O: buffer::raw::Retain> buffer::View<'_, Shared<O>> {
+    pub(in crate::buffer) fn try_clone(&self) -> Result<Shared<O>, rc::Error> {
+        raw::Extent::retain(*self)
+    }
 }
 
 /// Failure to represent or allocate one storage owner.
@@ -148,21 +172,6 @@ impl<O: range::End> Shared<O> {
     ) -> Result<Self, crate::mem::Rejected<Self, range::Error>> {
         buffer::raw::Store::try_project(self, visible)
     }
-
-    pub fn try_split<const N: usize>(mut self) -> Result<([u8; N], Self), consume::Error> {
-        let bytes = self.as_ref();
-        let end = bytes.len();
-        let head = bytes.first_chunk::<N>().ok_or_else(|| {
-            consume::Error::new(
-                num::NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1)),
-                end,
-            )
-        })?;
-        let head = *head;
-        // SAFETY: splitting this source admitted N before its tail is projected.
-        buffer::raw::Store::project(unsafe { buffer::raw::Input::from_parts(&mut self, N..end) });
-        Ok((head, self))
-    }
 }
 
 impl<O: range::Empty> Shared<O> {
@@ -261,13 +270,6 @@ impl<'d> Shared<hold::Owner<'d>> {
     pub const EMPTY: Self = Shared::empty(hold::Owner(hold::Backing::Shared(resident::State(
         resident::Kind::Slice,
     ))));
-}
-
-impl<O> AsRef<[u8]> for Shared<O> {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: this owner borrow retains the unchanged initialized extent.
-        unsafe { self.bytes.0.as_ref() }
-    }
 }
 
 impl<O: range::Empty> Default for Shared<O> {
@@ -418,19 +420,6 @@ where
 unsafe impl<O: range::End> buffer::raw::Consume for Shared<O> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         buffer::raw::Store::advance(prefix);
-    }
-}
-
-// SAFETY: the paired owner retains its initialized extent and empty-storage policy.
-unsafe impl<O: range::End> buffer::raw::Store for Shared<O> {
-    fn empty() -> Option<Self> {
-        O::EMPTY.map(Self::empty)
-    }
-
-    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
-        let (target, range) = slice.into_parts();
-        // SAFETY: the exclusive operation retains this owner's selected initialized extent.
-        target.bytes = unsafe { target.bytes.restrict(range) };
     }
 }
 

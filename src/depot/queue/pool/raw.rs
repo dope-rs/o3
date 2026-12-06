@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::depot::{arena::linked, capacity, queue::pool};
+use crate::depot::{self, arena::linked, array, capacity, queue::pool};
 
 use pool::Front;
 
@@ -71,7 +71,10 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
 
     pub fn front_entry(self) -> Option<Front<'a, T, S, TRACK>> {
         let index = self.slot.queue.links.head()?;
-        Some(Front::new(self, index))
+        // SAFETY: this lookup retained exactly the initialized head of the consumed lane.
+        Some(Front::from_source(unsafe {
+            crate::depot::raw::Proof::new((self, index))
+        }))
     }
 
     pub fn front_mut(&mut self) -> Option<Front<'_, T, S, TRACK>> {
@@ -79,7 +82,9 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
     }
 
     pub fn pop_front(&mut self) -> Option<T> {
-        Some(self.front_mut()?.pop())
+        let index = self.slot.queue.links.head()?;
+        // SAFETY: no other lane borrow can change this observed head before removal.
+        Some(unsafe { index.pop::<_, TRACK>(&mut self.slot.queue, self.store) })
     }
 
     /// Removes every value, returning each slot before destroying its payload.
@@ -96,14 +101,20 @@ impl<'a, T, S> Lane<'a, T, S> {
         unsafe { linked::raw::Vacant::try_reserve(owner) }
     }
 
-    /// Reserves a complete node count in this exact lane until append or cancellation.
-    pub fn try_reserve(
+    /// Appends the unread array suffix. A shortage leaves both owners unchanged.
+    pub fn try_extend<const N: usize>(
         self,
-        count: capacity::Count,
-    ) -> Result<linked::raw::Reserve<T, linked::raw::Bound<'a, T>>, capacity::Shortage> {
+        source: &mut array::IntoIter<T, N>,
+    ) -> Result<(), capacity::Shortage> {
+        let count = source.remaining();
         self.store.check(count)?;
         // SAFETY: this exclusive lane retains the complete count just admitted.
-        Ok(unsafe { self.reserve(count) })
+        let mut reserve = mem::ManuallyDrop::new(unsafe { self.reserve(count) });
+        for value in source {
+            // SAFETY: this array cursor yields exactly the debited suffix, once.
+            linked::raw::Reserve::append(unsafe { depot::raw::Proof::new(&mut reserve) }, value);
+        }
+        Ok(())
     }
 }
 
@@ -121,7 +132,11 @@ unsafe impl<'a, T, S, R, const TRACK: bool> crate::depot::raw::Project<(), pool:
     unsafe fn project(self, _: ()) -> Self::Output {
         let (lane, retained) = self;
         let index = lane.slot.queue.links.head_raw();
-        (pool::Front::new(lane, index), retained)
+        // SAFETY: the source's Head proof and its exclusive lane retain the observed index.
+        (
+            Front::from_source(unsafe { crate::depot::raw::Proof::new((lane, index)) }),
+            retained,
+        )
     }
 }
 

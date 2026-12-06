@@ -192,7 +192,7 @@ impl<'a, V, C: depot::raw::Count, D, F: Fn(&V) -> bool>
 
 impl<'a, V, C: depot::raw::Count> map::Found<&'a mut Flat<V, C>> {
     pub fn get(&self) -> &V {
-        self.read().payload()
+        map::raw::Table::value(self.read())
     }
 
     pub fn get_mut(&mut self) -> &mut V {
@@ -258,7 +258,7 @@ unsafe impl<'a, V, C: depot::raw::Count> map::raw::Query for &'a Flat<V, C> {
     }
 
     fn value(entry: map::Found<&Self>) -> &V {
-        entry.payload()
+        map::raw::Table::value(entry)
     }
 
     fn occupied(entry: map::Found<Self>) -> Self::Occupied {
@@ -280,7 +280,7 @@ unsafe impl<V, C: depot::raw::Count> map::raw::Query for &mut Flat<V, C> {
     }
 
     fn value(entry: map::Found<&Self>) -> &V {
-        entry.payload()
+        map::raw::Table::value(entry)
     }
 
     fn occupied(entry: map::Found<Self>) -> Self::Occupied {

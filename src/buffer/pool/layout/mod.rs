@@ -53,7 +53,7 @@ impl Layout {
                 capacity: capacity.get(),
             });
         }
-        let offset = Self::offset(slots).get() as u128;
+        let offset = Self::offset::<owners::Plain>(slots).get() as u128;
         if offset + bytes > alloc::raw::Layout::<owners::Header>::MAX {
             return Err(pool::LayoutError::PlainData {
                 slots,
@@ -63,11 +63,12 @@ impl Layout {
         Ok(Self { slots, capacity })
     }
 
-    pub(in crate::buffer::pool) const fn offset(slots: u32) -> num::NonZero<usize> {
-        let bytes =
-            mem::size_of::<owners::Header>() + slots as usize * mem::size_of::<owners::raw::Slot>();
-        // SAFETY: Header is nonempty and the const admission below bounds all u32 slot counts.
-        unsafe { num::NonZero::new_unchecked(bytes) }
+    pub(in crate::buffer::pool) const fn offset<K: crate::buffer::raw::Backing>(
+        slots: u32,
+    ) -> num::NonZero<usize> {
+        let header = mem::size_of::<owners::Header>() - 1;
+        let cells = slots as usize * mem::size_of::<owners::raw::Slot<K>>();
+        num::NonZero::<usize>::MIN.saturating_add(header + cells)
     }
 
     /// Builds a dynamic layout from compile-time dimensions.

@@ -95,20 +95,9 @@ impl<Q> Found<&mut Q> {
     }
 }
 
-impl<'a, Q> Found<&'a Q> {
-    pub(crate) fn payload(&self) -> &'a Q::Payload
-    where
-        Q: map::raw::Query,
-    {
-        unsafe { self.owner.table().payload(&self.bucket) }
-    }
-
-    pub fn project(self) -> (&'a Q, &'a Q::Payload)
-    where
-        Q: map::raw::Query,
-    {
-        let payload = self.payload();
-        (self.owner, payload)
+impl<'a, Q: map::raw::Query> Found<&'a Q> {
+    pub fn project(self) -> (&'a Q, &'a Q::Payload) {
+        (self.owner, map::raw::Table::value(self))
     }
 }
 
@@ -118,7 +107,7 @@ impl<Q> Found<Q> {
         Q: map::raw::Query,
         Q::Payload: Copy,
     {
-        let payload = *self.read().payload();
+        let payload = *map::raw::Table::value(self.read());
         (self.owner, payload)
     }
 }

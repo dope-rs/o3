@@ -1,6 +1,6 @@
 use crate::{
     buffer::{
-        self, bytes, resident,
+        self, Accounted, bytes, resident,
         storage::{
             self,
             provided::{self, Frozen, Mutable, account},
@@ -33,11 +33,11 @@ impl<'d, L: provided::raw::Layout> Slice<&[u8], &'_ provided::raw::Owner<'d, L>>
     ) -> Result<ops::ControlFlow<A::Declined>, account::Cause>
     where
         A: resident::Admission,
-        F: From<account::Bytes<'d, L>>,
+        F: From<Accounted<'d, L>>,
         T: From<F>,
     {
         if self.bytes.is_empty() {
-            place.write(T::from(F::from(account::Bytes::<'d, L>::new())));
+            place.write(T::from(F::from(Accounted::<'d, L>::new())));
             return Ok(ops::ControlFlow::Continue(()));
         }
         use buffer::raw::Policy as _;
@@ -139,7 +139,7 @@ impl<'d, L: provided::raw::Layout> Slice<&'d mut [u8], provided::raw::Owner<'d, 
     pub fn try_account(
         self,
         budget: &resident::Budget<'d>,
-    ) -> Result<account::Bytes<'d, L>, mem::Rejected<Self, account::Cause>> {
+    ) -> Result<Accounted<'d, L>, mem::Rejected<Self, account::Cause>> {
         let view = Slice {
             bytes: self.as_slice(),
             owner: &self.owner,
@@ -211,7 +211,7 @@ const _: () = {
     let word = size_of::<usize>();
     assert!(size_of::<Source<'_>>() == 3 * word);
     assert!(size_of::<Reject<'_>>() == 6 * word);
-    assert!(size_of::<Result<account::Bytes<'_, cell::Cell<u32>>, Reject<'_>>>() == 6 * word);
+    assert!(size_of::<Result<Accounted<'_, cell::Cell<u32>>, Reject<'_>>>() == 6 * word);
 };
 
 impl<'a, 'd, L: provided::raw::Layout> Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>> {
@@ -232,7 +232,7 @@ impl<'a, 'd, L: provided::raw::Layout> Slice<&'a mut [u8], &'a provided::raw::Ow
 impl<'a, 'd, L: provided::raw::Layout> Mutable<'d>
     for Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>
 {
-    type Account = account::Bytes<'d, L>;
+    type Account = Accounted<'d, L>;
     type Frozen = Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>;
     type Prefix<'b>
         = Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>
@@ -256,7 +256,7 @@ impl<'a, 'd, L: provided::raw::Layout> From<Slice<&'a mut [u8], &'a provided::ra
 impl<'a, 'd, L: provided::raw::Layout> Frozen<'d>
     for Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>
 {
-    type Account = account::Bytes<'d, L>;
+    type Account = Accounted<'d, L>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         let mut owner = MaybeUninit::<Self::Account>::uninit();

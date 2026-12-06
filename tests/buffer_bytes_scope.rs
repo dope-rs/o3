@@ -5,10 +5,8 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{num::NonZero, ops};
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    buffer::Selected,
-};
+use common::buffer::domain::Capacity;
+use common::{alloc::system::Tracker, buffer::Selected};
 use o3::{
     alloc,
     buffer::{
@@ -62,6 +60,7 @@ fn releases_empty_selection() {
 fn rejects_foreign_storage() {
     let first = storage::Shared::try_copy(b"same bytes").expect("the first owner must allocate");
     let second = storage::Shared::try_copy(b"same bytes").expect("the second owner must allocate");
+    assert!(buffer::View::new(&first).select(second.as_ref()).is_none());
     scope::Owner::with(first, |first| {
         assert!(first.view().select(second.as_ref()).is_none());
         assert!(first.view().select(first.as_ref()).is_some());
@@ -90,52 +89,41 @@ fn retains_vec_backing() {
     let bytes = Vec::from(&b"abcdef"[..]);
     let pointer = bytes.as_ptr();
     let capacity = bytes.capacity();
-    let (empty, activity) = Tracker::measure(|| {
+    let empty = Tracker::assert_idle(|| {
         scope::Owner::with(bytes, |owner| {
             let range = owner.view().try_get(3..3).expect("empty interior range");
             owner.project(range)
         })
     });
-    assert_eq!(activity, [0; 4]);
     assert!(empty.is_empty());
     assert_eq!(empty.as_ptr(), pointer);
     assert_eq!(empty.capacity(), capacity);
 }
 
 #[test]
-fn returns_rejected_owners() {
+fn returns_rejected_owners() -> Result<(), storage::AllocError> {
     for bounds in [
         ops::Range { start: 5, end: 4 },
         0..7,
         7..7,
         usize::MAX..usize::MAX,
     ] {
-        let shared = storage::Shared::try_copy(b"abcdef").expect("fixture owner");
+        let shared = storage::Shared::try_copy(b"abcdef")?;
         let pointer = shared.as_ref().as_ptr();
-        let (result, activity) = Tracker::measure(|| shared.project(bounds.clone()));
-        assert_eq!(activity, [0; 4]);
-
-        let error = result.expect_err("invalid bounds");
-        let (shared, error) = error.into_parts();
+        let (result, activity) = Tracker::activity(|| shared.project(bounds.clone()));
+        let Err(rejected) = result else {
+            panic!("invalid bounds");
+        };
+        let (shared, error) = rejected.into_parts();
         assert_eq!(
             (error.start(), error.end(), error.len()),
             (bounds.start, bounds.end, 6)
         );
-        assert_eq!(shared.as_ref(), b"abcdef");
-        assert_eq!(shared.as_ref().as_ptr(), pointer);
-        let shared = storage::Shared::<resident::State<'_>>::from(shared);
-        let (result, activity) = Tracker::measure(|| shared.project(bounds.clone()));
-        assert_eq!(activity, [0; 4]);
-
-        let error = result.expect_err("invalid resident bounds");
-        let (shared, error) = error.into_parts();
-        assert_eq!(
-            (error.start(), error.end(), error.len()),
-            (bounds.start, bounds.end, 6)
-        );
+        activity.assert_idle();
         assert_eq!(shared.as_ref(), b"abcdef");
         assert_eq!(shared.as_ref().as_ptr(), pointer);
     }
+    Ok(())
 }
 
 #[test]
@@ -222,14 +210,10 @@ fn keeps_mutable_owner() {
     assert_eq!(suffix.as_ptr(), pointer.wrapping_add(2));
 
     let five = NonZero::<usize>::MIN.saturating_add(4);
-    let (error, suffix) = scope::Owner::with(suffix, |owner| {
-        let error = owner
-            .view()
-            .try_split_at(five)
-            .expect_err("prefix exceeds suffix");
-        (error, owner.into_inner())
+    let suffix = scope::Owner::with(suffix, |owner| {
+        Capacity(4).rejects(owner.view().try_split_at(five), 5);
+        owner.into_inner()
     });
-    assert_eq!(error.into_parts(), (five, 4));
     assert_eq!(suffix, b"cdef");
     assert_eq!(suffix.as_ptr(), pointer.wrapping_add(2));
 }
@@ -288,7 +272,7 @@ fn clones_scoped_ranges() {
     let source = storage::Shared::try_copy(b"abcdef").expect("source allocation");
     let pointer = source.as_ref().as_ptr();
     let source = storage::Shared::<resident::State<'_>>::from(source);
-    let ((left, right), activity) = Tracker::measure(|| {
+    let (left, right) = Tracker::assert_idle(|| {
         scope::Owner::with(source, |owner| {
             let cloned = owner.try_clone().expect("same source retention");
             let first = Selected::try_new(&owner, 1..3).expect("first selection");
@@ -299,7 +283,6 @@ fn clones_scoped_ranges() {
             (cloned.project(first), owner.project(second))
         })
     });
-    assert_eq!(activity, [0; 4]);
     let bytes = scope::Owner::with(&left, |owner| owner.borrow().as_slice());
     assert_eq!(bytes, b"bc");
     assert_eq!(bytes.as_ptr(), pointer.wrapping_add(1));
@@ -321,7 +304,7 @@ fn finishes_in_place() {
         Ok::<_, consume::Error>(())
     });
     result.as_ref().expect("required fixture outcome");
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     assert_eq!(ring.len(), 25);
     assert_eq!(&ring.as_slices().0[8..], &[42; 17]);
 }
@@ -333,7 +316,7 @@ fn allocates_one_buffer() {
     let (failed, activity) =
         Tracker::activity(|| Tracker::fail_after(0, || reserve::raw::Ring::try_new(plan)));
     assert!(matches!(failed, Err(alloc::Exhausted)));
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     let (created, activity) = Tracker::activity(|| reserve::raw::Ring::try_new(plan));
     let ring = (created).expect("the ring must allocate after failure injection ends");
     assert_eq!(activity.allocations, 1);

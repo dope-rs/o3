@@ -1,13 +1,13 @@
 use std::{marker, pin};
 
-use crate::base::cell::{Sealed, region};
+use crate::base::cell::region;
 
 /// The invariant identity of one generative application domain.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Identity<'id>(marker::PhantomData<*mut &'id ()>);
 
-impl Sealed for Identity<'_> {}
+impl region::Sealed for Identity<'_> {}
 
 impl Identity<'_> {
     /// Lends the pinned root and its exclusive application and region permissions.

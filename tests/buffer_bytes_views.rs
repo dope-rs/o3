@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{cell::Cell, ops::Bound};
 
-use common::buffer::{Bounds, Redirect};
+use common::buffer::{Bounds, Redirect, domain::Capacity};
 use o3::buffer::{
     self, Residency as _, pool, resident,
     storage::{self, backing},
@@ -13,9 +13,7 @@ use o3::buffer::{
 fn rejects_oversize() {
     let mut bytes = storage::Shared::try_from(&mut b"abc".to_vec())
         .expect("vector sharing must allocate metadata");
-    let error = bytes.try_consume(4).expect_err("three-byte target");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (4, 3));
+    Capacity(3).rejects(bytes.try_consume(4), 4);
     assert_eq!(bytes.as_ref(), b"abc");
     bytes
         .try_consume(1)
@@ -148,8 +146,8 @@ fn bounds_follow_window() {
                     assert_eq!(retained.as_ref().as_ptr(), view.as_slice().as_ptr());
                 }
             } else {
-                let error = result.expect_err("invalid nested bounds");
-                assert_eq!((error.start(), error.end(), error.len()), (start, end, 4));
+                assert!(matches!(result, Err(error) if
+                    (error.start(), error.end(), error.len()) == (start, end, 4)));
             }
         }
     }

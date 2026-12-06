@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{array, num::NonZero};
 
-use common::alloc::system::{Activity, Tracker};
+use common::alloc::system::Tracker;
 use o3::buffer::{
     pool::{self, owners, state},
     raw::{Backing, Output},
@@ -32,11 +32,9 @@ where
 fn admission_is_atomic() {
     let mut lease = (pool::Span::try_new(8)).expect("allocate the bounded destination");
     let source = b"abc";
-    let (admitted, activity) = Tracker::activity(|| lease.try_append(source));
-    assert!(activity == Activity::default());
+    let admitted = Tracker::assert_idle(|| lease.try_append(source));
     let append = (admitted).expect("admit the complete source");
-    let ((), activity) = Tracker::activity(|| append.commit());
-    assert!(activity == Activity::default());
+    Tracker::assert_idle(|| append.commit());
     assert_eq!(lease.as_slice(), source);
     let address = lease.as_slice().as_ptr();
     let result = lease.try_append(b"123456");
@@ -80,9 +78,8 @@ fn retains_prefix_sources() {
     let mut lease = (pool::Span::try_new(8)).expect("allocate a prefix destination");
     let first = b"ab".as_slice();
     let second = b"cdef".as_slice();
-    let (admitted, activity) =
-        Tracker::activity(|| pool::Append::try_prefixed(&mut lease, *b"<>!", [first, second]));
-    assert!(activity == Activity::default());
+    let admitted =
+        Tracker::assert_idle(|| pool::Append::try_prefixed(&mut lease, *b"<>!", [first, second]));
     let result = admitted;
     let error = result
         .err()
@@ -96,8 +93,7 @@ fn retains_prefix_sources() {
         .expect("admit prefix and both immutable sources");
     assert_eq!(append.input().1[0].as_ptr(), first.as_ptr());
     assert_eq!(append.input().1[1].as_ptr(), second.as_ptr());
-    let ((), activity) = Tracker::activity(|| append.commit());
-    assert!(activity == Activity::default());
+    Tracker::assert_idle(|| append.commit());
     assert_eq!(lease.as_slice(), b"<>abcdef");
 }
 
@@ -106,7 +102,7 @@ fn copies_fixed_sources() {
     let layout = pool::Width::<16>::new(1).expect("one fixed-width slot");
     let pool = pool::Pool::<state::Uninit, owners::Plain<_>>::try_from(layout)
         .expect("allocate the fixed-width pool");
-    let (mut lease, activity) = Tracker::activity(|| {
+    let mut lease = Tracker::assert_idle(|| {
         let lease = pool
             .copy([b"abcd", b"efgh", b"ijkl", b"mnop"])
             .expect("the fixed-width slot is available");
@@ -120,9 +116,7 @@ fn copies_fixed_sources() {
         assert_eq!(reused.as_slice().as_ptr(), pointer);
         reused
     });
-    assert!(activity == Activity::default());
-    let ((), activity) = Tracker::activity(|| drop(pool));
-    assert!(activity == Activity::default());
+    Tracker::assert_idle(|| drop(pool));
     assert_eq!(lease.as_mut_slice(), b"nextnextnextnext");
 }
 
@@ -132,10 +126,9 @@ fn retains_exact_output() {
         (pool::Pool::<state::Initialized>::try_new(1, 8)).expect("allocate initialized output");
     let mut lease = (pool.acquire()).expect("acquire the initialized slot");
     try_fill(Output::from(&mut lease), b"comp").expect("fixture write fits");
-    let ((), activity) = Tracker::activity(|| {
+    Tracker::assert_idle(|| {
         try_fill(Output::from(&mut lease), b"lete").expect("fixture write fits");
     });
-    assert!(activity == Activity::default());
     assert_eq!(lease.as_slice(), b"complete");
     lease.as_mut_slice().make_ascii_uppercase();
     assert_eq!(lease.as_slice(), b"COMPLETE");
@@ -186,8 +179,7 @@ where
     let (slots, lease, closed) = {
         let pool = pool;
         let slots = pool.slots();
-        let (lease, hot) = Tracker::activity(|| pool.acquire());
-        assert!(hot == Activity::default());
+        let lease = Tracker::assert_idle(|| pool.acquire());
         assert_eq!(lease.is_some(), slots != 0);
         (slots, lease, Tracker::begin())
     };
@@ -196,7 +188,7 @@ where
         Some(lease) => {
             let released = {
                 let lease = lease;
-                assert!(closed == Activity::default());
+                closed.assert_idle();
                 assert!(lease.is_empty());
                 Tracker::begin()
             };
@@ -260,7 +252,7 @@ fn erases_fixed_backing() {
         )
     });
     let pool = created.expect("allocate two fixed output slots");
-    let ([first, last], activity) = Tracker::activity(|| {
+    let [first, last] = Tracker::assert_idle(|| {
         let mut spans: [_; 2] =
             array::from_fn(|_| pool.acquire().expect("acquire a distinct slot"));
         for (span, bytes) in spans.iter_mut().zip([b"first", b"other"]) {
@@ -270,11 +262,9 @@ fn erases_fixed_backing() {
         drop(pool);
         shared
     });
-    assert!(activity == Activity::default());
     assert_eq!(first.as_ref(), b"first");
     assert_eq!(last.as_ref(), b"other");
-    let ((), released) = Tracker::activity(|| drop(first));
-    assert!(released == Activity::default());
+    Tracker::assert_idle(|| drop(first));
     let ((), released) = Tracker::activity(|| drop(last));
     assert_eq!(released.allocations, 0);
     assert_eq!(released.deallocations, 1);
@@ -295,19 +285,19 @@ fn rejects_before_alloc() {
             }
         ))
     ));
-    assert!(trace == Activity::default());
+    trace.assert_idle();
     let (result, trace) = Tracker::activity(|| pool::Pool::<state::Uninit>::try_new(1, 0));
     assert!(matches!(
         result,
         Err(pool::CreateError::Layout(pool::LayoutError::ZeroCapacity))
     ));
-    assert!(trace == Activity::default());
+    trace.assert_idle();
     let (result, trace) = Tracker::activity(|| pool::Pool::<state::Uninit>::try_new(usize::MAX, 1));
     assert!(matches!(
         result,
         Err(pool::CreateError::Layout(pool::LayoutError::SlotsTooLarge))
     ));
-    assert!(trace == Activity::default());
+    trace.assert_idle();
 }
 
 #[test]
@@ -319,7 +309,7 @@ fn exhaustion_keeps_failure() {
         failed,
         Err(pool::CreateError::Exhausted(o3::alloc::Exhausted))
     ));
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     let (failed, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
             pool::Pool::<state::Initialized, owners::Plain<pool::Fixed<3, 17>>>::try_from(
@@ -328,5 +318,5 @@ fn exhaustion_keeps_failure() {
         })
     });
     assert!(matches!(failed, Err(o3::alloc::Exhausted)));
-    assert!(activity == Activity::default());
+    activity.assert_idle();
 }

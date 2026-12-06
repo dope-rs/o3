@@ -18,52 +18,49 @@ impl<S: heap::raw::Source> Hole<'_, S> {
         self.position = source;
     }
 
-    pub(in crate::depot::heap) unsafe fn up(
-        &mut self,
-        mut compare: impl FnMut(&S, usize, &S::Value) -> cmp::Ordering,
-    ) {
+    /// TAIL selects the initialized tail at `len`; otherwise the hole owns the candidate.
+    unsafe fn compare<const TAIL: bool>(&self, len: usize, position: usize) -> cmp::Ordering {
+        if TAIL {
+            unsafe { self.owner.compare_at(len, position) }
+        } else {
+            unsafe { self.owner.compare(position, &self.value) }
+        }
+    }
+
+    pub(in crate::depot::heap) unsafe fn up<const TAIL: bool>(&mut self, len: usize) {
         while self.position != 0 {
             let parent = (self.position - 1) / 2;
-            if !compare(self.owner, parent, &self.value).is_lt() {
+            if !unsafe { self.compare::<TAIL>(len, parent) }.is_lt() {
                 break;
             }
             unsafe { self.shift(parent) };
         }
     }
 
-    pub(in crate::depot::heap) unsafe fn down(
-        &mut self,
-        len: usize,
-        mut compare: impl FnMut(&S, usize, &S::Value) -> cmp::Ordering,
-    ) {
+    pub(in crate::depot::heap) unsafe fn down<const TAIL: bool>(&mut self, len: usize) {
         while len >= 2 && self.position <= (len - 2) / 2 {
             let left = self.position * 2 + 1;
             let right = left + 1;
             let child = left
                 + usize::from(right < len && unsafe { self.owner.compare_at(right, left) }.is_lt());
-            if !compare(self.owner, child, &self.value).is_gt() {
+            if !unsafe { self.compare::<TAIL>(len, child) }.is_gt() {
                 break;
             }
             unsafe { self.shift(child) };
         }
     }
 
-    /// The comparison only borrows initialized candidates and preserves this hole.
-    pub(in crate::depot) unsafe fn repair(
-        &mut self,
-        len: usize,
-        mut compare: impl FnMut(&S, usize, &S::Value) -> cmp::Ordering,
-    ) {
+    pub(in crate::depot::heap) unsafe fn repair<const TAIL: bool>(&mut self, len: usize) {
         if self.position != 0 {
             let parent = (self.position - 1) / 2;
-            if compare(self.owner, parent, &self.value).is_lt() {
+            if unsafe { self.compare::<TAIL>(len, parent) }.is_lt() {
                 unsafe {
                     self.shift(parent);
-                    self.up(compare);
+                    self.up::<TAIL>(len);
                 }
                 return;
             }
         }
-        unsafe { self.down(len, compare) };
+        unsafe { self.down::<TAIL>(len) };
     }
 }

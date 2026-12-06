@@ -1,5 +1,6 @@
 use std::{borrow::Borrow, mem::MaybeUninit, num::NonZero, ops};
 
+use crate::buffer::{Accounted, bytes};
 use provided::account;
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
         bytes::bounded::{MAX, Rejected, Source},
         hold, resident, storage,
         storage::{provided, range},
-        write::consume::{self, scope},
+        write::consume,
     },
     mem::{self, rc},
 };
@@ -49,7 +50,7 @@ impl<'a> TryFrom<&'a mut [MaybeUninit<u8>]> for Value<&'a mut [MaybeUninit<u8>]>
 impl<'d, L: provided::raw::Layout> provided::Mutable<'d>
     for Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<account::Bytes<'d, L>>;
+    type Account = Value<Accounted<'d, L>>;
     type Frozen = Value<storage::Shared<provided::raw::Owner<'d, L>>>;
     type Prefix<'a>
         = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
@@ -112,7 +113,8 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for Value<T> {
 
 impl<T: AsRef<[u8]>> From<&Value<T>> for bounded::raw::U32<0, { MAX as u32 }> {
     fn from(bytes: &Value<T>) -> Self {
-        super::raw::Input::count(bytes)
+        let Value(storage) = bytes;
+        bytes::Prefix::<MAX>(storage.as_ref()).len()
     }
 }
 
@@ -125,7 +127,7 @@ impl<T: buffer::Residency> buffer::Residency for Value<T> {
 impl<'d, L: provided::raw::Layout> provided::Frozen<'d>
     for Value<storage::Shared<provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<account::Bytes<'d, L>>;
+    type Account = Value<Accounted<'d, L>>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
@@ -137,18 +139,18 @@ impl<'d, L: provided::raw::Layout> Value<storage::Shared<provided::raw::Owner<'d
         &self,
         range: ops::Range<usize>,
         budget: &resident::Budget<'d>,
-    ) -> Result<Value<account::Bytes<'d, L>>, account::Error> {
+    ) -> Result<Value<Accounted<'d, L>>, account::Error> {
         Ok(Value(self.0.try_get(range, budget)?))
     }
 }
 
-impl<L: provided::raw::Layout> Default for Value<account::Bytes<'_, L>> {
+impl<L: provided::raw::Layout> Default for Value<Accounted<'_, L>> {
     fn default() -> Self {
-        Value(account::Bytes::<'_, L>::new())
+        Value(Accounted::<'_, L>::new())
     }
 }
 
-impl<'d, L: provided::raw::Layout> Value<account::Bytes<'d, L>> {
+impl<'d, L: provided::raw::Layout> Value<Accounted<'d, L>> {
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Value(self.0.try_clone()?))
     }
@@ -181,8 +183,8 @@ impl Source for Value<&[u8]> {}
 
 const _: () = {
     assert!(size_of::<Value<&[u8]>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Value<account::Bytes<'static>>>() == 3 * size_of::<usize>());
-    assert!(size_of::<Option<Value<account::Bytes<'static>>>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Value<Accounted<'static>>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Option<Value<Accounted<'static>>>>() == 3 * size_of::<usize>());
 };
 
 // SAFETY: this selected bounded slice copies its bytes without retaining a source edge.
@@ -218,14 +220,7 @@ where
         budget: &resident::Budget<'d>,
         place: &mut MaybeUninit<T>,
     ) -> Result<(), hold::Error> {
-        <storage::Shared<O> as hold::raw::Retain<'d>>::try_retain(
-            buffer::View {
-                source: &view.source.0,
-                proof: view.proof,
-            },
-            budget,
-            place,
-        )
+        hold::raw::Retain::try_retain(view.into_inner(), budget, place)
     }
 
     fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
@@ -234,22 +229,14 @@ where
         limit: usize,
         place: &mut MaybeUninit<T>,
     ) -> Result<bool, hold::Error> {
-        <storage::Shared<O> as hold::raw::Retain<'d>>::try_share(
-            buffer::View {
-                source: &view.source.0,
-                proof: view.proof,
-            },
-            budget,
-            limit,
-            place,
-        )
+        hold::raw::Retain::try_share(view.into_inner(), budget, limit, place)
     }
 }
 
 impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
     for Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<account::Bytes<'d, L>>;
+    type Account = Value<Accounted<'d, L>>;
     type Frozen = Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>;
     type Prefix<'b>
         = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
@@ -264,7 +251,7 @@ impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
 impl<'a, 'd, L: provided::raw::Layout> provided::Frozen<'d>
     for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    type Account = Value<account::Bytes<'d, L>>;
+    type Account = Value<Accounted<'d, L>>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
@@ -321,15 +308,18 @@ impl<T: AsRef<[u8]>> Value<T> {
 
 impl<T> Source for buffer::View<'_, Value<T>> {}
 
-impl<'d, L: provided::raw::Layout> buffer::View<'_, Value<account::Bytes<'d, L>>> {
-    pub fn try_retain(self) -> Result<Value<account::Bytes<'d, L>>, rc::Error> {
-        Ok(Value(
-            buffer::View {
-                source: &self.source.0,
-                proof: self.proof,
-            }
-            .try_retain()?,
-        ))
+impl<'a, T> buffer::View<'a, Value<T>> {
+    fn into_inner(self) -> buffer::View<'a, T> {
+        buffer::View {
+            source: &self.source.0,
+            proof: self.proof,
+        }
+    }
+}
+
+impl<'d, L: provided::raw::Layout> buffer::View<'_, Value<Accounted<'d, L>>> {
+    pub fn try_retain(self) -> Result<Value<Accounted<'d, L>>, rc::Error> {
+        Ok(Value(self.into_inner().try_retain()?))
     }
 }
 
@@ -339,25 +329,3 @@ const _: () = {
             == 3 * size_of::<usize>()
     );
 };
-
-// SAFETY: consuming an exact prefix cannot enlarge the admitted range.
-unsafe impl<T: buffer::raw::Consume> buffer::raw::Consume for Value<T> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
-        let (source, proof) = prefix.into_parts();
-        // SAFETY: the transparent bound retains its exact inner owner's byte extent.
-        T::consume(unsafe { buffer::raw::Input::from_parts(&mut source.0, proof) });
-    }
-}
-
-// SAFETY: a projection only restricts the exact admitted storage extent.
-unsafe impl<T: buffer::raw::Store> buffer::raw::Store for Value<T> {
-    fn empty() -> Option<Self> {
-        T::empty().map(Self)
-    }
-
-    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
-        let (target, range) = slice.into_parts();
-        // SAFETY: the transparent bound preserves this owner's admitted extent.
-        T::restrict(unsafe { buffer::raw::Input::from_parts(&mut target.0, range) });
-    }
-}

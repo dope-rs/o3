@@ -7,7 +7,7 @@ use crate::depot::index::bitmap;
 #[repr(C)]
 pub struct Shape<N = u32, W = usize> {
     pub(in crate::depot::index::bitmap) bits: N,
-    words: N,
+    words: u32,
     width: marker::PhantomData<fn(W) -> W>,
 }
 
@@ -37,12 +37,9 @@ impl<W: bitmap::Width> Shape<u32, W> {
 
 impl<W: bitmap::Width> Shape<NonZero<u32>, W> {
     pub const fn new(bits: NonZero<u32>) -> Self {
-        let shape = Shape::<u32, W>::new(bits.get());
-        // SAFETY: every nonempty bit domain needs at least its one root word.
-        let words = unsafe { NonZero::new_unchecked(shape.words) };
         Self {
             bits,
-            words,
+            words: Shape::<u32, W>::new(bits.get()).words,
             width: marker::PhantomData,
         }
     }
@@ -54,7 +51,7 @@ impl<N: Copy + Into<u32>, W: bitmap::Width> Shape<N, W> {
     }
 
     pub fn words(self) -> usize {
-        self.words.into() as usize
+        self.words as usize
     }
 
     pub fn fill(self, fill: bitmap::Fill) -> impl Iterator<Item = bitmap::Word<W>> {
@@ -75,13 +72,12 @@ impl<N: Copy + Into<u32>, W: bitmap::Width> Shape<N, W> {
             }
             let left = bits - word * W::BITS as usize;
             let value = match fill {
-                bitmap::Fill::Empty => 0,
-                bitmap::Fill::Full if left >= W::BITS as usize => W::MAX.get(),
-                bitmap::Fill::Full => (1usize << left) - 1,
+                bitmap::Fill::Empty => W::ZERO,
+                bitmap::Fill::Full if left >= W::BITS as usize => !W::ZERO,
+                bitmap::Fill::Full => !(!W::ZERO << left),
             };
             word += 1;
-            // SAFETY: a full word uses W::MAX and a partial word has fewer than W::BITS bits.
-            Some(bitmap::Word::new(unsafe { W::from_offset(value) }))
+            Some(bitmap::Word::new(value))
         })
     }
 }

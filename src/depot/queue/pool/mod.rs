@@ -2,11 +2,9 @@
 
 use std::mem;
 
-pub use fifo::Fifo;
-pub use front::Front;
 pub use lanes::Lanes;
 pub use missing::Missing;
-pub use view::View;
+pub use sealed::{fifo::Fifo, front::Front, view::View};
 
 use crate::depot::capacity;
 
@@ -17,12 +15,10 @@ pub mod fair;
 /// Head removal, replacement, or reclamation consumes this authority.
 pub enum Head {}
 
-mod fifo;
-mod front;
 mod lanes;
 mod missing;
 pub mod raw;
-mod view;
+mod sealed;
 
 /// Validated dimensions for one persistent lane pool.
 #[derive(Clone, Copy, Eq, PartialEq)]

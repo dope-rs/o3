@@ -94,7 +94,7 @@ pub(in crate::buffer::storage::provided) union Data<L: provided::raw::Layout> {
 pub(in crate::buffer::storage::provided) struct Entry<L: provided::raw::Layout = cell::Cell<u32>> {
     count: mem::raw::Count,
     pub(super) state: cell::Cell<Phase>,
-    pub(super) resident: L::Slot,
+    pub(super) resident: cell::Cell<MaybeUninit<L::Slot>>,
     pub(super) data: cell::Cell<MaybeUninit<Data<L>>>,
     pub(in crate::buffer::storage::provided) domain: ptr::NonNull<Domain<L>>,
 }
@@ -107,7 +107,7 @@ impl<L: provided::raw::Layout> Entry<L> {
         Self {
             count: mem::raw::Count::empty(),
             state: cell::Cell::new(Phase::Empty),
-            resident: L::empty(),
+            resident: cell::Cell::new(MaybeUninit::uninit()),
             data: cell::Cell::new(data),
             domain,
         }

@@ -1,11 +1,7 @@
 use std::{marker, mem, num, ptr, slice};
 
 use crate::{
-    buffer::{
-        self, resident, storage,
-        storage::alloc,
-        write::{self, consume},
-    },
+    buffer::{self, resident, storage, storage::alloc, write::consume},
     mem::rc,
 };
 
@@ -197,13 +193,6 @@ const _: () = {
     assert!(size_of::<Complete<'static>>() == size_of::<ptr::NonNull<()>>());
     assert!(size_of::<Option<Complete<'static>>>() == size_of::<ptr::NonNull<()>>());
 };
-
-impl<P: buffer::raw::Policy> write::Init for storage::Owned<P> {
-    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
-        // SAFETY: Exclusive pairs the disjoint length and spare on this exact allocation.
-        unsafe { write::raw::try_initialize(buffer::raw::Exclusive::spare_parts(self), source) }
-    }
-}
 
 impl Init {
     /// # Safety

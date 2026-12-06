@@ -119,11 +119,11 @@ struct Header {
 }
 
 impl Tag {
-    pub(in crate::buffer) fn try_vec(
-        source: &mut vec::Vec<u8>,
+    pub(in crate::buffer) fn try_vec<V: Default + Into<vec::Vec<u8>>>(
+        source: &mut V,
     ) -> Result<storage::Shared, crate::alloc::Exhausted> {
         let slot = crate::alloc::BoxExt::try_new(MaybeUninit::uninit())?;
-        let (bytes, len, capacity) = take(source).into_raw_parts();
+        let (bytes, len, capacity) = take(source).into().into_raw_parts();
         let header = Box::leak(slot).write(Header {
             refs: mem::raw::Count::one(),
             // SAFETY: the vector transfers the complete allocation, including its spare capacity.

@@ -17,7 +17,7 @@ impl<T, S, const TRACK: bool> Lanes<T, S, TRACK> {
     where
         S: Default,
     {
-        Self::try_from_fn(plan, |_| S::default())
+        Self::try_from_fn(plan, |_lane| S::default())
     }
 
     /// Initializes each persistent lane's state from its exact index.

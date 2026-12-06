@@ -1,25 +1,14 @@
 //! Generation-checked FIFO topology over caller-owned keyed slots.
 
-use crate::depot::queue::links;
+use std::marker::PhantomData;
 
-mod fifo;
 mod link;
+mod sealed;
 
-pub use fifo::Fifo;
 pub use link::Link;
+pub use sealed::{fifo::Fifo, slot::Slot};
 
-mod slot;
-pub use slot::Slot;
-
-mod iter;
-pub use iter::Iter;
-
-fn selected<O: crate::depot::raw::KeyOwner<P>, P>(owner: &O) -> (links::Index, &Link<O::Key, P>) {
-    let (key, link) = owner.parts();
-    // SAFETY: this owner loan retains the exact key/link pair and an index below u32::MAX.
-    let index = unsafe { links::Index::new_usize(crate::depot::raw::Address::index(key)) };
-    (index, link)
-}
+type Domain<K, P> = PhantomData<fn(K, P) -> (K, P)>;
 
 /// The retained owner holds its selected-slot authority, exact key/link pair, FIFO and plane.
 /// The link is initialized; LINKED means FIFO membership, otherwise canonical vacancy.
@@ -27,12 +16,6 @@ fn selected<O: crate::depot::raw::KeyOwner<P>, P>(owner: &O) -> (links::Index, &
 pub struct Membership<const LINKED: bool>;
 
 impl<const LINKED: bool> crate::depot::raw::Sealed for Membership<LINKED> {}
-
-/// The retained source owns a nonempty topology in its exact initialized storage and plane.
-/// Its endpoint remains a member until the consuming projection returns its proof.
-pub struct NonEmpty;
-
-impl crate::depot::raw::Sealed for NonEmpty {}
 
 /// A mutable owner projection preserves the retained slot's exact identity, root,
 /// key, link, FIFO, plane and membership throughout every resulting borrow.

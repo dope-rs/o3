@@ -1,11 +1,8 @@
-use std::{marker, mem};
+use std::marker;
 
-use crate::{
-    alloc::tail,
-    depot::{
-        arena::pool::{self, recycle},
-        capacity,
-    },
+use crate::depot::{
+    arena::pool::{self, recycle},
+    capacity,
 };
 
 pub trait Context<'owner, T>: Sized + 'owner
@@ -18,7 +15,7 @@ where
 /// Fixed pinned storage which returns each recycle result to its context.
 #[repr(transparent)]
 pub struct Store<T: recycle::Recycle, C> {
-    block: Storage<T, C>,
+    store: recycle::Store<T, C>,
 }
 
 impl<T: recycle::Recycle, C> Store<T, C> {
@@ -28,7 +25,7 @@ impl<T: recycle::Recycle, C> Store<T, C> {
         seed: T::Seed,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            block: pool::raw::Entry::try_new(capacity, context, |_| T::from_seed(seed))?,
+            store: recycle::Store::try_with(capacity, context, || T::from_seed(seed))?,
         })
     }
 
@@ -37,16 +34,7 @@ impl<T: recycle::Recycle, C> Store<T, C> {
         T: 'owner,
         C: Context<'owner, T>,
     {
-        let header = tail::raw::View::new(&self.block).header();
-        pool::raw::Vacant::new(header)
-    }
-}
-
-impl<T: recycle::Recycle, C> Drop for Store<T, C> {
-    fn drop(&mut self) {
-        // SAFETY: the context is initialized once and wrapped solely so it is
-        // destroyed before tail entries that may be retained by that context.
-        unsafe { mem::ManuallyDrop::drop(&mut self.block.header_mut().context) };
+        pool::raw::Vacant::new(self.store.vacancies())
     }
 }
 
@@ -75,6 +63,3 @@ where
     C: Context<'owner, T>,
 {
 }
-
-type Storage<T, C> =
-    tail::raw::Block<recycle::Header<T, C>, pool::raw::Entry<T, C>, capacity::Count>;

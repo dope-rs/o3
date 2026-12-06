@@ -153,7 +153,7 @@ fn retains_fixed_lanes() {
     let placed = first.lane(bounded::raw::U32::<0, 1>::exact::<1>());
     let peer = second.lane(bounded::raw::U32::<0, 1>::exact::<1>());
     let lane = queue.lane(bounded::raw::U32::<0, 1>::exact::<1>());
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for _ in 0..128 {
             first.write(0);
             // SAFETY: this exact slot is initialized immediately before insertion.
@@ -172,7 +172,6 @@ fn retains_fixed_lanes() {
             }
         );
     });
-    assert_eq!(hot, [0; 4]);
 }
 
 #[test]

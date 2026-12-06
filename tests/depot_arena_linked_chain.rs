@@ -20,7 +20,7 @@ fn reuses_one_admission() {
     let drops = Cell::new(Some(0));
     let nodes = depot::raw::Arena::<Counted<_>>::try_new(1).expect("one node");
     let mut head = head::List::new();
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut reserve = nodes
             .try_reserve(capacity::Count::new(1))
             .expect("one admitted slot");
@@ -42,7 +42,6 @@ fn reuses_one_admission() {
             linked::raw::Reserve::recycle(unsafe { depot::raw::Proof::new((&mut reserve, slot)) });
         }
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(drops.get(), Some(3));
     assert_eq!(nodes.available(), 1);
 }
@@ -132,19 +131,19 @@ fn retains_links() {
         .expect("layout")
         .try_allocate()
         .expect("prepared allocation")
-        .fill(chain::Node::new(11), |header, index| {
-            header.header() + index
-        });
-    let (second, hot) = Tracker::measure(|| owner.push(block));
-    assert_eq!(hot, [0; 4]);
+        .fill(chain::Node::new(11), |node, index| node.value + index);
+    let second = Tracker::assert_idle(|| owner.push(block));
     assert_eq!(second.as_slice(), [11, 12, 13]);
     assert_eq!(second.len(), 3);
     assert!(ptr::eq(header, first.header()));
     assert!(ptr::eq(entries.as_ptr(), first.as_slice().as_ptr()));
     assert_eq!(entries, [7, 7]);
-    assert_eq!(old.next().expect("retained iterator head").header(), &7);
+    assert_eq!(
+        old.next().expect("retained iterator head").header().value,
+        7
+    );
     assert!(old.next().is_none());
-    assert!(owner.iter().map(|link| *link.header()).eq([11, 7]));
+    assert!(owner.iter().map(|link| link.header().value).eq([11, 7]));
 }
 
 #[test]
@@ -159,8 +158,8 @@ fn interleaves_insertions() {
         .expect("layout")
         .try_allocate()
         .expect("outer allocation");
-    let block = memory.fill(chain::Node::new(7), |header, _| {
-        let value = *header.header();
+    let block = memory.fill(chain::Node::new(7), |node, _| {
+        let value = node.value;
         let memory = tail::Plan::try_new(1)
             .expect("layout")
             .try_allocate()
@@ -171,30 +170,38 @@ fn interleaves_insertions() {
     });
     let outer = owner.push(block);
     assert_eq!(outer.as_slice(), [7, 7]);
-    assert!(owner.iter().map(|link| *link.header()).eq([7, 8, 8, 3]));
+    assert!(
+        owner
+            .iter()
+            .map(|link| link.header().value)
+            .eq([7, 8, 8, 3])
+    );
 }
 
 #[test]
 fn frees_deep_chain() {
+    let headers = Cell::new(Some(0));
+    let items = Cell::new(Some(0));
     let (cold, freed) = {
         let build = Tracker::begin();
         let owner = chain::List::new();
-        for header in 0..32_768 {
+        for _index in 0..32_768 {
             let memory = tail::Plan::try_new(1)
                 .expect("layout")
                 .try_allocate()
                 .expect("chain allocation");
-            owner.push(memory.repeat(chain::Node::new(header), header));
+            owner.push(
+                memory.fill(chain::Node::new(Counted(&headers)), |_node, _slot| {
+                    Counted(&items)
+                }),
+            );
         }
         let cold = build.finish();
         assert_eq!(cold.allocations, 32_768);
         (cold, Tracker::begin())
     };
-    let freed = freed.finish();
-    assert_eq!(freed.allocations, 0);
-    assert_eq!(freed.allocated_bytes, 0);
-    assert_eq!(freed.deallocations, cold.allocations);
-    assert_eq!(freed.deallocated_bytes, cold.allocated_bytes);
+    freed.assert_freed(cold.allocations, cold.allocated_bytes);
+    assert_eq!((headers.get(), items.get()), (Some(32_768), Some(32_768)));
 }
 
 #[test]

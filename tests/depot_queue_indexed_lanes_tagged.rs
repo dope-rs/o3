@@ -30,7 +30,7 @@ fn rejects_shape() {
 
 #[test]
 fn failure_is_inert() {
-    let (failed, activity) = Tracker::measure(|| {
+    let (failed, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
             runtime::Fifo::<Aligned<'_>>::try_from(capacity::Count::new(3), capacity::Count::new(2))
         })
@@ -39,7 +39,7 @@ fn failure_is_inert() {
         failed,
         Err(tagged::Error::Allocation(alloc::Error::Exhausted))
     ));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]

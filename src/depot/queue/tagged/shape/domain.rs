@@ -4,11 +4,7 @@ use crate::{
     alloc::{self, array},
     depot::{
         capacity,
-        queue::{
-            indexed::lanes,
-            links,
-            tagged::{self, shape::Error},
-        },
+        queue::{indexed::lanes, links, tagged::shape::Error},
     },
 };
 
@@ -133,17 +129,10 @@ impl<C: crate::depot::raw::Count, const N: usize> Domain<[links::raw::Chain; N],
         self,
     ) -> Result<array::raw::Block<lanes::Value<T>, Self, [links::raw::Chain; N]>, alloc::Error>
     {
-        let mut block = array::raw::Block::<mem::MaybeUninit<lanes::Value<T>>, _, _>::try_new(
+        let block = array::raw::Block::<mem::MaybeUninit<lanes::Value<T>>, _, _>::try_new(
             self,
             [const { links::raw::Chain::new() }; N],
         )?;
-        for (offset, node) in block.iter_mut().enumerate() {
-            // SAFETY: the admitted u32 extent excludes Index::END at every allocated offset.
-            let index = unsafe { links::Index::new_usize(offset) };
-            // SAFETY: this unpublished final row owns its hook; its payload is MaybeUninit<T>.
-            unsafe { (&raw mut (*node.as_mut_ptr()).hook).write(tagged::raw::Hook::new(index)) };
-        }
-        // SAFETY: every hook is initialized; UnsafeCell<MaybeUninit<T>> needs no payload writes.
-        Ok(unsafe { block.assume_init() })
+        Ok(lanes::Value::initialize(block))
     }
 }

@@ -1,4 +1,4 @@
-use std::{mem, num::NonZero};
+use std::mem;
 
 use assembly::total;
 
@@ -58,20 +58,6 @@ const _: () = {
 #[repr(transparent)]
 pub struct Count(u32);
 
-#[repr(transparent)]
-pub(in crate::buffer::segments) struct Plural(NonZero<u32>);
-
-impl Plural {
-    pub(in crate::buffer::segments) const fn raw(&self) -> u32 {
-        self.0.get()
-    }
-
-    pub(in crate::buffer::segments) const fn tail(&self) -> NonZero<u32> {
-        // SAFETY: every Plural constructor proves a value of at least two.
-        unsafe { NonZero::new_unchecked(self.raw().wrapping_sub(1)) }
-    }
-}
-
 impl Count {
     pub const EMPTY: Self = Self(0);
     pub const ONE: Self = Self(1);
@@ -108,13 +94,7 @@ impl Count {
     }
 }
 
-const _: () = {
-    assert!(mem::size_of::<Count>() == mem::size_of::<u32>());
-    assert!(mem::size_of::<Plural>() == mem::size_of::<u32>());
-};
-
-mod tail;
-pub(in crate::buffer) use tail::Tail;
+const _: () = assert!(mem::size_of::<Count>() == mem::size_of::<u32>());
 
 #[derive(Debug)]
 pub enum Chunks<'a, I> {

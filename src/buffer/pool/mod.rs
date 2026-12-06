@@ -1,7 +1,7 @@
-use std::{marker, num};
+use crate::{alloc, alloc::array};
+use std::{cell, marker, mem, num};
 
 pub use cursor::{Cursor, fill::Fill, limit::Limit};
-pub use growing::Growing;
 use layout::NonEmpty;
 pub(in crate::buffer) use layout::Tally;
 pub use layout::{Layout, fixed::Fixed, width::Width};
@@ -16,7 +16,6 @@ use crate::{
 };
 
 pub mod borrowed;
-mod growing;
 mod layout;
 pub mod owners;
 pub(in crate::buffer) mod raw;
@@ -53,7 +52,11 @@ impl<S: state::State, const CAPACITY: usize> Pool<S, owners::Plain<Width<CAPACIT
     ) -> Option<Span<owners::Plain<Width<CAPACITY>>, Owned, S>> {
         const { assert!(PARTS * WIDTH == CAPACITY, "width") }
         let span = self.acquire()?;
-        Some(span.copy_in(sources.map(|source| source.as_slice()), CAPACITY))
+        Some(raw::copy_in(
+            span,
+            sources.map(|source| source.as_slice()),
+            CAPACITY,
+        ))
     }
 }
 
@@ -98,7 +101,7 @@ where
         let Some(span) = self.acquire() else {
             return Ok(None);
         };
-        Ok(Some(span.copy_in([bytes], bytes.len()).freeze()))
+        Ok(Some(raw::copy_in(span, bytes, bytes.len()).freeze()))
     }
 
     #[must_use]
@@ -132,7 +135,7 @@ impl<'d> Pool<state::Uninit, owners::Resident<'d>> {
         reserve: staging::Reserve<&Self, &owners::Measured<I>>,
     ) -> Option<Span<owners::Resident<'d>>> {
         let (pool, _, src) = reserve.into_parts();
-        Some(pool.acquire()?.copy_in(src.input(), src.len()))
+        Some(raw::copy_in(pool.acquire()?, src.input(), src.len()))
     }
 }
 
@@ -202,3 +205,74 @@ pub struct Borrowed<'pool>(pub(in crate::buffer::pool) marker::PhantomData<&'poo
 mod cursor;
 
 mod span;
+
+/// A pool that allocates bounded geometric groups on demand.
+/// Groups stay at stable addresses, preserving both owned and borrowed slots
+/// across later growth.
+pub struct Growing {
+    groups: array::raw::Block<cell::Cell<mem::MaybeUninit<Pool>>, usize>,
+    plan: Layout,
+    allocated: cell::Cell<u32>,
+    initialized: cell::Cell<u8>,
+    hint: cell::Cell<u8>,
+}
+
+impl Growing {
+    /// Creates the first slot group eagerly and reserves every group pointer.
+    pub fn try_new(plan: Layout) -> Result<Self, alloc::Exhausted> {
+        raw::try_groups(plan, plan.next(0))
+    }
+
+    /// Allocates exactly `warm` initial slots without reducing the growth bound.
+    /// Rejects a warm group larger than the plan before allocating anything.
+    pub fn try_warm(plan: Layout, warm: num::NonZero<u32>) -> Result<Self, GrowingError> {
+        let first = plan.try_prefix(warm)?;
+        raw::try_groups(plan, Some(first)).map_err(GrowingError::Exhausted)
+    }
+
+    /// Returns unclaimed slots, including groups not yet allocated.
+    /// Allocating those groups may still exhaust memory.
+    pub fn available(&self) -> usize {
+        let vacant = self.plan.slots() - self.allocated.get();
+        vacant as usize + raw::groups(self).iter().map(Pool::available).sum::<usize>()
+    }
+
+    /// Returns whether every configured slot is already claimed.
+    pub fn is_full(&self) -> bool {
+        self.plan.slots() == self.allocated.get()
+            && raw::groups(self).iter().all(|pool| pool.available() == 0)
+    }
+
+    /// Acquires a slot tied to this pool borrow, retaining it through growth.
+    pub fn try_borrow(
+        &self,
+    ) -> Result<Option<Span<owners::Plain, Borrowed<'_>>>, alloc::Exhausted> {
+        Ok(self
+            .try_acquire()?
+            .map(|span| span.with_root(Borrowed(marker::PhantomData))))
+    }
+
+    /// Acquires an owned lease, growing only after every published group is full.
+    pub fn try_acquire(&self) -> Result<Option<Span>, alloc::Exhausted> {
+        raw::acquire_group(self)
+    }
+
+    fn count(plan: Layout, first: Option<NonEmpty>) -> u8 {
+        first.map_or(0, |first| {
+            let warm = first.into_layout().slots();
+            let shift = (plan.slots().bit_width() - warm.bit_width()) & 31;
+            (1 + shift + u32::from((warm << shift) < plan.slots())) as u8
+        })
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<Growing>() == 4 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Result<Growing, alloc::Exhausted>>() == mem::size_of::<Growing>());
+};
+
+impl Drop for Growing {
+    fn drop(&mut self) {
+        raw::clear_groups(self);
+    }
+}

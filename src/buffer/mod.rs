@@ -1,9 +1,12 @@
-use std::{convert, num, ops};
+use std::{cell::Cell, convert, num, ops};
 
 use storage::{inline, provided, range};
-use write::consume::{self, scope};
+use write::consume;
 
-use crate::{buffer::pool::owners, mem::rc};
+use crate::{
+    buffer::pool::owners,
+    mem::{self, rc},
+};
 
 pub mod raw;
 
@@ -14,6 +17,9 @@ pub mod resident;
 pub mod segments;
 pub mod storage;
 pub mod write;
+
+type Accounted<'d, L = Cell<u32>> =
+    storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>;
 
 /// A selected range retaining its immutable original source borrow.
 #[must_use]
@@ -49,21 +55,23 @@ impl<'source, S: ?Sized> View<'source, S> {
         self.proof.len()
     }
 
-    pub fn select(&self, bytes: &[u8]) -> Option<View<'source, S>> {
-        let range: ops::Range<usize> = self.proof.subslice_range(bytes)?.into();
-        // SAFETY: containment proved this exact range of the retained source;
-        // reconstructing its borrow preserves the source lifetime and provenance.
-        Some(Self {
-            source: self.source,
-            proof: unsafe { self.proof.get_unchecked(range) },
-        })
-    }
-
     pub fn get(&self, range: ops::Range<usize>) -> Option<View<'source, S>> {
         let bytes = self.proof.get(range)?;
         Some(View {
             source: self.source,
             proof: bytes,
+        })
+    }
+
+    pub fn select(&self, bytes: &[u8]) -> Option<Self> {
+        let offset = bytes
+            .as_ptr()
+            .addr()
+            .wrapping_sub(self.proof.as_ptr().addr());
+        let suffix = self.proof.get(offset..)?;
+        Some(Self {
+            source: self.source,
+            proof: suffix.get(..bytes.len())?,
         })
     }
 
@@ -92,30 +100,6 @@ impl<S: Residency + ?Sized> Residency for View<'_, S> {
         } else {
             self.source.resident()
         }
-    }
-}
-
-impl View<'_, storage::Shared<resident::State<'_>>> {
-    /// Retains this validated range when its existing owner is independent.
-    /// A scoped owner returns `None` without retaining or copying its bytes.
-    pub fn try_own(self) -> Result<Option<storage::Shared>, rc::Error> {
-        if self.is_empty() {
-            return Ok(Some(storage::Shared::new()));
-        }
-        let owner = match &self.source.owner().0 {
-            resident::Kind::Owned(owner) => Some(owner.try_clone()?),
-            resident::Kind::Static => None,
-            resident::Kind::Slice
-            | resident::Kind::Resident(_)
-            | resident::Kind::Accounted(_)
-            | resident::Kind::Provided(_)
-            | resident::Kind::Fixed(_) => return Ok(None),
-        };
-        // SAFETY: this view retains the exact source borrow and validated slice;
-        // the selected independent edge keeps that same immutable extent live.
-        Ok(Some(unsafe {
-            storage::raw::Extent::from_bytes(self.as_slice()).bind(owner)
-        }))
     }
 }
 
@@ -236,40 +220,12 @@ const _: () = {
     );
 };
 
-// SAFETY: the original source and immutable byte borrow stay live; consumption
-// selects only the admitted suffix.
-unsafe impl<S: ?Sized> raw::Consume for View<'_, S> {
-    fn consume<const MAX: u32>(prefix: raw::Input<&mut Self, scope::Prefix<MAX>>) {
-        let (view, end) = prefix.into_parts();
-        // SAFETY: the prefix owns this exact view and its admitted bound.
-        view.proof = unsafe { view.proof.get_unchecked(end.count().get() as usize..) };
-    }
-}
-
-// SAFETY: projection narrows only this source's retained immutable byte borrow.
-unsafe impl<S: ?Sized> raw::Store for View<'_, S> {
-    fn restrict(slice: raw::Input<&mut Self, ops::Range<usize>>) {
-        let (target, range) = slice.into_parts();
-        // SAFETY: this range is admitted for the unchanged source.
-        target.proof = unsafe { target.proof.get_unchecked(range) };
-    }
-}
-
-impl<O: raw::Retain> View<'_, storage::Shared<O>> {
-    pub(in crate::buffer) fn try_clone(&self) -> Result<storage::Shared<O>, rc::Error> {
-        let owner = raw::Retain::try_retain(self.source.owner())?;
-        // SAFETY: this selection retains the original source and its admitted bytes.
-        Ok(unsafe { storage::raw::Extent::from_bytes(self.proof).bind(owner) })
-    }
-}
-
 impl<S: raw::Segment> View<'_, S> {
     /// Retains this admitted range without allocating or copying.
     pub fn try_retain(self) -> Result<S, rc::Error> {
-        if self.is_empty() {
-            return Ok(S::EMPTY);
+        match storage::NonEmpty::try_new(self) {
+            Ok(view) => S::try_share(&view),
+            Err(_) => Ok(S::EMPTY),
         }
-        // SAFETY: this branch retains the same admitted nonempty source view.
-        S::try_share(&unsafe { raw::Source::nonempty(self) })
     }
 }

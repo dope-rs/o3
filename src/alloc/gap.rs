@@ -1,5 +1,3 @@
-use std::ptr;
-
 use crate::base::marker::ThreadBound;
 
 /// A searched insertion position retaining its original vector exclusively.
@@ -27,27 +25,15 @@ impl<'a, T> Gap<'a, T> {
     }
 
     pub fn tail(&self) -> &[T] {
-        // SAFETY: partition_point returned a position at most this vector's
-        // length, and the exclusive loan preserves its allocation and length.
-        unsafe { self.values.get_unchecked(self.index..) }
+        &self.values[self.index..]
     }
 
     /// Inserts without allocating, returning the value unchanged when full.
     pub fn try_insert(self, value: T) -> Result<(), T> {
-        let len = self.values.len();
-        if len == self.values.capacity() {
+        if self.values.len() == self.values.capacity() {
             return Err(value);
         }
-        // SAFETY: the retained search bounds index by len. The capacity check
-        // admits len + 1, including zero-sized elements. Moving the suffix,
-        // writing the gap and publishing the length preserve each value once;
-        // no user code runs between these operations.
-        unsafe {
-            let start = self.values.as_mut_ptr().add(self.index);
-            ptr::copy(start, start.add(1), len - self.index);
-            start.write(value);
-            self.values.set_len(len + 1);
-        }
+        self.values.insert(self.index, value);
         Ok(())
     }
 }

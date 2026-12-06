@@ -1,4 +1,7 @@
-use crate::depot::{arena::slab::key::Handle, index::Stored};
+use crate::depot::{
+    arena::slab::key::{Handle, Parts},
+    index::Stored,
+};
 
 // SAFETY: Parts validates the nonzero generation and retains the exact u64 identity.
 unsafe impl<Tag, const MAX: u32> crate::depot::raw::Key for Handle<Tag, MAX> {
@@ -15,6 +18,6 @@ unsafe impl<Tag, const MAX: u32> crate::depot::raw::Key for Handle<Tag, MAX> {
     }
 
     fn from_raw(raw: Stored<Self>) -> Self {
-        Self::from_stored(raw)
+        Self::from_parts(Parts::from_stored(raw))
     }
 }
