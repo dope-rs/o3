@@ -60,10 +60,9 @@ pub unsafe trait Hooks<const PLANE: usize = 0> {
     /// # Safety
     /// `hook` is the exclusively detached slot at `index` in this exact list's plane.
     unsafe fn link_raw(&self, list: &links::raw::List, index: links::Index, hook: &links::Hook) {
-        let domain = &*self;
         let adjacent = list.first().map(|next| {
             // SAFETY: this observed head belongs to the same retained hook plane.
-            (next, unsafe { domain.hook_raw(next) }.into())
+            (next, unsafe { self.hook_raw(next) }.into())
         });
         // SAFETY: all original hooks are resolved before publishing this vacant node.
         unsafe {
@@ -80,9 +79,8 @@ pub unsafe trait Hooks<const PLANE: usize = 0> {
     /// `hook` stays exclusively linked in this exact list and reciprocal hook plane.
     /// The owner retains detached membership; this operation leaves the hook's words unchanged.
     unsafe fn unlink_raw(&self, list: &links::raw::List, hook: &links::Hook) {
-        let domain = &*self;
         // SAFETY: the original neighbors retain this exact member until this commit.
-        unsafe { depot::raw::EndpointHook::from(hook).unlink::<PLANE, _, _>(list, domain) };
+        unsafe { depot::raw::EndpointHook::from(hook).unlink::<PLANE, _, _>(list, self) };
     }
 }
 

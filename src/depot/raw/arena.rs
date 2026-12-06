@@ -27,9 +27,9 @@ impl<T, Tag, const TRACK: bool> Arena<T, Tag, TRACK> {
         })
     }
 
-    pub fn value<'a, P>(
-        live: depot::raw::Proof<(&'a Self, linked::raw::Index<Tag>), Initialized<P>>,
-    ) -> &'a T {
+    pub fn value<P>(
+        live: depot::raw::Proof<(&Self, linked::raw::Index<Tag>), Initialized<P>>,
+    ) -> &T {
         let (arena, index) = live.into_inner();
         unsafe { arena.inner.value(index) }
     }

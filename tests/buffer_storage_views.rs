@@ -19,10 +19,11 @@ fn preserves_returns() {
     let drops = Cell::new(Some(0));
     let mut arena =
         provided::raw::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN.saturating_add(1))
-            .expect("the two-slot fixed arena must allocate").initialize(Fixed {
-            len: 2,
-            resident: NonZero::<u32>::MIN.saturating_add(3),
-        });
+            .expect("the two-slot fixed arena must allocate")
+            .initialize(Fixed {
+                len: 2,
+                resident: NonZero::<u32>::MIN.saturating_add(3),
+            });
     let first = Item::try_new(b"abcd", &drops).expect("fixture buffer must allocate");
     let pointer = first.bytes.as_ptr();
     let second = Item::try_new(b"wxyz", &drops).expect("fixture buffer must allocate");
@@ -76,10 +77,11 @@ fn preserves_returns() {
 fn recovers_exhaustion() {
     let drops = Cell::new(Some(0));
     let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN)
-        .expect("one-slot arena must allocate").initialize(Fixed {
-        len: 2,
-        resident: NonZero::<u32>::MIN.saturating_add(3),
-    });
+        .expect("one-slot arena must allocate")
+        .initialize(Fixed {
+            len: 2,
+            resident: NonZero::<u32>::MIN.saturating_add(3),
+        });
     arena.scope(Pin::new(&mut ()), |_, arena, _| {
         {
             let vacant = arena.try_vacant();
@@ -178,6 +180,6 @@ fn split_keeps_owned_tail() {
     assert!(tail.is_empty());
     assert!(backing::View::from_plain(&tail).is_none());
     let result = tail.try_split::<1>();
-    let cause = result.err().expect("the exhausted owner has no prefix");
+    let cause = result.expect_err("the exhausted owner has no prefix");
     assert_eq!(cause.into_parts(), (NonZero::<usize>::MIN, 0));
 }

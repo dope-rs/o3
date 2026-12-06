@@ -142,10 +142,7 @@ const _: () = {
     assert!(size_of::<mem::Lease<Return<'static>>>() == size_of::<usize>());
     assert!(size_of::<Option<mem::Lease<Return<'static>>>>() == size_of::<usize>());
     assert!(size_of::<mem::Lease<Return<'static>, lease::Open>>() == size_of::<usize>());
-    assert!(
-        size_of::<Option<mem::Lease<Return<'static>, lease::Open>>>()
-            == size_of::<usize>()
-    );
+    assert!(size_of::<Option<mem::Lease<Return<'static>, lease::Open>>>() == size_of::<usize>());
     assert!(size_of::<mem::raw::Shared<'_>>() == 2 * size_of::<usize>());
     assert!(size_of::<mem::raw::Shared<'_, (), lease::Open>>() == 2 * size_of::<usize>());
     assert!(size_of::<Lease<'static>>() == 2 * size_of::<usize>());

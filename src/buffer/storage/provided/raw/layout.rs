@@ -5,7 +5,7 @@ use std::{cell, fmt::Debug, mem::MaybeUninit, num::NonZero};
 pub trait Layout: Sealed + Debug + Unpin {
     type Slot;
     type Shared;
-    const EMPTY: Self::Slot;
+    fn empty() -> Self::Slot;
     /// # Safety
     /// This slot holds its admitted live projection.
     unsafe fn resident(slot: &Self::Slot, shared: &Self::Shared) -> u32;
@@ -14,7 +14,7 @@ pub trait Layout: Sealed + Debug + Unpin {
 impl Layout for () {
     type Slot = ();
     type Shared = NonZero<u32>;
-    const EMPTY: () = ();
+    fn empty() {}
     unsafe fn resident(_: &(), shared: &Self::Shared) -> u32 {
         shared.get()
     }
@@ -23,7 +23,9 @@ impl Layout for () {
 impl Layout for cell::Cell<u32> {
     type Slot = cell::Cell<MaybeUninit<u32>>;
     type Shared = ();
-    const EMPTY: Self::Slot = cell::Cell::new(MaybeUninit::uninit());
+    fn empty() -> Self::Slot {
+        cell::Cell::new(MaybeUninit::uninit())
+    }
     unsafe fn resident(slot: &Self::Slot, _: &()) -> u32 {
         // SAFETY: publication initialized this exact slot's admitted capacity.
         unsafe { slot.get().assume_init() }

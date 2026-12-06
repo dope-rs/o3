@@ -31,6 +31,10 @@ impl<'d, R: Copy> View<'_, 'd, R> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn project(mut self, range: ops::Range<usize>) -> Option<Self> {
         if range.start > range.end || range.end > self.len() {
             return None;

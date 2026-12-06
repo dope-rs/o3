@@ -7,3 +7,5 @@ pub mod lanes;
 pub mod planes;
 pub mod shared;
 pub mod slab;
+
+type Live<S, I, P = ()> = crate::depot::raw::Proof<(S, I), crate::depot::index::Initialized<P>>;

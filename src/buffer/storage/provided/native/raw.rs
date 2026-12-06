@@ -8,17 +8,16 @@ use std::{
     cell, marker, mem,
     mem::{align_of, size_of},
     num::NonZero,
-    ptr,
+    ptr, slice,
 };
 
 /// # Safety
-/// Retain unchanged capacity and mapping while entered; each selected BID owns
-/// disjoint storage until the final returned edge is consumed.
+/// During entry, `resident()` and each admitted BID's address stay fixed.
+/// Each selected region is disjoint and valid for a mutable `[MaybeUninit<u8>]`
+/// of that length through its final returned edge.
 pub unsafe trait Context {
     fn resident(&self) -> NonZero<u32>;
-    /// # Safety
-    /// This BID is admitted, exclusively selected and `len <= resident()`.
-    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8];
+    fn buffer_ptr(&self, bid: u16) -> *mut u8;
 }
 
 #[repr(C)]
@@ -225,21 +224,17 @@ impl<'d, C: Context> Pending<'d, C> {
         self,
         bid: u16,
         len: usize,
-        output: slot::raw::Vacant<
-            'event,
-            provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>,
-        >,
-    ) -> Result<
-        slot::Occupied<'event, provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>>,
-        (Self, view::LengthError),
-    > {
+        output: slot::raw::Vacant<'event, provided::raw::Loan<'d, ()>>,
+    ) -> Result<slot::Occupied<'event, provided::raw::Loan<'d, ()>>, (Self, view::LengthError)>
+    {
         let root = self.root();
         let capacity = root.view.header().domain.resident.get();
         if len > capacity as usize {
             return Err((self, view::LengthError::new(len, capacity)));
         }
-        // SAFETY: original BID identity, exclusivity and length were admitted once.
-        let bytes = unsafe { root.context().project(bid, len) };
+        // SAFETY: this pending BID owns the initialized prefix in the same live
+        // mapping, and len is bounded by that mapping's resident capacity.
+        let bytes = unsafe { slice::from_raw_parts_mut(root.context().buffer_ptr(bid), len) };
         // SAFETY: this affine pending token owns the native slot and its admitted disjoint bytes.
         let loan = unsafe { provided::raw::Slice::publish(self.entry.as_ref(), bytes) };
         root.view

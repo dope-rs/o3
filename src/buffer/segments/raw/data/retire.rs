@@ -184,9 +184,9 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_before<'d>(
 ) -> Option<(usize, usize)> {
     let output = ptr::from_mut(&mut *source);
     match source {
-        segments::raw::State::Contiguous { .. } => return None,
+        segments::raw::State::Contiguous { .. } => None,
         segments::raw::State::Plain { root, key } => match unsafe { key.occupied() } {
-            segments::raw::Occupied::Single(_) => return None,
+            segments::raw::Occupied::Single(_) => None,
             segments::raw::Occupied::Multi(index) => {
                 let input = root.get();
                 let row = unsafe { input.rows.value(index) };

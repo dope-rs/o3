@@ -192,12 +192,12 @@ impl<'a, W: bitmap::Width> Level<'a, W> {
             if start >= count.get() {
                 return None;
             }
-            let mut index = start / radix.get();
+            let mut index = start / radix;
             // SAFETY: the checked position belongs to this exact level; each
             // preceding level contributes exactly its word count to offset.
             let word = unsafe { self.words.get_unchecked(offset + index) };
             let mut current = word.value.get();
-            let bits = (current & (!W::ZERO << (start % radix.get()))).offset();
+            let bits = (current & (!W::ZERO << (start % radix))).offset();
             if let Some(mut bits) = NonZero::new(bits) {
                 loop {
                     if shift == 0 {

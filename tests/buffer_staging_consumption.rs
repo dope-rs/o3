@@ -7,7 +7,8 @@ use common::{
     buffer::{Local, domain::Capacity},
 };
 use o3::buffer::{
-    Residency as _, View, raw::Input,
+    Residency as _, View,
+    raw::Input,
     resident::{
         self,
         staging::{self, reserve},
@@ -113,11 +114,11 @@ fn retains_ranges() {
                         };
                         let pool = (created).expect("staging pool");
                         let mut source = (staging::Buf::try_from(&pool)).expect("staging buffer");
-                        empty(&mut source, &budget);
+                        empty(&source, &budget);
                         source
                             .try_reserve(capacity)
                             .expect("staging reservation fits");
-                        empty(&mut source, &budget);
+                        empty(&source, &budget);
                         source.write_slice(b"abcd").expect("staging append fits");
                         let pointer = source.as_ref().as_ptr().wrapping_add(2);
                         let mut retained =
@@ -166,9 +167,9 @@ fn retains_ranges() {
                             selected.commit();
                         });
                         assert_eq!(activity, [0; 4]);
-                        empty(&mut source, &budget);
+                        empty(&source, &budget);
                         source.clear();
-                        empty(&mut source, &budget);
+                        empty(&source, &budget);
                         (retained, pointer)
                     };
                     assert_eq!(retained.as_ref(), b"cd");
@@ -206,7 +207,7 @@ fn restarts_local_storage() {
             let mut source = fixture.try_buf(&budget).expect("local staging fixture");
             assert_eq!(source.consume_max(4), 4);
             assert_eq!(source.resident(), 0);
-            empty(&mut source, &budget);
+            empty(&source, &budget);
             for result in [
                 Tracker::fail_after(0, || source.write_slice(b"e")),
                 Tracker::fail_after(0, || source.try_grow()),
@@ -217,11 +218,11 @@ fn restarts_local_storage() {
                 ));
                 assert_eq!(source.resident(), 0);
                 assert_eq!(budget.resident(), 1);
-                empty(&mut source, &budget);
+                empty(&source, &budget);
             }
             source.try_reserve(4).expect("staging reservation fits");
             assert_eq!(source.resident(), 4);
-            empty(&mut source, &budget);
+            empty(&source, &budget);
             source.write_slice(b"efgh").expect("staging append fits");
             assert_eq!(source.as_ref(), b"efgh");
         })

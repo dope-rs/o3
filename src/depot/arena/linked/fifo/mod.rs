@@ -74,11 +74,16 @@ pub enum Detach {}
 #[derive(Debug)]
 pub enum Insert<const FRONT: bool> {}
 
+pub(in crate::depot) type Insertion<O, I, const FRONT: bool> =
+    depot::raw::Proof<(O, I, Option<I>), Insert<FRONT>>;
+
 /// The exact endpoints delimit a stable nonempty source disjoint from the destination.
 /// Its ownership transfers to that destination in the same store.
 /// The unchanged prior tail already links to the source head; neither chain is reentered before publication.
 #[derive(Debug)]
 pub enum Join {}
+
+type Joined<O, L> = depot::raw::Proof<(O, L, L, Option<<L as depot::raw::Link>::Item>), Join>;
 
 impl depot::raw::Sealed for Detach {}
 impl<const FRONT: bool> depot::raw::Sealed for Insert<FRONT> {}

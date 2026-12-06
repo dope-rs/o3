@@ -1,7 +1,5 @@
 use crate::base::num;
 use crate::depot::arena::slab;
-use crate::depot::arena::slab::external::shared;
-use crate::depot::index::Initialized;
 use std::marker;
 
 use crate::depot::{
@@ -59,12 +57,7 @@ impl<'a, T, G: num::Step, Tag, const N: usize> Vacant<'a, T, G, Tag, entries::Ex
 }
 
 impl<'a, T, G: num::Step, Tag> Vacant<'a, T, G, Tag, entries::Interior<true>> {
-    pub fn allocated(
-        proof: crate::depot::raw::Proof<
-            (&'a shared::Storage<T, G, Tag>, u32),
-            Initialized<entries::Allocated>,
-        >,
-    ) -> Result<Self, slab::Vacancy> {
+    pub fn allocated(proof: external::Allocated<'a, T, G, Tag>) -> Result<Self, slab::Vacancy> {
         let (owner, index) = proof.into_inner();
         let epoch = owner.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
         // SAFETY: the original allocated proof retains this exact backing slot.

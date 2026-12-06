@@ -362,11 +362,27 @@ const _: () = {
 mod batch;
 
 /// One reserved slot retaining its admission or restoration phase.
-type Vacant<'a, V, const N: usize, P> =
-    slab::raw::Vacant<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, P>;
+type Vacant<'a, V, const N: usize, P> = slab::raw::Vacant<
+    'a,
+    Entry<V>,
+    EntryTag,
+    { u32::MAX },
+    tagged::raw::Hook,
+    N,
+    capacity::Count<N>,
+    P,
+>;
 
-type Record<'a, V, const N: usize> =
-    slab::raw::Slot<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, false>;
+type Record<'a, V, const N: usize> = slab::raw::Slot<
+    'a,
+    Entry<V>,
+    EntryTag,
+    { u32::MAX },
+    tagged::raw::Hook,
+    N,
+    capacity::Count<N>,
+    false,
+>;
 
 type Entries<V, const N: usize> =
     slab::Slab<Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>>;

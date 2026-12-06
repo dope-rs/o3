@@ -107,7 +107,7 @@ impl<L: provided::raw::Layout> Entry<L> {
         Self {
             count: mem::raw::Count::empty(),
             state: cell::Cell::new(Phase::Empty),
-            resident: L::EMPTY,
+            resident: L::empty(),
             data: cell::Cell::new(data),
             domain,
         }

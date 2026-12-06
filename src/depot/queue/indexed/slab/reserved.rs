@@ -120,8 +120,8 @@ impl<'a, T, Tag, const LANES: usize, const MAX: u32, C: crate::depot::raw::Count
 
 const _: () = {
     assert!(
-        mem::size_of::<Reserved<'_, u64, (), { u32::MAX }, tagged::raw::Hook, 1, 3, capacity::Count>>()
-            == mem::size_of::<usize>()
+        mem::size_of::<Reserved<'_, u64, (), { u32::MAX }, tagged::raw::Hook, 1, 3, capacity::Count>>(
+        ) == mem::size_of::<usize>()
     );
     assert!(
         mem::size_of::<

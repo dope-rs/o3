@@ -1,8 +1,11 @@
 use crate::{
-    buffer::storage::range,
-    mem::{credit, rc},
+    buffer::storage::{self, provided, range},
+    mem::{self, credit, rc},
 };
 use std::mem::size_of;
+
+pub(in crate::buffer) type Bytes<'d, L = std::cell::Cell<u32>> =
+    storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>;
 
 /// Exact state that prevented one provided owner from entering a domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

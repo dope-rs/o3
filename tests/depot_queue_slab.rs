@@ -49,7 +49,8 @@ fn aligns_and_drops() {
         let mut fifo = (slab::Slab::<Aligned<'_>, Tag>::try_from(capacity::Count::new(2)))
             .expect("the two-slot over-aligned FIFO must allocate");
         for drops in &drops {
-            let _ = fifo.vacant()
+            let _ = fifo
+                .vacant()
                 .expect("vacant aligned slot")
                 .insert(Aligned(Counted(drops)));
         }

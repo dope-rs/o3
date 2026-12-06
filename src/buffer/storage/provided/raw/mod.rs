@@ -7,7 +7,7 @@ use crate::{
 use std::{
     cell, marker,
     mem::{ManuallyDrop, MaybeUninit, align_of, needs_drop, offset_of, size_of},
-    num::NonZero,
+    num::NonZeroU32,
     pin, ptr,
     slice::Iter,
 };
@@ -20,6 +20,7 @@ mod slice;
 pub use layout::Layout;
 pub use owner::Owner;
 pub use slice::Slice;
+pub(super) type Loan<'d, L = cell::Cell<u32>> = Slice<&'d mut [u8], Owner<'d, L>>;
 
 use domain::{Data, Phase};
 pub(super) use domain::{Domain, Entry};
@@ -35,7 +36,7 @@ type Ready<'d, L> = Node<'d, L, true>;
 /// Inactive allocation; no item or charge exists outside its private scope.
 #[repr(transparent)]
 pub struct Arena<T, C = (), L: Layout = cell::Cell<u32>> {
-    entries: tail::raw::Block<Header<C, MaybeUninit<State<L>>>, MaybeUninit<Slot<T, L>>, NonZero<u32>>,
+    entries: tail::raw::Block<InactiveHeader<C, L>, MaybeUninit<Slot<T, L>>, NonZeroU32>,
 }
 
 #[repr(C)]
@@ -43,6 +44,9 @@ struct Header<C, S> {
     state: S,
     context: C,
 }
+
+type InactiveHeader<C, L> = Header<C, MaybeUninit<State<L>>>;
+type ActiveHeader<C, L> = Header<C, State<L>>;
 
 pub struct Scope<'d, T, L: Layout> {
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
@@ -52,16 +56,16 @@ pub struct Scope<'d, T, L: Layout> {
 /// All slots are occupied or awaiting return to this arena's free list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Full {
-    pub capacity: NonZero<u32>,
+    pub capacity: NonZeroU32,
 }
 
 pub struct Allocation<T, C, L: Layout> {
-    memory: tail::raw::Uninit<Header<C, MaybeUninit<State<L>>>, Slot<T, L>, NonZero<u32>>,
+    memory: tail::raw::Uninit<InactiveHeader<C, L>, Slot<T, L>, NonZeroU32>,
 }
 
 impl<T, C, L: Layout> Arena<T, C, L> {
     /// Allocates the exact arena before its context is constructed.
-    pub fn try_allocate(entries: NonZero<u32>) -> Result<Allocation<T, C, L>, alloc::Error> {
+    pub fn try_allocate(entries: NonZeroU32) -> Result<Allocation<T, C, L>, alloc::Error> {
         Ok(Allocation {
             memory: tail::Plan::try_new(entries)?.try_allocate()?,
         })
@@ -70,7 +74,7 @@ impl<T, C, L: Layout> Arena<T, C, L> {
     pub fn context(&self) -> &C {
         &tail::raw::View::new(&self.entries).header().context
     }
-    pub fn capacity(&self) -> NonZero<u32> {
+    pub fn capacity(&self) -> NonZeroU32 {
         self.entries.extent()
     }
     pub fn into_context(self) -> C {
@@ -105,15 +109,11 @@ impl<T, C, L: Layout> Arena<T, C, L> {
     /// Fixed `resident` equals this context's admitted ceiling; budgets outlive reclamation.
     unsafe fn prepare<'d>(&'d mut self, limit: u32, resident: L::Shared) -> Root<'d, T, C, L> {
         const {
+            assert!(size_of::<InactiveHeader<C, L>>() == size_of::<ActiveHeader<C, L>>());
+            assert!(align_of::<InactiveHeader<C, L>>() == align_of::<ActiveHeader<C, L>>());
             assert!(
-                size_of::<Header<C, MaybeUninit<State<L>>>>() == size_of::<Header<C, State<L>>>()
-            );
-            assert!(
-                align_of::<Header<C, MaybeUninit<State<L>>>>() == align_of::<Header<C, State<L>>>()
-            );
-            assert!(
-                offset_of!(Header<C, MaybeUninit<State<L>>>, context)
-                    == offset_of!(Header<C, State<L>>, context)
+                offset_of!(InactiveHeader<C, L>, context)
+                    == offset_of!(ActiveHeader<C, L>, context)
             );
         }
         let capacity = self.entries.extent();
@@ -254,7 +254,7 @@ impl<T, L: Layout> Slot<T, L> {
 /// Borrowed access to the exact active header and slot layout.
 #[repr(transparent)]
 pub struct Root<'d, T, C = (), L: Layout = cell::Cell<u32>> {
-    view: tail::raw::View<'d, Header<C, State<L>>, Slot<T, L>, NonZero<u32>>,
+    view: tail::raw::View<'d, ActiveHeader<C, L>, Slot<T, L>, NonZeroU32>,
     slots: SlotDomain<'d, T, L>,
 }
 
@@ -269,7 +269,7 @@ impl<'d, T, C, L: Layout> Root<'d, T, C, L> {
     pub fn context(&self) -> &'d C {
         &self.view.header().context
     }
-    pub fn capacity(&self) -> NonZero<u32> {
+    pub fn capacity(&self) -> NonZeroU32 {
         self.view.len_proof().extent()
     }
     fn next_free<X: Copy>(&self, context: X) -> Option<Vacant<'d, T, L, X>> {
@@ -367,7 +367,7 @@ impl<T, L: Layout, C: Copy> Drop for Vacant<'_, T, L, C> {
 }
 
 impl<'d, T, L: Layout, C: Copy> Vacant<'d, T, L, C> {
-    fn publish(self, view: buffer::raw::Projection<'d, '_>) -> Slice<&'d mut [u8], Owner<'d, L>> {
+    fn publish(self, view: buffer::raw::Projection<'d, '_>) -> Loan<'d, L> {
         let slot = ManuallyDrop::new(self).slot;
         // SAFETY: consuming this initialized vacancy transfers its sole external edge.
         unsafe { Slice::publish(&slot.entry, view.into_inner()) }
@@ -379,8 +379,7 @@ impl<'d, T: AsMut<[u8]>> Vacant<'d, T> {
         self,
         item: T,
         resident: u32,
-    ) -> Result<Slice<&'d mut [u8], Owner<'d, cell::Cell<u32>>>, Rejected<T, view::LengthError>>
-    {
+    ) -> Result<Loan<'d>, Rejected<T, view::LengthError>> {
         let slot = self.slot;
         // SAFETY: this vacancy exclusively owns the detached slot throughout projection.
         let item = unsafe { (*slot.item.get()).write(item) };
@@ -407,10 +406,7 @@ impl<'d, T, C> Vacant<'d, T, (), &'d C> {
 
     /// # Safety
     /// Own this context's completed item with its initialized prefix and exact fixed layout.
-    pub(in crate::buffer) unsafe fn insert_fixed(
-        self,
-        item: T,
-    ) -> Slice<&'d mut [u8], Owner<'d, ()>>
+    pub(in crate::buffer) unsafe fn insert_fixed(self, item: T) -> Loan<'d, ()>
     where
         C: buffer::raw::Fixed<T>,
     {

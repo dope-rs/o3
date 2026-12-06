@@ -359,9 +359,9 @@ pub(in crate::buffer::write) fn suffix_mut(append: write::Append<'_>) -> &mut [u
     unsafe { append.out.get_unchecked_mut(append.start..) }
 }
 
-pub(in crate::buffer::write) fn commit<'a, L: buffer::raw::Length>(
-    stage: write::Staged<&'a mut Vec<u8>, L>,
-) -> &'a mut [u8] {
+pub(in crate::buffer::write) fn commit<L: buffer::raw::Length>(
+    stage: write::Staged<&mut Vec<u8>, L>,
+) -> &mut [u8] {
     // SAFETY: the consumed reservation retains the complete initialized stage.
     unsafe { publish_suffix(stage.out, stage.len.into_usize()) }
 }

@@ -52,8 +52,9 @@ fn keeps_hot_allocation() {
 
 #[test]
 fn empty_never_allocates() {
-    let (created, cold) =
-        Tracker::measure(|| Tracker::fail_after(0, || set::Set::<u64>::try_new(capacity::Count::EMPTY)));
+    let (created, cold) = Tracker::measure(|| {
+        Tracker::fail_after(0, || set::Set::<u64>::try_new(capacity::Count::EMPTY))
+    });
     let mut owner = created.expect("empty owner requests no memory");
     assert_eq!(cold, [0; 4]);
     assert!(owner.turn().is_none());
@@ -66,8 +67,9 @@ fn exhaustion_keeps_failure() {
     for capacity in [1, 64, 256] {
         let capacity = capacity::Count::new(capacity);
         for allowed in 0..2 {
-            let (created, counts) =
-                Tracker::measure(|| Tracker::fail_after(allowed, || set::Set::<u64>::try_new(capacity)));
+            let (created, counts) = Tracker::measure(|| {
+                Tracker::fail_after(allowed, || set::Set::<u64>::try_new(capacity))
+            });
             assert!(matches!(created, Err(alloc::Error::Exhausted)));
             assert_eq!(counts[0], counts[2]);
             assert_eq!(counts[1], counts[3]);

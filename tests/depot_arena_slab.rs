@@ -76,7 +76,9 @@ fn reuse_and_capacity() {
 #[test]
 fn range_stays_partitioned() {
     let mut slab = slab::Store::<u32>::try_new(Count::new(6)).expect("six slots");
-    let first = slab::raw::Vacant::at(&mut slab, 2).expect("slot two").insert(2);
+    let first = slab::raw::Vacant::at(&mut slab, 2)
+        .expect("slot two")
+        .insert(2);
     let second = slab::raw::Vacant::at(&mut slab, 3)
         .expect("slot three")
         .insert(3);
@@ -135,7 +137,10 @@ fn write(entry: &mut external::Occupied<'_, u64, Generation>, value: u64) {
 
 #[test]
 fn lookup_retains_storage() {
-    assert_eq!(mem::size_of::<external::Occupied<'_, u64, Generation>>(), 16);
+    assert_eq!(
+        mem::size_of::<external::Occupied<'_, u64, Generation>>(),
+        16
+    );
     assert_eq!(
         mem::size_of::<Option<external::Occupied<'_, u64, Generation>>>(),
         16

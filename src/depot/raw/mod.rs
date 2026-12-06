@@ -5,7 +5,7 @@ use std::{cell, marker, mem, num::NonZero, ops};
 use crate::alloc::array;
 
 pub use proof::Proof;
-pub(in crate::depot) use proof::{ChainCount, Numeric, Sealed};
+pub(in crate::depot) use proof::{ChainCount, Domain, Numeric, Sealed};
 
 /// # Safety
 /// The output retains the source's ownership, lifetime, exact slot, state, and plane.
@@ -45,6 +45,8 @@ pub unsafe trait Address: Copy + Eq {
     fn index(self) -> usize;
 }
 
+pub(super) type KeyDomain<K> = marker::PhantomData<(K, fn(K) -> K)>;
+
 /// # Safety
 /// Encodings exactly round-trip live identities and indices, excluding `VACANT`.
 /// Equality/conversions are total, callback-free and non-reentrant; `index` obeys [`Address`].
@@ -76,7 +78,7 @@ pub unsafe trait Link: Copy + Eq {
 }
 
 pub(in crate::depot) fn inserted<L: Link, O, const FRONT: bool>(
-    proof: Proof<(O, L::Item, Option<L::Item>), fifo::Insert<FRONT>>,
+    proof: fifo::Insertion<O, L::Item, FRONT>,
 ) -> (O, L, bool) {
     let (owner, item, previous) = proof.into_inner();
     // SAFETY: Insert retains this live item in its original link domain until publication.

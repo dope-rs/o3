@@ -19,7 +19,7 @@ pub struct Pinned<
     cycle::Mode<RECYCLE>: Policy,
     S: slab::Storage,
 {
-    pub(in crate::depot) core: entries::Core<T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, S>,
+    pub(in crate::depot) core: slab::raw::Core<T, MAX, entries::Exclusive<RECYCLE>, PARTITIONS, S>,
     _pin: marker::PhantomPinned,
     tag: marker::PhantomData<fn() -> Tag>,
 }
@@ -35,7 +35,7 @@ where
     /// Allocates one pinned heap extent under its slot initialization policy.
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            core: entries::Core::try_new(cap)?,
+            core: slab::raw::Core::try_new(cap)?,
             _pin: marker::PhantomPinned,
             tag: marker::PhantomData,
         })
@@ -48,7 +48,7 @@ impl<T, Tag, const MAX: u32, const PARTITIONS: usize, const N: usize> Default
     /// Builds the complete inline slot plane without allocating.
     fn default() -> Self {
         Self {
-            core: entries::Core::new(),
+            core: slab::raw::Core::new(),
             _pin: marker::PhantomPinned,
             tag: marker::PhantomData,
         }

@@ -67,7 +67,7 @@ pub trait Access<W: Width = usize>: crate::depot::raw::Words<W> {
         Self: Sized,
     {
         let capacity = NonZero::new(self.shape().bits())?;
-        bitmap::pop_from(self, plane, start % capacity.get())
+        bitmap::pop_from(self, plane, start % capacity)
     }
 }
 

@@ -82,6 +82,10 @@ impl<P: Ord, V> Min<P, V> {
         self.storage.state as usize
     }
 
+    pub fn is_empty(&self) -> bool {
+        Source::is_empty(&self.storage)
+    }
+
     pub fn min(&self) -> Option<&P> {
         // SAFETY: this sole owner retains the initialized dense prefix.
         Some(&unsafe { self.storage.heap_first() }?.1)
@@ -238,7 +242,7 @@ impl<P: Ord, V> Minimum<'_, P, V> {
 }
 
 impl<P: Ord, V> Sweep<'_, Min<P, V>> {
-    pub fn next(&mut self) -> Option<Entry<'_, P, V, true>> {
+    pub fn next_entry(&mut self) -> Option<Entry<'_, P, V, true>> {
         let owner = self.take()?;
         // SAFETY: each prior loan removed at most its own head from the initial cardinality.
         let index = unsafe { owner.ready.front_key() };

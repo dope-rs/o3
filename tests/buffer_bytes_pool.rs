@@ -205,7 +205,7 @@ fn failure_releases_charge() {
             });
             assert_eq!(count, 0);
 
-            let error = result.err().expect("trailer exceeds the source");
+            let error = result.expect_err("trailer exceeds the source");
             assert_eq!(
                 error.into_parts(),
                 (NonZero::<usize>::MIN.saturating_add(11), 11)
@@ -261,7 +261,7 @@ fn keeps_empty_contracts() {
         storage::Shared::<resident::State<'_>>::from(b"".as_slice()),
         storage::Shared::<resident::State<'_>>::from(<storage::Shared>::default()),
     ] {
-        let error = source.try_consume(1).err().expect("empty source");
+        let error = source.try_consume(1).expect_err("empty source");
         assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
         source.try_consume(0).expect("empty prefix fits");
         for max in [0, 1, usize::MAX] {
@@ -273,7 +273,7 @@ fn keeps_empty_contracts() {
             assert!(matches!(prefix.try_detach(), Ok(owner) if owner.is_empty()));
         }
         scope::Owner::with(source, |owner| {
-            let error = owner.view().try_rsplit::<1>().err().expect("empty source");
+            let error = owner.view().try_rsplit::<1>().expect_err("empty source");
             assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
             let (_, range) = owner
                 .view()
@@ -295,7 +295,7 @@ fn consumes_resident_range() {
             for amount in [5, usize::MAX] {
                 let (result, hot) = Tracker::measure(|| source.try_consume(amount));
 
-                let error = result.err().expect("prefix exceeds the source");
+                let error = result.expect_err("prefix exceeds the source");
                 assert_eq!(
                     error.into_parts(),
                     (NonZero::new(amount).expect("positive request"), 4)

@@ -13,7 +13,7 @@ use o3::buffer::{
 fn rejects_oversize() {
     let mut bytes = storage::Shared::try_from(&mut b"abc".to_vec())
         .expect("vector sharing must allocate metadata");
-    let error = bytes.try_consume(4).err().expect("three-byte target");
+    let error = bytes.try_consume(4).expect_err("three-byte target");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (4, 3));
     assert_eq!(bytes.as_ref(), b"abc");
@@ -148,7 +148,7 @@ fn bounds_follow_window() {
                     assert_eq!(retained.as_ref().as_ptr(), view.as_slice().as_ptr());
                 }
             } else {
-                let error = result.err().expect("invalid nested bounds");
+                let error = result.expect_err("invalid nested bounds");
                 assert_eq!((error.start(), error.end(), error.len()), (start, end, 4));
             }
         }

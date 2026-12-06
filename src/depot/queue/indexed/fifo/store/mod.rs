@@ -3,6 +3,9 @@ use std::{cell, mem, ptr};
 mod sealed;
 pub use sealed::entries::{Entry, Plane, Resident};
 
+pub(in crate::depot::queue::indexed) type Membership<'a, T, P, const N: usize, const Q: usize> =
+    crate::depot::map::Entry<Plane<'a, T, P, N, Q, true>, Plane<'a, T, P, N, Q, false>>;
+
 use crate::{
     alloc::array,
     depot::{

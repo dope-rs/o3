@@ -13,8 +13,7 @@ use o3::{
         self,
         bytes::{Prefix, Source, TryRetain, bounded, bounded::raw::Input, window::reserve},
         hold::{self, ranges},
-        resident,
-        segments,
+        resident, segments,
         storage::{self, Shared, alloc::Error, backing},
         write::consume::Consume as _,
     },
@@ -71,10 +70,7 @@ fn copy_failure() {
             let source = bounded::Value::new(*b"body");
             let source = source.view();
             let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
-            assert!(matches!(
-                result,
-                Err(Error::Allocation(alloc::Exhausted))
-            ));
+            assert!(matches!(result, Err(Error::Allocation(alloc::Exhausted))));
             assert_eq!(budget.resident(), 0);
             assert_eq!(source.as_ref(), b"body");
             {

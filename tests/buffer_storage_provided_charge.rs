@@ -562,14 +562,12 @@ fn reuses_last_registration() {
                 .expect("second edge of the same registration");
             let initial = second
                 .try_account(&budget)
-                .err()
-                .expect("one registration limit");
+                .expect_err("one registration limit");
             drop(held);
             let retained = budget.resident();
             let cloned = second
                 .try_account(&budget)
-                .err()
-                .expect("alias retains registration");
+                .expect_err("alias retains registration");
             drop(alias);
             let released = budget.resident();
             let returned = root.has_returned();
@@ -613,7 +611,7 @@ fn rejects_without_refund() {
             (held, pointer)
         };
         let result = held.project(7..8);
-        let rejected = result.err().expect("range exceeds registration");
+        let rejected = result.expect_err("range exceeds registration");
         let (held, error) = rejected.into_parts();
         assert_eq!((error.start(), error.end(), error.len()), (7, 8, 7));
         assert_eq!(held.as_ref(), b"exactly");
@@ -641,13 +639,13 @@ fn bounds_nested_prefix() {
             let mut source = bounded::Value::from_raw(proof);
             let pointer = source.as_ref().as_ptr();
             let four = NonZero::<usize>::MIN.saturating_add(3);
-            let mut prefix = provided::Mutable::try_take(&mut source, four)
-                .expect("four-byte prefix");
+            let mut prefix =
+                provided::Mutable::try_take(&mut source, four).expect("four-byte prefix");
             let head = prefix
                 .try_take(NonZero::<usize>::MIN.saturating_add(2))
                 .expect("three-byte nested prefix");
             let two = NonZero::<usize>::MIN.saturating_add(1);
-            let error = prefix.try_take(two).err().expect("one byte remains");
+            let error = prefix.try_take(two).expect_err("one byte remains");
             assert_eq!(error.into_parts(), (two, 1));
             assert_eq!(prefix.as_ref(), b"c");
             let head = head.freeze();

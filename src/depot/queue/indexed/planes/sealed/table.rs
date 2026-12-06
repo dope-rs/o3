@@ -14,6 +14,9 @@ pub struct Record<K, V> {
     bucket: map::raw::Occupied,
 }
 
+type Membership<'a, K, V, const N: usize, const Q: usize> =
+    store::Membership<'a, (), mem::MaybeUninit<Record<K, V>>, N, Q>;
+
 /// A supplied physical row and its hash directory share one owner.
 pub struct Table<K, V, const N: usize> {
     nodes: store::Store<(), mem::MaybeUninit<Record<K, V>>, N>,
@@ -241,15 +244,7 @@ impl<'a, K, V, const N: usize, const Q: usize> Occupied<'a, K, V, N, Q> {
 }
 
 impl<K, V, const N: usize> Occupied<'_, K, V, N> {
-    pub fn split<const Q: usize>(
-        &mut self,
-    ) -> (
-        &mut V,
-        map::Entry<
-            store::Plane<'_, (), mem::MaybeUninit<Record<K, V>>, N, Q, true>,
-            store::Plane<'_, (), mem::MaybeUninit<Record<K, V>>, N, Q, false>,
-        >,
-    ) {
+    pub fn split<const Q: usize>(&mut self) -> (&mut V, Membership<'_, K, V, N, Q>) {
         const { assert!(Q > 0 && Q < N) };
         // SAFETY: the record is initialized and its resident and hooks are disjoint.
         let record = unsafe { self.owner.nodes.resident_ptr(self.index) }.cast::<Record<K, V>>();
@@ -257,12 +252,7 @@ impl<K, V, const N: usize> Occupied<'_, K, V, N> {
         (unsafe { &mut *ptr::addr_of_mut!((*record).value) }, plane)
     }
 
-    pub fn plane<const Q: usize>(
-        &mut self,
-    ) -> map::Entry<
-        store::Plane<'_, (), mem::MaybeUninit<Record<K, V>>, N, Q, true>,
-        store::Plane<'_, (), mem::MaybeUninit<Record<K, V>>, N, Q, false>,
-    > {
+    pub fn plane<const Q: usize>(&mut self) -> Membership<'_, K, V, N, Q> {
         const { assert!(Q > 0 && Q < N) };
         // SAFETY: this shorter loan retains the same row without reclassifying its occupancy.
         unsafe { self.owner.nodes.at(self.index.get()).classify::<Q>() }

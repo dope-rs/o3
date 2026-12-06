@@ -31,7 +31,7 @@ impl<'a> Spare<'a> {
 
     /// Publishes the largest fitting prefix and leaves the original source's tail.
     pub fn drain(mut self, source: &mut &[u8]) {
-        let tail = copy_prefix(buffer::raw::Exclusive::spare_parts(&mut self), *source);
+        let tail = copy_prefix(buffer::raw::Exclusive::spare_parts(&mut self), source);
         write::Commit::commit(self);
         *source = tail;
     }

@@ -3,8 +3,8 @@ use std::{
     cmp::Ordering,
 };
 
-pub use block::Block;
 use crate::common::Counted;
+pub use block::Block;
 
 mod block;
 

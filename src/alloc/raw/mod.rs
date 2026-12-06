@@ -387,9 +387,16 @@ impl<E: Shape, S> Block<E, S, ptr::NonNull<E::Extra>, mem::MaybeUninit<E::Root>>
     }
 }
 
-impl<E: Rows, S>
-    Block<E, S, (ptr::NonNull<E::Extra>, ptr::NonNull<E::Last>), mem::MaybeUninit<E::Root>>
-{
+type Parts<E, S> = Block<
+    E,
+    S,
+    (
+        ptr::NonNull<<E as Shape>::Extra>,
+        ptr::NonNull<<E as Shape>::Last>,
+    ),
+>;
+
+impl<E: Rows, S> Parts<E, S> {
     pub fn extra(&self) -> (&[E::Extra], &[E::Last]) {
         // SAFETY: the `(NonNull<E::Extra>, NonNull<E::Last>)` state is produced
         // only by `try_parts`, which initialized both equal-length auxiliary

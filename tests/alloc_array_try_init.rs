@@ -12,8 +12,8 @@ static ALLOCATOR: Tracker = Tracker;
 fn retains_final_addresses() {
     let bytes = 3 * mem::size_of::<usize>();
     let ((), activity) = Tracker::measure(|| {
-        let block =
-            array::raw::Block::<mem::MaybeUninit<usize>, _>::try_new(3usize, ()).expect("allocation");
+        let block = array::raw::Block::<mem::MaybeUninit<usize>, _>::try_new(3usize, ())
+            .expect("allocation");
         let block = block
             .try_init(|slot| Ok::<_, ()>(slot.as_ptr().addr()))
             .expect("initialization");

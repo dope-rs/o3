@@ -119,9 +119,7 @@ fn traverses_projection() {
         for index in (0..size).rev() {
             let live = (next).expect("owned traversal must retain every member");
             // SAFETY: Queues shares only stable slot metadata; the projection grants no mutation.
-            assert!(
-                (unsafe { live.as_ref() }.into().key) == (Slots::initial(index as u32))
-            );
+            assert!((unsafe { live.as_ref() }.into().key) == (Slots::initial(index as u32)));
             next = keyed::Iter::successor(live);
         }
         assert!(next.is_none());

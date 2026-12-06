@@ -45,8 +45,7 @@ fn protects_and_shares() {
     assert_eq!((first.get(), second.get(), shared.get()), ([3], [3], [2]));
     assert_eq!(
         mem::raw::Amount::try_acquire::<true>([9], &first, &shared, &[2])
-            .err()
-            .expect("rejected acquisition"),
+            .expect_err("rejected acquisition"),
         fair::Cause::Exhausted {
             axis,
             required: 9,
@@ -70,8 +69,7 @@ fn uses_full_width() {
     assert_eq!((held.get(), shared.get()), ([usize::MAX], [0]));
     assert_eq!(
         mem::raw::Amount::try_acquire::<true>([1], &held, &shared, &[0])
-            .err()
-            .expect("rejected acquisition"),
+            .expect_err("rejected acquisition"),
         fair::Cause::Overflow {
             axis,
             held: usize::MAX,
@@ -89,8 +87,7 @@ fn rejects_late_axis() {
     assert_eq!((held.get(), shared.get()), ([0, 0], [4, 40]));
     assert_eq!(
         mem::raw::Amount::try_acquire::<true>([6, 61], &held, &shared, &[2, 20])
-            .err()
-            .expect("rejected acquisition"),
+            .expect_err("rejected acquisition"),
         fair::Cause::Exhausted {
             axis,
             required: 41,
@@ -115,8 +112,7 @@ fn overflows_late_axis() {
         .expect("admitted acquisition");
     assert_eq!(
         mem::raw::Amount::try_acquire::<true>([0, 1], &held, &shared, &[0; 2])
-            .err()
-            .expect("rejected acquisition"),
+            .expect_err("rejected acquisition"),
         fair::Cause::Overflow {
             axis,
             held: u32::MAX,

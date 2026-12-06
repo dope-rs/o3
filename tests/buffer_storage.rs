@@ -100,7 +100,7 @@ fn detaches_empty_borrow() {
         let source = storage::Shared::<resident::State<'_>>::from(&input[1..5]);
         let (result, activity) = Tracker::measure(|| source.try_detach());
         assert_eq!(activity, [0; 4]);
-        let source = result.err().expect("a nonempty borrow keeps its lifetime");
+        let source = result.expect_err("a nonempty borrow keeps its lifetime");
         assert_eq!(source.as_ref(), b"bcde");
         assert_eq!(source.as_ref().as_ptr(), input[1..5].as_ptr());
 
@@ -211,7 +211,7 @@ fn short_build_frees_owner() {
         owner.write_slice(b"four").expect("partial prefix");
         storage::Exact::try_from(owner)
     });
-    let gap = result.err().expect("underfill must return the exact missing span");
+    let gap = result.expect_err("underfill must return the exact missing span");
     let (expected, actual) = gap.into_parts();
     assert_eq!((expected.get(), actual), (5, 4));
     assert_eq!((activity[0], activity[2]), (1, 1));
@@ -240,7 +240,9 @@ fn build_transfers() {
 #[test]
 fn empty_exact_is_free() {
     let (result, activity) = Tracker::measure(|| {
-        Tracker::fail_after(0, || storage::Exact::try_from(storage::Owned::<()>::default()))
+        Tracker::fail_after(0, || {
+            storage::Exact::try_from(storage::Owned::<()>::default())
+        })
     });
     let exact = result.expect("empty construction must succeed without allocation");
     assert!(exact.as_ref().is_empty());

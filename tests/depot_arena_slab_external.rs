@@ -16,7 +16,8 @@ use o3::depot::{
         self,
         external::{self, Exclusive, errors::Lookup, shared::Storage},
         key::Generation,
-        lookup, raw::Occupied,
+        lookup,
+        raw::Occupied,
     },
     capacity::{self, Count},
     index::Initialized,
@@ -27,7 +28,8 @@ fn pinned_issuance() {
     let drops = Cell::new(0);
     let ((), counts) = Tracker::counts(|| {
         let mut owner = pin!(
-            external::Pinned::<_, Generation<3>>::try_new(Count::new(1)).expect("one physical slot")
+            external::Pinned::<_, Generation<3>>::try_new(Count::new(1))
+                .expect("one physical slot")
         );
         let mut owner = hint::black_box(owner.as_mut());
         let initial = external::Key::new(0, Generation::<3>::MIN);
@@ -224,7 +226,10 @@ fn exclusive_cancel_epoch() {
         hint::black_box(key.index())
     };
     // SAFETY: the reservation came from this slab, whose physical extent survives cancellation.
-    assert!(Option::<external::Key<_, _>>::from(unsafe { depot::raw::Proof::new((&slab, index)) }).is_none());
+    assert!(
+        Option::<external::Key<_, _>>::from(unsafe { depot::raw::Proof::new((&slab, index)) })
+            .is_none()
+    );
     assert!(slab.key_at(hint::black_box(2)).is_none());
 
     let key = (slab.try_grant_in(1..2)).expect("the cancelled reservation must restore its slot");
@@ -365,8 +370,8 @@ fn shared_transactions() {
 
 #[test]
 fn shared_reuse() {
-    let slab = Storage::<u32, Generation<6>>::try_new(Count::new(2))
-        .expect("two shared slots must fit");
+    let slab =
+        Storage::<u32, Generation<6>>::try_new(Count::new(2)).expect("two shared slots must fit");
     let first = (slab.vacancy_at(0).map(|vacant| vacant.insert(1)))
         .expect("the empty shared slab must admit its first value");
     let entry = slab.try_entry(first);
@@ -564,8 +569,7 @@ fn advances_past_retired() {
 
 #[test]
 fn projects_neighbors() {
-    let mut slots =
-        Exclusive::<_, num::Epoch>::try_new(Count::new(2)).expect("two slots");
+    let mut slots = Exclusive::<_, num::Epoch>::try_new(Count::new(2)).expect("two slots");
     let [first, second] = [11, 22].map(|value| {
         let reserved = slots.try_grant().expect("logical identity").reserve();
         let index = reserved.index();

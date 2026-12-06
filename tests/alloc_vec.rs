@@ -44,8 +44,7 @@ fn gap_preserves_owners() {
                         drops: common::Counted(&drops),
                         value: 7,
                     })
-                    .err()
-                    .expect("full vector returns ownership");
+                    .expect_err("full vector returns ownership");
                 assert_eq!(rejected.value, 7);
                 assert_eq!(drops.get(), Some(0));
                 drop(rejected);
@@ -266,8 +265,9 @@ fn vacancy_keeps_failures() {
             value: Box::new(1),
         });
         let pointer = values.as_ptr();
-        let (error, activity) =
-            Tracker::measure(|| Tracker::fail_after(0, || alloc::VecExt::try_vacant(&mut values).err()));
+        let (error, activity) = Tracker::measure(|| {
+            Tracker::fail_after(0, || alloc::VecExt::try_vacant(&mut values).err())
+        });
         assert_eq!(error, Some(Error::Exhausted));
         assert_eq!(activity, [0; 4]);
         assert_eq!(values.as_ptr(), pointer);

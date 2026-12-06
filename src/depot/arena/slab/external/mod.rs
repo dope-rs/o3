@@ -8,8 +8,10 @@ pub use vacant::Vacant;
 use crate::{
     base::num,
     depot::{
+        self,
         arena::slab::{self, Plane, entries, external},
         capacity,
+        index::Initialized,
     },
 };
 
@@ -20,6 +22,9 @@ pub mod raw;
 pub mod shared;
 mod staged;
 mod vacant;
+
+type Allocated<'a, T, G, Tag> =
+    depot::raw::Proof<(&'a shared::Storage<T, G, Tag>, u32), Initialized<entries::Allocated>>;
 
 /// A typed external identity independent of the slab's private generation.
 #[repr(C)]
@@ -38,7 +43,7 @@ pub struct Stamped<T, G: num::Step> {
 /// Exclusive storage with non-wrapping logical identities.
 pub struct Exclusive<T, G: num::Step, Tag = (), const PARTITIONS: usize = 1> {
     pub(in crate::depot) core:
-        entries::Core<Stamped<T, G>, 1, entries::Exclusive<true>, PARTITIONS>,
+        slab::raw::Core<Stamped<T, G>, 1, entries::Exclusive<true>, PARTITIONS>,
     tag: marker::PhantomData<fn() -> Tag>,
     next: Option<G>,
 }
@@ -83,7 +88,7 @@ impl<G: num::Step, Tag> Eq for Key<G, Tag> {}
 impl<T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            core: entries::Core::try_new(cap)?,
+            core: slab::raw::Core::try_new(cap)?,
             tag: marker::PhantomData,
             next: Some(G::INITIAL),
         })
@@ -114,7 +119,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        slab::raw::values_mut(&mut self.core).map(|stamp| &mut stamp.value)
+        self.core.values_mut().map(|stamp| &mut stamp.value)
     }
 
     pub fn get(&'a self, key: Key<G, Tag>) -> Option<&'a T> {
@@ -209,7 +214,7 @@ impl<'a, T, G: num::Step, Tag, const N: usize> Exclusive<T, G, Tag, N> {
 
 pub struct Pinned<T, G: num::Step, Tag = ()> {
     pub(in crate::depot) core:
-        entries::Core<Stamped<T, G>, 1, entries::Exclusive<true>, 1, slab::Lazy>,
+        slab::raw::Core<Stamped<T, G>, 1, entries::Exclusive<true>, 1, slab::Lazy>,
     next: Option<G>,
     tag: marker::PhantomData<fn() -> Tag>,
     _pin: marker::PhantomPinned,
@@ -218,7 +223,7 @@ pub struct Pinned<T, G: num::Step, Tag = ()> {
 impl<T, G: num::Step, Tag> Pinned<T, G, Tag> {
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            core: entries::Core::try_new(cap)?,
+            core: slab::raw::Core::try_new(cap)?,
             tag: marker::PhantomData,
             _pin: marker::PhantomPinned,
             next: Some(G::INITIAL),

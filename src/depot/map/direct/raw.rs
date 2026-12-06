@@ -7,7 +7,7 @@ use crate::depot::{index::Stored, map::direct};
 pub(in crate::depot) struct Entry<K: crate::depot::raw::Key, V> {
     pub(in crate::depot) key: K::Raw,
     pub(in crate::depot) value: mem::MaybeUninit<V>,
-    domain: marker::PhantomData<(K, fn(K) -> K)>,
+    domain: crate::depot::raw::KeyDomain<K>,
 }
 
 impl<K: crate::depot::raw::Key, V> Entry<K, V> {
@@ -19,15 +19,23 @@ impl<K: crate::depot::raw::Key, V> Entry<K, V> {
         }
     }
 
-    pub(in crate::depot) fn read(&self) -> Option<(K, &V)> {
-        (self.key != K::VACANT).then(|| unsafe { self.live() })
+    /// # Safety
+    /// The row belongs to a live allocation. Its payload may be uninitialized.
+    pub(super) unsafe fn payload(row: ptr::NonNull<Self>) -> ptr::NonNull<V> {
+        unsafe { row.byte_add(mem::offset_of!(Self, value)).cast() }
+    }
+
+    pub(super) fn key(&self) -> Option<K> {
+        if self.key == K::VACANT {
+            return None;
+        }
+        Some(unsafe { Self::identity(ptr::NonNull::from(self)) })
     }
 
     /// # Safety
-    /// This slot retains its emitted key and initialized value for the loan.
-    pub(in crate::depot) unsafe fn live(&self) -> (K, &V) {
-        let key = K::from_raw(unsafe { Stored::new(self.key) });
-        (key, unsafe { self.value.assume_init_ref() })
+    /// The row retains its complete occupied identity. Only its key is read.
+    pub(super) unsafe fn identity(row: ptr::NonNull<Self>) -> K {
+        unsafe { K::from_raw(Stored::new(ptr::addr_of!((*row.as_ptr()).key).read())) }
     }
 
     /// # Safety
@@ -36,9 +44,8 @@ impl<K: crate::depot::raw::Key, V> Entry<K, V> {
         table: &mut direct::Table<K, V>,
         index: usize,
     ) -> (K, ptr::NonNull<Self>) {
-        let row = unsafe { table.block.get_unchecked_mut(index) };
-        let key = unsafe { row.live() }.0;
-        (key, ptr::NonNull::from(row))
+        let row = unsafe { ptr::NonNull::new_unchecked(table.block.as_mut_ptr().add(index)) };
+        (unsafe { Self::identity(row) }, row)
     }
 }
 
@@ -69,31 +76,37 @@ impl<'a, K: crate::depot::raw::Key, V, P> Vacant<'a, K, V, P> {
         self.table
     }
 
+    fn row(&mut self) -> ptr::NonNull<Entry<K, V>> {
+        // SAFETY: this vacancy retains its admitted index in its original allocation.
+        unsafe { ptr::NonNull::new_unchecked(self.table.block.as_mut_ptr().add(self.key.index())) }
+    }
+
     pub fn as_mut_ptr(&mut self) -> ptr::NonNull<V> {
-        // SAFETY: this exact vacancy retains its admitted allocation and index.
-        unsafe {
-            let entry = self.table.block.as_mut_ptr().add(self.key.index());
-            ptr::NonNull::new_unchecked(ptr::addr_of_mut!((*entry).value).cast())
-        }
+        unsafe { Entry::payload(self.row()) }
     }
 
     /// # Safety
     /// This vacancy's exact value is initialized and has no other owner or loan.
-    pub unsafe fn assume_init(self) -> direct::Occupied<'a, K, V> {
-        // SAFETY: this original vacancy retains the fully initialized row.
-        let row =
-            ptr::NonNull::from(unsafe { self.table.block.get_unchecked_mut(self.key.index()) });
-        unsafe { self.table.publish(row, self.key) };
-        direct::Occupied {
-            table: self.table,
-            key: self.key,
-            plane: marker::PhantomData,
-        }
+    pub unsafe fn assume_init(mut self) -> direct::Occupied<'a, K, V> {
+        let row = self.row();
+        unsafe { self.publish(row) }
     }
 
     pub fn insert(mut self, value: V) -> direct::Occupied<'a, K, V> {
-        // SAFETY: the vacancy owns this exact uninitialized destination.
-        unsafe { self.as_mut_ptr().as_ptr().write(value) };
-        unsafe { self.assume_init() }
+        let row = self.row();
+        // SAFETY: initialize this exact destination before the table takes ownership.
+        unsafe {
+            Entry::payload(row).write(value);
+            self.publish(row)
+        }
+    }
+
+    unsafe fn publish(self, row: ptr::NonNull<Entry<K, V>>) -> direct::Occupied<'a, K, V> {
+        unsafe { self.table.publish(row, self.key) };
+        direct::Occupied {
+            table: self.table,
+            row,
+            plane: marker::PhantomData,
+        }
     }
 }

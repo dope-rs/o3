@@ -41,7 +41,7 @@ fn fills_at_capacity() {
     assert_eq!(size_of::<Bytes>(), CAPACITY + 1);
     assert!(Bytes::<CAPACITY>::from_slice(&[0; CAPACITY + 1]).is_err());
 
-    let error = inline.write_byte(0).err().expect("full inline buffer");
+    let error = inline.write_byte(0).expect_err("full inline buffer");
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (1, 0));
 }
@@ -53,9 +53,7 @@ fn converts_bounded_prefix() {
     let inline = Bytes::<3>::from(prefix);
     assert_eq!(inline.as_ref(), b"abc");
 
-    let error = Prefix::<2>::try_new(b"abc")
-        .err()
-        .expect("oversized prefix");
+    let error = Prefix::<2>::try_new(b"abc").expect_err("oversized prefix");
     assert_eq!(
         {
             let (required, room) = error.into_parts();
@@ -193,9 +191,7 @@ fn reuses_rejected_slot() {
         let (rejected, stats) = Tracker::activity(|| vacant.try_insert(buffer, 2));
         assert_eq!(stats.allocations, 0);
         assert_eq!(stats.deallocations, 0);
-        let rejected = rejected
-            .err()
-            .expect("four bytes exceed the two-byte ceiling");
+        let rejected = rejected.expect_err("four bytes exceed the two-byte ceiling");
         let (buffer, error) = rejected.into_parts();
         assert_eq!(error.projected(), 4);
         assert_eq!(error.resident(), 2);

@@ -44,7 +44,7 @@ fn bounds_fit_u32() {
     let (hash, counts) = Tracker::measure(|| hash::Plan::try_from(map));
     assert!((hash.expect("the resident layout must fit").capacity()) == (map.capacity()));
     assert_eq!(counts, [0; 4]);
-    let expected = map::Plan::new(excess).err().expect("domain rejection");
+    let expected = map::Plan::new(excess).expect_err("domain rejection");
     assert_eq!(expected.requested(), excess);
     assert!(
         matches!(hash::Plan::new(excess), Err(map::Capacity::Domain(error)) if error == expected)

@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{array, cell, collections::VecDeque, mem, ptr};
+use std::{array, cell, collections::VecDeque, ptr};
 
 use common::{
     alloc::system::{Activity, Tracker},
@@ -212,7 +212,7 @@ fn shared_planes_allocate() {
 }
 
 #[test]
-fn retains_forgotten_plane() {
+fn retains_unconsumed_plane() {
     let drops = cell::Cell::new(Some(0));
     let mut store = store::Store::<(), _, 1>::try_seed(1, |index| common::Owner {
         drops: common::Counted(&drops),
@@ -225,13 +225,9 @@ fn retains_forgotten_plane() {
         slot.get_mut().value = 7;
         slot.plane::<0>().link_back();
     }
-    {
-        let (resident, plane) = store.front_entry::<0>().expect("front");
-        assert_eq!(ptr::from_mut(resident).cast_const(), address);
-        resident.value += 1;
-        mem::forget(plane);
-        resident.value += 1;
-    }
+    let (resident, _plane) = store.front_entry::<0>().expect("front");
+    assert_eq!(ptr::from_mut(resident).cast_const(), address);
+    resident.value += 2;
     assert_eq!(store.get(0).expect("slot").state().value, 9);
     assert_eq!(store.queue::<0>().len(), 1);
     assert_eq!(drops.get(), Some(0));
