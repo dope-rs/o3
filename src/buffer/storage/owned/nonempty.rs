@@ -1,34 +1,23 @@
-use std::{mem, num::NonZero, ops, ptr};
+use std::{mem, num::NonZero, ops};
 
 use crate::{
     alloc,
     buffer::{
         self, pool, resident, segments, storage,
-        storage::regions,
         write::{self, Append, Sink as _, consume},
     },
     mem::{Rejected, rc},
 };
 
-/// Zero-length byte extent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Zero;
-
 /// One byte owner whose exposed mutations preserve a nonempty initialized extent.
 #[derive(Debug)]
 #[repr(transparent)]
-pub struct NonEmpty<T>(T);
+pub struct NonEmpty<T>(pub(in crate::buffer::storage) T);
 
 impl<T: buffer::raw::Source> NonEmpty<T> {
-    /// # Safety
-    /// This exact source must expose a nonempty visible extent.
-    pub(in crate::buffer) unsafe fn assume(value: T) -> Self {
-        Self(value)
-    }
-
-    pub fn try_new(value: T) -> Result<Self, Rejected<T, Zero>> {
+    pub fn try_new(value: T) -> Result<Self, Rejected<T, storage::Zero>> {
         if value.as_ref().is_empty() {
-            return Err(Rejected::new(value, Zero));
+            return Err(Rejected::new(value, storage::Zero));
         }
         Ok(Self(value))
     }
@@ -41,17 +30,6 @@ impl<T> NonEmpty<T> {
 
     pub fn into_storage(self) -> T {
         self.0
-    }
-}
-
-impl From<NonEmpty<storage::Owned>> for NonEmpty<storage::Shared> {
-    fn from(value: NonEmpty<storage::Owned>) -> Self {
-        let owner = mem::ManuallyDrop::new(value.0);
-        // SAFETY: the positive initialized prefix proves this unique heap is present.
-        let heap = unsafe { ptr::read(crate::mem::raw::initialized(&owner.allocation)) };
-        // SAFETY: consuming the same owner transfers its nonempty initialized range once.
-        let shared = unsafe { buffer::raw::Header::into_range(heap.into_shared(), 0, owner.len) };
-        Self(shared.into())
     }
 }
 
@@ -69,15 +47,6 @@ impl NonEmpty<pool::Span> {
 impl<'a> From<&'a mut NonEmpty<pool::Span>> for write::raw::Spare<'a> {
     fn from(value: &'a mut NonEmpty<pool::Span>) -> Self {
         write::SpareExt::spare(&mut value.0)
-    }
-}
-
-impl From<NonEmpty<pool::Span>> for NonEmpty<storage::Shared> {
-    fn from(value: NonEmpty<pool::Span>) -> Self {
-        // SAFETY: every exposed mutation preserves this exact span's positive prefix.
-        let len = unsafe { NonZero::new_unchecked(value.0.len()) };
-        // SAFETY: consuming the original span transfers the initialized range and edge.
-        Self(unsafe { pool::raw::into_nonempty(value.0, 0, len) }.into())
     }
 }
 
@@ -147,25 +116,8 @@ impl ops::DerefMut for NonEmpty<Vec<u8>> {
 }
 
 impl<T: AsRef<[u8]>> NonEmpty<T> {
-    pub(in crate::buffer) fn chunk(&self) -> buffer::raw::Chunk<'_> {
-        // SAFETY: this owner retains the complete admitted nonempty span.
-        unsafe { buffer::raw::Chunk::new(self.as_ref()) }
-    }
-
     pub fn len(&self) -> NonZero<usize> {
-        // SAFETY: admission requires a stable source, and every exposed mutation
-        // preserves at least one byte on this exact owner.
-        unsafe { NonZero::new_unchecked(self.0.as_ref().len()) }
-    }
-}
-
-// SAFETY: the wrapper preserves its immutable source extent through shared access.
-unsafe impl<T: buffer::raw::Source> buffer::raw::Source for NonEmpty<T> {}
-
-// SAFETY: consuming the nonempty proof returns the exact original owner unchanged.
-unsafe impl<T> crate::mem::raw::Convert<T> for NonEmpty<T> {
-    fn into(self) -> T {
-        self.0
+        storage::raw::length(self)
     }
 }
 
@@ -175,9 +127,9 @@ impl<'d> From<NonEmpty<&'d [u8]>> for NonEmpty<storage::Shared<resident::State<'
     }
 }
 
-impl From<regions::Init> for NonEmpty<storage::Shared> {
-    fn from(source: regions::Init) -> Self {
-        Self(source.into_buf().into())
+impl From<storage::raw::Init> for NonEmpty<storage::Shared> {
+    fn from(init: storage::raw::Init) -> Self {
+        Self(init.into_buf().into())
     }
 }
 
@@ -185,12 +137,7 @@ impl TryFrom<NonEmpty<&[u8]>> for NonEmpty<storage::Shared> {
     type Error = storage::AllocError;
 
     fn try_from(source: NonEmpty<&[u8]>) -> Result<Self, Self::Error> {
-        let len = source.len();
-        let capacity = NonZero::<u32>::try_from(len).map_err(|_| {
-            storage::AllocError::Capacity(consume::Error::new(len, u32::MAX as usize))
-        })?;
-        // SAFETY: this admitted positive slice retains exactly capacity initialized bytes.
-        let init = unsafe { regions::try_init(capacity, source.0, ()) }?;
+        let init = storage::raw::Init::try_from(source)?;
         Ok(Self::from(init))
     }
 }
@@ -199,7 +146,7 @@ impl TryFrom<NonEmpty<Vec<u8>>> for NonEmpty<storage::Shared> {
     type Error = alloc::Exhausted;
 
     fn try_from(mut source: NonEmpty<Vec<u8>>) -> Result<Self, Self::Error> {
-        regions::Header::try_allocate(&mut source.0).map(Self)
+        storage::raw::Tag::try_vec(&mut source.0).map(Self)
     }
 }
 
@@ -220,26 +167,6 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
     pub(in crate::buffer) fn tail(&mut self, amount: usize) -> Option<segments::Tail<'_, T>> {
         segments::Tail::new(&mut self.0, amount)
     }
-
-    /// # Safety
-    /// The amount is a strict prefix of this unchanged nonempty owner.
-    pub(in crate::buffer) unsafe fn consume(&mut self, amount: NonZero<usize>) {
-        let extent = unsafe { self.0.extent() };
-        *extent = unsafe { extent.restrict(amount.get()..extent.len()) };
-    }
-
-    /// # Safety
-    /// The amount is strictly below this owner's length and the edge was retained from its backing.
-    pub(in crate::buffer) unsafe fn split(
-        &mut self,
-        amount: NonZero<usize>,
-        edge: T::Backing,
-    ) -> Self {
-        let extent = unsafe { self.0.extent() };
-        let prefix = unsafe { extent.restrict(0..amount.get()) };
-        *extent = unsafe { extent.restrict(amount.get()..extent.len()) };
-        Self(unsafe { prefix.bind(edge) }.into())
-    }
 }
 
 impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<storage::Shared<resident::State<'d>>> {
@@ -257,18 +184,6 @@ impl<'d> From<NonEmpty<&mut storage::Shared<resident::State<'d>>>>
 }
 
 impl<'a, T: buffer::raw::Segment> NonEmpty<buffer::View<'a, T>> {
-    pub(in crate::buffer) fn clamp(source: &'a T, start: usize, end: usize) -> Option<Self> {
-        let bytes = source.as_ref();
-        let end = end.min(bytes.len());
-        if start >= end {
-            return None;
-        }
-        Some(Self(buffer::View {
-            source,
-            proof: &bytes[start..end],
-        }))
-    }
-
     pub(in crate::buffer) fn try_retain(&self) -> Result<NonEmpty<T>, rc::Error> {
         T::try_share(self).map(NonEmpty)
     }

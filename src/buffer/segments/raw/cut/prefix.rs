@@ -1,5 +1,5 @@
 use crate::{
-    buffer::{self, hold::Charge, resident, segments},
+    buffer::{self, hold::Charge, resident, segments, storage},
     depot::{
         arena::linked::{self, fifo::ends},
         capacity,
@@ -31,7 +31,7 @@ impl Boundary<'_> {
     /// # Safety
     /// This is the original owner's unchanged strict prefix under its exclusive loan.
     pub(in crate::buffer::segments::raw) unsafe fn discard(self) {
-        unsafe { (&mut *self.source).consume(self.amount) };
+        unsafe { storage::raw::consume(&mut *self.source, self.amount) };
     }
 }
 
@@ -261,7 +261,7 @@ impl<'d> Boundary<'d> {
 
 impl<'d> Split<'d> {
     pub(in crate::buffer::segments::raw) fn take(self) -> segments::raw::Run<'d> {
-        unsafe { (&mut *self.boundary.source).split(self.boundary.amount, self.edge) }
+        unsafe { storage::raw::split(&mut *self.boundary.source, self.boundary.amount, self.edge) }
     }
 
     pub(in crate::buffer::segments::raw) unsafe fn insert(

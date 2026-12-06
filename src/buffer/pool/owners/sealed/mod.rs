@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use crate::{buffer::storage::regions, depot::queue::links};
+use crate::{buffer::storage, depot::queue::links};
 
 pub(super) mod account;
 
@@ -43,14 +43,14 @@ impl Key {
 
     /// # Safety
     /// The caller owns this retired entry in the head's exact table.
-    pub(super) unsafe fn recycle(self, head: &Free, prefix: &regions::Prefix) {
+    pub(super) unsafe fn recycle(self, head: &Free, prefix: &storage::raw::Prefix) {
         unsafe { prefix.write(head.0.get()) };
         head.0.set(self.0);
     }
 
     /// # Safety
     /// The prefix belongs to the exclusively claimed head; its live word will name this slot.
-    pub(super) unsafe fn occupy(self, head: &Free, prefix: &regions::Prefix) {
+    pub(super) unsafe fn occupy(self, head: &Free, prefix: &storage::raw::Prefix) {
         head.0.set(prefix.word());
         unsafe { prefix.write(self.0) };
     }

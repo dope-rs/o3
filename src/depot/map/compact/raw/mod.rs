@@ -118,7 +118,7 @@ impl<H> Plan<H> {
         })
     }
 
-    pub fn try_allocate(self, header: H) -> Result<tail::Block<H, u8>, alloc::Exhausted> {
+    pub fn try_allocate(self, header: H) -> Result<tail::raw::Block<H, u8>, alloc::Exhausted> {
         let mut block = self.memory.try_allocate()?.repeat(header, 0);
         // SAFETY: admission binds this layout's complete extent to this exact
         // allocation. Its initialized tail is exclusive and not yet published.

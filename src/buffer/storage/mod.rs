@@ -1,10 +1,6 @@
-use std::{convert, num, ops, ptr, vec};
+use std::{convert, num, ops, vec};
 
-pub use owned::{
-    Owned,
-    exact::Exact,
-    nonempty::{NonEmpty, Zero},
-};
+pub use owned::{Owned, exact::Exact, nonempty::NonEmpty};
 pub use str::Str;
 
 use crate::{
@@ -26,15 +22,19 @@ pub mod inline;
 mod owned;
 pub mod provided;
 pub mod range;
-pub mod regions;
+pub mod raw;
 mod str;
+
+/// Zero-length byte extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zero;
 
 /// Immutable initialized bytes inseparably paired with their retaining owner.
 #[derive(Debug)]
 #[repr(C)]
-pub struct Shared<O = Option<regions::Tag>> {
+pub struct Shared<O = Option<raw::Tag>> {
     owner: O,
-    bytes: regions::Extent,
+    bytes: raw::Extent,
 }
 
 /// Failure to represent or allocate one storage owner.
@@ -88,7 +88,7 @@ impl<O> Shared<O> {
     pub(in crate::buffer) const fn empty(owner: O) -> Self {
         Self {
             owner,
-            bytes: regions::Extent::EMPTY,
+            bytes: raw::Extent::EMPTY,
         }
     }
 
@@ -109,7 +109,7 @@ impl<O: buffer::raw::Retain> Shared<O> {
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
             owner: self.owner.try_retain()?,
-            bytes: regions::Extent(self.bytes.0),
+            bytes: raw::Extent(self.bytes.0),
         })
     }
 }
@@ -141,7 +141,7 @@ impl Shared {
     }
 }
 
-impl<O: regions::End> Shared<O> {
+impl<O: range::End> Shared<O> {
     pub fn project(
         self,
         visible: ops::Range<usize>,
@@ -165,7 +165,7 @@ impl<O: regions::End> Shared<O> {
     }
 }
 
-impl<O: regions::Empty> Shared<O> {
+impl<O: range::Empty> Shared<O> {
     pub const fn new() -> Self {
         Self::empty(O::EMPTY)
     }
@@ -208,19 +208,24 @@ impl<'d> Shared<resident::State<'d>> {
     /// Transfers independent backing or a uniquely owned resident allocation.
     /// Resident transfers refund their domain charge without changing the range.
     /// A backing that cannot become independent is returned unchanged.
-    pub fn try_owned(mut self) -> Result<Shared, Self> {
-        if let resident::Kind::Resident(owner) = &mut self.owner.0 {
-            // SAFETY: this exclusive match transfers the actual Rc. try_own has
-            // no external execution, and both outcomes republish its owner here.
-            let owner = unsafe { ptr::read(owner) };
-            let owner = match buffer::raw::Header::try_own(owner) {
-                Ok(owner) => resident::Kind::Owned(regions::Tag::allocation(owner)),
-                Err(owner) => resident::Kind::Resident(owner),
-            };
-            // SAFETY: the previous Rc was consumed; this writes its sole resulting owner.
-            unsafe { ptr::write(&mut self.owner.0, owner) };
+    pub fn try_owned(self) -> Result<Shared, Self> {
+        let Self {
+            owner: resident::State(resident::Kind::Resident(owner)),
+            bytes,
+        } = self
+        else {
+            return self.try_detach();
+        };
+        match buffer::raw::Header::try_own(owner) {
+            Ok(owner) => Ok(Shared {
+                owner: Some(raw::Tag::allocation(owner)),
+                bytes,
+            }),
+            Err(owner) => Err(Self {
+                owner: resident::State(resident::Kind::Resident(owner)),
+                bytes,
+            }),
         }
-        self.try_detach()
     }
 
     pub fn try_detach(self) -> Result<Shared, Self> {
@@ -265,7 +270,7 @@ impl<O> AsRef<[u8]> for Shared<O> {
     }
 }
 
-impl<O: regions::Empty> Default for Shared<O> {
+impl<O: range::Empty> Default for Shared<O> {
     fn default() -> Self {
         Self::new()
     }
@@ -285,14 +290,14 @@ impl TryFrom<&mut vec::Vec<u8>> for Shared {
             *source = vec::Vec::new();
             return Ok(Self::new());
         }
-        regions::Header::try_allocate(source)
+        raw::Tag::try_vec(source)
     }
 }
 
 impl From<Shared<crate::mem::raw::Owner<buffer::raw::Header<()>>>> for Shared {
     fn from(region: Shared<crate::mem::raw::Owner<buffer::raw::Header<()>>>) -> Self {
         Self {
-            owner: Some(regions::Tag::allocation(region.owner)),
+            owner: Some(raw::Tag::allocation(region.owner)),
             bytes: region.bytes,
         }
     }
@@ -304,7 +309,7 @@ where
 {
     fn from(region: Shared<Option<owners::Edge<owners::Plain<L>, M>>>) -> Self {
         Self {
-            owner: region.owner.map(regions::Tag::pool),
+            owner: region.owner.map(raw::Tag::pool),
             bytes: region.bytes,
         }
     }
@@ -314,7 +319,7 @@ impl<'a: 'd, 'd> From<&'a [u8]> for Shared<resident::State<'d>> {
     fn from(bytes: &'a [u8]) -> Self {
         Self {
             owner: resident::State(resident::Kind::Slice),
-            bytes: regions::Extent::from_bytes(bytes),
+            bytes: raw::Extent::from_bytes(bytes),
         }
     }
 }
@@ -330,7 +335,7 @@ impl<'d, O: resident::Backing<'d>> From<Shared<O>> for Shared<resident::State<'d
 
 impl<'d> From<Owned<resident::Budget<'d>>> for Shared<resident::State<'d>> {
     fn from(owner: Owned<resident::Budget<'d>>) -> Self {
-        owner.into_shared().map(Into::into).unwrap_or_default()
+        raw::share(owner).map(Into::into).unwrap_or_default()
     }
 }
 
@@ -364,7 +369,7 @@ where
 
 impl<'d> From<Owned<resident::Budget<'d>>> for Shared<hold::Owner<'d>> {
     fn from(value: Owned<resident::Budget<'d>>) -> Self {
-        let bytes = regions::Extent::from_bytes(value.as_ref());
+        let bytes = raw::Extent::from_bytes(value.as_ref());
         let owner = match value.allocation {
             Some(heap) => hold::Backing::Unique(heap),
             None => hold::Backing::Shared(resident::State(resident::Kind::Slice)),
@@ -410,14 +415,14 @@ where
 }
 
 // SAFETY: the paired owner retains the initialized extent until consumption.
-unsafe impl<O: regions::End> buffer::raw::Consume for Shared<O> {
+unsafe impl<O: range::End> buffer::raw::Consume for Shared<O> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         buffer::raw::Store::advance(prefix);
     }
 }
 
 // SAFETY: the paired owner retains its initialized extent and empty-storage policy.
-unsafe impl<O: regions::End> buffer::raw::Store for Shared<O> {
+unsafe impl<O: range::End> buffer::raw::Store for Shared<O> {
     fn empty() -> Option<Self> {
         O::EMPTY.map(Self::empty)
     }
@@ -432,10 +437,10 @@ unsafe impl<O: regions::End> buffer::raw::Store for Shared<O> {
 // SAFETY: the sealed owner retains its exact extent; projection only narrows it.
 unsafe impl<O> buffer::raw::Segment for Shared<O>
 where
-    O: regions::End + buffer::Residency + buffer::raw::Retain,
+    O: range::End + buffer::Residency + buffer::raw::Retain,
     Self: buffer::raw::Seal,
 {
-    unsafe fn extent(&mut self) -> &mut regions::Extent {
+    unsafe fn extent(&mut self) -> &mut raw::Extent {
         &mut self.bytes
     }
 

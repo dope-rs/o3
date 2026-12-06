@@ -1,6 +1,25 @@
 use std::num::NonZero;
 
-use crate::{base::Either, buffer};
+use crate::{
+    base::Either,
+    buffer::{self, segments::queue},
+};
+
+// SAFETY: the immutable queue and its admitted byte interval outlive every transition.
+unsafe impl<'a, T: buffer::raw::Segment> buffer::raw::Scatter<'a> for queue::Iter<'a, T> {
+    fn remaining(&self) -> usize {
+        self.remaining()
+    }
+
+    unsafe fn advance<const MAX: usize>(
+        &mut self,
+        cap: NonZero<usize>,
+    ) -> buffer::raw::Chunk<'a, MAX> {
+        let view = unsafe { queue::raw::take_view(self, cap) }.into_storage();
+        // SAFETY: this span is nonempty and occupies at most cap <= MAX.
+        unsafe { buffer::raw::Chunk::new(view.as_slice()) }
+    }
+}
 
 // SAFETY: the exclusive borrow delegates every observation and transition to
 // the same exact cursor while preventing independent advancement of its state.

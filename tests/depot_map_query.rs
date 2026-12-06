@@ -3,7 +3,7 @@ pub mod common;
 use std::cell::Cell;
 
 use common::depot::map::{Directory, Seed};
-use o3::depot::map::{self, flat, priority};
+use o3::depot::map::{self, priority};
 
 #[test]
 fn bounds_raw_queries() {
@@ -46,7 +46,8 @@ fn bounds_raw_queries() {
 
 #[test]
 fn empty_admission() {
-    let mut table = flat::Table::<u32>::try_new(map::Plan::fixed::<0>()).expect("empty flat table");
+    let mut table =
+        map::raw::Flat::<u32>::try_new(map::Plan::fixed::<0>()).expect("empty flat table");
     table.clear();
     let compared = Cell::new(false);
     assert!(table.get(1, |_| compared.replace(true)).is_none());

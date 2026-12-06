@@ -219,7 +219,7 @@ fn recycle_is_cold() {
             let value = raw.cast::<u64>();
             assert_eq!(value.as_ptr().cast_const(), address);
             // SAFETY: this is the same unrecycled first-field pointer in the live pool.
-            let mut lease = unsafe { pool::raw::Unique::from_raw(value.cast()) };
+            let mut lease = unsafe { pool::raw::Unique::from_raw(raw) };
             *lease.get_mut().get_mut() = 11;
             assert_eq!(*lease.get(), 11);
         }

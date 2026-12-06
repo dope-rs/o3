@@ -301,7 +301,7 @@ fn clones_scoped_ranges() {
         })
     });
     assert_eq!(activity, [0; 4]);
-    let bytes = scope::Owner::with(&left, |owner| owner.borrow().as_ref());
+    let bytes = scope::Owner::with(&left, |owner| owner.borrow().as_slice());
     assert_eq!(bytes, b"bc");
     assert_eq!(bytes.as_ptr(), pointer.wrapping_add(1));
     assert_eq!(right.as_ref(), b"def");

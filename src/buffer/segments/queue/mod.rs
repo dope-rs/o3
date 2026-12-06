@@ -2,11 +2,12 @@
 use std::{mem, num::NonZero, ops};
 
 use crate::{
-    buffer::{self, hold, is_within, segments, storage, write::consume},
-    depot::{self, capacity},
+    buffer::{self, hold, is_within, segments, write::consume},
+    depot::capacity,
 };
 
 mod fifo;
+pub(in crate::buffer) mod raw;
 pub use fifo::Fifo;
 
 /// Exact metadata or payload-copy failure while retaining bounded owners.
@@ -48,46 +49,6 @@ impl Capacity {
 
 const _: () = assert!(mem::size_of::<Capacity>() == mem::size_of::<u64>());
 
-/// A validated prefix retaining its exclusive owner through inspection and commit.
-#[must_use]
-pub struct Drain<'a, T> {
-    target: &'a mut T,
-    amount: usize,
-}
-
-impl<'a, T: consume::Consume> Drain<'a, T> {
-    pub fn try_new(target: &'a mut T, amount: usize) -> Result<Self, consume::Error> {
-        consume::Error::check(amount, target.remaining())?;
-        Ok(Self { target, amount })
-    }
-}
-
-impl<T: buffer::raw::Segment> Drain<'_, Fifo<T>> {
-    pub fn commit(self) {
-        let queue = self.target;
-        queue.len -= self.amount as u32;
-        let mut left = NonZero::new(self.amount);
-        while let Some(amount) = left {
-            // SAFETY: Drain retains the admitted byte prefix and exclusive
-            // owner. Positive remaining bytes prove this initialized front.
-            let mut front = unsafe { depot::raw::RingEdit::front_raw(&mut queue.owners) };
-            let owner = front.get_mut();
-            if let Some(tail) = owner.tail(amount.get()) {
-                tail.commit();
-                return;
-            }
-            left = NonZero::new(amount.get() - owner.len().get());
-            front.discard();
-        }
-    }
-}
-
-impl<T> AsRef<T> for Drain<'_, T> {
-    fn as_ref(&self) -> &T {
-        self.target
-    }
-}
-
 const _: () = {
     assert!(mem::size_of::<Fifo<u64>>() == 4 * mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Fifo<u64>>>() == mem::size_of::<Fifo<u64>>());
@@ -106,10 +67,35 @@ pub enum Error {
 
 const _: () = assert!(size_of::<Error>() == 2 * size_of::<usize>());
 
+/// A validated prefix retaining its exclusive owner through inspection and commit.
+#[must_use]
+pub struct Drain<'a, T> {
+    target: &'a mut Fifo<T>,
+    amount: u32,
+}
+
+impl<'a, T: buffer::raw::Segment> Drain<'a, T> {
+    pub fn try_new(target: &'a mut Fifo<T>, amount: usize) -> Result<Self, consume::Error> {
+        consume::Error::check(amount, target.len())?;
+        Ok(Self {
+            target,
+            amount: amount as u32,
+        })
+    }
+
+    pub fn fragments(&self) -> Iter<'_, T> {
+        Iter::new(self.target.cursor(), 0, self.amount)
+    }
+
+    pub fn commit(self) {
+        raw::commit(self);
+    }
+}
+
 pub struct Cursor<'a, T> {
     queue: &'a Fifo<T>,
-    pub(in crate::buffer::segments) segment: u32,
-    pub(in crate::buffer::segments) start: u32,
+    segment: u32,
+    start: u32,
 }
 
 impl<'a, T> Cursor<'a, T> {
@@ -148,58 +134,9 @@ impl<T> Cursor<'_, T> {
     }
 }
 
-impl<'a, T: buffer::raw::Segment> Cursor<'a, T> {
+impl<T: buffer::raw::Segment> Cursor<'_, T> {
     pub fn seek(&mut self, offset: usize) -> Result<(), Bounds> {
-        let offset = self.end(offset, 0)?;
-        // SAFETY: admission retains this cursor and its inclusive queue bounds.
-        *self = unsafe { self.at(offset) };
-        Ok(())
-    }
-
-    /// # Safety
-    /// `offset` is between this cursor's start and its queue's byte length, inclusive.
-    pub(in crate::buffer::segments) unsafe fn at(&self, offset: u32) -> Self {
-        if offset as usize == self.len() {
-            return Self {
-                queue: self.queue,
-                segment: self.queue.segments() as u32,
-                start: offset,
-            };
-        }
-        let mut location = Self { ..*self };
-        // SAFETY: this admitted offset is below the queue end.
-        unsafe { location.locate(offset) };
-        location
-    }
-
-    /// # Safety
-    /// `offset` is at least this cursor's start and below this queue's byte length.
-    unsafe fn locate(&mut self, offset: u32) -> &'a [u8] {
-        let (first, second) = self.queue.owners.as_slices();
-        let mut segment = self.segment;
-        let mut start = self.start;
-        loop {
-            let index = segment as usize;
-            // SAFETY: the unchanged queue's exact totals and positive remaining
-            // range prove a live item until the containing segment is reached.
-            let owner = unsafe {
-                if index < first.len() {
-                    first.get_unchecked(index)
-                } else {
-                    second.get_unchecked(index - first.len())
-                }
-            };
-            let bytes = owner.chunk();
-            let end = start + bytes.len().get() as u32;
-            if offset < end {
-                self.segment = segment;
-                self.start = start;
-                // SAFETY: offset lies in this owner's initialized bytes.
-                return unsafe { bytes.bytes().get_unchecked((offset - start) as usize..) };
-            }
-            segment += 1;
-            start = end;
-        }
+        raw::seek(self, offset)
     }
 }
 
@@ -211,32 +148,23 @@ pub struct Array<'a, T, const N: usize> {
 }
 
 impl<'a, T: buffer::raw::Segment, const N: usize> Array<'a, T, N> {
-    /// Validates an exact array-sized range against this cursor without advancing it.
-    /// The result retains the queue borrow, independently of the cursor borrow.
     pub fn try_new(location: &Cursor<'a, T>, offset: usize) -> Result<Self, Bounds> {
         let end = location.end(offset, N)?;
         Ok(Self {
-            source: Iter {
-                location: Cursor { ..*location },
-                start: offset as u32,
-                end,
-            },
+            source: Iter::new(Cursor { ..*location }, offset as u32, end),
         })
     }
 
-    pub fn contiguous(&mut self) -> Option<&'a [u8; N]> {
-        if N == 0 {
-            return Some(&[0; N]);
-        }
-        // SAFETY: this range retains N > 0 bytes at the admitted start.
-        unsafe { self.source.location.locate(self.source.start) }.first_chunk()
+    /// Borrows a contiguous array or initializes the scratch array across fragments.
+    pub fn read<'out>(self, target: &'out mut mem::MaybeUninit<[u8; N]>) -> &'out [u8; N]
+    where
+        'a: 'out,
+    {
+        raw::read(self, target)
     }
 
-    /// Copies into the array whose size was proved at construction.
     pub fn copy(self, target: &mut [u8; N]) {
-        // SAFETY: admission retains exactly N immutable source bytes,
-        // disjoint from this exclusive destination of the same length.
-        unsafe { buffer::raw::IteratorExt::copy_to(self.source, target.as_mut_ptr()) };
+        raw::copy(self, target);
     }
 }
 
@@ -249,26 +177,17 @@ pub struct Iter<'a, T> {
     end: u32,
 }
 
-// SAFETY: the queue stays immutably borrowed and each transition consumes its exact byte count.
-unsafe impl<'a, T: buffer::raw::Segment> buffer::raw::Scatter<'a> for Iter<'a, T> {
-    fn remaining(&self) -> usize {
-        (self.end - self.start) as usize
+impl<'a, T> Iter<'a, T> {
+    const fn new(location: Cursor<'a, T>, start: u32, end: u32) -> Self {
+        Self {
+            location,
+            start,
+            end,
+        }
     }
 
-    unsafe fn advance<const MAX: usize>(
-        &mut self,
-        cap: NonZero<usize>,
-    ) -> buffer::raw::Chunk<'a, MAX> {
-        // SAFETY: positive remaining bytes place start inside the retained queue.
-        let suffix = unsafe { self.location.locate(self.start) };
-        let len = suffix.len().min(cap.get());
-        self.start += len as u32;
-        if len == suffix.len() {
-            self.location.segment += 1;
-            self.location.start = self.start;
-        }
-        // SAFETY: suffix is nonempty and 0 < len <= cap <= MAX.
-        unsafe { buffer::raw::Chunk::new(suffix.get_unchecked(..len)) }
+    pub(in crate::buffer) fn remaining(&self) -> usize {
+        (self.end - self.start) as usize
     }
 }
 
@@ -276,9 +195,7 @@ impl<'a, T: buffer::raw::Segment> Iterator for Iter<'a, T> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        let left = NonZero::new(buffer::raw::Scatter::remaining(self))?;
-        // SAFETY: this positive extent fits usize::MAX.
-        Some(unsafe { buffer::raw::Scatter::advance::<{ usize::MAX }>(self, left) }.bytes())
+        Some(raw::next_view(self)?.into_storage().as_slice())
     }
 }
 
@@ -286,9 +203,9 @@ const _: () = assert!(mem::size_of::<Iter<'static, u64>>() == 3 * mem::size_of::
 
 /// A validated logical byte range tied to its immutable queue owner.
 pub struct Slice<'a, T> {
-    pub(in crate::buffer::segments) queue: &'a Fifo<T>,
-    pub(in crate::buffer::segments) start: u32,
-    pub(in crate::buffer::segments) end: u32,
+    queue: &'a Fifo<T>,
+    start: u32,
+    end: u32,
 }
 
 impl<T> Clone for Slice<'_, T> {
@@ -327,56 +244,17 @@ impl<'a, T> Slice<'a, T> {
     where
         T: buffer::raw::Segment,
     {
-        if self.is_empty() {
-            return Some(&[]);
-        }
-        // SAFETY: this nonempty range starts within the retained queue.
-        unsafe { self.queue.cursor().locate(self.start) }.get(..self.len())
+        let first = self.fragments().next().unwrap_or(&[]);
+        (first.len() == self.len()).then_some(first)
     }
 
     #[must_use]
     pub const fn fragments(self) -> Iter<'a, T> {
-        Iter {
-            location: Cursor::new(self.queue),
-            start: self.start,
-            end: self.end,
-        }
+        Iter::new(self.queue.cursor(), self.start, self.end)
     }
 
     pub(in crate::buffer) fn chunks_from(self, offset: usize) -> Option<Iter<'a, T>> {
         self.get(offset..self.len()).map(Self::fragments)
-    }
-
-    /// Emits at most one view per original owner, retaining the same immutable
-    /// queue whose segment capacity bounds the complete traversal to u32.
-    pub(in crate::buffer::segments) fn views(
-        &self,
-        first: u32,
-        logical: u32,
-    ) -> impl Iterator<Item = storage::NonEmpty<buffer::View<'a, T>>> + '_
-    where
-        T: buffer::raw::Segment,
-    {
-        let logical = if self.is_empty() {
-            self.end as usize
-        } else {
-            logical as usize
-        };
-        let mut entries = (&self.queue.owners).into_iter();
-        if let Some(last) = first.checked_sub(1) {
-            entries.nth(last as usize);
-        }
-        entries
-            .scan(logical, move |logical, owner| {
-                if *logical >= self.end as usize {
-                    return None;
-                }
-                let start = (self.start as usize).saturating_sub(*logical);
-                let end = self.end as usize - *logical;
-                *logical += owner.len().get();
-                Some(storage::NonEmpty::clamp(owner.as_inner(), start, end))
-            })
-            .flatten()
     }
 }
 

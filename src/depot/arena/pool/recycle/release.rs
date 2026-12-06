@@ -37,7 +37,7 @@ impl<T: recycle::Recycle, C> Store<T, C> {
         T: 'owner,
         C: Context<'owner, T>,
     {
-        let header = tail::View::new(&self.block).header();
+        let header = tail::raw::View::new(&self.block).header();
         pool::raw::Vacant::new(header)
     }
 }
@@ -76,4 +76,4 @@ where
 {
 }
 
-type Storage<T, C> = tail::Block<recycle::Header<T, C>, pool::raw::Entry<T, C>, capacity::Count>;
+type Storage<T, C> = tail::raw::Block<recycle::Header<T, C>, pool::raw::Entry<T, C>, capacity::Count>;

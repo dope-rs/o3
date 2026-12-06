@@ -3,7 +3,7 @@ use storage::provided;
 
 use crate::{
     buffer,
-    buffer::{pool, pool::owners, resident, storage, storage::regions},
+    buffer::{pool, pool::owners, resident, storage, storage::range},
     mem::rc,
 };
 
@@ -16,7 +16,7 @@ pub struct State<'d>(pub(in crate::buffer) Kind<'d>);
 #[repr(usize)]
 pub(in crate::buffer) enum Kind<'d> {
     Slice,
-    Owned(regions::Tag),
+    Owned(storage::raw::Tag),
     Static,
     Resident(crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>),
     Accounted(crate::mem::raw::Owner<owners::Account<'d>>),
@@ -24,7 +24,7 @@ pub(in crate::buffer) enum Kind<'d> {
     Fixed(crate::mem::raw::Owner<provided::raw::Registration<'d, ()>>),
 }
 
-impl regions::Empty for State<'_> {
+impl range::Empty for State<'_> {
     const EMPTY: Self = Self(Kind::Slice);
 }
 
@@ -95,13 +95,13 @@ pub(in crate::buffer) trait Backing<'d>: Into<Kind<'d>> {
     }
 }
 
-impl From<Option<regions::Tag>> for Kind<'_> {
-    fn from(owner: Option<regions::Tag>) -> Self {
+impl From<Option<storage::raw::Tag>> for Kind<'_> {
+    fn from(owner: Option<storage::raw::Tag>) -> Self {
         owner.map_or(Self::Static, Self::Owned)
     }
 }
 
-impl<'d> Backing<'d> for Option<regions::Tag> {}
+impl<'d> Backing<'d> for Option<storage::raw::Tag> {}
 
 impl<'d> From<crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>> for Kind<'d> {
     fn from(owner: crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>) -> Self {
@@ -121,7 +121,7 @@ where
 {
     fn from(owner: Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>>) -> Self {
         match owner {
-            Some(owner) => Self::Owned(regions::Tag::pool(owner)),
+            Some(owner) => Self::Owned(storage::raw::Tag::pool(owner)),
             None => Self::Static,
         }
     }

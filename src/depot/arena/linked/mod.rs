@@ -6,7 +6,6 @@ use crate::depot;
 
 pub mod chain;
 pub mod fifo;
-pub mod fixed;
 pub mod head;
 pub mod raw;
 

@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, fmt};
 
-use crate::buffer::{self, hold, resident, storage, storage::regions, write::consume};
+use crate::buffer::{self, hold, resident, storage, write::consume};
 
 pub trait Seal:
     Sized + Borrow<storage::Shared<Self::Backing>> + From<storage::Shared<Self::Backing>>
@@ -17,7 +17,7 @@ pub trait Seal:
 }
 
 impl Seal for storage::Shared {
-    type Backing = Option<regions::Tag>;
+    type Backing = Option<storage::raw::Tag>;
     type Retention = ();
 
     const EMPTY: Self = Self::new();

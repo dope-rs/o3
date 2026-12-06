@@ -7,14 +7,14 @@ use crate::{
         self,
         bytes::window::reserve::{Append, Plan},
     },
-    depot::queue::ring::State,
+    depot::queue::ring,
 };
 
 /// An owned ring whose open state always retains its terminal reservation.
 pub struct Ring<const N: usize> {
     pub(super) buf: array::raw::Block<mem::MaybeUninit<u8>, num::NonZero<usize>>,
     thread: marker::PhantomData<ThreadBound>,
-    state: State<usize>,
+    state: ring::raw::State<usize>,
     pub(super) closed: bool,
 }
 
@@ -23,7 +23,7 @@ impl<const N: usize> Ring<N> {
         Ok(Self {
             buf: plan.capacity.try_allocate(())?,
             thread: marker::PhantomData,
-            state: State::EMPTY,
+            state: ring::raw::State::EMPTY,
             closed: false,
         })
     }
@@ -52,7 +52,7 @@ impl<const N: usize> Ring<N> {
     }
 
     pub(super) fn prefix(&self, len: usize) -> (&[u8], &[u8]) {
-        let (start, [front, back]) = self.state.prefix(self.buf.len(), len);
+        let (start, [front, back]) = ring::raw::runs(self.state.head(), self.buf.len(), len);
         let pointer = self.buf.as_ptr().cast::<u8>();
         // SAFETY: the ring exposes exactly its initialized front and back ranges
         // of this unchanged block allocation.
@@ -96,8 +96,7 @@ impl<const N: usize> Ring<N> {
         let capacity = self.buf.len();
         let used = self.len();
         let free = capacity - used - if self.closed { 0 } else { N };
-        // SAFETY: the unchanged nonempty allocation contains this complete ring.
-        let start = unsafe { self.state.position(capacity, used) };
+        let start = self.state.position(capacity, used);
         let len = room.min(free).min(capacity - start);
         // SAFETY: the suffix ends before occupied bytes, wrap, or terminal reserve.
         unsafe { slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(start), len) }

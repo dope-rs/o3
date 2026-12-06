@@ -54,10 +54,8 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
     pub fn take(self) -> (T, pool::raw::Lane<'a, T, S, TRACK>) {
         // SAFETY: Front retains this initialized front and its exact lane policy.
         let value = unsafe {
-            self.lane
-                .slot
-                .queue
-                .pop::<_, TRACK>(self.lane.store, self.index)
+            self.index
+                .pop::<_, TRACK>(&mut self.lane.slot.queue, self.lane.store)
         };
         (value, self.lane)
     }
@@ -69,7 +67,10 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
     /// Removes this front without reading or destroying its payload.
     pub fn forget(self) -> pool::raw::Lane<'a, T, S, TRACK> {
         // SAFETY: Front retains the unchanged head and its exact accounting policy.
-        unsafe { self.lane.slot.queue.unlink(self.lane.store, self.index) };
+        unsafe {
+            self.index
+                .unlink(&mut self.lane.slot.queue, self.lane.store)
+        };
         // SAFETY: the payload is deliberately forgotten; the slot retains its exact refund.
         drop(unsafe {
             linked::raw::Vacant::detached(

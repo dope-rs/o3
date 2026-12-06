@@ -5,7 +5,7 @@ use common::alloc::system::Tracker;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{mem::MaybeUninit, pin::Pin};
+use std::{mem::MaybeUninit, pin::Pin, ptr};
 
 use o3::{
     base::cell::region,
@@ -13,7 +13,7 @@ use o3::{
         Residency as _, hold, resident,
         segments::{
             self, queue,
-            raw::{Header, Key},
+            raw::{Header, Key, Retained},
         },
         storage::{self, Shared},
         write::consume::Consume as _,
@@ -57,8 +57,7 @@ fn projects_suffixes() -> Result<(), &'static str> {
         },
     )
     .expect("metadata");
-    let mut edge = MaybeUninit::uninit();
-    let mut key = Key::EMPTY;
+    let mut held = Retained::new();
     let empty = queue.prefix(usize::MAX).get(0..0).expect("empty range");
     // SAFETY: the empty key and uninitialized edge are the final destination of this slice.
     unsafe {
@@ -66,14 +65,12 @@ fn projects_suffixes() -> Result<(), &'static str> {
             &empty,
             &retain,
             hold::Policy::compact(),
-            &mut edge,
-            &mut key,
+            &mut held,
         )
     }
     .expect("empty projection needs no copy authority");
-    // SAFETY: the empty result still belongs to this root; no edge was initialized.
-    assert_eq!(unsafe { pool.get().count(&key) }, segments::Count::EMPTY);
-    assert!(key.is_empty());
+    assert_eq!(held.count(), segments::Count::EMPTY);
+    assert!(held.is_empty());
 
     for bytes in [b"abc", b"def", b"ghi"] {
         queue
@@ -110,8 +107,7 @@ fn projects_suffixes() -> Result<(), &'static str> {
                 &suffix,
                 &retain,
                 hold::Policy::compact(),
-                &mut edge,
-                &mut key,
+                &mut held,
             )
         }
         .err()
@@ -128,8 +124,7 @@ fn projects_suffixes() -> Result<(), &'static str> {
                 &suffix,
                 &retain,
                 hold::Policy::compact(),
-                &mut edge,
-                &mut key,
+                &mut held,
             )
         }
         .err()
@@ -145,38 +140,15 @@ fn projects_suffixes() -> Result<(), &'static str> {
                 .prefix(usize::MAX)
                 .get(range.clone())
                 .expect("suffix range");
-            let mut edge = MaybeUninit::uninit();
-            let mut key = Key::EMPTY;
+            let mut held = Retained::new();
             // SAFETY: this unchanged slice publishes into its empty final fields.
             unsafe {
                 pool.get()
-                    .try_bound(&slice, &retain, hold::Policy::share(), &mut edge, &mut key)
+                    .try_bound(&slice, &retain, hold::Policy::share(), &mut held)
             }
             .expect("metadata and source remain reusable");
-            if count == 0 {
-                // SAFETY: an empty slice publishes no edge or nodes.
-                assert_eq!(unsafe { pool.get().count(&key) }.into_raw(), count);
-                assert!(
-                    unsafe { pool.get().runs(&key) }
-                        .1
-                        .flat_map(|owner| owner.as_ref().iter())
-                        .eq(&bytes[range])
-                );
-            } else {
-                // SAFETY: successful nonempty admission initialized this exact retained edge.
-                let held = unsafe { edge.assume_init() };
-                // SAFETY: key and retained root remain paired until clearing.
-                assert_eq!(unsafe { held.get().count(&key) }.into_raw(), count);
-                assert!(
-                    unsafe { held.get().runs(&key) }
-                        .1
-                        .flat_map(|owner| owner.as_ref().iter())
-                        .eq(&bytes[range])
-                );
-                // SAFETY: all byte loans ended and this key is not used after clearing.
-                unsafe { key.clear(held.get()) };
-                drop(held);
-            }
+            assert_eq!(held.count().into_raw(), count);
+            assert!(held.chunks().flatten().eq(&bytes[range]));
         }
     }
     Ok(())
@@ -201,42 +173,24 @@ fn projects_mixed_owners() {
     .expect("projected metadata");
     let retain = hold::Retention::<Shared>::default();
     let slice = queue.prefix(usize::MAX).get(0..4).expect("mixed range");
-    let mut edge = MaybeUninit::uninit();
-    let mut key = Key::EMPTY;
+    let mut held = Retained::new();
     // SAFETY: this valid nonempty slice publishes into its empty final fields.
     unsafe {
         pool.get().try_bound(
             &slice,
             &retain,
             hold::Policy::new(1, 2),
-            &mut edge,
-            &mut key,
+            &mut held,
         )
     }
     .expect("share small owner and copy large projection");
-    // SAFETY: successful nonempty admission initialized this exact retained edge.
-    let held = unsafe { edge.assume_init() };
-    // SAFETY: each read uses the unchanged key from this root.
-    assert!(
-        unsafe { held.get().runs(&key) }
-            .1
-            .flat_map(|owner| owner.as_ref().iter())
-            .eq(b"abxx")
-    );
+    assert!(held.chunks().flatten().eq(b"abxx"));
     {
-        // SAFETY: no mutation occurs while these owner loans are used.
-        let mut owners = unsafe { held.get().runs(&key) }.1;
-        assert_eq!(
-            owners.next().expect("shared owner").as_ref().as_ptr(),
-            first_at
-        );
-        assert_ne!(
-            owners.next().expect("copied owner").as_ref().as_ptr(),
-            large_at
-        );
+        let mut chunks = held.chunks();
+        assert_eq!(chunks.next().expect("shared bytes").as_ptr(), first_at);
+        assert_ne!(chunks.next().expect("copied bytes").as_ptr(), large_at);
     }
-    // SAFETY: all byte loans ended and this key is not used after clearing.
-    let source = unsafe { key.into_data(held) };
+    let source = held.take().expect("nonempty projection");
     assert_eq!(source.resident(), 4);
     drop(source);
     assert!(pool.get().available() == pool.get().capacity());
@@ -288,16 +242,14 @@ fn restores_projection() -> Result<(), &'static str> {
                 .prefix(usize::MAX)
                 .get(0..14)
                 .expect("one unread owner after failure");
-            let mut edge = MaybeUninit::uninit();
-            let mut key = Key::EMPTY;
+            let mut held = Retained::new();
             // SAFETY: this valid slice publishes only to the empty key and uninitialized edge.
             let error = unsafe {
                 pool.get().try_bound(
                     &slice,
                     &retain,
                     hold::Policy::new(8, 2),
-                    &mut edge,
-                    &mut key,
+                    &mut held,
                 )
             }
             .err()
@@ -319,18 +271,13 @@ fn restores_projection() -> Result<(), &'static str> {
             // SAFETY: failed retention restored the same uninitialized destination.
             unsafe {
                 pool.get()
-                    .try_bound(&slice, &retain, hold::Policy::share(), &mut edge, &mut key)
+                    .try_bound(&slice, &retain, hold::Policy::share(), &mut held)
             }
             .expect("all metadata was returned");
-            // SAFETY: the successful nonempty retry initialized this exact edge.
-            let shared = unsafe { edge.assume_init() };
-            // SAFETY: key and shared still name this same root and its four published nodes.
-            assert_eq!(unsafe { shared.get().count(&key) }.into_raw(), 4);
+            assert_eq!(held.count().into_raw(), 4);
             assert_eq!(pool.get().available().segments, 0);
             assert_eq!(pool.get().available().chains, 0);
-            // SAFETY: this key is no longer read after clearing; sibling remains independent.
-            unsafe { key.clear(shared.get()) };
-            drop(shared);
+            drop(held);
             // SAFETY: sibling is the unchanged key inserted in this root above.
             assert_eq!(
                 unsafe { pool.get().runs(&sibling) }
@@ -501,7 +448,8 @@ fn keeps_owner_boundaries() {
 fn advances_cursor() {
     let cap = queue::Capacity::new(Count::new(9), Count::new(3));
     let mut queue = (queue::Fifo::try_with(cap)).expect("the cursor queue must allocate");
-    for bytes in [b"abc", b"def", b"ghi"] {
+    let first = b"abc";
+    for bytes in [first, b"def", b"ghi"] {
         queue
             .try_push(storage::Shared::<resident::State<'_>>::from(
                 bytes.as_slice(),
@@ -512,11 +460,18 @@ fn advances_cursor() {
 
     let mut cursor = queue.cursor();
     cursor.seek(1).expect("first segment");
-    let mut copied = [0; 4];
-    queue::Array::try_new(&cursor, 2)
-        .expect("required fixture outcome")
-        .copy(&mut copied);
-    assert_eq!(&copied, b"cdef");
+    let mut scratch = MaybeUninit::uninit();
+    let borrowed = queue::Array::<_, 2>::try_new(&cursor, 1)
+        .expect("one owner")
+        .read(&mut scratch);
+    assert_eq!(borrowed.as_ptr(), first[1..].as_ptr());
+    let mut scratch = MaybeUninit::uninit();
+    let output = scratch.as_ptr();
+    let copied = queue::Array::<_, 4>::try_new(&cursor, 2)
+        .expect("two owners")
+        .read(&mut scratch);
+    assert!(ptr::eq(copied, output));
+    assert_eq!(copied, b"cdef");
 
     cursor.seek(3).expect("second segment");
     let rejected = queue::Array::<_, 1>::try_new(&cursor, 2);
@@ -527,9 +482,12 @@ fn advances_cursor() {
     assert_eq!(bounds.ceiling, 9);
 
     cursor.seek(9).expect("queue end");
-    queue::Array::<_, 0>::try_new(&cursor, 9)
-        .expect("required fixture outcome")
-        .copy(&mut []);
+    assert_eq!(
+        queue::Array::<_, 0>::try_new(&cursor, 9)
+            .expect("empty suffix")
+            .read(&mut MaybeUninit::uninit()),
+        b""
+    );
     assert!(cursor.seek(5).is_err());
 }
 
@@ -553,6 +511,7 @@ fn commits_bounded_prefix() -> Result<(), &'static str> {
         drop(queue::Drain::try_new(&mut source, amount).map_err(|_| "admission")?);
         assert_eq!(source.len(), 9);
         let drain = queue::Drain::try_new(&mut source, amount).map_err(|_| "retry")?;
+        assert!(drain.fragments().flatten().eq(&b"abcdefghi"[..amount]));
         let ((), activity) = Tracker::measure(|| drain.commit());
         assert_eq!([activity[0], activity[1]], [0, 0]);
         assert_eq!(

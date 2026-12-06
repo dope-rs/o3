@@ -1,4 +1,4 @@
-use std::{collections::TryReserveError, marker::PhantomData};
+use std::collections::TryReserveError;
 
 use crate::buffer::{self, write, write::consume};
 
@@ -7,69 +7,48 @@ use crate::buffer::{self, write, write::consume};
 #[must_use = "consume the reservation to stage its initialized suffix"]
 pub struct Reserved<'a, L = usize> {
     out: &'a mut Vec<u8>,
-    end: usize,
-    length: PhantomData<L>,
+    capacity: L,
 }
 
 impl<'a, L: buffer::raw::Length> Reserved<'a, L> {
-    pub fn try_grow(out: &'a mut Vec<u8>, limit: L) -> Result<Self, crate::alloc::Error> {
-        crate::alloc::VecExt::try_grow(out, limit.into_usize())?;
-        Ok(Self {
-            end: out.len() + limit.into_usize(),
-            out,
-            length: PhantomData,
-        })
+    pub fn try_grow(out: &'a mut Vec<u8>, capacity: L) -> Result<Self, crate::alloc::Error> {
+        crate::alloc::VecExt::try_grow(out, capacity.into_usize())?;
+        Ok(Self { out, capacity })
     }
 
-    pub fn try_reserve(out: &'a mut Vec<u8>, limit: L) -> Result<Self, crate::alloc::Error> {
-        crate::alloc::VecExt::try_reserve(out, limit.into_usize())?;
-        Ok(Self {
-            end: out.len() + limit.into_usize(),
-            out,
-            length: PhantomData,
-        })
+    pub fn try_reserve(out: &'a mut Vec<u8>, capacity: L) -> Result<Self, crate::alloc::Error> {
+        crate::alloc::VecExt::try_reserve(out, capacity.into_usize())?;
+        Ok(Self { out, capacity })
     }
 
-    pub fn try_new(out: &'a mut Vec<u8>, limit: L) -> Result<Self, consume::Error> {
-        consume::Error::check(limit.into_usize(), out.capacity() - out.len())?;
-        Ok(Self {
-            end: out.len() + limit.into_usize(),
-            out,
-            length: PhantomData,
-        })
+    pub fn try_new(out: &'a mut Vec<u8>, capacity: L) -> Result<Self, consume::Error> {
+        consume::Error::check(capacity.into_usize(), out.capacity() - out.len())?;
+        Ok(Self { out, capacity })
     }
 
     /// Transfers the same exclusive suffix without repeating capacity admission.
     pub fn into_staged(self) -> write::Staged<&'a mut Vec<u8>, L> {
-        let capacity = L::from_usize(self.end - self.out.len());
         write::Staged {
             out: self.out,
             len: L::ZERO,
-            capacity,
+            capacity: self.capacity,
         }
     }
 }
 
 impl<'a> Reserved<'a> {
     /// Preserves the standard vector's exact reservation error and admitted owner.
-    pub fn try_exact(out: &'a mut Vec<u8>, limit: usize) -> Result<Self, TryReserveError> {
-        out.try_reserve_exact(limit)?;
-        Ok(Self {
-            end: out.len() + limit,
-            out,
-            length: PhantomData,
-        })
+    pub fn try_exact(out: &'a mut Vec<u8>, capacity: usize) -> Result<Self, TryReserveError> {
+        out.try_reserve_exact(capacity)?;
+        Ok(Self { out, capacity })
     }
 }
 
 impl<'a> From<&'a mut Vec<u8>> for Reserved<'a> {
     /// Retains the vector's entire available suffix under its exclusive borrow.
     fn from(out: &'a mut Vec<u8>) -> Self {
-        Self {
-            end: out.capacity(),
-            out,
-            length: PhantomData,
-        }
+        let capacity = out.capacity() - out.len();
+        Self { out, capacity }
     }
 }
 

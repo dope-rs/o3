@@ -177,7 +177,10 @@ where
     T: AsRef<Q>,
 {
     // SAFETY: the unindexed live slot guarantees room in this directory.
-    unsafe { map::raw::spare(entry, hash, |value| value.as_ref() == key) }
+    match unsafe { map::raw::spare(entry, hash, |value| value.as_ref() == key) } {
+        map::Entry::Vacant(vacant) => Ok(vacant.with_phase(hash)),
+        map::Entry::Occupied(occupied) => Err(occupied),
+    }
 }
 
 pub(super) fn commit<T, Tag>(

@@ -8,7 +8,7 @@ use crate::{
         pool,
         pool::owners,
         resident::{self, staging},
-        storage::regions,
+        storage,
     },
 };
 
@@ -106,7 +106,7 @@ impl<'d> Accounts<'d> {
 #[repr(C, align(8))]
 #[derive(Debug)]
 pub(in crate::buffer) struct Account<'d> {
-    prefix: regions::Prefix,
+    prefix: storage::raw::Prefix,
     slot: ptr::NonNull<owners::raw::Slot<owners::Resident<'d>>>,
     budget: resident::Budget<'d>,
 }
@@ -163,7 +163,7 @@ impl<'d> Account<'d> {
             };
             accounts.head.set(next);
             entry.write(Self {
-                prefix: regions::Prefix::one(capacity),
+                prefix: storage::raw::Prefix::one(capacity),
                 slot,
                 budget: charge.into(),
             });

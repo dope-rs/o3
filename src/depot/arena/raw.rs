@@ -51,10 +51,10 @@ pub unsafe trait LinkedNode: Sized {
 
     fn new(input: Self::Input) -> Self;
     fn reset(&mut self, input: Self::Input);
-    fn next(&self) -> Option<NonZero<u32>>;
+    fn next(&self) -> Option<NonZero<u16>>;
 
     /// # Safety
     /// The exclusive storage owner retains this initialized node and preserves
     /// its exact free-chain membership, live state, and sole return rights.
-    unsafe fn set_next(&mut self, next: Option<NonZero<u32>>);
+    unsafe fn set_next(&mut self, next: Option<NonZero<u16>>);
 }

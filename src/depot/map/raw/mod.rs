@@ -2,9 +2,11 @@ use std::{convert::Infallible, marker, mem, num};
 
 use crate::depot::{capacity, map};
 
+mod flat;
 mod layout;
 mod table;
 
+pub use flat::Flat;
 pub use layout::Layout;
 pub use table::Table;
 
@@ -263,33 +265,31 @@ pub(in crate::depot::map) unsafe trait Shift {
 
 /// # Safety
 /// The retained owner has a nonempty directory with a vacant bucket until consumption.
+/// A vacant result establishes physical position only.
 pub(crate) unsafe fn spare<Q: map::raw::Query>(
     owner: Q,
     hash: u64,
     matches: impl Fn(&Q::Value) -> bool,
-) -> Result<map::Vacancy<Q, u64>, Q::Occupied> {
+) -> map::Entry<Q::Occupied, map::Vacancy<Q>> {
     let buckets = &owner.table().directory;
-    let entry = unsafe {
+    let Ok(entry) = unsafe {
         scan_spare(buckets, hash, buckets.buckets() - 1, |bucket| {
-            Ok::<_, Infallible>(
-                matches(Q::value(map::Found {
-                    owner: &owner,
-                    bucket,
-                }))
-                .then_some(bucket),
-            )
+            let value = Q::value(map::Found {
+                owner: &owner,
+                bucket,
+            });
+            Ok::<_, Infallible>(matches(value).then_some(bucket))
         })
-    }
-    .unwrap_or_else(|never| match never {});
+    };
     match entry {
         map::Entry::Occupied(bucket) => {
             drop(matches);
-            Err(Q::occupied(map::Found { owner, bucket }))
+            map::Entry::Occupied(Q::occupied(map::Found { owner, bucket }))
         }
-        map::Entry::Vacant(bucket) => Ok(map::Vacancy {
+        map::Entry::Vacant(bucket) => map::Entry::Vacant(map::Vacancy {
             owner,
             bucket,
-            phase: hash,
+            phase: (),
         }),
     }
 }
@@ -409,5 +409,5 @@ unsafe impl<Q: Mutation> Shift for Hole<Q> {
 
 const _: () = {
     assert!(mem::size_of::<Table<u64>>() == 4 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Hole<&mut map::flat::Table<u64>>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Hole<&mut Flat<u64>>>() == mem::size_of::<usize>());
 };

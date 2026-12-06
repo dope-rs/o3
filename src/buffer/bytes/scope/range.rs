@@ -1,6 +1,6 @@
 use std::{marker, ops};
 
-use crate::buffer::{self, bytes::scope};
+use crate::buffer::bytes::scope;
 
 /// Bounds selected from the immutable owner with this invariant identity.
 #[derive(Debug)]
@@ -18,18 +18,6 @@ impl<'id> Range<'id> {
             bounds,
             brand: source.brand,
         }
-    }
-
-    pub(in crate::buffer) fn select_max<const SUFFIX: bool, S: buffer::raw::Store>(
-        source: &'id mut S,
-        max: usize,
-    ) -> usize {
-        let end = source.as_ref().len();
-        let amount = max.min(end);
-        let bounds = if SUFFIX { amount..end } else { 0..amount };
-        // SAFETY: clamping places both possible ranges within the original source.
-        S::project(unsafe { buffer::raw::Input::from_parts(source, bounds) });
-        amount
     }
 }
 
