@@ -66,7 +66,7 @@ fn preserves_reservations() {
 fn charges_acquired_item() {
     let ledger = Ledger::<Root>::new(1);
     let mut lease = Lease::<Child>::reserve_all(&ledger);
-    let _uncommitted = lease.take().expect("uncharged exclusive loan");
+    assert!(lease.take().is_some());
     assert_eq!(lease.remaining(), 1);
     lease.take().expect("acquisition succeeded").commit();
     assert_eq!(lease.remaining(), 0);

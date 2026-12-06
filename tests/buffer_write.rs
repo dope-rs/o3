@@ -87,7 +87,7 @@ fn rollback_keeps_frames() {
     let mut bytes = Vec::with_capacity(64);
     bytes.extend_from_slice(b"header");
     let pointer = bytes.as_ptr();
-    let (_, activity) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut payload = write::Append::new(&mut bytes);
         assert!(payload.is_empty());
         payload.write_slice(b"first").expect("first frame");
@@ -103,7 +103,6 @@ fn rollback_keeps_frames() {
         payload.write_slice(b"second").expect("second frame");
         assert_eq!(payload.len(), 11);
     });
-    assert_eq!(activity, [0; 4]);
     assert_eq!(bytes, b"headerfirstsecond");
     assert_eq!(bytes.as_ptr(), pointer);
 }

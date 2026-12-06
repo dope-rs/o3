@@ -19,11 +19,7 @@ where
     where
         I: buffer::raw::Transfer,
     {
-        let target = self.target.slots.data(self.target.key);
-        let start = self.target.len();
-        // SAFETY: admission retains every measured source and its disjoint exclusive suffix.
-        unsafe { self.input.input().copy_to(target.add(start)) };
-        self.target.len = (start + self.input.len()) as u32;
+        pool::raw::commit(self);
     }
 
     pub(in crate::buffer::pool) fn try_lease(

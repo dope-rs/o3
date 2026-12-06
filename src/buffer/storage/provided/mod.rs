@@ -1,5 +1,5 @@
 use crate::buffer::{self, resident, write::consume};
-use std::num::NonZero;
+use std::{cell::Cell, num::NonZero};
 
 pub mod account;
 pub mod native;
@@ -7,6 +7,8 @@ pub mod raw;
 mod sealed;
 pub(super) use sealed::Sealed;
 pub mod view;
+
+type Loan<'d, L = Cell<u32>> = raw::Slice<&'d mut [u8], raw::Owner<'d, L>>;
 
 /// Mutable provided storage preserving its owner through splitting and freezing.
 pub trait Mutable<'d>: buffer::raw::Split + buffer::raw::Freeze<Output = Self::Frozen> {

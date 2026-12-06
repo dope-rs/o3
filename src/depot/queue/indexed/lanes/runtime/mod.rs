@@ -1,6 +1,6 @@
 //! Indexed FIFO lanes whose count is chosen at runtime.
 
-pub use fifo::Fifo;
+pub use sealed::fifo::Fifo;
 
 mod capacity;
-mod fifo;
+mod sealed;

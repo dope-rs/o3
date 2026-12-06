@@ -31,13 +31,12 @@ fn copy_shape() {
 #[test]
 fn length_overflow() {
     for actual in [3, usize::MAX] {
-        let error = Len::<2>::try_from(actual).expect_err("oversized length");
         assert_eq!(
-            error,
-            array::Error {
+            Len::<2>::try_from(actual),
+            Err(array::Error {
                 actual,
                 capacity: 2
-            }
+            })
         );
     }
     let len = Len::<2>::try_from(2).expect("boundary length");
@@ -69,7 +68,7 @@ fn copy_mutation_bounds() {
 
 #[test]
 fn sorted_membership() {
-    let ((), allocs) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut values = sorted::Set::<_, 4>::new();
         for value in [5, 1, 9, 3] {
             values.try_insert(value).expect("unique member");
@@ -98,7 +97,6 @@ fn sorted_membership() {
             })
         );
     });
-    assert_eq!(allocs, [0; 4]);
     assert_eq!(
         mem::size_of::<sorted::Set<u64, 4>>(),
         mem::size_of::<copy::Vec<u64, 4>>()
@@ -110,7 +108,7 @@ fn retains_original_slots() {
     let mut values = hint::black_box(copy::Vec::from([[2_u64; 6], [7; 6], [4; 6], [5; 6]]));
     let base = values.as_ptr();
     let mut calls = 0;
-    let ((), allocs) = Tracker::measure(|| {
+    let ((), allocs) = Tracker::activity(|| {
         values.retain(|value| {
             assert_eq!(ptr::from_ref(value), base.wrapping_add(calls));
             calls += 1;
@@ -119,7 +117,7 @@ fn retains_original_slots() {
     });
     assert_eq!(calls, 4);
     assert_eq!(&*values, [[2; 6], [4; 6]]);
-    assert_eq!(allocs, [0; 4]);
+    allocs.assert_idle();
     values.retain(|_| true);
     assert_eq!(&*values, [[2; 6], [4; 6]]);
     values.retain(|_| false);
@@ -130,11 +128,10 @@ fn retains_original_slots() {
 #[test]
 fn mapping_retains_source() {
     let source = copy::Vec::from([3, 5, 8, 13]);
-    let mut mapped = array::Vec::<_, 4>::new();
-    let ((), allocs) = Tracker::measure(|| {
+    let mut mapped = copy::Vec::<_, 4>::new();
+    Tracker::assert_idle(|| {
         mapped.map_from(&source, |slot, value| (slot.commit(), value));
     });
-    assert_eq!(allocs, [0; 4]);
     for (index, (len, value)) in mapped.iter().enumerate() {
         assert_eq!(len.get(), index + 1);
         assert!(ptr::eq(*value, &source[index]));
@@ -147,13 +144,13 @@ fn mapping_releases_values() {
     let source = copy::Vec::from([0, 1]);
     {
         let mut mapped = array::Vec::from_fn(Len::MAX, |slot| Counted(&counts[slot.index()]));
-        mapped.map_from(&source, |_, index| Counted(&counts[*index]));
+        mapped.map_from(&source, |index| Counted(&counts[*index]));
         assert_eq!(counts.each_ref().map(Cell::get), [Some(1); 2]);
     }
     assert_eq!(counts.each_ref().map(Cell::get), [Some(2); 2]);
     let mut empty = array::Vec::<u8, 0>::new();
     let mut calls = 0;
-    empty.map_from(&copy::Vec::new(), |_, value| {
+    empty.map_from(&copy::Vec::new(), |value| {
         calls += 1;
         *value
     });
@@ -174,7 +171,7 @@ fn vec_drops_values() {
 #[test]
 fn default_is_empty() {
     let counts = [Cell::new(Some(0))];
-    let ((), allocs) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut values = array::Vec::<Counted<_>, 2>::default();
         assert!(values.is_empty());
         values
@@ -190,7 +187,6 @@ fn default_is_empty() {
         assert_eq!(counts[0].get(), Some(1));
         assert!(array::Vec::<Counted<&Cell<Option<usize>>>, 0>::default().is_empty());
     });
-    assert_eq!(allocs, [0; 4]);
 }
 
 #[test]
@@ -277,7 +273,7 @@ fn guard_large_zst() {
 
 #[test]
 fn lifecycle_no_alloc() {
-    let ((), allocs) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut owned =
             array::Vec::<u64, 4>::from_fn(Len::exact::<2>(), |slot| slot.index() as u64 + 1);
         assert_eq!(owned.push(3), Ok(()));
@@ -295,5 +291,4 @@ fn lifecycle_no_alloc() {
             .expect("zero capacity is full");
         assert_eq!(empty.into_array(), []);
     });
-    assert_eq!(allocs, [0; 4]);
 }

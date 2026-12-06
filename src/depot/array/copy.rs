@@ -33,25 +33,19 @@ impl<T, const N: usize> Vec<T, N> {
         self.len = len;
     }
 
+    pub(super) fn replace_from<'a, U: Copy>(
+        &mut self,
+        source: &'a Vec<U, N>,
+        make: impl FnMut(&'a U) -> T,
+    ) {
+        drop(array::raw::Drain::take(self));
+        self.fill(source.len, source.iter().map(make));
+    }
+
     pub(super) fn init(len: Len<N>, make: impl FnMut(Vacancy<N>) -> T) -> Self {
         let mut prefix = Self::EMPTY;
         prefix.fill(len, len.positions().map(make));
         prefix
-    }
-
-    /// Maps one bounded source into this destination while retaining its borrow.
-    pub fn map_from<'a, U: Copy>(
-        &mut self,
-        source: &'a Vec<U, N>,
-        mut make: impl FnMut(Vacancy<N>, &'a U) -> T,
-    ) {
-        drop(array::raw::Drain::take(self));
-        let values = source
-            .len
-            .positions()
-            .zip(&**source)
-            .map(|(slot, value)| make(slot, value));
-        self.fill(source.len, values);
     }
 
     pub fn vacancy(&mut self) -> Option<array::Vacant<'_, T, N>> {
@@ -87,6 +81,20 @@ const _: () = {
 };
 
 impl<T: Copy, const N: usize> Vec<T, N> {
+    /// Maps a source prefix and its bounded positions into this copy-only array.
+    pub fn map_from<'a, U: Copy>(
+        &mut self,
+        source: &'a Vec<U, N>,
+        mut make: impl FnMut(Vacancy<N>, &'a U) -> T,
+    ) {
+        let values = source
+            .len
+            .positions()
+            .zip(&**source)
+            .map(|(slot, value)| make(slot, value));
+        self.fill(source.len, values);
+    }
+
     pub const fn new() -> Self {
         Self::EMPTY
     }

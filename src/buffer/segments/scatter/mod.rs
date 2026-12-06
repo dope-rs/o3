@@ -1,6 +1,6 @@
 //! Allocation-free traversal over immutable scattered bytes.
 
-use std::{io, marker, num::NonZero};
+use std::{io, marker};
 
 use crate::buffer;
 
@@ -50,13 +50,7 @@ impl<'data, C: buffer::raw::Scatter<'data>, const MAX: usize> Iterator for Take<
     type Item = buffer::raw::Chunk<'data, MAX>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        const { assert!(MAX > 0) };
-        let cap = NonZero::new(self.remaining.min(MAX))?;
-        // SAFETY: the exclusive cursor borrow retains this admitted prefix.
-        // Exact advancement consumes at most cap, which fits both remaining counts.
-        let chunk = unsafe { self.cursor.advance(cap) };
-        self.remaining -= chunk.len().get();
-        Some(chunk)
+        raw::next(self)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

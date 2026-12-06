@@ -89,12 +89,8 @@ where
 }
 
 impl<'id, S: buffer::raw::Store> Owner<'id, S> {
-    pub fn project(mut self, range: scope::Range<'id>) -> S {
-        // SAFETY: this invariant owner identity binds the range to its unchanged storage.
-        S::project(unsafe {
-            buffer::raw::Input::from_parts(&mut self.storage, range.into_inner())
-        });
-        self.storage
+    pub fn project(self, range: scope::Range<'id>) -> S {
+        scope::raw::project(self, range)
     }
 }
 

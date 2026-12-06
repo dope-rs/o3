@@ -3,7 +3,7 @@
 use std::num;
 
 pub use buf::Buf;
-pub(in crate::buffer) use buf::Reserve;
+pub(in crate::buffer) use buf::{Reserve, State};
 pub use layout::Layout;
 pub use plan::Plan;
 pub use pool::Pool;

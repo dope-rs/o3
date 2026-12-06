@@ -6,18 +6,20 @@ use std::{
 use crate::depot::{
     array::{Index, init},
     queue::{
-        group::{self, map},
+        group::{self, sealed::trees},
         indexed::slab::phase,
         links,
     },
 };
+
+use crate::mem::slot;
 
 /// Holds the exact slots and owner bindings until publication or cancellation.
 pub struct Entry<'a, V, const LANES: usize, const N: usize = 1> {
     ledger: &'a mut group::Ledger<V, LANES>,
     indices: [links::Index; N],
     lanes: [Index<LANES>; N],
-    bindings: [map::Binding; N],
+    bindings: [trees::Binding; N],
 }
 
 impl<V, const LANES: usize, const N: usize> Drop for Entry<'_, V, LANES, N> {
@@ -29,13 +31,7 @@ impl<V, const LANES: usize, const N: usize> Drop for Entry<'_, V, LANES, N> {
                 phase: phase::Target(lane),
             });
         }
-        for binding in self.bindings.iter().rev() {
-            if let map::Origin::Inserted(branch) = binding.origin {
-                let map = &mut self.ledger.map;
-                let key = map.get(&binding.owner).key;
-                map.remove(&binding.owner, branch, key);
-            }
-        }
+        self.ledger.map.cancel(&self.bindings);
     }
 }
 
@@ -46,7 +42,7 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
     ) -> Result<Self, group::Error<LANES>> {
         let ledger = batch.ledger;
         let mut storage = mem::MaybeUninit::uninit();
-        let bound = match init::Guard::<map::Binding, N>::new(&mut storage).next() {
+        let bound = match init::Guard::<trees::Binding, N>::new(&mut storage).next() {
             ops::ControlFlow::Break(full) => full,
             ops::ControlFlow::Continue(slot) => {
                 let &(lane, key) = slot.get(&owners);
@@ -65,16 +61,11 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
                         .zip(&owners)
                         .find_map(|(prior, input)| (input.1 == key).then_some(prior));
                     let binding = match prior {
-                        Some(prior) => map::Binding::existing(&prior.owner),
+                        Some(prior) => trees::Binding::existing(&prior.owner),
                         None => match root.intern(key) {
                             Ok(binding) => binding,
                             Err(cause) => {
-                                let map = root.into_inner();
-                                for (prior, input) in slot.zip(&owners).rev() {
-                                    if let map::Origin::Inserted(branch) = prior.origin {
-                                        map.remove(&prior.owner, branch, input.1);
-                                    }
-                                }
+                                ledger.map.cancel(slot.as_slice());
                                 return Err(group::Error::owner(lane, key, cause));
                             }
                         },
@@ -85,8 +76,7 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
         };
         let bindings = bound.into_array();
         // SAFETY: Batch retained this exclusive ledger after admitting N vacancies.
-        let (_, indices) =
-            unsafe { group::Slots::<_, LANES, N>::from_source(&mut ledger.entries) }.into_parts();
+        let indices = unsafe { ledger.entries.block.claim() };
         Ok(Self {
             ledger,
             indices,
@@ -154,7 +144,7 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
             let value = slot.value().cast::<group::Entry<V>>();
             // SAFETY: V is initialized; these disjoint fields complete its exact record.
             unsafe {
-                ptr::addr_of_mut!((*value).owner).write(map::Node::new(binding.owner.index()));
+                ptr::addr_of_mut!((*value).owner).write(trees::Node::new(binding.owner.index()));
                 ptr::addr_of_mut!((*value).owner_next).write(None);
             }
             // SAFETY: this complete record retains its exact unpublished slot.
@@ -164,14 +154,25 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
             let entry = ledger.map.get_mut(&binding.owner);
             match lane
                 .get_mut(&mut entry.tails)
-                .replace(map::Node::inserted(key))
+                .replace(trees::Node::inserted(key))
             {
                 Some(previous) => {
-                    previous.bind(core).as_mut().owner_next = Some(map::Node::inserted(key));
+                    previous.bind(core).as_mut().owner_next = Some(trees::Node::inserted(key));
                 }
-                None => *lane.get_mut(&mut entry.heads) = Some(map::Node::inserted(key)),
+                None => *lane.get_mut(&mut entry.heads) = Some(trees::Node::inserted(key)),
             }
             *lane.get_mut(&mut ledger.lane_lengths) += 1;
         }
     }
+}
+
+pub(super) fn take<V, const LANES: usize>(
+    slot: group::Record<'_, V, LANES>,
+) -> slot::Occupied<'_, V> {
+    // SAFETY: the detached slot retains this exact initialized payload field.
+    let value = unsafe { ptr::addr_of_mut!((*slot.value().cast::<group::Entry<V>>()).value) };
+    slot.forget();
+    // SAFETY: metadata has retired, and the original exclusive slot loan
+    // prevents reuse until this final payload's owner is consumed.
+    unsafe { slot::raw::Vacant::new(&mut *value.cast::<mem::MaybeUninit<V>>()).assume_init() }
 }

@@ -143,11 +143,7 @@ impl<'a> View<'a, links::raw::Chain> {
         index: usize,
     ) -> Result<links::Index, Bounds<num::NonZero<u32>>> {
         let lanes = owner.storage.extent().lanes;
-        if index >= lanes.get() as usize {
-            return Err(Bounds::new(index, lanes));
-        }
-        // SAFETY: this original u32 lane extent proves the tail bound and excludes END.
-        Ok(unsafe { links::Index::new_usize(index) })
+        links::Index::within(index, lanes.get()).ok_or(Bounds::new(index, lanes))
     }
 
     /// Borrows a lane in this exact owner's immutable lane extent.

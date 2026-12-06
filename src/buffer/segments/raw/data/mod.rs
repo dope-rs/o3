@@ -420,7 +420,7 @@ impl<'d, I: Copy> Data<'d, I, Infallible> {
 }
 
 type Page<'a, 'd, N> = buffer::raw::Input<
-    (Option<Data<'d>>, super::part::Frozen<'a, 'd, N>),
+    (Option<Data<'d>>, super::Frozen<'a, 'd, N>),
     (NonZero<usize>, NonZero<u32>, NonZero<u32>),
 >;
 
@@ -461,7 +461,9 @@ impl<'d> Data<'d> {
         };
         let resident = match &last {
             base::Either::Left(owner) => buffer::Residency::resident(owner),
-            base::Either::Right(input) => buffer::Residency::resident(input.source.get().source()),
+            base::Either::Right(input) => {
+                buffer::Residency::resident(input.as_parts().0.get().source())
+            }
         };
         let added = super::Totals {
             nodes: NonZero::<u32>::MIN,

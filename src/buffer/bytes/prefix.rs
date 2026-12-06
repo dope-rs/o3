@@ -13,9 +13,9 @@ pub struct Prefix<'a, const MAX: usize>(pub(in crate::buffer::bytes) &'a [u8]);
 impl<'a, const MAX: usize> Prefix<'a, MAX> {
     /// Preserves the prefix's static length bound without checking its value.
     pub const fn len<const END: u32>(&self) -> bounded::raw::U32<0, END> {
-        const { assert!(MAX <= END as usize) };
-        // SAFETY: this immutable prefix retains len <= MAX <= END.
-        unsafe { bounded::raw::U32::from_proven(self.0.len() as u32) }
+        use crate::buffer::bytes::bounded;
+
+        bounded::raw::count(*self)
     }
 
     pub fn try_new(bytes: &'a [u8]) -> Result<Self, consume::Error> {

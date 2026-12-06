@@ -21,7 +21,7 @@ fn gap_preserves_owners() {
                 });
             }
             let pointer = values.as_ptr();
-            let ((), activity) = Tracker::measure(|| {
+            Tracker::assert_idle(|| {
                 let gap = Gap::partition(&mut values, |value| value.value < 2 * index);
                 assert_eq!(gap.index(), index);
                 assert!(
@@ -39,17 +39,13 @@ fn gap_preserves_owners() {
                 );
                 assert_eq!(values[index].value, 2 * index);
                 assert!(values.windows(2).all(|pair| pair[0].value < pair[1].value));
-                let rejected = Gap::partition(&mut values, |_| true)
-                    .try_insert(common::Owner {
-                        drops: common::Counted(&drops),
-                        value: 7,
-                    })
-                    .expect_err("full vector returns ownership");
-                assert_eq!(rejected.value, 7);
+                let rejected = Gap::partition(&mut values, |_| true).try_insert(common::Owner {
+                    drops: common::Counted(&drops),
+                    value: 7,
+                });
+                assert!(matches!(&rejected, Err(owner) if owner.value == 7));
                 assert_eq!(drops.get(), Some(0));
-                drop(rejected);
             });
-            assert_eq!(activity, [0; 4]);
             assert_eq!(values.as_ptr(), pointer);
             assert_eq!(values.len(), 4);
             assert_eq!(drops.get(), Some(1));
@@ -99,15 +95,16 @@ fn vec_owner() {
 #[test]
 fn vec_admit() {
     let (overflow, activity) =
-        Tracker::measure(|| Tracker::fail_after(0, || Vec::<u16>::try_new(usize::MAX)));
+        Tracker::activity(|| Tracker::fail_after(0, || Vec::<u16>::try_new(usize::MAX)));
     assert!(matches!(overflow, Err(alloc::Error::Overflow)));
-    assert_eq!(activity, [0; 4]);
-    let (failed, activity) = Tracker::measure(|| Tracker::fail_after(0, || Vec::<u16>::try_new(3)));
+    activity.assert_idle();
+    let (failed, activity) =
+        Tracker::activity(|| Tracker::fail_after(0, || Vec::<u16>::try_new(3)));
     assert!(matches!(failed, Err(alloc::Error::Exhausted)));
-    assert_eq!(activity, [0; 4]);
-    let (empty, activity) = Tracker::measure(|| Tracker::fail_after(0, || Vec::<u64>::try_new(0)));
+    activity.assert_idle();
+    let (empty, activity) = Tracker::activity(|| Tracker::fail_after(0, || Vec::<u64>::try_new(0)));
     let empty = empty.expect("empty vector needs no allocation");
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(empty.capacity(), 0);
     assert_eq!(empty.as_ptr().addr() % mem::align_of::<u64>(), 0);
 }
@@ -131,8 +128,7 @@ fn reserves_geometrically() {
 fn plans_before_allocation() {
     use alloc::array::Plan;
 
-    let (plan, activity) = Tracker::measure(|| Plan::<u16, usize>::try_reserve(4, 5));
-    assert_eq!(activity, [0; 4]);
+    let plan = Tracker::assert_idle(|| Plan::<u16, usize>::try_reserve(4, 5));
     let plan = plan.expect("geometric layout");
     let values = plan.try_vec().expect("planned vector allocation");
     assert_eq!(values.capacity(), 8);
@@ -197,7 +193,7 @@ fn growth_keeps_owners() {
                 });
             }
             let pointer = values.as_ptr();
-            let (failed, activity) = Tracker::measure(|| {
+            let (failed, activity) = Tracker::activity(|| {
                 Tracker::fail_after(0, || {
                     if reserve {
                         VecExt::try_reserve(&mut values, 1)
@@ -207,7 +203,7 @@ fn growth_keeps_owners() {
                 })
             });
             assert_eq!(failed, Err(Error::Exhausted));
-            assert_eq!(activity, [0; 4]);
+            activity.assert_idle();
             assert_eq!(values.as_ptr(), pointer);
             assert_eq!(values.capacity(), 2);
             assert!(values.iter().map(|owner| *owner.value).eq([1, 2]));
@@ -240,14 +236,13 @@ fn vacancy_keeps_owner() {
         let mut values = Vec::try_new(2).expect("two owner slots");
         values.push(common::Counted(&drops));
         let pointer = values.as_ptr();
-        let ((), activity) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             assert!(alloc::VecExt::try_vacant(&mut values).is_ok());
             assert_eq!(values.len(), 1);
             alloc::VecExt::try_vacant(&mut values)
                 .expect("existing slot")
                 .insert(common::Counted(&drops));
         });
-        assert_eq!(activity, [0; 4]);
         assert_eq!(values.as_ptr(), pointer);
         assert_eq!(values.len(), 2);
         assert_eq!(drops.get(), Some(0));
@@ -265,11 +260,11 @@ fn vacancy_keeps_failures() {
             value: Box::new(1),
         });
         let pointer = values.as_ptr();
-        let (error, activity) = Tracker::measure(|| {
+        let (error, activity) = Tracker::activity(|| {
             Tracker::fail_after(0, || alloc::VecExt::try_vacant(&mut values).err())
         });
         assert_eq!(error, Some(Error::Exhausted));
-        assert_eq!(activity, [0; 4]);
+        activity.assert_idle();
         assert_eq!(values.as_ptr(), pointer);
         assert_eq!(values.capacity(), 1);
         let failed: Result<(), alloc::Error> = Tracker::fail_after(1, || {
@@ -293,7 +288,7 @@ fn vacancy_keeps_failures() {
 #[test]
 fn vacancy_zero_sized() {
     let mut values = vec![(); usize::MAX - 1];
-    let (error, activity) = Tracker::measure(|| {
+    let (error, activity) = Tracker::activity(|| {
         alloc::VecExt::try_vacant(&mut values)
             .expect("last zero-sized slot")
             .insert(());
@@ -301,7 +296,7 @@ fn vacancy_zero_sized() {
     });
     assert_eq!(values.len(), usize::MAX);
     assert_eq!(error, Some(Error::Overflow));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
@@ -316,7 +311,7 @@ fn swap_preserves_owners() {
     }
     let pointer = values.as_ptr();
     let capacity = values.capacity();
-    let (removed, counts) = Tracker::measure(|| {
+    let removed = Tracker::assert_idle(|| {
         // SAFETY: index one is initialized in this exclusively borrowed three-element vector.
         let (first, moved) = unsafe { alloc::raw::VecExt::swap_remove(&mut values, 1) };
         let moved = moved.expect("tail moves into the middle");
@@ -330,7 +325,6 @@ fn swap_preserves_owners() {
         assert!(moved.is_none());
         [first, second, last]
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(removed.each_ref().map(|owner| owner.value), [2, 3, 1]);
     assert!(values.is_empty());
     assert_eq!(values.as_ptr(), pointer);
@@ -344,7 +338,7 @@ fn swap_preserves_owners() {
 #[test]
 fn swap_zero_sized() {
     let mut values = Vec::from([AlignedZst; usize::MAX]);
-    let ((), counts) = Tracker::measure(|| {
+    let ((), counts) = Tracker::activity(|| {
         // SAFETY: index zero is initialized in this exclusively borrowed nonempty vector.
         let (_, moved) = unsafe { alloc::raw::VecExt::swap_remove(&mut values, 0) };
         let moved = moved.expect("nonterminal zero-sized removal");
@@ -357,5 +351,5 @@ fn swap_zero_sized() {
         assert!(moved.is_none());
     });
     assert_eq!(values.len(), usize::MAX - 2);
-    assert_eq!(counts, [0; 4]);
+    counts.assert_idle();
 }

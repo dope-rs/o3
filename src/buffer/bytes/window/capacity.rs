@@ -20,7 +20,7 @@ impl<const MAX: usize> Capacity<MAX> {
         Ok(Self(value))
     }
 
-    pub(super) fn try_append<const N: usize>(
+    pub(in crate::buffer) fn try_append<const N: usize>(
         snapshot: &super::Snapshot<MAX>,
         first: usize,
         slices: &[&[u8]; N],
@@ -29,8 +29,7 @@ impl<const MAX: usize> Capacity<MAX> {
         let used = snapshot.remaining();
         let added = consume::Error::checked_end(first, MAX - used, slices)?;
         Ok(num::NonZero::new(added).map(|added| {
-            // SAFETY: added is positive and checked_end bounds the sum by MAX, which fits u32.
-            Self(unsafe { crate::mem::raw::Counter::nonzero((used + added.get()) as u32) })
+            Self(num::NonZero::<u32>::MIN.saturating_add((used + added.get() - 1) as u32))
         }))
     }
 
@@ -42,7 +41,7 @@ impl<const MAX: usize> Capacity<MAX> {
         self.0
     }
 
-    pub(in crate::buffer::bytes::window) fn grow(self, required: Self) -> Self {
+    pub(in crate::buffer) fn grow(self, required: Self) -> Self {
         let ceiling = Self(num::NonZero::<u32>::MIN.saturating_add(MAX as u32 - 1));
         self.grow_to(required, ceiling)
     }

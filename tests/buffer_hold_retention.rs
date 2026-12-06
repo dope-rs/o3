@@ -6,7 +6,7 @@ static ALLOCATOR: Tracker = Tracker;
 use std::{cell, mem::MaybeUninit, num::NonZero};
 
 use common::{
-    alloc::system::{Activity, Tracker},
+    alloc::system::Tracker,
     buffer::{Resident, domain::Capacity},
 };
 use o3::buffer::{
@@ -38,7 +38,7 @@ fn policy_choices() {
             let bytes = plan.as_slice();
             let mut shared = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
             let result = hold::raw::Retain::try_retain(plan, budget, &mut shared);
-            assert!(sample.finish() == Activity::default());
+            sample.finish().assert_idle();
             result.expect("the bounded view must fit its sharing policy");
             let shared = unsafe { shared.assume_init() };
             assert_eq!(bytes, b"ayloa");
@@ -277,7 +277,7 @@ fn retries_staging() {
                     let sample = Tracker::begin();
                     let mut retained = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
                     let denied = hold::raw::Retain::try_retain(plan, budget, &mut retained);
-                    assert!(sample.finish() == Activity::default());
+                    sample.finish().assert_idle();
                     assert_eq!(blocker.as_ref(), &[b'r'; 16]);
                     assert_eq!(budget.resident(), 32);
                     denied

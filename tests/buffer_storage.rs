@@ -31,24 +31,23 @@ fn keeps_vec_owner() {
     let shared = (result).expect("the vector control block must allocate");
     assert_eq!(created, [1, 3 * size_of::<usize>(), 0, 0]);
     assert_eq!(shared.resident(), capacity);
-    let (result, activity) = Tracker::measure(|| shared.try_clone());
+    let (result, activity) = Tracker::activity(|| shared.try_clone());
     let plain = (result).expect("the plain edge must retain its vector");
-    assert_eq!(activity, [0; 4]);
-    let (result, activity) = Tracker::measure(|| plain.project(2..6));
+    activity.assert_idle();
+    let (result, activity) = Tracker::activity(|| plain.project(2..6));
     let plain = result.expect("the vector's initialized range must project");
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(plain.as_ref().as_ptr(), pointer.wrapping_add(2));
     assert_eq!(plain.resident(), capacity);
     let scoped = storage::Shared::<resident::State<'_>>::from(shared);
-    let (result, activity) = Tracker::measure(|| scoped.try_clone());
+    let (result, activity) = Tracker::activity(|| scoped.try_clone());
     let held = (result).expect("the scoped edge must retain the same vector");
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(held.resident(), capacity);
-    let ((), activity) = Tracker::measure(move || {
+    Tracker::assert_idle(move || {
         assert_eq!(plain.as_ref(), &scoped.as_ref()[2..6]);
         drop(plain);
     });
-    assert_eq!(activity, [0; 4]);
     let ((), freed) = Tracker::measure(move || {
         assert_eq!(held.as_ref(), b"payload");
         assert_eq!(held.as_ref().as_ptr(), pointer);
@@ -63,9 +62,9 @@ fn retries_vec_admission() {
     let pointer = source.as_ptr();
     let capacity = source.capacity();
     let (result, activity) =
-        Tracker::measure(|| Tracker::fail_after(0, || storage::Shared::try_from(&mut source)));
+        Tracker::activity(|| Tracker::fail_after(0, || storage::Shared::try_from(&mut source)));
     assert!(matches!(result, Err(alloc::Exhausted)));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(source.as_ptr(), pointer);
     assert_eq!(source.capacity(), capacity);
     assert_eq!(source, b"retained input");
@@ -81,9 +80,9 @@ fn retries_text_admission() {
     let pointer = source.as_ptr();
     let capacity = source.capacity();
     let (result, activity) =
-        Tracker::measure(|| Tracker::fail_after(0, || storage::Str::try_from(&mut source)));
+        Tracker::activity(|| Tracker::fail_after(0, || storage::Str::try_from(&mut source)));
     assert!(matches!(result, Err(alloc::Exhausted)));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(source.as_ptr(), pointer);
     assert_eq!(source.capacity(), capacity);
     assert_eq!(source, "한글 input");
@@ -98,16 +97,16 @@ fn detaches_empty_borrow() {
     let detached = {
         let input = *b"abcdef";
         let source = storage::Shared::<resident::State<'_>>::from(&input[1..5]);
-        let (result, activity) = Tracker::measure(|| source.try_detach());
-        assert_eq!(activity, [0; 4]);
-        let source = result.expect_err("a nonempty borrow keeps its lifetime");
+        let result = Tracker::assert_idle(|| source.try_detach());
+        let Err(source) = result else {
+            panic!("a nonempty borrow keeps its lifetime");
+        };
         assert_eq!(source.as_ref(), b"bcde");
         assert_eq!(source.as_ref().as_ptr(), input[1..5].as_ptr());
 
         let result = source.project(2..2);
         let empty = result.expect("the empty range lies within the returned extent");
-        let (result, activity) = Tracker::measure(|| empty.try_detach());
-        assert_eq!(activity, [0; 4]);
+        let result = Tracker::assert_idle(|| empty.try_detach());
         result.expect("an empty borrow detaches without copying")
     };
     assert!(detached.as_ref().is_empty());
@@ -118,7 +117,7 @@ fn denial_keeps_capacity() {
     Capacity(6)
         .try_scope(|budget| {
             let (result, activity) =
-                Tracker::measure(|| resident::Exact::try_copy(&budget, b"payload"));
+                Tracker::activity(|| resident::Exact::try_copy(&budget, b"payload"));
 
             let error = match result {
                 Err(resident::AllocError::Budget(error)) => Some(error),
@@ -127,7 +126,7 @@ fn denial_keeps_capacity() {
             .expect("seven bytes must exceed the six-byte budget");
             let (need, spare) = error.into_parts();
             assert_eq!((need.get(), spare), (7, 6));
-            assert_eq!(activity, [0; 4]);
+            activity.assert_idle();
             assert_eq!(budget.resident(), 0);
         })
         .expect("resident test domain must admit its budget");
@@ -137,14 +136,14 @@ fn denial_keeps_capacity() {
 fn exhaustion_refunds() {
     Capacity(7)
         .try_scope(|budget| {
-            let (result, activity) = Tracker::measure(|| {
+            let (result, activity) = Tracker::activity(|| {
                 Tracker::fail_after(0, || resident::Exact::try_copy(&budget, b"payload"))
             });
             assert!(matches!(
                 result,
                 Err(resident::AllocError::Exhausted(alloc::Exhausted))
             ));
-            assert_eq!(activity, [0; 4]);
+            activity.assert_idle();
             assert_eq!(budget.resident(), 0);
             let ((), activity) = Tracker::measure(|| {
                 let exact = (resident::Exact::try_copy(&budget, b"payload"))
@@ -165,15 +164,12 @@ fn plain_copy_owns_once() {
     assert_eq!((allocs[0], allocs[2]), (1, 0));
     assert_eq!(exact.as_ref(), b"payload");
     let pointer = exact.as_ref().as_ptr();
-    let (shared, activity) = Tracker::measure(|| exact.into_shared());
-    assert_eq!(activity, [0; 4]);
-    let (held, activity) = Tracker::measure(|| shared.try_clone().expect("asserted retained edge"));
-    assert_eq!(activity, [0; 4]);
-    let ((), activity) = Tracker::measure(move || {
+    let shared = Tracker::assert_idle(|| exact.into_shared());
+    let held = Tracker::assert_idle(|| shared.try_clone().expect("asserted retained edge"));
+    Tracker::assert_idle(move || {
         assert_eq!(shared.as_ref().as_ptr(), pointer);
         drop(shared);
     });
-    assert_eq!(activity, [0; 4]);
     let ((), freed) = Tracker::measure(move || {
         assert_eq!(held.as_ref(), b"payload");
         assert_eq!(held.as_ref().as_ptr(), pointer);
@@ -186,21 +182,21 @@ fn plain_copy_owns_once() {
 #[test]
 fn plain_copy_oom() {
     let (result, activity) =
-        Tracker::measure(|| Tracker::fail_after(0, || storage::Exact::try_copy(b"payload")));
+        Tracker::activity(|| Tracker::fail_after(0, || storage::Exact::try_copy(b"payload")));
     assert!(matches!(
         result,
         Err(storage::AllocError::Exhausted(alloc::Exhausted))
     ));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
 fn empty_copy_is_free() {
     let (result, activity) =
-        Tracker::measure(|| Tracker::fail_after(0, || storage::Exact::try_copy(&[])));
+        Tracker::activity(|| Tracker::fail_after(0, || storage::Exact::try_copy(&[])));
     let exact = (result).expect("empty copy must not ask the exhausted allocator");
     assert!(exact.as_ref().is_empty());
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(size_of::<Option<storage::Exact>>(), size_of::<usize>() * 2);
 }
 
@@ -211,9 +207,7 @@ fn short_build_frees_owner() {
         owner.write_slice(b"four").expect("partial prefix");
         storage::Exact::try_from(owner)
     });
-    let gap = result.expect_err("underfill must return the exact missing span");
-    let (expected, actual) = gap.into_parts();
-    assert_eq!((expected.get(), actual), (5, 4));
+    Capacity(4).rejects(result, 5);
     assert_eq!((activity[0], activity[2]), (1, 1));
     assert_eq!(activity[1], activity[3]);
 }
@@ -230,8 +224,7 @@ fn build_transfers() {
     assert_eq!(exact.as_ref(), b"exact");
     assert_eq!(exact.resident(), 5);
     let pointer = exact.as_ref().as_ptr();
-    let (shared, activity) = Tracker::measure(|| exact.into_shared());
-    assert_eq!(activity, [0; 4]);
+    let shared = Tracker::assert_idle(|| exact.into_shared());
     let ((), freed) = Tracker::measure(move || assert_eq!(shared.as_ref().as_ptr(), pointer));
     assert_eq!((freed[0], freed[2]), (0, 1));
     assert_eq!(allocs[1], freed[3]);
@@ -239,14 +232,14 @@ fn build_transfers() {
 
 #[test]
 fn empty_exact_is_free() {
-    let (result, activity) = Tracker::measure(|| {
+    let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
             storage::Exact::try_from(storage::Owned::<()>::default())
         })
     });
     let exact = result.expect("empty construction must succeed without allocation");
     assert!(exact.as_ref().is_empty());
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
@@ -279,9 +272,9 @@ fn compact_retries() {
             Commit::commit(spare);
             let pointer = owner.as_ptr();
             let (result, activity) =
-                Tracker::measure(|| Tracker::fail_after(0, || owner.try_compact()));
+                Tracker::activity(|| Tracker::fail_after(0, || owner.try_compact()));
             assert!(matches!(result, Err(alloc::Exhausted)));
-            assert_eq!(activity, [0; 4]);
+            activity.assert_idle();
             assert_eq!(owner.as_ptr(), pointer);
             assert_eq!(&owner[..], b"payload");
             assert_eq!((owner.capacity(), budget.resident()), (16, 16));
@@ -291,9 +284,8 @@ fn compact_retries() {
             assert_eq!(resized[3] - resized[1], 9);
             assert_eq!((owner.capacity(), budget.resident()), (7, 7));
             let pointer = owner.as_ptr();
-            let (shared, activity) =
-                Tracker::measure(|| storage::Shared::<resident::State<'_>>::from(owner));
-            assert_eq!(activity, [0; 4]);
+            let shared =
+                Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(owner));
             let ((), freed) = Tracker::measure(move || {
                 assert_eq!(shared.as_ref(), b"payload");
                 assert_eq!(shared.as_ref().as_ptr(), pointer);

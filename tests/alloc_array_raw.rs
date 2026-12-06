@@ -5,7 +5,7 @@ use std::{array::from_fn, cell, hint, mem, num, rc::Rc};
 use common::alloc::{
     AlignedZst, EmptyRows, Plan, Rows, Wrapped,
     owner::{Aligned, Owner},
-    system::{Activity, Tracker},
+    system::Tracker,
 };
 use o3::alloc::{self, raw::Shape as _};
 
@@ -187,7 +187,7 @@ fn planes_extra_failure() {
     });
     assert!(matches!(result, Err(alloc::Exhausted)));
     assert_eq!(calls.get(), 0);
-    assert!(activity == Activity::default());
+    activity.assert_idle();
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn planes_extra_empty() {
 #[test]
 fn planes_zero_size() {
     let calls = cell::Cell::new(0);
-    let ((), activity) = Tracker::measure(|| {
+    let ((), activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
             let block = alloc::raw::Uninit::try_from_fn(
                 Plan::<u64, u64>::try_new(0, 0).expect("representable plane layouts"),
@@ -233,7 +233,7 @@ fn planes_zero_size() {
         });
     });
     assert_eq!(calls.get(), 0);
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
@@ -248,13 +248,13 @@ fn block_recovery() {
     });
     assert!(matches!(result, Err(alloc::Error::Exhausted)));
     assert_eq!(Rc::strong_count(&state), 1);
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     let (overflow, activity) = Tracker::activity(|| {
         array::raw::Block::<mem::MaybeUninit<u64>, _, _>::try_new(usize::MAX, state.clone())
     });
     assert!(matches!(overflow, Err(alloc::Error::Overflow)));
     assert_eq!(Rc::strong_count(&state), 1);
-    assert!(activity == Activity::default());
+    activity.assert_idle();
 }
 
 #[test]
@@ -265,12 +265,12 @@ fn plan_reuse() {
     let (plan, activity) =
         Tracker::activity(|| Tracker::fail_after(0, || Plan::<u64, _>::try_new(len)));
     let plan = plan.expect("representable layout needs no allocation");
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     let mut first = plan.try_allocate(()).expect("first allocation");
     first[6].write(29);
     let (failed, activity) = Tracker::activity(|| Tracker::fail_after(0, || plan.try_allocate(())));
     assert!(matches!(failed, Err(alloc::Exhausted)));
-    assert!(activity == Activity::default());
+    activity.assert_idle();
     let second = plan.try_allocate(()).expect("retry preserves the plan");
     assert_eq!(second.len(), first.len());
     assert_ne!(second.as_ptr(), first.as_ptr());
@@ -282,7 +282,7 @@ fn plan_limits() {
     use o3::alloc::array::Plan;
 
     let limit = isize::MAX as usize / size_of::<u64>();
-    let ((), activity) = Tracker::activity(|| {
+    Tracker::assert_idle(|| {
         assert!(Plan::<u64, _>::try_new(limit).is_ok());
         assert!(matches!(
             Plan::<u64, _>::try_new(limit + 1),
@@ -293,7 +293,6 @@ fn plan_limits() {
             Err(alloc::Overflow)
         ));
     });
-    assert!(activity == Activity::default());
     let block = Plan::<u64, _>::try_new(num::NonZero::<u32>::MIN.saturating_add(6))
         .expect("representable extent")
         .try_allocate(())

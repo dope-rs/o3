@@ -139,14 +139,26 @@ pub enum Entry<Q: compact::raw::Read> {
 /// A live, bounded record in the borrowed source owner.
 pub struct Value<'a, Q: compact::raw::Read> {
     owner: &'a Q,
-    index: u32,
+    index: RecordIndex,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecordIndex(u32);
+
+impl RecordIndex {
+    fn value<Q: compact::raw::Read>(self, owner: &Q) -> Value<'_, Q> {
+        Value { owner, index: self }
+    }
 }
 
 impl<'a, Q: compact::raw::Read> Value<'a, Q> {
     /// Consumes an initialized, bounded record in this exact source's payload plane.
     pub fn new(live: depot::raw::Proof<(&'a Q, u32), Initialized<compact::Payload>>) -> Self {
         let (owner, index) = live.into_inner();
-        Self { owner, index }
+        Self {
+            owner,
+            index: RecordIndex(index),
+        }
     }
 
     pub const fn owner(&self) -> &'a Q {
@@ -154,7 +166,7 @@ impl<'a, Q: compact::raw::Read> Value<'a, Q> {
     }
 
     pub const fn index(&self) -> usize {
-        self.index as usize
+        self.index.0 as usize
     }
 
     pub fn capacity(&self) -> num::NonZero<u32> {
@@ -166,7 +178,7 @@ impl<'a, Q: compact::raw::Read> Value<'a, Q> {
 pub struct Found<Q: compact::raw::Read> {
     owner: Q,
     bucket: num::NonZero<u32>,
-    payload: u32,
+    payload: RecordIndex,
 }
 
 impl<Q: compact::raw::Member> Found<Q> {
@@ -177,7 +189,7 @@ impl<Q: compact::raw::Member> Found<Q> {
 
 impl<Q: compact::raw::Read> Found<Q> {
     pub fn value(&self) -> compact::Value<'_, Q> {
-        compact::Value::new(unsafe { depot::raw::Proof::new((&self.owner, self.payload)) })
+        self.payload.value(&self.owner)
     }
 
     /// Completes the lookup and returns its original owner.
@@ -195,12 +207,12 @@ impl<Q: compact::raw::Remove> Found<Q> {
 /// The source still owns this live record, and its directory no longer indexes it.
 pub struct Removed<Q: compact::raw::Remove> {
     owner: Q,
-    payload: u32,
+    payload: RecordIndex,
 }
 
 impl<Q: compact::raw::Remove> Removed<Q> {
     pub fn value(&self) -> compact::Value<'_, Q> {
-        compact::Value::new(unsafe { depot::raw::Proof::new((&self.owner, self.payload)) })
+        self.payload.value(&self.owner)
     }
 }
 

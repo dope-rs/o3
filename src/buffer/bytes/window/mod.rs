@@ -3,10 +3,8 @@
 
 pub(in crate::buffer) use capacity::Capacity;
 pub use snapshot::Snapshot;
-pub(in crate::buffer) use state::State;
 
 pub mod reserve;
 
 mod capacity;
 mod snapshot;
-mod state;

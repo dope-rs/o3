@@ -1,6 +1,9 @@
 use std::num;
 
-use crate::{alloc::array, buffer::bytes::window::reserve};
+use crate::{
+    alloc::{Overflow, array},
+    buffer::bytes::window::reserve,
+};
 
 /// A representable allocation with room for its fixed terminal write.
 #[derive(Clone, Copy)]
@@ -16,7 +19,7 @@ impl<const N: usize> Plan<N> {
         };
         let total = capacity.checked_add(N).ok_or(error)?;
         Ok(Self {
-            capacity: array::Plan::try_new(total).map_err(|_| error)?,
+            capacity: array::Plan::try_new(total).map_err(|Overflow| error)?,
         })
     }
 

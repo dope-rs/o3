@@ -115,9 +115,10 @@ fn refunds_charge() {
         .try_scope(|budget| {
             let mut charge = budget.try_charge(8).expect("peak admission");
             let output = charge.try_split(4).expect("output debit");
-            let error = Tracker::fail_after(0, || storage::Owned::try_charge(output))
-                .expect_err("allocation failure");
-            assert_eq!(error, storage::AllocError::Exhausted(alloc::Exhausted));
+            assert!(matches!(
+                Tracker::fail_after(0, || storage::Owned::try_charge(output)),
+                Err(storage::AllocError::Exhausted(alloc::Exhausted))
+            ));
             assert_eq!((charge.capacity(), budget.resident()), (4, 4));
             let owner = storage::Owned::try_charge(charge).expect("remaining debit");
             drop(owner);
@@ -131,13 +132,13 @@ fn refunds_charge() {
     Capacity(capacity)
         .try_scope(|budget| {
             let charge = budget.try_charge(capacity).expect("wide debit");
-            let (error, allocs) = Tracker::count(|| {
-                storage::Owned::try_charge(charge).expect_err("capacity representation")
-            });
-            assert!(matches!(error, storage::AllocError::Capacity(error) if {
-                let (required, room) = error.into_parts();
-                (required.get(), room) == (capacity, u32::MAX as usize)
-            }));
+            let (result, allocs) = Tracker::count(|| storage::Owned::try_charge(charge));
+            assert!(
+                matches!(result, Err(storage::AllocError::Capacity(error)) if {
+                    let (required, room) = error.into_parts();
+                    (required.get(), room) == (capacity, u32::MAX as usize)
+                })
+            );
             assert_eq!((allocs, budget.resident()), (0, 0));
         })
         .expect("resident domain");

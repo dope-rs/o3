@@ -29,7 +29,9 @@ fn keeps_element_bounds() {
         priority::Plan::<u8, u8, u8>::new(limit)
             .as_ref()
             .expect("required fixture outcome");
-        let expected = Plan::new(excess).expect_err("domain rejection");
+        let Err(expected) = Plan::new(excess) else {
+            panic!("domain rejection");
+        };
         assert_eq!(expected.requested(), excess);
         assert!(
             matches!(priority::Plan::<u8, u8, u8>::new(excess), Err(map::Capacity::Domain(error)) if error == expected)
@@ -38,9 +40,9 @@ fn keeps_element_bounds() {
 
     let plan = Plan::fixed::<{ 1 << 30 }>();
     let (flat, counts) =
-        Tracker::measure(|| map::raw::Flat::<[u8; 1 << (usize::BITS / 2 + 2)]>::try_new(plan));
+        Tracker::activity(|| map::raw::Flat::<[u8; 1 << (usize::BITS / 2 + 2)]>::try_new(plan));
     assert!(matches!(flat, Err(o3::alloc::Error::Overflow)));
-    assert_eq!(counts, [0; 4]);
+    counts.assert_idle();
 }
 
 #[test]
@@ -52,7 +54,7 @@ fn allocations_are_exact() {
         let [allocs, bytes, frees, freed] = alloc;
         assert_eq!((allocs, frees, freed), (1, 0, 0));
         assert!(bytes >= 64 * mem::size_of::<u64>());
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for key in 0..64_u64 {
                 map.try_insert(key & 7, key, |stored| *stored == key)
                     .as_ref()
@@ -65,17 +67,9 @@ fn allocations_are_exact() {
                 assert_eq!(map.remove(key & 7, |stored| *stored == key), Some(key));
             }
         });
-        assert_eq!(hot, [0; 4]);
         (Tracker::begin(), bytes)
     };
-    assert_eq!(
-        freed.finish(),
-        common::alloc::system::Activity {
-            deallocations: 1,
-            deallocated_bytes: bytes,
-            ..Default::default()
-        }
-    );
+    freed.assert_freed(1, bytes);
 }
 
 #[test]
@@ -219,8 +213,7 @@ fn replaces_full_minimum() -> Result<(), alloc::Error> {
 #[test]
 fn reuses_wrapped_clusters() {
     let plan = Plan::fixed::<8>();
-    let error = Plan::new(usize::MAX).expect_err("index domain overflow");
-    assert_eq!(error.requested(), usize::MAX);
+    assert!(matches!(Plan::new(usize::MAX), Err(error) if error.requested() == usize::MAX));
     assert!((plan.capacity()) == (Count::new(8)));
     let mut table = (map::raw::Flat::<(u32, u32)>::try_new(plan))
         .expect("the eight-slot flat table must allocate");
@@ -334,7 +327,7 @@ fn moves_only_indices() {
     assert_eq!(counts[0], 1);
     assert_eq!(mem::size_of_val(&map), 72);
 
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for (key, rank, value) in [(10, 30, 100), (20, 20, 200)] {
             let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
                 panic!("occupied");
@@ -359,7 +352,6 @@ fn moves_only_indices() {
         assert_eq!(map.remove(&20), Some(200));
         assert_eq!(map.pop(), Some((40, 40, 400)));
     });
-    assert_eq!(counts, [0, 0, 0, 0]);
 }
 
 #[test]
@@ -493,7 +485,7 @@ fn packs_small_planes() {
     assert_eq!(cold, [1, 176, 0, 0]);
     let freed = {
         let mut map = (built).expect("the measured priority map must allocate");
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for key in 1..=3 {
                 let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
                     panic!("occupied");
@@ -505,16 +497,7 @@ fn packs_small_planes() {
             assert_eq!(map.pop(), Some((2, 2, 20)));
             assert!(map.is_empty());
         });
-        assert_eq!(hot, [0; 4]);
         Tracker::begin()
     };
-    assert_eq!(
-        freed.finish(),
-        common::alloc::system::Activity {
-            allocations: 0,
-            allocated_bytes: 0,
-            deallocations: 1,
-            deallocated_bytes: 176
-        }
-    );
+    freed.assert_freed(1, 176);
 }

@@ -13,7 +13,7 @@ use crate::{
     depot::{
         capacity::Count,
         heap,
-        queue::{Sweep, links},
+        queue::{indexed::fifo::Sweep, links},
     },
     mem::slot,
 };

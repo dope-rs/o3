@@ -3,7 +3,10 @@ use std::mem;
 use crate::depot::{
     map,
     queue::{
-        indexed::fifo::store::{Membership, Node, Selected, Store},
+        indexed::{
+            Membership,
+            fifo::store::{Node, Store},
+        },
         links,
     },
 };
@@ -11,12 +14,12 @@ use crate::depot::{
 /// A persistent physical slot in its original fixed allocation.
 pub struct Entry<'a, T, P = (), const N: usize = 1, C: crate::depot::raw::ChainCount = u32> {
     pub(in crate::depot::queue::indexed::fifo::store) store: &'a Store<T, P, N, C>,
-    pub(in crate::depot::queue::indexed::fifo::store) index: usize,
+    pub(in crate::depot::queue::indexed::fifo::store) index: links::Index,
 }
 
 impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P, N, C> {
     fn row(&self) -> *const Node<T, P, N> {
-        self.store.block.as_ptr().wrapping_add(self.index)
+        self.store.block.as_ptr().wrapping_add(self.index.get())
     }
 
     pub fn state(&self) -> &'a P {
@@ -25,8 +28,7 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P,
     }
 
     pub(in crate::depot::queue::indexed) fn position(&self) -> links::Index {
-        // SAFETY: the retained physical index is below this counted allocation’s end sentinel.
-        unsafe { links::Index::new_usize(self.index) }
+        self.index
     }
 
     pub(in crate::depot::queue::indexed) fn hooks(&self) -> &'a [links::Hook; N] {
@@ -59,13 +61,11 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P,
     pub(in crate::depot::queue::indexed) unsafe fn unlink<const Q: usize, const FRONT: bool>(
         &self,
     ) {
-        let lane = self.store.queue::<Q>();
-        unsafe {
-            lane.chain()
-                .detach_hook::<FRONT, 0, _>(&lane, self.position(), &self.hooks()[Q])
-        }
-        .0
-        .idle();
+        let chain = self.store.queue::<Q>().chain();
+        let lane = Selected(self.store, Q);
+        unsafe { chain.detach_hook::<FRONT, 0, _>(&lane, self.position(), &self.hooks()[Q]) }
+            .0
+            .idle();
     }
 
     /// # Safety
@@ -78,23 +78,21 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P,
         &self,
         value: T,
     ) {
-        let lane = self.store.queue::<Q>();
+        let chain = self.store.queue::<Q>().chain();
+        let lane = Selected(self.store, Q);
         let hook = &self.hooks()[Q];
         unsafe { self.value::<Q>().write(mem::MaybeUninit::new(value)) };
         if LINKED {
-            unsafe {
-                lane.chain()
-                    .rotate::<0, _>(&lane, self.position(), hook, false)
-            };
+            unsafe { chain.rotate::<0, _>(&lane, self.position(), hook, false) };
         } else {
-            unsafe { lane.chain().link_back::<0, _>(&lane, self.position(), hook) };
+            unsafe { chain.link_back::<0, _>(&lane, self.position(), hook) };
         }
     }
 }
 
 impl<T: Copy, P, const N: usize> Entry<'_, T, P, N, ()> {
     pub fn index(&self) -> usize {
-        self.index
+        self.index.get()
     }
 
     /// Returns a snapshot while its plane remains linked.
@@ -146,10 +144,7 @@ impl<P, const N: usize> Entry<'_, (), P, N> {
             .zip(self.hooks())
             .enumerate()
         {
-            let lane = Selected {
-                store: self.store,
-                plane,
-            };
+            let lane = Selected(self.store, plane);
             let detached = if plane == Q {
                 unsafe { chain.detach_hook::<true, 0, _>(&lane, self.position(), hook) }
             } else if plane == 0 || self.position().is_linked(hook) {
@@ -163,9 +158,23 @@ impl<P, const N: usize> Entry<'_, (), P, N> {
 }
 
 /// One admitted resident under its original exclusive root loan.
-pub struct Resident<'a, P, const N: usize> {
+pub struct Resident<'a, P, const N: usize, const Q: usize = 0, const FRONT: bool = false> {
     pub(in crate::depot::queue::indexed::fifo::store) store: &'a mut Store<(), P, N>,
-    pub(in crate::depot::queue::indexed::fifo::store) index: usize,
+    pub(in crate::depot::queue::indexed::fifo::store) index: links::Index,
+}
+
+impl<'a, P, const N: usize, const Q: usize> Resident<'a, P, N, Q, true> {
+    pub(in crate::depot::queue::indexed::fifo::store) fn split_front(
+        self,
+    ) -> (&'a mut P, Plane<'a, (), P, N, Q, true, true>) {
+        let resident = self.store.resident_ptr(self.index);
+        let plane = Entry {
+            store: self.store,
+            index: self.index,
+        };
+        // SAFETY: this exclusive head owns the resident. Its plane can access only the disjoint payload and links.
+        (unsafe { &mut *resident }, Plane(plane))
+    }
 }
 
 /// One plane loan; the resident field cannot be reached through it.
@@ -177,7 +186,15 @@ pub struct Plane<
     const Q: usize,
     const LINKED: bool,
     const FRONT: bool = false,
->(pub(in crate::depot::queue::indexed::fifo::store) Entry<'a, T, P, N>);
+>(pub(in crate::depot::queue::indexed::fifo) Entry<'a, T, P, N>);
+
+impl<'a, T, P, const N: usize, const Q: usize> Plane<'a, T, P, N, Q, true, true> {
+    pub(in crate::depot::queue::indexed::fifo) fn first(
+        store: &'a mut Store<T, P, N>,
+    ) -> Option<Self> {
+        Some(Self(store.queue::<Q>().head()?))
+    }
+}
 
 impl<'a, P, const N: usize, const Q: usize, const FRONT: bool> Plane<'a, (), P, N, Q, true, FRONT> {
     pub fn unlink(self) -> Plane<'a, (), P, N, Q, false> {
@@ -187,12 +204,10 @@ impl<'a, P, const N: usize, const Q: usize, const FRONT: bool> Plane<'a, (), P, 
     }
 
     pub fn move_to_back(self) {
-        let lane = self.0.store.queue::<Q>();
+        let chain = self.0.store.queue::<Q>().chain();
+        let lane = Selected(self.0.store, Q);
         // SAFETY: membership cannot change during this exclusive plane loan.
-        unsafe {
-            lane.chain()
-                .rotate::<0, _>(&lane, self.0.position(), &self.0.hooks()[Q], FRONT)
-        };
+        unsafe { chain.rotate::<0, _>(&lane, self.0.position(), &self.0.hooks()[Q], FRONT) };
     }
 }
 
@@ -206,7 +221,7 @@ impl<P, const N: usize, const Q: usize> Plane<'_, (), P, N, Q, false> {
 impl<P, const N: usize> Resident<'_, P, N> {
     pub fn get_mut(&mut self) -> &mut P {
         // SAFETY: this shorter exclusive loan excludes all plane and resident borrows.
-        &mut unsafe { self.store.block.get_unchecked_mut(self.index) }.state
+        &mut unsafe { self.store.block.get_unchecked_mut(self.index.get()) }.state
     }
 
     pub fn plane<const Q: usize>(&mut self) -> Membership<'_, (), P, N, Q> {
@@ -225,6 +240,13 @@ impl<T, P, const N: usize, const Q: usize> Plane<'_, T, P, N, Q, false> {
     pub fn push_back(self, value: T) {
         // SAFETY: this consuming vacancy owns the write and publication of the payload.
         unsafe { self.0.write_back::<Q, false>(value) };
+    }
+}
+
+impl<T: Copy, P, const N: usize, const Q: usize> Plane<'_, T, P, N, Q, true> {
+    pub(in crate::depot::queue::indexed) fn replace_back(self, value: T) {
+        // SAFETY: this exclusive plane retains the previous Copy value and its live hook.
+        unsafe { self.0.write_back::<Q, true>(value) }
     }
 }
 
@@ -248,5 +270,20 @@ impl<'a, T, P, const N: usize, const Q: usize, const FRONT: bool>
             self.0.unlink::<Q, FRONT>();
             (*self.0.value::<Q>()).assume_init_drop();
         }
+    }
+}
+
+struct Selected<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount>(
+    &'a Store<T, P, N, C>,
+    usize,
+);
+
+// SAFETY: Each instance carries either a compile-time admitted plane or an index from the block’s own planes.
+unsafe impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> crate::depot::raw::Hooks
+    for Selected<'_, T, P, N, C>
+{
+    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
+        let Self(store, plane) = self;
+        unsafe { store.at(index).hooks().get_unchecked(*plane) }
     }
 }

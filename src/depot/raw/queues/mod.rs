@@ -7,7 +7,7 @@ use crate::{
     depot::{
         arena::{self, linked::fifo},
         queue::{
-            indexed::{fifo::store, lanes, lanes::runtime},
+            indexed::{fifo::store, lanes},
             links, pool, tagged,
         },
     },
@@ -58,19 +58,9 @@ unsafe impl<'a, T: Copy, P, const N: usize> crate::depot::raw::Project<usize>
     type Output = store::Entry<'a, T, P, N, ()>;
 
     unsafe fn project(self, index: usize) -> Self::Output {
-        // SAFETY: Project admits an initialized physical node in this exact owner.
-        unsafe { self.at(index) }
+        // SAFETY: this initialized row is below its owner’s u32 capacity and excludes the sentinel.
+        unsafe { self.at(links::Index::new_usize(index)) }
     }
-}
-
-/// Co-located initialized hooks and phase-controlled affine payloads.
-/// # Safety
-/// Hooks match nodes; linked hooks own initialized payloads, and entries exclude mutation.
-pub(in crate::depot) unsafe trait LaneStore:
-    crate::depot::raw::TagStore
-{
-    type Item;
-    fn nodes(&self) -> &[lanes::Value<Self::Item>];
 }
 
 // SAFETY: the retained Domain fixes disjoint node/endpoint ranges and the inline heads.
@@ -92,43 +82,5 @@ unsafe impl<T, C: crate::depot::raw::Count, const N: usize> crate::depot::raw::T
     unsafe fn hook(&self, index: links::Index) -> &tagged::raw::Hook {
         // SAFETY: this input names an initialized hook in the same fixed backing.
         &unsafe { self.get_unchecked(index.get()) }.hook
-    }
-}
-
-// SAFETY: construction retains the allocation's validated immutable shape and initializes every hook.
-unsafe impl<T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
-    crate::depot::raw::TagStore for runtime::Fifo<T, C, L, H>
-{
-    type Head = H;
-    type Heads = [H];
-    fn heads(&self) -> &Self::Heads {
-        self.block.tail()
-    }
-    fn is_node(&self, word: u32) -> bool {
-        (word as usize) < self.block.extent().shape().capacity().count().get()
-    }
-    unsafe fn hook(&self, index: links::Index) -> &tagged::raw::Hook {
-        &unsafe { self.nodes().get_unchecked(index.get()) }.hook
-    }
-}
-
-// SAFETY: this owner initializes every hook and publishes values before membership.
-unsafe impl<T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
-    crate::depot::raw::LaneStore for runtime::Fifo<T, C, L, H>
-{
-    type Item = T;
-    fn nodes(&self) -> &[lanes::Value<T>] {
-        self.block.as_ref()
-    }
-}
-
-// SAFETY: the initialized lane proof retains this exact owner's live payload.
-unsafe impl<'a, T, C: crate::depot::raw::Count, L: crate::depot::raw::Count, H: tagged::raw::Head>
-    crate::depot::raw::Project<links::Index, links::raw::Chain> for &'a runtime::Fifo<T, C, L, H>
-{
-    type Output = &'a T;
-
-    unsafe fn project(self, index: links::Index) -> Self::Output {
-        unsafe { (*self.nodes().get_unchecked(index.get()).value.get()).assume_init_ref() }
     }
 }

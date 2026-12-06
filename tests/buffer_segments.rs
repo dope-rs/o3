@@ -155,9 +155,14 @@ fn returns_rejected_owner() -> Result<(), &'static str> {
     assert_eq!(second.front().as_ref().as_ptr(), pointers[1]);
     assert_eq!(first.contiguous(), Some(b"first".as_slice()));
     Data::try_extend(&mut source, second).map_err(|_| "append retry")?;
-    let source = source.as_ref().ok_or("joined owner")?;
-    assert!(source.into_iter().map(|s| s.as_ptr()).eq(pointers));
-    assert!(source.into_iter().flatten().eq(b"firstsecond"));
+    for (bytes, pointer) in [b"first".as_slice(), b"second"].into_iter().zip(pointers) {
+        let Some(segments::raw::Part::Contiguous(owner)) = segments::raw::Part::next(&mut source)
+        else {
+            return Err("joined owner");
+        };
+        assert_eq!((owner.as_ref(), owner.as_ref().as_ptr()), (bytes, pointer));
+    }
+    assert!(source.is_none());
     Ok(())
 }
 
@@ -171,19 +176,15 @@ fn preserves_cursor() -> Result<(), &'static str> {
         .map_err(|_| "ranges")?
         .try_retain()
         .map_err(|_| "retained")?;
-    Data::try_extend(
-        &mut source,
-        Data::new(storage::Shared::<resident::State<'_>>::from(
-            b"gh".as_slice(),
-        ))
-        .ok_or("static suffix")?,
-    )
-    .map_err(|_| "mixed")?;
+    for suffix in [b"g", b"h"] {
+        let part = Data::new(suffix.as_slice().into()).ok_or("static suffix")?;
+        Data::try_extend(&mut source, part).map_err(|_| "mixed")?;
+    }
     let whole = b"abcdfgh";
     let input = source.as_ref().ok_or("mixed source")?;
     for offset in 0..=whole.len() {
         for limit in [1, 2, 5, usize::MAX] {
-            let ((), activity) = Tracker::measure(|| {
+            Tracker::assert_idle(|| {
                 let mut cursor = input.chunks();
                 let _ = cursor.take_bytes(offset).count();
                 assert_eq!(cursor.remaining(), whole.len() - offset);
@@ -194,14 +195,13 @@ fn preserves_cursor() -> Result<(), &'static str> {
                         .eq(whole[offset..offset + limit.min(whole.len() - offset)].iter())
                 );
             });
-            assert_eq!(activity, [0; 4]);
         }
     }
     let mut position = scatter::raw::Position::new();
     for offset in [0, 3, 5, 2, 6, 4] {
         let moved = source;
         let input = moved.as_ref().ok_or("moved source")?;
-        let ((), activity) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             // SAFETY: this checkpoint belongs to the same moved source;
             // every offset is below its unchanged length.
             assert!(
@@ -210,7 +210,6 @@ fn preserves_cursor() -> Result<(), &'static str> {
                     .eq(&whole[offset..])
             );
         });
-        assert_eq!(activity, [0; 4]);
         source = moved;
     }
     let mut removed = scatter::raw::Position::new();
@@ -231,6 +230,11 @@ fn preserves_cursor() -> Result<(), &'static str> {
         removed.rebase(consumed);
         assert!(input.resume(&mut position, 2).flatten().eq(b"fgh"));
         assert!(input.resume(&mut removed, 0).flatten().eq(b"cdfgh"));
+    }
+    for (bytes, count) in [(b"cdf".as_slice(), 2), (b"g", 1), (b"h", 0)] {
+        let part = segments::raw::Part::next(&mut source).ok_or("physical part")?;
+        assert!((&Data::from(part)).into_iter().flatten().eq(bytes));
+        assert_eq!(source.as_ref().map_or(0, |rest| rest.count().get()), count);
     }
     Ok(())
 }

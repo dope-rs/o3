@@ -106,7 +106,7 @@ fn compacts_scoped_indices() {
 fn drains_and_reuses() {
     let queue =
         resident::Lanes::try_new(3, NonZero::<usize>::MIN.saturating_add(1)).expect("lanes");
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let lane0 = queue.first();
         // SAFETY: this exact queue was created with two immutable lanes.
         let lane1 = resident::raw::View::lane(unsafe { raw::Proof::new((&queue, 1)) });
@@ -140,7 +140,6 @@ fn drains_and_reuses() {
         assert!(!queue.is_draining());
         lane0.try_keep(&mut first, 60).expect("drain ended");
     });
-    assert_eq!(hot, [0; 4]);
     assert!(!queue.has_waiters());
     let mut next = resident::Lease::new();
     queue
@@ -158,7 +157,7 @@ fn cancel_taken_lane() {
     let mut second = resident::Lease::new();
     let mut third = resident::Lease::new();
     let mut peer = resident::Lease::new();
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         queue.lane::<1>().try_keep(&mut first, 10).expect("first");
         queue.lane::<1>().try_keep(&mut second, 20).expect("second");
         queue.lane::<1>().try_keep(&mut third, 30).expect("third");
@@ -177,7 +176,6 @@ fn cancel_taken_lane() {
         assert_eq!(second.cancel(), None);
         assert!(queue.first().take_one() == Some(90));
     });
-    assert_eq!(hot, [0; 4]);
 }
 
 #[test]
@@ -284,11 +282,11 @@ fn storage_is_exact() {
     let queue = result.expect("fixed allocation");
     let ((), freed) = Tracker::measure(move || assert!(!queue.has_waiters()));
     assert_eq!(freed, [0, 0, 1, 96]);
-    let (result, activity) = Tracker::measure(|| {
+    let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
             resident::Lanes::<usize>::try_new(3, NonZero::<usize>::MIN)
         })
     });
     assert!(matches!(result, Err(resident::Error::Exhausted(_))));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }

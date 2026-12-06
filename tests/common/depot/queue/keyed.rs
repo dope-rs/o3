@@ -12,8 +12,8 @@ use o3::{
     },
 };
 
-pub struct Node {
-    pub key: key::Handle,
+struct Node {
+    key: key::Handle,
     link: Link<key::Handle>,
 }
 
@@ -121,22 +121,6 @@ unsafe impl depot::raw::KeySource for Queues<'_> {
     }
 }
 
-// SAFETY: retaining this root prevents mutation or replacement of its slots and FIFOs.
-unsafe impl depot::raw::KeyRead for Queues<'_> {
-    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
-        &live.into().link
-    }
-}
-
-// SAFETY: the native reference retains the exact source borrow and initialized slot.
-unsafe impl<'a> depot::raw::Project<links::Index> for &'a Queues<'_> {
-    type Output = &'a Node;
-
-    unsafe fn project(self, index: links::Index) -> Self::Output {
-        unsafe { self.project_node(index) }
-    }
-}
-
 // SAFETY: selection retains the complete original root in its live witness.
 unsafe impl<'a> depot::raw::KeyPlane for Queues<'a> {
     type Slot = Selected<'a>;
@@ -165,8 +149,8 @@ unsafe impl depot::raw::KeyOwner for Selected<'_> {
 
     fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
         let (selected, index) = live.into_inner();
-        let live = unsafe { depot::raw::Proof::new((&selected.owner, index)) };
-        &live.into().link
+        // SAFETY: the retained selected owner supplies this initialized member.
+        &unsafe { selected.owner.project_node(index) }.link
     }
 }
 
@@ -203,6 +187,8 @@ unsafe impl depot::raw::KeyJoin for Queues<'_> {
     }
 
     fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
-        &live.into().link
+        let (owner, index) = live.into_inner();
+        // SAFETY: the join owns this initialized endpoint in its pair of queues.
+        &unsafe { owner.project_node(index) }.link
     }
 }

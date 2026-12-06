@@ -224,9 +224,9 @@ impl<T, const N: usize> Vec<T, N> {
     pub fn map_from<'a, U: Copy>(
         &mut self,
         source: &'a copy::Vec<U, N>,
-        make: impl FnMut(Vacancy<N>, &'a U) -> T,
+        make: impl FnMut(&'a U) -> T,
     ) {
-        self.raw.map_from(source, make);
+        self.raw.replace_from(source, make);
     }
 
     pub fn push(&mut self, value: T) -> Result<(), T> {

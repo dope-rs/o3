@@ -10,8 +10,8 @@ use crate::{
 
 /// One fair lane retaining its exact owner and exclusive region brand.
 pub struct Binding<'a, 'd, T, S = ()> {
-    owner: &'a Lanes<'d, T, S>,
-    slot: &'a cell::UnsafeCell<crate::depot::raw::QueueSlot<State<S>>>,
+    pub(super) owner: &'a Lanes<'d, T, S>,
+    pub(super) slot: &'a cell::UnsafeCell<crate::depot::raw::QueueSlot<State<S>>>,
 }
 
 /// The original lane loan retaining one initialized head through admission.
@@ -29,7 +29,7 @@ impl<'a, 'd, T, S> Binding<'a, 'd, T, S> {
         let (owner, index) = source.into_inner();
         // SAFETY: the retained physical proof bounds this index in the original
         // owner, whose fixed lanes stay initialized for its complete borrow.
-        let slot = unsafe { &*owner.inner.slots.as_ptr().add(index).cast() };
+        let slot = unsafe { owner.inner.cells().get_unchecked(index) };
         Self { owner, slot }
     }
 

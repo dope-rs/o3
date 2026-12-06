@@ -293,10 +293,10 @@ fn replaces_full_partition() {
         body.try_push(owner(bytes)).expect("input slot");
     }
     let mut empty = segments::raw::Partition::new(pool.get());
-    let (output, error) = empty
-        .try_replace(Some(owner(b"decoded")))
-        .expect_err("no spare node")
-        .into_parts();
+    let Err(rejected) = empty.try_replace(Some(owner(b"decoded"))) else {
+        panic!("no spare node");
+    };
+    let (output, error) = rejected.into_parts();
     assert!(
         matches!(error, segments::Error::SegmentCapacity(e) if e.requested.get() == 1 && e.available == 0)
     );

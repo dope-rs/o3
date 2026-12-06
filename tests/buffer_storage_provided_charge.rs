@@ -259,10 +259,9 @@ fn keeps_foreign_charge() {
 
                 let source = source.into_shared();
                 let view = {
-                    let (result, ops) = Tracker::measure(|| {
+                    let result = Tracker::assert_idle(|| {
                         (source.try_account(&first), source.try_account(&second))
                     });
-                    assert_eq!(ops, [0; 4]);
                     let owner = result.0.expect("first budget must admit its owner");
                     assert_eq!(owner.as_ref(), &[7]);
                     assert!(matches!(result.1, Err(account::Cause::Foreign)));
@@ -296,9 +295,8 @@ fn keeps_foreign_charge() {
                             Err(hold::Error::Account(account::Cause::Foreign))
                         );
                     }
-                    let (result, ops) =
-                        Tracker::measure(|| Retain::try_retain(view, &second, &mut retained));
-                    assert_eq!(ops, [0; 4]);
+                    let result =
+                        Tracker::assert_idle(|| Retain::try_retain(view, &second, &mut retained));
                     std::assert_matches!(
                         result,
                         Err(hold::Error::Account(account::Cause::Foreign))
@@ -309,9 +307,7 @@ fn keeps_foreign_charge() {
                 };
                 assert_eq!(first.resident(), 0);
                 let mut owner = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-                let (retry, ops) =
-                    Tracker::measure(|| Retain::try_retain(view, &second, &mut owner));
-                assert_eq!(ops, [0; 4]);
+                let retry = Tracker::assert_idle(|| Retain::try_retain(view, &second, &mut owner));
                 retry.expect("the retry must retain within the matching resident domain");
                 let owner = unsafe { owner.assume_init() };
                 assert_eq!(owner.as_ref().as_ptr(), source.as_ref().as_ptr());
@@ -391,9 +387,7 @@ fn caps_shared() {
             let empty = bound.try_get(0..0).expect("empty range");
             assert!(!hold::Policy::share().can_share(empty.len(), &empty));
             let mut output = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-            let (empty, activity) =
-                Tracker::measure(|| Retain::try_share(empty, &budget, 8, &mut output));
-            assert_eq!(activity, [0; 4]);
+            let empty = Tracker::assert_idle(|| Retain::try_share(empty, &budget, 8, &mut output));
             assert!(empty.expect("empty cap"), "raw empty retention");
             let empty = unsafe { output.assume_init() };
             assert!(empty.as_ref().is_empty());
@@ -539,55 +533,42 @@ fn reuses_last_registration() {
             .expect("two independent slots")
             .initialize(Context);
     let mut state = (&mut arena, &mut domain);
-    let (rejected, resident, returned) =
-        region::Token::scope_pinned(Pin::new(&mut state), |token, state| {
-            let (arena, domain) = state.get_mut();
-            let budget = domain.try_budget(8, token.proof()).expect("fresh budget");
-            // SAFETY: this generation retains both the arena and its paying domain.
-            let root = unsafe { arena.enter(1) };
-            let first = root.try_vacant().expect("first resident slot");
-            let second = root.try_vacant().expect("second resident slot");
-            // SAFETY: Context projects each item's complete initialized four-byte extent.
-            let first = unsafe {
-                buffer::raw::Fixed::insert(first, Item(*b"held", common::Counted(&drops)))
-            }
-            .into_shared();
-            let second = unsafe {
-                buffer::raw::Fixed::insert(second, Item(*b"live", common::Counted(&drops)))
-            }
-            .into_shared();
-            let held = first.try_account(&budget).expect("first registration");
-            let alias = held
-                .try_clone()
-                .expect("second edge of the same registration");
-            let initial = second
-                .try_account(&budget)
-                .expect_err("one registration limit");
-            drop(held);
-            let retained = budget.resident();
-            let cloned = second
-                .try_account(&budget)
-                .expect_err("alias retains registration");
-            drop(alias);
-            let released = budget.resident();
-            let returned = root.has_returned();
-            let held = second
-                .try_account(&budget)
-                .expect("released registration reused");
-            let admitted = budget.resident();
-            drop(held);
-            (
-                [initial, cloned],
-                [retained, released, admitted, budget.resident()],
-                returned,
-            )
-        });
-    assert_eq!(
-        rejected,
-        [provided::account::Cause::Exhausted { count: 1, limit: 1 }; 2]
-    );
-    assert_eq!(resident, [4, 0, 4, 0]);
-    assert!(!returned, "unaccounted live owners retain their slots");
+    region::Token::scope_pinned(Pin::new(&mut state), |token, state| {
+        let (arena, domain) = state.get_mut();
+        let budget = domain.try_budget(8, token.proof()).expect("fresh budget");
+        // SAFETY: this generation retains both the arena and its paying domain.
+        let root = unsafe { arena.enter(1) };
+        let first = root.try_vacant().expect("first resident slot");
+        let second = root.try_vacant().expect("second resident slot");
+        // SAFETY: Context projects each item's complete initialized four-byte extent.
+        let first =
+            unsafe { buffer::raw::Fixed::insert(first, Item(*b"held", common::Counted(&drops))) }
+                .into_shared();
+        let second =
+            unsafe { buffer::raw::Fixed::insert(second, Item(*b"live", common::Counted(&drops))) }
+                .into_shared();
+        let held = first.try_account(&budget).expect("first registration");
+        let alias = held
+            .try_clone()
+            .expect("second edge of the same registration");
+        let full = Some(account::Cause::Exhausted { count: 1, limit: 1 });
+        assert_eq!(second.try_account(&budget).err(), full);
+        drop(held);
+        assert_eq!(budget.resident(), 4);
+        assert_eq!(second.try_account(&budget).err(), full);
+        drop(alias);
+        assert_eq!(budget.resident(), 0);
+        assert!(
+            !root.has_returned(),
+            "unaccounted live owners retain their slots"
+        );
+        let held = second
+            .try_account(&budget)
+            .expect("released registration reused");
+        assert_eq!(budget.resident(), 4);
+        drop(held);
+        assert_eq!(budget.resident(), 0);
+    });
     assert_eq!(drops.get(), Some(0));
     // SAFETY: all generation loans ended; this exact paying domain remains live.
     unsafe { arena.refund_ended() };
@@ -610,8 +591,9 @@ fn rejects_without_refund() {
             let pointer = held.as_ref().as_ptr();
             (held, pointer)
         };
-        let result = held.project(7..8);
-        let rejected = result.expect_err("range exceeds registration");
+        let Err(rejected) = held.project(7..8) else {
+            panic!("range exceeds registration");
+        };
         let (held, error) = rejected.into_parts();
         assert_eq!((error.start(), error.end(), error.len()), (7, 8, 7));
         assert_eq!(held.as_ref(), b"exactly");
@@ -645,8 +627,7 @@ fn bounds_nested_prefix() {
                 .try_take(NonZero::<usize>::MIN.saturating_add(2))
                 .expect("three-byte nested prefix");
             let two = NonZero::<usize>::MIN.saturating_add(1);
-            let error = prefix.try_take(two).expect_err("one byte remains");
-            assert_eq!(error.into_parts(), (two, 1));
+            Capacity(1).rejects(prefix.try_take(two), 2);
             assert_eq!(prefix.as_ref(), b"c");
             let head = head.freeze();
             let held = head.try_account(&budget).expect("original registration");
@@ -671,8 +652,7 @@ fn binds_vector() {
     let sibling = {
         let result = storage::Shared::try_from(&mut bytes);
         let source = result.expect("vector control block allocates");
-        let (result, activity) = Tracker::measure(|| source.try_clone());
-        assert_eq!(activity, [0; 4]);
+        let result = Tracker::assert_idle(|| source.try_clone());
         let sibling = result.expect("vector edge retains");
         let sibling = storage::Shared::<resident::State<'_>>::from(sibling);
         let views = backing::View::from_plain(&source).zip(backing::View::from_scoped(&sibling));
@@ -684,8 +664,7 @@ fn binds_vector() {
         );
         sibling
     };
-    let (result, activity) = Tracker::measure(|| sibling.try_detach());
-    assert_eq!(activity, [0; 4]);
+    let result = Tracker::assert_idle(|| sibling.try_detach());
     let sibling = result.expect("sole buffer owner must detach");
     assert_eq!(sibling.as_ref(), b"payload");
 }
@@ -699,8 +678,7 @@ fn clones_allocation() {
                     let result = resident::Exact::try_copy(&budget, b"payload");
                     let source = result.expect("first allocation fits budget");
                     let source = source.into_shared();
-                    let (result, activity) = Tracker::measure(|| source.try_clone());
-                    assert_eq!(activity, [0; 4]);
+                    let result = Tracker::assert_idle(|| source.try_clone());
                     let sibling = result.expect("allocation edge retains");
                     let result = resident::Exact::try_copy(&budget, b"payload");
                     let foreign = result.expect("second allocation fits budget");

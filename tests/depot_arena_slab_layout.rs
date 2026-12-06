@@ -9,12 +9,14 @@ use common::{
     alloc::system::Tracker,
     depot::arena::slab::{Aligned, Sent, Slot, Tag},
 };
+use o3::depot::arena::slab::entries::Interior;
 use o3::depot::{
     self,
     arena::slab::{self, entries, key, raw::Occupied},
     capacity,
-    index::Access as _,
+    index::Initialized,
     queue::links,
+    raw::Source as _,
 };
 
 #[test]
@@ -79,7 +81,7 @@ fn keeps_allocation_layout() {
         assert_eq!(cold, [calls, bytes, 0, 0]);
         let freed = {
             let mut table = (built).expect("the measured slab extent must allocate");
-            let ((), hot) = Tracker::measure(|| {
+            Tracker::assert_idle(|| {
                 for value in 0..count {
                     table
                         .insert(u64::from(value))
@@ -102,15 +104,9 @@ fn keeps_allocation_layout() {
                         == (u64::from(count) * u64::from(count + 1) / 2)
                 );
             });
-            assert_eq!(hot, [0; 4]);
             Tracker::begin()
         };
-        let freed = freed.finish();
-        assert_eq!((freed.allocations, freed.allocated_bytes), (0, 0));
-        assert_eq!(
-            (freed.deallocations, freed.deallocated_bytes),
-            (calls, bytes)
-        );
+        freed.assert_freed(calls, bytes);
     }
 }
 
@@ -152,9 +148,7 @@ fn aligns_both_planes() {
         );
         Tracker::begin()
     };
-    let freed = freed.finish();
-    assert_eq!((freed.allocations, freed.allocated_bytes), (0, 0));
-    assert_eq!((freed.deallocations, freed.deallocated_bytes), (1, 448));
+    freed.assert_freed(1, 448);
 }
 
 #[test]
@@ -162,7 +156,7 @@ fn keeps_disjoint_slots() {
     let mut table = (slab::Store::<u64>::try_new(capacity::Count::new(4)))
         .expect("allocate four physical slots");
     let old = (table.insert(11)).expect("insert the first physical slot");
-    let (next, hot) = Tracker::measure(|| {
+    let next = Tracker::assert_idle(|| {
         let mut entries = table.entries();
         let mut occupied = entries
             .next()
@@ -182,7 +176,6 @@ fn keeps_disjoint_slots() {
         drop(a);
         next
     });
-    assert_eq!(hot, [0; 4]);
     assert!(matches!(Occupied::try_new(&mut table, old), Ok(entry) if *entry.get() == 22));
     assert!(matches!(Occupied::try_new(&mut table, next), Ok(entry) if *entry.get() == 33));
     table.insert(44).expect("returned reservation");
@@ -192,8 +185,8 @@ fn keeps_disjoint_slots() {
 
 #[test]
 fn remove_sees_busy_slot() {
-    let slab =
-        slab::Cell::<u32, (), { u32::MAX }>::try_new(capacity::Count::new(1)).expect("one slot");
+    let slab = slab::Store::<u32, (), { u32::MAX }, 1, Interior>::try_new(capacity::Count::new(1))
+        .expect("one slot");
     let key = slab.vacancy().expect("empty slab").insert(42);
     let address = {
         let mut entry = slab.entry(key.parts()).expect("inserted slot");
@@ -216,17 +209,17 @@ fn retains_owner_and_plane() {
         (slab::Store::<u64>::try_new(capacity::Count::new(1))).expect("one slot must allocate");
     let key = (table.insert(17)).expect("the vacant slot must accept its value");
     let mut context = 29;
-    let ((value, observed), delta) = Tracker::measure(|| {
+    let ((value, observed), delta) = Tracker::activity(|| {
         let live = unsafe { Slot::new(&mut table, key) }.into_live();
         // SAFETY: this shared view retains the original slab and the same initialized slot and plane.
         let read = unsafe {
             let (slot, key) = live.as_ref().into_inner();
-            depot::raw::Proof::new((
+            depot::raw::Proof::<_, Initialized<Sent>>::new((
                 slot.owner(),
                 <links::Index as depot::raw::Word>::from_offset(key.index() as usize),
             ))
         };
-        let read = slab::Store::<_>::value::<Sent>(read);
+        let read = slab::raw::Position::from(read).read();
         assert_eq!(*read, 17);
         // SAFETY: this splits the retained root without changing its slot or plane.
         let live = unsafe {
@@ -247,7 +240,7 @@ fn retains_owner_and_plane() {
     });
     assert_eq!((value, context), (43, 30));
     assert!((observed) == (key));
-    assert_eq!(delta, [0, 0, 0, 0]);
+    delta.assert_idle();
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
     assert!(Occupied::try_new(&mut table, key).is_err());
     let reused = (table.insert(71)).expect("removal must release the slot");

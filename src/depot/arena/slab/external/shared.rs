@@ -27,7 +27,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.core.len() == capacity::Count::EMPTY
+        self.core.live.get() == capacity::Count::EMPTY
     }
 
     pub fn vacancy_at(

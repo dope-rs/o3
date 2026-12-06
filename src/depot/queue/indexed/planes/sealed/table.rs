@@ -4,7 +4,10 @@ use crate::{
     alloc,
     depot::{
         map,
-        queue::{indexed::fifo::store, links},
+        queue::{
+            indexed::{self, fifo::store},
+            links,
+        },
     },
 };
 
@@ -15,7 +18,7 @@ pub struct Record<K, V> {
 }
 
 type Membership<'a, K, V, const N: usize, const Q: usize> =
-    store::Membership<'a, (), mem::MaybeUninit<Record<K, V>>, N, Q>;
+    indexed::Membership<'a, (), mem::MaybeUninit<Record<K, V>>, N, Q>;
 
 /// A supplied physical row and its hash directory share one owner.
 pub struct Table<K, V, const N: usize> {
@@ -175,13 +178,13 @@ impl<K, V, const N: usize> Table<K, V, N> {
     /// # Safety
     /// This same row is published in plane zero and retains its initialized record.
     unsafe fn record(&self, index: links::Index) -> &Record<K, V> {
-        unsafe { self.nodes.at(index.get()).state().assume_init_ref() }
+        unsafe { self.nodes.at(index).state().assume_init_ref() }
     }
 
     /// # Safety
     /// This exact initialized row is exclusively borrowed without overlapping value loans.
     unsafe fn value_mut(&mut self, index: links::Index) -> &mut V {
-        let record = unsafe { self.nodes.resident_ptr(index) }.cast::<Record<K, V>>();
+        let record = self.nodes.resident_ptr(index).cast::<Record<K, V>>();
         unsafe { &mut *ptr::addr_of_mut!((*record).value) }
     }
 }
@@ -202,7 +205,7 @@ impl<K, V, const N: usize> Vacant<'_, K, V, N> {
                     value,
                     bucket: reverse,
                 }));
-            owner.nodes.at(index.get()).write_back::<0, false>(());
+            owner.nodes.at(index).write_back::<0, false>(());
         }
     }
 }
@@ -225,7 +228,7 @@ impl<'a, K, V, const N: usize, const Q: usize> Occupied<'a, K, V, N, Q> {
         let bucket = unsafe { owner.record(index) }.bucket;
         // SAFETY: the retained row owns plane zero, Q when selected, and this directory bucket.
         unsafe {
-            owner.nodes.at(index.get()).release::<Q>();
+            owner.nodes.at(index).release::<Q>();
             map::raw::Hole::retire(&mut *owner, bucket);
         }
         let record = unsafe { owner.nodes.resident_ptr(index).read().assume_init() };
@@ -235,7 +238,7 @@ impl<'a, K, V, const N: usize, const Q: usize> Occupied<'a, K, V, N, Q> {
     pub fn pop(self) -> Occupied<'a, K, V, N> {
         const { assert!(Q > 0 && Q < N) };
         // SAFETY: Q is this retained front, while plane zero keeps the record initialized.
-        unsafe { self.owner.nodes.at(self.index.get()).unlink::<Q, true>() };
+        unsafe { self.owner.nodes.at(self.index).unlink::<Q, true>() };
         Occupied {
             owner: self.owner,
             index: self.index,
@@ -247,15 +250,19 @@ impl<K, V, const N: usize> Occupied<'_, K, V, N> {
     pub fn split<const Q: usize>(&mut self) -> (&mut V, Membership<'_, K, V, N, Q>) {
         const { assert!(Q > 0 && Q < N) };
         // SAFETY: the record is initialized and its resident and hooks are disjoint.
-        let record = unsafe { self.owner.nodes.resident_ptr(self.index) }.cast::<Record<K, V>>();
-        let plane = unsafe { self.owner.nodes.at(self.index.get()).classify::<Q>() };
+        let record = self
+            .owner
+            .nodes
+            .resident_ptr(self.index)
+            .cast::<Record<K, V>>();
+        let plane = unsafe { self.owner.nodes.at(self.index).classify::<Q>() };
         (unsafe { &mut *ptr::addr_of_mut!((*record).value) }, plane)
     }
 
     pub fn plane<const Q: usize>(&mut self) -> Membership<'_, K, V, N, Q> {
         const { assert!(Q > 0 && Q < N) };
         // SAFETY: this shorter loan retains the same row without reclassifying its occupancy.
-        unsafe { self.owner.nodes.at(self.index.get()).classify::<Q>() }
+        unsafe { self.owner.nodes.at(self.index).classify::<Q>() }
     }
 }
 
@@ -312,7 +319,7 @@ unsafe impl<K, V, const N: usize> map::raw::Mutation for &mut Table<K, V, N> {
     unsafe fn shift(&mut self, hole: &map::raw::Vacant, next: &map::raw::Occupied, hash: u64) {
         let (bucket, index) = unsafe { self.table.shift(hole, next, hash) };
         let index = *index;
-        let record = unsafe { self.nodes.resident_ptr(index) }.cast::<Record<K, V>>();
+        let record = self.nodes.resident_ptr(index).cast::<Record<K, V>>();
         unsafe { ptr::addr_of_mut!((*record).bucket).write(bucket) };
     }
 }
@@ -325,7 +332,7 @@ impl<K, V, const N: usize> Drop for Table<K, V, N> {
             let mut next = self.nodes.queue::<0>().chain().first();
             while let Some(index) = next {
                 // SAFETY: save the next live row before dropping this initialized record.
-                next = unsafe { self.nodes.at(index.get()) }.hooks()[0].next_index();
+                next = unsafe { self.nodes.at(index) }.hooks()[0].next_index();
                 unsafe { (&mut *self.nodes.resident_ptr(index)).assume_init_drop() };
             }
         }

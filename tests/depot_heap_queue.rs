@@ -17,7 +17,7 @@ fn keeps_two_orders() {
     assert!(queue.sweep().is_empty());
 
     let input = [String::from("a"), String::from("b"), String::from("c")];
-    let (output, counts) = Tracker::measure(|| {
+    let output = Tracker::assert_idle(|| {
         for (priority, value) in [30, 10, 20].into_iter().zip(input) {
             let mut entry = queue.vacant().expect("original free slot");
             entry.slot().get_mut().write(value);
@@ -65,7 +65,6 @@ fn keeps_two_orders() {
         assert!(queue.sweep().next_entry().is_none());
         [a, b, c]
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(output, ["a", "b", "c"]);
 }
 
@@ -115,10 +114,7 @@ fn taking_keeps_both_values() {
     let minimum = queue.minimum().expect("remaining minimum");
     assert_eq!(minimum.priority().as_str(), "a");
     let second = minimum.take();
-    assert_eq!(
-        activity.finish(),
-        common::alloc::system::Activity::default()
-    );
+    activity.finish().assert_idle();
     assert_eq!(
         (
             first.0.as_str(),

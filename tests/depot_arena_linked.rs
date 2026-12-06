@@ -250,7 +250,7 @@ fn allocation_is_exact() {
     assert_eq!(delta, [1, CAPACITY * NODE_BYTES, 0, 0]);
     let mut source = Head::default();
 
-    let ((), delta) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for value in 0..CAPACITY as u64 {
             assert!(unsafe { source.try_insert(&pool, value, value) }.is_ok());
         }
@@ -259,7 +259,6 @@ fn allocation_is_exact() {
         }
         assert!(unsafe { source.pop(&pool) }.is_none());
     });
-    assert_eq!(delta, [0; 4]);
 
     let ((), delta) = Tracker::measure(move || assert_eq!(pool.available(), CAPACITY));
     assert_eq!(delta, [0, 0, 1, CAPACITY * NODE_BYTES]);
@@ -323,7 +322,7 @@ fn fixed_keeps_owner() {
 
     let counts = Cell::new((0, 0));
     let mut owner = Fixed::<FixedNode<'_>>::try_new(Count::new(3)).expect("three slots");
-    let ((), activity) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         assert!(matches!(
             Fixed::<FixedNode<'_>>::try_new(Count::new(1 << 16)),
             Err(o3::alloc::Error::Overflow)
@@ -371,7 +370,6 @@ fn fixed_keeps_owner() {
         drop(batch);
         assert_eq!(counts.get(), (3, 3));
     });
-    assert_eq!(activity, [0; 4]);
 
     let one = copy::Vec::<_, 1>::from_one((0, &counts));
     let mut empty = Fixed::<FixedNode<'_>>::try_new(Count::new(0)).expect("empty pool");

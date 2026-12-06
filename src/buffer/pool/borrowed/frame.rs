@@ -2,9 +2,9 @@ use crate::buffer::pool::borrowed;
 
 /// One admitted framing change borrowing its original exclusive slot.
 pub struct Frame<'frame, 'pool> {
-    pub(in crate::buffer::pool::borrowed) payload: &'frame mut borrowed::Slice<'pool>,
-    pub(in crate::buffer::pool::borrowed) prefix: u32,
-    pub(in crate::buffer::pool::borrowed) suffix: u32,
+    pub(in crate::buffer::pool) payload: &'frame mut borrowed::Slice<'pool>,
+    pub(in crate::buffer::pool) prefix: u32,
+    pub(in crate::buffer::pool) suffix: u32,
 }
 
 impl Frame<'_, '_> {
@@ -21,8 +21,7 @@ impl Frame<'_, '_> {
     }
 
     pub fn join(self) {
-        // SAFETY: try_frame admitted this prefix before the same live payload.
-        self.payload.data = unsafe { self.payload.data.sub(self.prefix as usize) };
+        self.payload.data = self.payload.data.wrapping_sub(self.prefix as usize);
         self.payload.span.len += self.prefix + self.suffix;
     }
 }

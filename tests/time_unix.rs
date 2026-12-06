@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use o3::base::time::{Add, Millis, Nanos, Positive, Sub, Unix};
+use o3::base::time::{Add, Millis, Nanos, Offset, Positive, Sub, Unix};
 
 #[test]
 fn checks_unix_arithmetic() {
@@ -12,9 +12,12 @@ fn checks_unix_arithmetic() {
     );
     let at = Unix::<Nanos>::new(u64::MAX);
     let duration = Duration::from_nanos(1);
-    assert!(at.try_add(duration) == Err(Add::Range { at, duration }));
+    assert!(at.try_add(duration) == Err(Add::Range(Offset { at, duration })));
     let at = Unix::<Nanos>::ZERO;
-    assert_eq!(at.try_sub(duration), Err(Sub::Range { at, duration }));
+    assert_eq!(
+        at.try_sub(duration),
+        Err(Sub::Range(Offset { at, duration }))
+    );
     for ticks in [0, u64::MAX] {
         let end = Unix::<Nanos>::new(ticks);
         let duration = Duration::from_nanos(ticks);
@@ -25,8 +28,9 @@ fn checks_unix_arithmetic() {
         Duration::from_nanos(u64::MAX) + Duration::from_nanos(1),
         Duration::MAX,
     ] {
-        assert_eq!(at.try_add(duration), Err(Add::Scale { at, duration }));
-        assert_eq!(at.try_sub(duration), Err(Sub::Scale { at, duration }));
+        let offset = Offset { at, duration };
+        assert_eq!(at.try_add(duration), Err(Add::Scale(offset)));
+        assert_eq!(at.try_sub(duration), Err(Sub::Scale(offset)));
     }
     assert_eq!(
         Unix::<Nanos>::new(1_999_999_999).floor_millis().ticks(),

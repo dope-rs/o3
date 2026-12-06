@@ -1,21 +1,22 @@
 use pool::{borrowed, state};
+use std::mem::MaybeUninit;
 
 use crate::buffer::{self, pool, pool::owners};
 
 /// An exclusive initialized range retaining its original pool and slot.
-pub struct Slice<'pool> {
-    pub(in crate::buffer::pool::borrowed) span:
+pub struct Slice<'pool, const SUFFIX: usize = 0> {
+    pub(in crate::buffer::pool) span:
         pool::Span<owners::Plain, pool::Borrowed<'pool>, state::Initialized>,
-    pub(in crate::buffer::pool::borrowed) data: *mut u8,
+    pub(in crate::buffer::pool) data: *mut u8,
 }
 
-impl buffer::Residency for Slice<'_> {
+impl<const SUFFIX: usize> buffer::Residency for Slice<'_, SUFFIX> {
     fn resident(&self) -> usize {
         self.span.capacity().get() as usize
     }
 }
 
-impl<'pool> Slice<'pool> {
+impl<'pool, const SUFFIX: usize> Slice<'pool, SUFFIX> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -25,13 +26,24 @@ impl<'pool> Slice<'pool> {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: this exclusive initialized span retains this exact visible range.
-        unsafe { buffer::raw::range(self.data, 0, self.len()) }
+        buffer::raw::Prefix::as_slice(self)
     }
 
+    pub fn split_mut(&mut self) -> (&mut [u8], &mut [u8; SUFFIX]) {
+        pool::raw::split_mut(self)
+    }
+
+    pub fn into_whole(self) -> Slice<'pool> {
+        Slice {
+            span: self.span,
+            data: self.data,
+        }
+    }
+}
+
+impl<'pool> Slice<'pool> {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: this original slot has no conflicting writable capability.
-        unsafe { buffer::raw::range_mut(self.data, 0, self.len()) }
+        self.split_mut().0
     }
 
     pub fn try_frame(
@@ -39,29 +51,14 @@ impl<'pool> Slice<'pool> {
         prefix: &[u8],
         suffix: usize,
     ) -> Result<borrowed::Frame<'_, 'pool>, borrowed::Error> {
-        let start = (self.data.addr() - self.span.slots.data(self.span.key).addr()) as u32;
-        if prefix.len() > start as usize {
-            return Err(borrowed::Error::Prefix {
-                requested: prefix.len(),
-                available: start,
-            });
-        }
-        let spare = self.span.capacity().get() - start - self.span.len;
-        if suffix > spare as usize {
-            return Err(borrowed::Error::Suffix {
-                requested: suffix,
-                available: spare,
-            });
-        }
-        // SAFETY: both admissions retain the exact prefix and tail in this slot.
-        unsafe {
-            buffer::raw::Transfer::copy_to(prefix, self.data.sub(prefix.len()));
-        }
-        Ok(borrowed::Frame {
-            payload: self,
-            prefix: prefix.len() as u32,
-            suffix: suffix as u32,
-        })
+        pool::raw::try_frame(self, prefix, suffix)
+    }
+}
+
+// SAFETY: the slot remains occupied and immutable through this complete borrow.
+unsafe impl<const SUFFIX: usize> buffer::raw::Prefix for Slice<'_, SUFFIX> {
+    fn prefix(&self) -> (*mut MaybeUninit<u8>, u32) {
+        (self.data.cast(), self.span.len)
     }
 }
 

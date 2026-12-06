@@ -93,12 +93,6 @@ impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> Staged<B, L> {
     }
 }
 
-impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> write::Init for Staged<B, L> {
-    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
-        write::raw::initialize(self, source)
-    }
-}
-
 const _: () = {
     assert!(size_of::<Staged<&'static mut Vec<u8>>>() == size_of::<usize>() + 2 * size_of::<u32>());
     assert!(

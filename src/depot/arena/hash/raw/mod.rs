@@ -58,7 +58,7 @@ pub(super) fn entry_at<T, Tag, P>(
 }
 
 pub(super) fn phase<T, Tag>(entry: entry::Live<'_, T, Tag, ()>) -> entry::Phase<'_, T, Tag> {
-    // SAFETY: a live slot in a mixed map is indexed exactly while its reverse link is set.
+    // SAFETY: this live slot is indexed exactly while its reverse link is set.
     unsafe {
         if entry.core.meta(entry.index).bucket.is_some() {
             entry::Phase::Indexed(entry.core.live(entry.index))
@@ -90,7 +90,7 @@ pub(super) fn stage<T, Tag>(
 
 /// # Safety
 /// The bucket was reserved for this hash and this unchanged staged directory.
-unsafe fn publish<T, Tag>(
+pub(super) unsafe fn publish<T, Tag>(
     entry: entry::Live<'_, T, Tag, entry::Staged>,
     bucket: map::raw::Vacant,
     hash: u64,
@@ -103,7 +103,7 @@ unsafe fn publish<T, Tag>(
     }
 }
 
-fn retire<T, Tag, const RETAIN: bool>(
+pub(super) fn retire<T, Tag, const RETAIN: bool>(
     entry: entry::Live<'_, T, Tag>,
 ) -> entry::Live<'_, T, Tag, entry::Staged> {
     // SAFETY: the indexed entry owns this reverse link in its original directory.
@@ -118,7 +118,9 @@ fn retire<T, Tag, const RETAIN: bool>(
     }
 }
 
-fn release<T, Tag>(entry: entry::Live<'_, T, Tag, entry::Staged>) -> &mut MaybeUninit<T> {
+pub(super) fn release<T, Tag>(
+    entry: entry::Live<'_, T, Tag, entry::Staged>,
+) -> &mut MaybeUninit<T> {
     let core = entry.core;
     let index = entry.index;
     // SAFETY: the live entry owns its dense position and one initialized value.
@@ -148,43 +150,6 @@ pub(super) fn discard<T, Tag>(entry: entry::Live<'_, T, Tag, entry::Staged>) {
     unsafe { release(entry).assume_init_drop() };
 }
 
-pub(super) fn unindex<T, Tag>(
-    entry: entry::Live<'_, T, Tag, entry::Indexed>,
-) -> entry::Live<'_, T, Tag, entry::Staged> {
-    retire::<_, _, true>(entry.occupied())
-}
-
-pub(super) fn erase<T, Tag>(entry: entry::Live<'_, T, Tag>) {
-    discard(retire::<_, _, false>(entry));
-}
-
-pub(super) fn remove<T, Tag>(entry: entry::Live<'_, T, Tag>) -> T {
-    unsafe { release(retire::<_, _, false>(entry)).assume_init_read() }
-}
-
-pub(super) fn reserve<'a, T, Tag, Q: Eq + ?Sized>(
-    entry: entry::Live<'a, T, Tag, entry::Staged>,
-    hash: u64,
-    key: &Q,
-) -> entry::Reservation<entry::Live<'a, T, Tag, entry::Staged>, Tag>
-where
-    T: AsRef<Q>,
-{
-    // SAFETY: the unindexed live slot guarantees room in this directory.
-    match unsafe { map::raw::spare(entry, hash, |value| value.as_ref() == key) } {
-        map::Entry::Vacant(vacant) => Ok(vacant.with_phase(hash)),
-        map::Entry::Occupied(occupied) => Err(occupied),
-    }
-}
-
-pub(super) fn commit<T, Tag>(
-    slot: map::Vacancy<entry::Live<'_, T, Tag, entry::Staged>, u64>,
-) -> entry::Live<'_, T, Tag, entry::Indexed> {
-    let (entry, bucket, hash) = slot.into_parts();
-    // SAFETY: this reservation retains the entry, exact hash and bucket together.
-    unsafe { publish(entry, bucket, hash) }
-}
-
 pub(super) fn insert<T, Tag>(
     slot: entry::Vacancy<'_, T, Tag>,
     value: T,
@@ -196,31 +161,4 @@ pub(super) fn insert<T, Tag>(
     .insert(value);
     // SAFETY: the exclusive loan retains both vacancies issued for this insertion.
     unsafe { publish(entry, slot.bucket, slot.hash) }.occupied()
-}
-
-pub(super) fn key<T, Tag, P>(
-    entry: &entry::Live<'_, T, Tag, P>,
-) -> key::Handle<runtime::Domain<Tag>> {
-    unsafe { entry.core.key_for(entry.index) }
-}
-
-pub(super) fn value<'a, T, Tag, P>(entry: &'a entry::Live<'_, T, Tag, P>) -> &'a T {
-    unsafe { entry.core.value(entry.index) }
-}
-
-pub(super) fn value_mut<'a, T, Tag, P>(entry: &'a mut entry::Live<'_, T, Tag, P>) -> &'a mut T {
-    unsafe { entry.core.value_mut(entry.index) }
-}
-
-pub(super) fn into_value<T, Tag, P>(entry: entry::Live<'_, T, Tag, P>) -> &mut T {
-    unsafe { entry.core.value_mut(entry.index) }
-}
-
-pub(super) fn selected<T, Tag>(entry: &entry::Live<'_, T, Tag>) -> *mut T {
-    entry
-        .core
-        .values
-        .as_ptr()
-        .wrapping_add(entry.index.into_usize())
-        .cast::<T>()
 }

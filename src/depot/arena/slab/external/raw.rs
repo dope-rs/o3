@@ -166,18 +166,31 @@ unsafe impl<'a, T, G: num::Step, Tag, const N: usize, P> crate::depot::raw::Proj
     }
 }
 
+// SAFETY: consuming the exclusive root loan transfers access to its single proven live slot.
+unsafe impl<'a, T, G: num::Step, Tag, const N: usize, P> crate::depot::raw::Project<links::Index, P>
+    for &'a mut external::Exclusive<T, G, Tag, N>
+{
+    type Output = external::Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>;
+
+    unsafe fn project(self, index: links::Index) -> Self::Output {
+        external::Occupied::new(unsafe { self.core.project(index) })
+    }
+}
+
+// SAFETY: the retained owner keeps the initialized neighbor live for this shared borrow.
+unsafe impl<'a, T, G: num::Step, Tag, const N: usize, P> crate::depot::raw::Project<links::Index, P>
+    for &'a external::Occupied<'_, T, G, Tag, entries::Exclusive<true>, N>
+{
+    type Output = &'a T;
+
+    unsafe fn project(self, index: links::Index) -> Self::Output {
+        &unsafe { self.entry.core().read(index) }.value
+    }
+}
+
 /// A detached physical reservation whose drop destroys the payload while it is initialized.
 pub struct Withdrawn<'a, T, G: num::Step, const N: usize, const INITIALIZED: bool> {
-    entry: slab::raw::Entry<
-        'a,
-        external::Stamped<T, G>,
-        1,
-        entries::Exclusive<true>,
-        N,
-        slab::Heap,
-        false,
-        true,
-    >,
+    entry: external::Entry<'a, T, G, entries::Exclusive<true>, N, false, true>,
 }
 
 impl<'a, T, G: num::Step, const N: usize> Withdrawn<'a, T, G, N, true> {

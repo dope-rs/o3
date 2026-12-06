@@ -12,14 +12,13 @@ use o3::buffer::{
 
 #[test]
 fn lazy_unique_suffix() {
-    let (mut window, cold) = Tracker::measure(Snapshot::<8>::new);
-    assert_eq!(cold, [0; 4]);
+    let mut window = Tracker::assert_idle(Snapshot::<8>::new);
     window.write_slice(b"abcdef").expect("first allocation");
     let pointer = window.as_ref()[2..].as_ptr();
     window.try_consume(2).expect("prefix");
-    let (edited, hot) = Tracker::measure(|| window.try_as_mut().map(|bytes| bytes[0] = b'C'));
+    let (edited, hot) = Tracker::activity(|| window.try_as_mut().map(|bytes| bytes[0] = b'C'));
     edited.expect("unique suffix");
-    assert_eq!(hot, [0; 4]);
+    hot.assert_idle();
     assert_eq!(window.as_ref().as_ptr(), pointer);
     assert_eq!(window.as_ref(), b"Cdef");
 }

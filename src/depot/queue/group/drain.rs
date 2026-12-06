@@ -1,7 +1,7 @@
 use crate::{
     depot::{
         array::Index,
-        queue::group::{self, map},
+        queue::group::{self, sealed::trees},
     },
     mem::slot,
 };
@@ -9,7 +9,7 @@ use crate::{
 /// Retains the owner and its tree position throughout a partial drain.
 pub struct Drain<'a, V, const LANES: usize> {
     ledger: &'a mut group::Ledger<V, LANES>,
-    owner: map::Node<map::Tag>,
+    owner: trees::Node<trees::Tag>,
     branch: Option<group::Place>,
     lane: Index<LANES>,
 }
@@ -17,7 +17,7 @@ pub struct Drain<'a, V, const LANES: usize> {
 /// A resolved record retained under its drain's exclusive loan.
 pub struct Item<'a, 'b, V, const LANES: usize> {
     drain: &'a mut Drain<'b, V, LANES>,
-    entry: map::Node<group::EntryTag>,
+    entry: trees::Node<group::EntryTag>,
 }
 
 impl<'a, V, const LANES: usize> Drain<'a, V, LANES> {
@@ -40,7 +40,7 @@ impl<'a, V, const LANES: usize> Drain<'a, V, LANES> {
             .lane
             .get(&self.ledger.map.get(&self.owner).heads)
             .as_ref()?;
-        let entry = map::Node::new(entry.index());
+        let entry = trees::Node::new(entry.index());
         Some(Item { drain: self, entry })
     }
 }
@@ -60,7 +60,7 @@ impl<'a, V, const LANES: usize> Item<'a, '_, V, LANES> {
         let drain = self.drain;
         let mut slot = self.entry.bind(&mut drain.ledger.entries).detach();
         let next = slot.as_mut().owner_next.take();
-        let value = group::Entry::take(slot);
+        let value = group::raw::take(slot);
         drain
             .ledger
             .map

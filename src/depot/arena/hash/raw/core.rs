@@ -131,14 +131,14 @@ impl<T, Tag> Core<T, Tag> {
 
     /// # Safety
     /// `index` must be below this core's capacity and name a live, initialized value.
-    pub(super) unsafe fn value(&self, index: Index) -> &T {
+    pub(in crate::depot::arena::hash) unsafe fn value(&self, index: Index) -> &T {
         // SAFETY: the caller bounds `index` by capacity and proves the slot initialized.
         unsafe { (&*self.values.as_ptr().add(index.into_usize())).assume_init_ref() }
     }
 
     /// # Safety
     /// `index` must be below this core's capacity and name a live, initialized value.
-    pub(super) unsafe fn value_mut(&mut self, index: Index) -> &mut T {
+    pub(in crate::depot::arena::hash) unsafe fn value_mut(&mut self, index: Index) -> &mut T {
         // SAFETY: the caller bounds `index` by capacity, proves the slot initialized,
         // and the exclusive borrow keeps the value unique.
         unsafe { (&mut *self.values.as_ptr().add(index.into_usize())).assume_init_mut() }
@@ -147,7 +147,10 @@ impl<T, Tag> Core<T, Tag> {
     /// # Safety
     /// `index` must be below this core's capacity, so it addresses one initialized
     /// metadata slot whose generation names this key's exact slot.
-    pub(super) unsafe fn key_for(&self, index: Index) -> key::Handle<runtime::Domain<Tag>> {
+    pub(in crate::depot::arena::hash) unsafe fn key_for(
+        &self,
+        index: Index,
+    ) -> key::Handle<runtime::Domain<Tag>> {
         // SAFETY: the caller bounds `index` by capacity; `meta` reads that initialized slot.
         key::Handle::new(index.get(), unsafe { self.meta(index) }.generation)
     }

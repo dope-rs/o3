@@ -3,7 +3,7 @@ pub mod common;
 use std::{mem::MaybeUninit, num::NonZero, pin::Pin};
 
 use common::{
-    alloc::system::{Activity, Tracker},
+    alloc::system::Tracker,
     buffer::{Local, domain::Capacity},
 };
 use o3::base::cell::region;
@@ -58,7 +58,7 @@ fn accounted_geometry() {
                         });
                         result.expect("the account must retain its original slot");
                         retained = unsafe { held.assume_init() };
-                        assert!(hot == Activity::default());
+                        hot.assert_idle();
                         assert_eq!(retained.as_ref().as_ptr(), window.as_ref().as_ptr());
                         {
                             let mut other = staging::Buf::try_from(&pool).expect("second slot");
@@ -81,7 +81,7 @@ fn accounted_geometry() {
                         assert_eq!(budget.resident(), 68);
                         Tracker::begin()
                     };
-                    assert!(closed.finish() == Activity::default());
+                    closed.finish().assert_idle();
                     Tracker::begin()
                 };
                 let owner = owner.finish();
@@ -140,7 +140,7 @@ fn staging_accounts() {
             );
         });
         let first = unsafe { first.assume_init() };
-        assert!(hot == Activity::default());
+        hot.assert_idle();
         let mut reuse = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
         let ((), hot) = Tracker::activity(|| {
             assert!(
@@ -149,7 +149,7 @@ fn staging_accounts() {
             );
         });
         let reuse = unsafe { reuse.assume_init() };
-        assert!(hot == Activity::default());
+        hot.assert_idle();
         assert_eq!(retained.resident(), 4);
         assert_eq!(reuse.as_ref().as_ptr(), source.as_ref().as_ptr());
         let mut unused = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
@@ -157,7 +157,7 @@ fn staging_accounts() {
         let (declined, hot) =
             Tracker::activity(|| staging::Buf::try_share(view, &foreign, 4, &mut unused));
         assert!(!declined.expect("foreign account"));
-        assert!(hot == Activity::default());
+        hot.assert_idle();
         drop(reuse);
         source.try_consume(4).expect("first frame consumed");
         source.write_slice(b"efgh").expect("second backing");
@@ -165,7 +165,7 @@ fn staging_accounts() {
         let (declined, hot) =
             Tracker::activity(|| staging::Buf::try_share(view, &retained, 8, &mut unused));
         assert!(!declined.expect("full account table"));
-        assert!(hot == Activity::default());
+        hot.assert_idle();
         let mut copy = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
         let (result, allocs) =
             Tracker::counts(|| staging::Buf::try_retain(view, &retained, &mut copy));
@@ -183,7 +183,7 @@ fn staging_accounts() {
             Tracker::activity(|| staging::Buf::try_share(view, &retained, 4, &mut last));
         assert!(result.expect("released account"), "readmitted");
         let last = unsafe { last.assume_init() };
-        assert!(hot == Activity::default());
+        hot.assert_idle();
         assert_eq!(last.as_ref().as_ptr(), source.as_ref().as_ptr());
         drop(last);
         assert_eq!(retained.resident(), 0);
@@ -194,10 +194,10 @@ fn staging_accounts() {
 fn preserves_numeric_bounds() {
     let max = u32::MAX as usize;
     for (warm, limit) in [(1, 1), (1, max), (max - 1, max), (max, max)] {
-        let (created, counts) = Tracker::measure(|| staging::Plan::new(warm, limit));
+        let (created, counts) = Tracker::activity(|| staging::Plan::new(warm, limit));
         let plan = (created).expect("valid staging capacity");
 
-        assert_eq!(counts, [0; 4]);
+        counts.assert_idle();
         assert_eq!(plan.warm().get() as usize, warm);
         assert_eq!(plan.ceiling().get() as usize, limit);
     }
@@ -418,14 +418,14 @@ fn preserves_growth() {
                 };
                 let pool = (created).expect("staging pool allocation");
                 let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
-                let (rejected, activity) = Tracker::measure(|| {
+                let (rejected, activity) = Tracker::activity(|| {
                     buf.try_reserve(0).expect("empty reservation");
                     buf.write_slice(b"").expect("empty append");
                     buf.try_reserve(14)
                 });
                 assert!(matches!(rejected, Err(reserve::Error::Capacity(error))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(13), 13)));
-                assert_eq!(activity, [0; 4]);
+                activity.assert_idle();
                 assert_eq!(buf.resident(), 0);
                 let failed = Tracker::fail_after(0, || buf.try_reserve(13));
                 assert!(matches!(
@@ -435,7 +435,7 @@ fn preserves_growth() {
                 assert_eq!(buf.resident(), 0);
                 assert_eq!(budget.resident(), 3);
 
-                let ((), hot) = Tracker::measure(|| {
+                Tracker::assert_idle(|| {
                     for _ in 0..32 {
                         buf.try_grow().expect("staging growth fits");
                         buf.write_slice(b"abc").expect("staging append fits");
@@ -443,7 +443,6 @@ fn preserves_growth() {
                         assert_eq!(buf.consume_max(3), 3);
                     }
                 });
-                assert_eq!(hot, [0; 4]);
 
                 for (len, capacity) in [(1, 3), (3, 3), (4, 6), (6, 6), (9, 12), (12, 12), (13, 13)]
                 {
@@ -464,7 +463,7 @@ fn preserves_growth() {
                     assert_eq!(buf.resident(), capacity);
                 }
                 let pointer = buf.as_ref().as_ptr();
-                let ((), rejected) = Tracker::measure(|| {
+                Tracker::assert_idle(|| {
                     for (result, need, room) in [
                         (buf.try_grow(), 1, 0),
                         (buf.write_slice(b"b"), 1, 0),
@@ -479,16 +478,14 @@ fn preserves_growth() {
                     buf.try_reserve(0).expect("staging reservation fits");
                     buf.try_reserve(13).expect("staging reservation fits");
                 });
-                assert_eq!(rejected, [0; 4]);
                 assert_eq!(buf.as_ref().as_ptr(), pointer);
                 assert_eq!(buf.as_ref(), b"abcdefghijklm");
                 let charge = budget.resident();
                 assert_eq!(buf.consume_max(1), 1);
-                let ((), reused) = Tracker::measure(|| {
+                Tracker::assert_idle(|| {
                     buf.try_grow().expect("staging growth fits");
                     buf.write_slice(b"z").expect("staging append fits");
                 });
-                assert_eq!(reused, [0; 4]);
                 assert_eq!(buf.as_ref(), b"bcdefghijklmz");
                 assert_eq!(buf.as_ref().as_ptr(), pointer);
                 assert_eq!(budget.resident(), charge);
@@ -627,7 +624,7 @@ fn growth_preserves_failure() {
                             assert_eq!(blocker.as_ref(), &[b'x'; 14]);
                         }
                         let before = budget.resident();
-                        let (result, activity) = Tracker::measure(|| {
+                        let (result, activity) = Tracker::activity(|| {
                             Tracker::fail_after(0, || buf.write_slice(b"efgh"))
                         });
 
@@ -645,7 +642,7 @@ fn growth_preserves_failure() {
                             ) => true,
                             _ => false,
                         });
-                        assert_eq!(activity, [0; 4]);
+                        activity.assert_idle();
                         assert_eq!(budget.resident(), before);
                         assert_eq!(buf.as_ref(), b"abcd");
                         assert_eq!(buf.as_ref().as_ptr(), pointer);
@@ -671,7 +668,7 @@ fn growth_preserves_failure() {
                 Tracker::fail_after(0, || staging::Pool::try_new(&budget, layout))
             });
             assert!(matches!(failed, Err(resident::AllocError::Exhausted(_))));
-            assert!(activity == Activity::default());
+            activity.assert_idle();
             assert_eq!(budget.resident(), 0);
         })
         .expect("resident test domain must admit its budget");

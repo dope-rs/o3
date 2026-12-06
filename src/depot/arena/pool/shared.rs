@@ -1,13 +1,13 @@
 //! Fixed-capacity locally shared immutable-value pool.
 
-use std::{cell, mem};
+use std::mem;
 
 use crate::depot::arena::pool::{self, recycle};
 
 #[derive(Debug)]
 pub struct Resident<T> {
     pub(in crate::depot) references: crate::mem::raw::Count,
-    pub(super) value: cell::UnsafeCell<mem::MaybeUninit<T>>,
+    pub(super) value: mem::MaybeUninit<T>,
 }
 
 #[derive(Debug)]
@@ -17,7 +17,7 @@ impl<T> Default for Resident<T> {
     fn default() -> Self {
         Self {
             references: crate::mem::raw::Count::empty(),
-            value: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
+            value: mem::MaybeUninit::uninit(),
         }
     }
 }
@@ -51,12 +51,3 @@ const _: () = {
             == mem::size_of::<pool::raw::Shared<'static, ()>>()
     );
 };
-
-// SAFETY: this policy is installed only after the resident value is initialized.
-unsafe impl<T> pool::raw::Policy<Resident<T>, ()> for Initialized {
-    fn retire(mut entry: pool::raw::Terminal<'_, Resident<T>>) {
-        // SAFETY: this policy is installed only after the resident value is initialized.
-        unsafe { (*entry.get_mut().value.get()).assume_init_drop() };
-        entry.recycle();
-    }
-}

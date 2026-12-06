@@ -193,7 +193,7 @@ fn fair_keeps_allocation() {
             // SAFETY: this owner retains the one initialized lane admitted by its plan.
             let source = unsafe { depot::raw::Proof::new((&lanes, 0)) };
             let lane = fair::raw::Binding::from_source(source);
-            let ((), hot) = Tracker::measure(|| {
+            Tracker::assert_idle(|| {
                 let first = (lane.reserve()).expect("credit demand must fit its original lane");
 
                 let value = first.state_mut(&mut token);
@@ -209,12 +209,9 @@ fn fair_keeps_allocation() {
                     .expect("the detached reservation must publish without allocation");
                 assert_eq!(retired.0, 13);
             });
-            assert_eq!(hot, [0; 4]);
             Tracker::begin()
         };
-        let freed = freed.finish();
-        assert_eq!((freed.allocations, freed.allocated_bytes), (0, 0));
-        assert_eq!((freed.deallocations, freed.deallocated_bytes), (1, 96));
+        freed.assert_freed(1, 96);
     });
 }
 
@@ -226,7 +223,7 @@ fn fair_preserves_order() {
             (fair::Lanes::<u64>::try_new(plan, &token)).expect("the fair queues must allocate");
         let left = lanes.bind(0).expect("first configured lane");
         let right = lanes.bind(1).expect("second configured lane");
-        let ((), activity) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for value in [11u64, 22, 33] {
                 let permit = (left.reserve()).expect("credit demand must fit its original lane");
 
@@ -260,6 +257,5 @@ fn fair_preserves_order() {
             assert!(left.reserve().is_err());
             assert!(right.reserve().is_err());
         });
-        assert_eq!(activity, [0; 4]);
     });
 }

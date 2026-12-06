@@ -73,7 +73,7 @@ unsafe impl depot::raw::Words for Borrowed<'_> {
     }
 
     fn words(&self, (): ()) -> &[bitmap::Word] {
-        bitmap::Word::from_cells(self.cells)
+        Self::from_cells(self.cells)
     }
 }
 

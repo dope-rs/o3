@@ -3,8 +3,6 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::num::NonZero;
-
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::buffer::write::Commit;
 use o3::buffer::{
@@ -205,11 +203,7 @@ fn failure_releases_charge() {
             });
             assert_eq!(count, 0);
 
-            let error = result.expect_err("trailer exceeds the source");
-            assert_eq!(
-                error.into_parts(),
-                (NonZero::<usize>::MIN.saturating_add(11), 11)
-            );
+            Capacity(11).rejects(result, 12);
             assert_eq!(budget.resident(), 0);
         })
         .expect("resident test domain must admit its budget");
@@ -220,8 +214,7 @@ fn clamps_owned_prefix() {
     for max in [0, 1, 3, 4, usize::MAX] {
         let source = storage::Shared::try_copy(b"body").expect("source allocation");
         let clone = source.try_clone().expect("shared edge");
-        let (selected, hot) = Tracker::measure(|| buffer::raw::Segment::prefix(clone, max));
-        assert_eq!(hot, [0; 4]);
+        let selected = Tracker::assert_idle(|| buffer::raw::Segment::prefix(clone, max));
         assert_eq!(selected.as_ref(), &b"body"[..max.min(4)]);
         if max != 0 {
             assert_eq!(selected.as_ref().as_ptr(), source.as_ref().as_ptr());
@@ -261,20 +254,17 @@ fn keeps_empty_contracts() {
         storage::Shared::<resident::State<'_>>::from(b"".as_slice()),
         storage::Shared::<resident::State<'_>>::from(<storage::Shared>::default()),
     ] {
-        let error = source.try_consume(1).expect_err("empty source");
-        assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
+        Capacity(0).rejects(source.try_consume(1), 1);
         source.try_consume(0).expect("empty prefix fits");
         for max in [0, 1, usize::MAX] {
             let clone = source.try_clone().expect("empty clone");
-            let (prefix, hot) = Tracker::measure(|| buffer::raw::Segment::prefix(clone, max));
-            assert_eq!(hot, [0; 4]);
+            let prefix = Tracker::assert_idle(|| buffer::raw::Segment::prefix(clone, max));
             assert!(prefix.is_empty());
             assert!(prefix.scope().is_none());
             assert!(matches!(prefix.try_detach(), Ok(owner) if owner.is_empty()));
         }
         scope::Owner::with(source, |owner| {
-            let error = owner.view().try_rsplit::<1>().expect_err("empty source");
-            assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
+            Capacity(0).rejects(owner.view().try_rsplit::<1>(), 1);
             let (_, range) = owner
                 .view()
                 .try_rsplit::<0>()
@@ -293,21 +283,17 @@ fn consumes_resident_range() {
                 .into_shared();
             let pointer = source.as_ref().as_ptr();
             for amount in [5, usize::MAX] {
-                let (result, hot) = Tracker::measure(|| source.try_consume(amount));
+                let (result, hot) = Tracker::activity(|| source.try_consume(amount));
 
-                let error = result.expect_err("prefix exceeds the source");
-                assert_eq!(
-                    error.into_parts(),
-                    (NonZero::new(amount).expect("positive request"), 4)
-                );
-                assert_eq!(hot, [0; 4]);
+                Capacity(4).rejects(result, amount);
+                hot.assert_idle();
                 assert_eq!(source.as_ref(), b"body");
                 assert_eq!(source.as_ref().as_ptr(), pointer);
                 assert_eq!(budget.resident(), 4);
             }
-            let (result, hot) = Tracker::measure(|| source.try_consume(2));
+            let (result, hot) = Tracker::activity(|| source.try_consume(2));
             result.expect("two byte prefix fits");
-            assert_eq!(hot, [0; 4]);
+            hot.assert_idle();
             assert_eq!(source.as_ref(), b"dy");
             assert_eq!(source.as_ref().as_ptr(), pointer.wrapping_add(2));
             assert_eq!(budget.resident(), 4);

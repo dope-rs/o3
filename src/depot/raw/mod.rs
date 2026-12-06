@@ -1,11 +1,11 @@
 //! Shared storage proofs and operations that consume their exact owning capabilities.
 
-use std::{cell, marker, mem, num::NonZero, ops};
+use std::{cell, marker, mem, num::NonZero, ops, ptr};
 
 use crate::alloc::array;
 
 pub use proof::Proof;
-pub(in crate::depot) use proof::{ChainCount, Domain, Numeric, Sealed};
+pub(in crate::depot) use proof::{ChainCount, Numeric, Sealed};
 
 /// # Safety
 /// The output retains the source's ownership, lifetime, exact slot, state, and plane.
@@ -20,7 +20,7 @@ pub unsafe trait Project<K, P = ()> {
 
 use crate::depot::{
     arena::{
-        linked::{self, fifo, head},
+        linked::{self, head},
         pool::shared,
     },
     capacity,
@@ -44,8 +44,6 @@ impl crate::alloc::raw::Empty<capacity::Count> {
 pub unsafe trait Address: Copy + Eq {
     fn index(self) -> usize;
 }
-
-pub(super) type KeyDomain<K> = marker::PhantomData<(K, fn(K) -> K)>;
 
 /// # Safety
 /// Encodings exactly round-trip live identities and indices, excluding `VACANT`.
@@ -77,14 +75,6 @@ pub unsafe trait Link: Copy + Eq {
     unsafe fn some(item: Self::Item) -> Self;
 }
 
-pub(in crate::depot) fn inserted<L: Link, O, const FRONT: bool>(
-    proof: fifo::Insertion<O, L::Item, FRONT>,
-) -> (O, L, bool) {
-    let (owner, item, previous) = proof.into_inner();
-    // SAFETY: Insert retains this live item in its original link domain until publication.
-    (owner, unsafe { L::some(item) }, previous.is_none())
-}
-
 unsafe impl<Tag> Link for linked::raw::Index<Tag> {
     type Item = Self;
 
@@ -105,6 +95,12 @@ unsafe impl<Tag> Link for linked::raw::Index<Tag> {
 pub unsafe trait Source<P = ()>: Sized {
     type Key: Copy;
     fn key(&self) -> Self::Key;
+
+    fn into_live(self) -> Proof<(Self, Self::Key), Initialized<P>> {
+        let key = self.key();
+        // SAFETY: Source retains its initialized slot and operation in the consumed owner.
+        unsafe { Proof::new((self, key)) }
+    }
 }
 
 /// # Safety
@@ -125,6 +121,14 @@ pub unsafe trait Word: Copy + Eq {
 pub unsafe trait Words<W: bitmap::Width = usize> {
     type Plane: Copy;
     type Size: Copy + Into<u32>;
+
+    fn from_cells(cells: &[cell::Cell<W>]) -> &[bitmap::Word<W>]
+    where
+        Self: Sized,
+    {
+        // SAFETY: Word transparently wraps Cell<W>; these are the same initialized cells.
+        unsafe { &*(ptr::from_ref(cells) as *const [bitmap::Word<W>]) }
+    }
 
     fn shape(&self) -> bitmap::Shape<Self::Size, W>;
     fn words(&self, plane: Self::Plane) -> &[bitmap::Word<W>];
@@ -189,7 +193,9 @@ pub unsafe trait HeadPop<L: Link, I = ()>: Sized {
     /// # Safety
     /// This transition owns this exact current front and cannot reenter its head.
     unsafe fn apply(self, front: head::Front<'_, L>, input: I) -> Self::Output {
-        unsafe { front.pop(self, input) }
+        let (next, output) = unsafe { self.pop(front.item(), input) };
+        front.owner.0.set(next);
+        output
     }
 }
 
@@ -242,12 +248,6 @@ pub unsafe trait KeySource<P = ()> {
     fn fifo(&self) -> &keyed::Fifo<Self::Key, P>;
 }
 /// # Safety
-/// Shared traversal preserves membership, links and identities.
-/// Projection returns the exact initialized slot's link without changing or reentering the topology.
-pub unsafe trait KeyRead<P = ()>: KeySource<P> {
-    fn link(live: Proof<(&Self, Index), Initialized<P>>) -> &keyed::Link<Self::Key, P>;
-}
-/// # Safety
 /// Every FIFO edge is live in this exact owner; selection retains its exclusive authority.
 pub unsafe trait KeyPlane<P = ()>:
     KeySource<P, Key = <Self::Slot as KeyOwner<P>>::Key> + Sized
@@ -289,7 +289,7 @@ pub unsafe trait PoolInsert<'a, const TRACK: bool = true>: Sized {
     );
 }
 mod queues;
-pub(in crate::depot) use queues::{LaneStore, QueueBlock, QueueSlot};
+pub(in crate::depot) use queues::{QueueBlock, QueueSlot};
 mod slabslot;
 pub(in crate::depot) use slabslot::{SlabCapacity, SlabLinks, SlabSlot};
 mod indexed;

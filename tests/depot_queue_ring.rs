@@ -187,8 +187,7 @@ fn drops_wrapped_prefix() {
 
 #[test]
 fn rejects_reservation() {
-    let (pool, counts) = Tracker::measure(|| ring::Pool::<u8>::try_new(Count::EMPTY));
-    assert_eq!(counts, [0; 4]);
+    let pool = Tracker::assert_idle(|| ring::Pool::<u8>::try_new(Count::EMPTY));
     let pool = pool.expect("empty allocation");
     let error = pool.try_reserve();
     assert!(
@@ -243,7 +242,7 @@ fn rotates_reservations() {
         }
         let (retained, lease) = pool.take_front().expect("retained front");
         assert_eq!(Some(retained), model.pop_front());
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for step in 0..4096 {
                 let (value, slot) = pool.take_front().expect("queued front");
                 assert_eq!(Some(value), model.pop_front());
@@ -262,7 +261,6 @@ fn rotates_reservations() {
             assert_eq!(value, retained);
             lease.release();
         });
-        assert_eq!(counts, [0; 4]);
         while let Some((value, lease)) = pool.take_front() {
             assert_eq!(Some(value), model.pop_front());
             lease.release();

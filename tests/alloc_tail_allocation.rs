@@ -22,7 +22,7 @@ fn initializes_exact_tail() {
             let (memory, cold) = Tracker::measure(|| plan.try_allocate());
             assert_eq!(cold, [1, bytes, 0, 0]);
             let memory = memory.expect("header and exact tail allocation");
-            let (block, init) = Tracker::measure(|| {
+            let block = Tracker::assert_idle(|| {
                 memory.fill(
                     Header {
                         drops: &drops,
@@ -31,7 +31,6 @@ fn initializes_exact_tail() {
                     |_, index| Entry::new(index),
                 )
             });
-            assert_eq!(init, [0; 4]);
             let values = tail::raw::View::new(&block).as_slice();
             assert_eq!(values.len(), count);
             assert_eq!(values.as_ptr().addr() % 128, 0);
@@ -41,15 +40,7 @@ fn initializes_exact_tail() {
             }
             Tracker::begin()
         };
-        assert_eq!(
-            freed.finish(),
-            common::alloc::system::Activity {
-                allocations: 0,
-                allocated_bytes: 0,
-                deallocations: 1,
-                deallocated_bytes: bytes
-            }
-        );
+        freed.assert_freed(1, bytes);
         assert_eq!(drops.get(), Some(count + 1));
         assert_eq!(observed.get(), Some(Some(count)));
     }
@@ -58,9 +49,9 @@ fn initializes_exact_tail() {
 #[test]
 fn failure_is_inert() {
     let plan = tail::Plan::<Header<'_>, Entry<'_>>::fixed::<3>();
-    let (memory, activity) = Tracker::measure(|| Tracker::fail_after(0, || plan.try_allocate()));
+    let (memory, activity) = Tracker::activity(|| Tracker::fail_after(0, || plan.try_allocate()));
     assert!(matches!(memory, Err(alloc::Exhausted)));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]

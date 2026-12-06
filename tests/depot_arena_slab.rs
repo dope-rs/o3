@@ -3,9 +3,10 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{array, cell::Cell, hint, mem, pin::pin, ptr};
+use std::{array, cell::Cell, hint, mem, num::NonZero, pin::pin, ptr};
 
 use common::{Counted, alloc::system::Tracker};
+use o3::depot::arena::slab::entries::Interior;
 use o3::depot::{
     self,
     arena::slab::{
@@ -20,7 +21,7 @@ use o3::mem::slot;
 
 #[test]
 fn staging_is_unpublished() {
-    let slab = (slab::Cell::<u32, (), { u32::MAX }>::try_new(Count::new(1)))
+    let slab = (slab::Store::<u32, (), { u32::MAX }, 1, Interior>::try_new(Count::new(1)))
         .expect("the cell slab must admit one slot");
     assert_eq!(slab.capacity(), 1);
     let vacancy = (slab.vacancy()).expect("the initial slot is vacant");
@@ -111,7 +112,11 @@ fn parts_track_generation() {
     let edge = Parts::new(u32::MAX, epoch);
     assert_eq!(edge.index(), u32::MAX);
     assert!((edge.generation()) == (epoch));
+    assert_eq!(edge.into_raw().get(), 0x0000_0007_ffff_ffff);
     assert!((Parts::from_raw(edge.into_raw())) == (Some(edge)));
+    assert!(Parts::<MAX>::from_raw(NonZero::<u64>::MIN).is_none());
+    let beyond = NonZero::new(8_u64 << 32).expect("nonzero generation");
+    assert!(Parts::<MAX>::from_raw(beyond).is_none());
     const FIRST: Parts = Parts::new(0, Generation::<MAX>::MIN).widen();
     assert_eq!(FIRST.index(), 0);
     assert_eq!(FIRST.generation().get(), 1);
@@ -157,7 +162,7 @@ fn lookup_retains_storage() {
         vacant.commit(0);
         key
     };
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let entry = slab.try_occupied(key);
         let mut entry = entry.expect("external key must retain its original logical generation");
         for value in 0..1024 {
@@ -166,7 +171,6 @@ fn lookup_retains_storage() {
         }
         assert_eq!(entry.remove(), 1023);
     });
-    assert_eq!(hot, [0; 4]);
     let ((), freed) =
         Tracker::measure(move || assert_eq!(slab.len(), o3::depot::capacity::Count::EMPTY));
     assert_eq!(freed, [0, 0, 1, 112]);
@@ -177,7 +181,7 @@ fn retains_detached_owner() {
     let drops = Cell::new(Some(0));
     let mut slab = (external::Exclusive::<(u32, _), Generation>::try_new(capacity::Count::new(1)))
         .expect("one external slot must allocate");
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let vacant = slab.try_grant_in(0..1).expect("initial slot").reserve();
         let first = vacant.key();
         vacant.commit((1, Counted(&drops)));
@@ -225,7 +229,6 @@ fn retains_detached_owner() {
         assert_eq!(slab.len(), capacity::Count::EMPTY);
         assert!(matches!(slab.try_grant_in(0..1), Err(slab::Vacancy::Full)));
     });
-    assert_eq!(hot, [0; 4]);
     drop(slab);
     assert_eq!(drops.get(), Some(2));
 }
@@ -262,29 +265,23 @@ fn drops_before_recycle() {
     let drops = Cell::new(Some(0));
     let mut owner =
         pin!(slab::Pinned::<_, (), 2>::try_new(Count::new(1)).expect("one pinned slot"));
-    let key = owner
-        .as_mut()
-        .vacant()
+    let key = slab::raw::Anchored::vacant(owner.as_mut())
         .expect("vacant slot")
         .insert(Counted(&drops));
-    let mut entry = owner.as_mut().anchor(key.parts()).expect("pinned value");
+    let mut entry = slab::raw::Anchored::at(owner.as_mut(), key.parts()).expect("pinned value");
     // SAFETY: the pinned value is destroyed in place; its loan ends before recycling.
     unsafe {
         ptr::drop_in_place(entry.value().get_unchecked_mut());
         entry.release();
     }
     assert_eq!(drops.get(), Some(1));
-    assert!(owner.as_mut().anchor(key.parts()).is_none());
-    let next = owner
-        .as_mut()
-        .vacant()
+    assert!(slab::raw::Anchored::at(owner.as_mut(), key.parts()).is_none());
+    let next = slab::raw::Anchored::vacant(owner.as_mut())
         .expect("returned slot")
         .insert(Counted(&drops));
     assert_eq!(next.index(), key.index());
     assert_eq!(next.generation().get(), key.generation().get() + 1);
-    owner
-        .as_mut()
-        .anchor(next.parts())
+    slab::raw::Anchored::at(owner.as_mut(), next.parts())
         .expect("replacement")
         .discard();
     assert_eq!(drops.get(), Some(2));

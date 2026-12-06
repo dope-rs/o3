@@ -20,7 +20,7 @@ fn retains_key_and_plane() {
         .expect("initial direct slot must be vacant");
     vacant.insert(31);
     let mut count: usize = 5;
-    let (observed, delta) = Tracker::measure(|| {
+    let observed = Tracker::assert_idle(|| {
         // SAFETY: the checked insertion initialized this exact key in the retained table.
         let live: depot::raw::Proof<_, Initialized<Sent>> =
             unsafe { depot::raw::Proof::new((&mut table, key)) };
@@ -57,7 +57,6 @@ fn retains_key_and_plane() {
         vacant.insert(value);
         observed
     });
-    assert_eq!(delta, [0; 4]);
     assert!((observed, count) == (key, 6));
     assert_eq!(table.len(), 1);
     assert_eq!(table.get(key), Some(&42));
@@ -97,8 +96,7 @@ fn reports_observed_slot() {
     let mut table = direct::Table::try_new(capacity::Count::new(2)).expect("table allocates");
     let key = Id::try_new(0, 1).expect("identity components fit");
     let stale = Id::try_new(0, 2).expect("identity components fit");
-    assert!(table.entry_at(1).is_none());
-    assert!(table.entry_at(2).is_none());
+    assert!(table.values().next().is_none());
     {
         let occupied = table
             .select(key)
@@ -110,7 +108,7 @@ fn reports_observed_slot() {
         assert_eq!(*occupied.get(), 7);
     }
 
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         assert!(matches!(
             table.select(key),
             Ok(ControlFlow::Break(occupied))
@@ -149,7 +147,6 @@ fn reports_observed_slot() {
         assert_eq!(table.get(key), None);
         assert_eq!(table.get(stale), Some(&11));
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(table.len(), 1);
     assert_eq!(table.get(stale), Some(&11));
     assert_eq!(size_of::<direct::Error<Id<'_>>>(), 3 * size_of::<usize>());
@@ -160,7 +157,7 @@ fn retains_empty_domain() {
     let mut table = direct::Table::<Id<'_>, u64>::try_new(capacity::Count::EMPTY)
         .expect("empty domain allocates no storage");
     let wanted = Id::try_new(0, 1).expect("identity components fit");
-    let (error, counts) = Tracker::measure(|| {
+    let (error, counts) = Tracker::activity(|| {
         table
             .select(wanted)
             .err()
@@ -170,6 +167,6 @@ fn retains_empty_domain() {
         error,
         direct::Error::Outside { key, index: 0, capacity: 0 } if key == wanted
     ));
-    assert_eq!(counts, [0; 4]);
+    counts.assert_idle();
     assert!(table.is_empty());
 }

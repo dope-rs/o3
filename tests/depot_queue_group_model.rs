@@ -19,7 +19,7 @@ fn cancels_reservation() {
         (ledger.push_back(Index::at::<0>(), 7, 70)).is_ok(),
         "required fixture outcome"
     );
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let error = group::Batch::<_, 1, 3>::new(&mut ledger)
             .err()
             .expect("the batch must reject insufficient capacity");
@@ -30,7 +30,6 @@ fn cancels_reservation() {
             "queue group must fit its declared capacity"
         );
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(ledger.available(), 2);
     assert!(ledger.pop_front(Index::at::<0>()) == Some((7, 70)));
 }
@@ -55,30 +54,30 @@ fn models_root_changes() {
         match seed % 7 {
             0 if free >= 3 => {
                 let owners = [owner, owner ^ u64::MAX, owner].map(|owner| (lane, owner));
-                let (result, counts) = Tracker::measure(|| {
+                let (result, counts) = Tracker::activity(|| {
                     let batch = group::Batch::new(&mut ledger);
                     let batch = batch.expect("the prepared batch must be available");
                     batch.bind(owners)?.insert([step; 3]);
                     Ok::<(), group::Error<2>>(())
                 });
                 assert!((result).is_ok(), "required fixture outcome");
-                assert_eq!(counts, [0; 4]);
+                counts.assert_idle();
                 model[index].extend([owner, owner ^ u64::MAX, owner].map(|key| (key, step)));
             }
             1 if free != 0 => {
-                let (result, counts) = Tracker::measure(|| ledger.push_back(lane, owner, step));
+                let (result, counts) = Tracker::activity(|| ledger.push_back(lane, owner, step));
                 assert!((result).is_ok(), "required fixture outcome");
-                assert_eq!(counts, [0; 4]);
+                counts.assert_idle();
                 model[index].push_back((owner, step));
             }
             2 => {
-                let (taken, counts) = Tracker::measure(|| ledger.pop_front(lane));
+                let (taken, counts) = Tracker::activity(|| ledger.pop_front(lane));
                 assert_eq!(taken, model[index].pop_front());
-                assert_eq!(counts, [0; 4]);
+                counts.assert_idle();
             }
             3 => {
                 let expected = model[index].front().copied();
-                let ((), counts) = Tracker::measure(|| {
+                let ((), counts) = Tracker::activity(|| {
                     if let Some(taken) = ledger.bind_front(lane).map(group::Front::take) {
                         let (value, slot) = taken;
                         assert_eq!(Some(value), expected.map(|entry| entry.1));
@@ -90,7 +89,7 @@ fn models_root_changes() {
                 if step & 1 != 0 {
                     model[index].pop_front();
                 }
-                assert_eq!(counts, [0; 4]);
+                counts.assert_idle();
             }
             4 => {
                 let before = model[index].len();
@@ -98,7 +97,7 @@ fn models_root_changes() {
                     .iter()
                     .filter(|entry| entry.0 == owner)
                     .map(|entry| entry.1);
-                let (removed, counts) = Tracker::measure(|| {
+                let (removed, counts) = Tracker::activity(|| {
                     let mut removed = 0;
                     if let Some(mut drain) = drain::Drain::new(&mut ledger, owner, lane) {
                         while let Some(item) = drain.next_entry() {
@@ -111,10 +110,10 @@ fn models_root_changes() {
                 assert_eq!(expected.next(), None);
                 model[index].retain(|entry| entry.0 != owner);
                 assert_eq!(removed, before - model[index].len());
-                assert_eq!(counts, [0; 4]);
+                counts.assert_idle();
             }
             _ if free != 0 => {
-                let ((), counts) = Tracker::measure(|| {
+                Tracker::assert_idle(|| {
                     assert!(
                         group::Batch::<_, 2, 1>::new(&mut ledger)
                             .and_then(|batch| batch.bind([(lane, owner)]))
@@ -122,7 +121,6 @@ fn models_root_changes() {
                         "queue group must fit its declared capacity"
                     );
                 });
-                assert_eq!(counts, [0; 4]);
             }
             _ => {}
         }
@@ -154,7 +152,7 @@ fn retains_partial_drain() {
         (ledger.push_back(Index::at::<1>(), 7, 99)).is_ok(),
         "required fixture outcome"
     );
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut drain = drain::Drain::new(&mut ledger, 7, Index::at::<0>())
             .expect("the existing owner must bind once");
         let item = drain
@@ -170,7 +168,6 @@ fn retains_partial_drain() {
             .expect("the successor must retain its owner");
         assert_eq!(*item.get(), 11);
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(ledger.available(), 1);
     assert!(ledger.get(7, Index::at::<0>()) == Some(&11));
     assert!(ledger.get(7, Index::at::<1>()) == Some(&99));

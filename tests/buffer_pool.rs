@@ -2,10 +2,8 @@ pub mod common;
 
 use std::{array, num::NonZero};
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    buffer::pool::Reentrant,
-};
+use common::buffer::domain::Capacity;
+use common::{alloc::system::Tracker, buffer::pool::Reentrant};
 use o3::{
     alloc,
     buffer::{
@@ -32,16 +30,8 @@ fn recycles_pool_leases() {
             .write_slice(&block)
             .as_ref()
             .expect("required fixture outcome");
-        let pushed = buffer.write_byte(b'e');
-        let error = pushed.expect_err("full fixed buffer must reject another byte");
+        Capacity(0).rejects(buffer.write_byte(b'e'), 1);
         assert_eq!(buffer.as_ref(), block);
-        assert_eq!(
-            {
-                let (required, available) = error.into_parts();
-                (required.get(), available)
-            },
-            (1, 0)
-        );
         assert!(pool.acquire().is_none());
         drop(buffer);
     }
@@ -110,18 +100,16 @@ fn zero_slots_stays_empty() {
     let result = Layout::new(0, 8);
     let plan = result.expect("eight-byte slots must admit an empty pool");
     assert_eq!(plan.slots(), 0);
-    let (result, activity) = Tracker::activity(|| Growing::try_new(plan));
-    assert_eq!(activity, Activity::default());
+    let result = Tracker::assert_idle(|| Growing::try_new(plan));
     let pool = result.expect("an empty pool must require no slot group");
     let result = pool.try_acquire();
     let lease = result.expect("an empty pool acquisition must require no allocation");
     assert!(lease.is_none());
-    let ((), activity) = Tracker::activity(|| {
+    Tracker::assert_idle(|| {
         assert_eq!(pool.available(), 0);
         assert!(pool.is_full());
         assert!(pool.try_borrow().expect("empty borrowed pool").is_none());
     });
-    assert_eq!(activity, common::alloc::system::Activity::default());
 }
 
 #[test]
@@ -201,11 +189,8 @@ fn rejects_short_tail() {
     let source = buffer::raw::Slices::try_new([b"1234567".as_slice()])
         .expect("bounded copy source")
         .expect("nonempty copy source");
-    let (admitted, activity) = Tracker::usage(|| target.try_copy(source));
-    let result = admitted;
-    let error = result.expect_err("copy exceeds remaining capacity");
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room), (7, 6));
+    let (result, activity) = Tracker::usage(|| target.try_copy(source));
+    Capacity(6).rejects(result, 7);
     assert_eq!(activity, (0, 0));
     assert_eq!(pool.available(), 1);
 }
@@ -265,7 +250,7 @@ fn rolls_back_growth() {
         .expect("the initial growing-pool slot must be available without growth");
     let (growth, trace) = Tracker::activity(|| Tracker::fail_after(0, || growing.try_acquire()));
     assert!(matches!(growth, Err(alloc::Exhausted)));
-    assert!(trace == Activity::default());
+    trace.assert_idle();
 
     assert_eq!(lease.capacity().get(), 32);
     {
@@ -275,7 +260,7 @@ fn rolls_back_growth() {
     let (reused, trace) = Tracker::activity(|| growing.try_acquire());
     let reused = (reused).expect("reusing the released slot must not allocate");
     assert!(reused.is_some());
-    assert!(trace == Activity::default());
+    trace.assert_idle();
 }
 
 #[test]
@@ -328,10 +313,10 @@ fn borrows_across_growth() {
         .try_borrow()
         .expect("second warm slot")
         .expect("slot");
-    assert_eq!(warm.finish(), Activity::default());
+    warm.finish().assert_idle();
     let (failed, activity) = Tracker::activity(|| Tracker::fail_after(0, || growing.try_borrow()));
     assert!(matches!(failed, Err(alloc::Exhausted)));
-    assert_eq!(activity, Activity::default());
+    activity.assert_idle();
     assert_eq!(growing.available(), 3);
     assert!(!growing.is_full());
     let third = growing.try_borrow().expect("first growth").expect("slot");
@@ -350,7 +335,7 @@ fn borrows_across_growth() {
     assert_eq!(clone.as_ref(), b"body");
     drop(clone);
     assert!(!growing.is_full());
-    let ((), activity) = Tracker::activity(|| {
+    Tracker::assert_idle(|| {
         let span = growing
             .try_borrow()
             .expect("released warm slot")
@@ -358,7 +343,6 @@ fn borrows_across_growth() {
         assert_eq!(span.as_slice().as_ptr(), pointer);
         assert_eq!(growing.available(), 0);
     });
-    assert_eq!(activity, Activity::default());
     drop((second, third, fourth, fifth));
     assert_eq!(growing.available(), 5);
 }
@@ -374,7 +358,7 @@ fn rejects_warm() {
             Err(pool::GrowingError::Warm { requested: actual, maximum: limit })
                 if actual == request && limit as usize == maximum
         ));
-        assert_eq!(activity, Activity::default());
+        activity.assert_idle();
     }
 
     let plan = pool::Layout::new(2, 8).expect("bounded warm plan");

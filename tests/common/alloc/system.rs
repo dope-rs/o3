@@ -25,9 +25,28 @@ pub struct Activity {
     pub deallocated_bytes: usize,
 }
 
+impl Activity {
+    #[track_caller]
+    pub fn assert_idle(&self) {
+        assert_eq!(*self, Self::default());
+    }
+}
+
 pub struct Measurement([usize; 4], ThreadBound);
 
 impl Measurement {
+    #[track_caller]
+    pub fn assert_freed(self, count: usize, bytes: usize) {
+        assert_eq!(
+            self.finish(),
+            Activity {
+                deallocations: count,
+                deallocated_bytes: bytes,
+                ..Activity::default()
+            }
+        );
+    }
+
     pub fn finish(self) -> Activity {
         let [a, ab, d, db] = self.delta();
         Activity {
@@ -52,6 +71,13 @@ impl Tracker {
     pub fn measure<T>(run: impl FnOnce() -> T) -> (T, [usize; 4]) {
         let before = Self::begin();
         (run(), before.delta())
+    }
+
+    #[track_caller]
+    pub fn assert_idle<T>(run: impl FnOnce() -> T) -> T {
+        let (value, activity) = Self::activity(run);
+        activity.assert_idle();
+        value
     }
 
     pub fn activity<T>(run: impl FnOnce() -> T) -> (T, Activity) {

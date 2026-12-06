@@ -9,6 +9,7 @@ use crate::depot::{
         self, Plane, entries,
         key::{self, cycle, cycle::Policy},
     },
+    capacity,
     queue::links,
 };
 
@@ -181,7 +182,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
     pub(in crate::depot::arena::slab) unsafe fn publish<const STAGED: bool>(
         self,
     ) -> Entry<'a, T, MAX, M, N, S, true, STAGED> {
-        let pos = self.core().live.get();
+        let pos = self.core().live.get().raw();
         let slot = self.slot();
         // SAFETY: the retained reservation leaves room at the end of the live prefix.
         unsafe {
@@ -191,7 +192,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
                 .get_unchecked(pos as usize)
                 .set(mem::MaybeUninit::new(self.index().raw()))
         };
-        self.core().live.set(pos + 1);
+        self.core().live.set(capacity::Count::new(pos + 1));
         slot.metadata.position.set(pos);
         slot.metadata.state.set(M::TAKEN);
         self.phase()

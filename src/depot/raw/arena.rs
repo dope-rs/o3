@@ -109,7 +109,7 @@ impl<T, Tag> Arena<T, Tag> {
     /// # Safety
     /// `state` owns one acyclic live partition in this exact node set.
     pub unsafe fn iter<'a>(&'a self, state: &'a head::List<Tag>) -> linked::Iter<'a, T, Tag> {
-        unsafe { state.iter(&self.inner) }
+        unsafe { linked::Iter::new(&self.inner, state.first()) }
     }
 
     /// # Safety
@@ -118,7 +118,7 @@ impl<T, Tag> Arena<T, Tag> {
         &'a self,
         state: &'a mut head::List<Tag>,
     ) -> linked::raw::Cursor<'a, T, Tag> {
-        unsafe { state.cursor(&self.inner) }
+        unsafe { linked::raw::Cursor::new(&self.inner, state) }
     }
 
     /// # Safety
@@ -127,13 +127,13 @@ impl<T, Tag> Arena<T, Tag> {
         &'a self,
         state: &'b mut head::List<Tag>,
     ) -> Option<linked::raw::Entry<'a, 'b, T, Tag>> {
-        unsafe { state.front_entry(&self.inner) }
+        unsafe { linked::raw::Entry::new(&self.inner, state) }
     }
 
     /// # Safety
     /// `state` owns one acyclic live partition in this exact node set.
     pub unsafe fn pop_front(&self, state: &mut head::List<Tag>) -> Option<T> {
-        Some(unsafe { state.front_entry(&self.inner) }?.pop())
+        Some(unsafe { self.front_entry(state) }?.pop())
     }
 
     /// # Safety

@@ -35,7 +35,7 @@ fn destinations_are_exact() {
         })
         .move_to_back(ready);
 
-    let (removed, counts) = Tracker::measure(|| {
+    let removed = Tracker::assert_idle(|| {
         let mut front = table.front(ready).expect("ready lane has its first entry");
         let value = front.get_mut();
         assert_eq!(value.value, 7);
@@ -62,21 +62,18 @@ fn destinations_are_exact() {
             .expect("waiting lane retains its first entry");
         front.remove().value
     });
-
-    assert_eq!(counts, [0; 4]);
     assert_eq!(removed, 9);
     assert!(table.is_vacant(ready));
     assert!(table.is_vacant(waiting));
     assert!(table.entry(second).map(|entry| entry.lane()) == Some(None));
     assert!(table.try_vacant(first).is_ok());
     assert_eq!(drops.get(), Some(1));
-    let (seen, counts) = Tracker::measure(|| {
+    let seen = Tracker::assert_idle(|| {
         let entry = table
             .entry(second)
             .expect("the retained key must remain occupied");
         entry.remove().value
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(seen, 11);
     assert_eq!(drops.get(), Some(2));
 }

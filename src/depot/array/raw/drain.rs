@@ -33,7 +33,7 @@ impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
         self.len
     }
 
-    pub(in crate::depot) fn as_slice(&self) -> &[T] {
+    pub fn as_slice(&self) -> &[T] {
         // SAFETY: the cursor owns exactly len initialized elements starting at first.
         unsafe { slice::from_raw_parts(self.first.as_ptr(), self.len) }
     }

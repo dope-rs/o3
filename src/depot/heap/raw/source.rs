@@ -56,7 +56,7 @@ pub unsafe trait Source: Sized {
             value,
             position,
         };
-        unsafe { hole.up(|owner, position, value| owner.compare(position, value)) };
+        unsafe { hole.up::<false>(position) };
         let position = hole.position;
         unsafe { hole.commit::<true>() };
         position
@@ -85,16 +85,12 @@ pub unsafe trait Source: Sized {
         };
         if UPDATE {
             match order {
-                cmp::Ordering::Less => unsafe {
-                    hole.up(|owner, position, value| owner.compare(position, value))
-                },
-                cmp::Ordering::Greater => unsafe {
-                    hole.down(len, |owner, position, value| owner.compare(position, value))
-                },
+                cmp::Ordering::Less => unsafe { hole.up::<false>(len) },
+                cmp::Ordering::Greater => unsafe { hole.down::<false>(len) },
                 cmp::Ordering::Equal => {}
             }
         } else {
-            unsafe { hole.repair(len, |owner, position, value| owner.compare(position, value)) };
+            unsafe { hole.repair::<false>(len) };
         }
         let end = hole.position;
         if !UPDATE || end != position {
@@ -123,7 +119,7 @@ pub unsafe trait Source: Sized {
         };
         // SAFETY: the tail stays initialized outside the active tree until its final move.
         unsafe {
-            hole.repair(tail, |owner, position, _| owner.compare_at(tail, position));
+            hole.repair::<true>(tail);
             hole.shift(tail);
             *hole.owner.len_mut() = tail as u32;
         }
