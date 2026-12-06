@@ -1,6 +1,5 @@
 use crate::base::num;
 use crate::depot::arena::slab::external::errors;
-use crate::depot::arena::slab::external::shared;
 use std::{convert, marker};
 
 use crate::depot::{
@@ -8,6 +7,8 @@ use crate::depot::{
     index::Initialized,
     queue::links,
 };
+
+type Live<S, P> = crate::depot::raw::Proof<(S, links::Index), Initialized<P>>;
 
 /// One stamped live slot retaining its exclusive value loan.
 pub struct Occupied<
@@ -54,12 +55,7 @@ impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Occupied<'a, T,
 impl<'a, T, G: num::Step, Tag, const N: usize>
     Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>
 {
-    pub fn from_live<P>(
-        live: crate::depot::raw::Proof<
-            (&'a mut external::Exclusive<T, G, Tag, N>, links::Index),
-            Initialized<P>,
-        >,
-    ) -> Self {
+    pub fn from_live<P>(live: Live<&'a mut external::Exclusive<T, G, Tag, N>, P>) -> Self {
         let (owner, index) = live.into_inner();
         // SAFETY: this original proof retains the exclusive initialized stamped slot.
         Self::new(unsafe { owner.core.project(index) })
@@ -77,7 +73,7 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
         &mut self.entry.into_mut().value
     }
 
-    pub fn project<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>) -> &T {
+    pub fn project<P>(live: Live<&Self, P>) -> &T {
         let (owner, index) = live.into_inner();
         // SAFETY: this initialized neighbor stays in the same exclusive root loan.
         &unsafe { owner.entry.core().read(index) }.value
@@ -95,10 +91,7 @@ impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> 
     }
 
     pub fn allocated(
-        proof: crate::depot::raw::Proof<
-            (&'a shared::Storage<T, G, Tag>, u32),
-            Initialized<entries::Allocated>,
-        >,
+        proof: external::Allocated<'a, T, G, Tag>,
     ) -> Result<Self, lookup::Error<(), convert::Infallible>> {
         let (owner, index) = proof.into_inner();
         // SAFETY: the original allocated proof retains this exact backing slot.
@@ -108,10 +101,7 @@ impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> 
     }
 
     pub fn try_bound(
-        proof: crate::depot::raw::Proof<
-            (&'a shared::Storage<T, G, Tag>, u32),
-            Initialized<entries::Allocated>,
-        >,
+        proof: external::Allocated<'a, T, G, Tag>,
         epoch: G,
     ) -> Result<Self, errors::Lookup<G, Tag, ()>> {
         let (owner, index) = proof.into_inner();

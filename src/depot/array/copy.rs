@@ -106,6 +106,12 @@ impl<T: Copy, const N: usize> Vec<T, N> {
     }
 }
 
+impl<T: Copy, const N: usize> Default for Vec<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Copy, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
         let mut prefix = Self::new();

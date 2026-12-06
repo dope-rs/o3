@@ -7,36 +7,27 @@ use crate::depot::{
     },
     queue::links,
 };
-use crate::mem::Rejected;
-use std::{convert, marker, mem, mem::MaybeUninit, ops, pin::Pin, ptr};
+use std::{marker, mem, mem::MaybeUninit, ops, pin::Pin, ptr};
+mod core;
 mod entry;
 mod free;
 mod occupied;
 mod position;
+pub(in crate::depot) use core::Core;
 pub(in crate::depot) use entry::Entry;
 pub(in crate::depot::arena::slab) use free::Free;
 pub use occupied::Occupied;
 pub(in crate::depot) use position::Position;
 
-pub(in crate::depot::arena::slab) fn values_mut<
-    T,
-    const MAX: u32,
-    M: entries::Mode,
-    const N: usize,
-    S: slab::Storage,
->(
-    core: &mut entries::Core<T, MAX, M, N, S>,
-) -> impl Iterator<Item = &mut T> {
-    use slab::Plane;
-    let slots = core.slots.as_ref();
-    // SAFETY: the exclusive core owns each initialized dense position exactly once.
-    let dense = unsafe { core.slots.tail().get_unchecked(..core.len().get()) };
-    dense.iter().map(move |position| unsafe {
-        &mut *slots
-            .get_unchecked(position.get().assume_init() as usize)
-            .value_ptr()
-    })
-}
+type Split<'a, T, Tag, const MAX: u32, const N: usize> = position::Lookup<
+    (
+        Vacant<'a, T, Tag, MAX, entries::Exclusive, N, false>,
+        Occupied<'a, T, Tag, MAX, entries::Exclusive, N, false>,
+    ),
+    Tag,
+    MAX,
+    entries::Exclusive,
+>;
 
 /// One unissued physical reservation.
 pub struct Vacant<
@@ -121,16 +112,7 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Vacant<'a, T, Tag, MAX, entries
         Some(Self::new(owner.core.in_range(range)?))
     }
 
-    pub fn try_split(
-        self,
-        key: key::Handle<Tag, MAX>,
-    ) -> Result<
-        (
-            Vacant<'a, T, Tag, MAX, entries::Exclusive, N, false>,
-            Occupied<'a, T, Tag, MAX, entries::Exclusive, N, false>,
-        ),
-        Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>,
-    > {
+    pub fn try_split(self, key: key::Handle<Tag, MAX>) -> Split<'a, T, Tag, MAX, N> {
         let entry = slab::raw::Position::try_key(self.entry.core(), key)?;
         Ok((Vacant::new(self.entry), Occupied::new(entry.take())))
     }
@@ -175,8 +157,9 @@ impl<'a, T, Tag, const MAX: u32> Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, 
     /// This unchanged owner has a free slot; no lookup may borrow or publish the reservation.
     pub unsafe fn claim(owner: &'a slab::Store<T, Tag, MAX>) -> Self {
         let head = &owner.core.heads[0];
-        let index = head.get();
-        Self::new(unsafe { owner.core.head_at(head, index) })
+        // SAFETY: the original owner's nonempty head proves the index is not the sentinel.
+        let index = unsafe { links::Index::new_raw(head.get()) };
+        Self::new(unsafe { Free::take_head(&owner.core, head, index) })
     }
 }
 impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
@@ -331,7 +314,7 @@ pub struct Retirement<
     S: slab::Storage,
     const LIVE: bool,
 > {
-    core: &'a entries::Core<T, MAX, M, N, S>,
+    core: &'a Core<T, MAX, M, N, S>,
     index: links::Index,
     slot: &'a slab::Slot<T, MAX, M>,
 }
@@ -398,10 +381,10 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
         unsafe {
             slot.set_links(depot::raw::SlabLinks {
                 next: head,
-                prev: entries::NONE,
+                prev: links::Index::END,
             });
             slot.metadata.state.set(slab::State::Free);
-            if head != entries::NONE {
+            if head != links::Index::END {
                 self.core
                     .slots
                     .as_ref()

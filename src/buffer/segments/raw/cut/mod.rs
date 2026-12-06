@@ -130,10 +130,7 @@ impl<'d, const N: usize> Cut<'_, 'd, N> {
                 }
                 if selected.prefix.rest.get() == 1 {
                     let row = unsafe { key.index() };
-                    let split = match cut {
-                        Some(split) => Some(split.take()),
-                        None => None,
-                    };
+                    let split = cut.map(prefix::Split::take);
                     let (rest, vacancy) =
                         unsafe { linked::raw::Live::detached(&input.nodes, selected.prefix.next) }
                             .take();
@@ -255,11 +252,10 @@ impl<'a, 'd, const N: usize> Cut<'a, 'd, N> {
         let detail = match &mut source.state {
             super::State::Contiguous { owner, .. } => {
                 if N == 1 {
-                    let value =
-                        Charge::from_owner(amount.get(), buffer::Residency::resident(owner));
-                    for item in &mut charge {
-                        *item = value;
-                    }
+                    charge.fill(Charge::from_owner(
+                        amount.get(),
+                        buffer::Residency::resident(owner),
+                    ));
                 }
                 Detail { contiguous: amount }
             }

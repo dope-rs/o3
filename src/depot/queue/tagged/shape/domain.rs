@@ -36,7 +36,9 @@ impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Clone
 
 impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<H, C, L> {
     fn admit(self) -> Result<Self, Error<C, L>> {
-        let Self { capacity, lanes, .. } = self;
+        let Self {
+            capacity, lanes, ..
+        } = self;
         if u64::from(capacity.count().raw()) + u64::from(lanes.count().raw())
             > u64::from(u32::MAX) + 1
         {
@@ -129,7 +131,8 @@ impl<C: crate::depot::raw::Count, const N: usize> Domain<[links::raw::Chain; N],
     /// Allocates detached hooks at their final addresses; payloads remain uninitialized.
     pub fn allocate<T>(
         self,
-    ) -> Result<array::raw::Block<lanes::Value<T>, Self, [links::raw::Chain; N]>, alloc::Error> {
+    ) -> Result<array::raw::Block<lanes::Value<T>, Self, [links::raw::Chain; N]>, alloc::Error>
+    {
         let mut block = array::raw::Block::<mem::MaybeUninit<lanes::Value<T>>, _, _>::try_new(
             self,
             [const { links::raw::Chain::new() }; N],

@@ -3,7 +3,7 @@ use std::mem;
 use crate::depot::{
     map,
     queue::{
-        indexed::fifo::store::{Node, Selected, Store},
+        indexed::fifo::store::{Membership, Node, Selected, Store},
         links,
     },
 };
@@ -125,7 +125,7 @@ impl<'a, T, P, const N: usize> Entry<'a, T, P, N> {
     /// The original exclusive root loan keeps this membership stable until the plane is consumed.
     pub(in crate::depot::queue::indexed) unsafe fn classify<const Q: usize>(
         self,
-    ) -> map::Entry<Plane<'a, T, P, N, Q, true>, Plane<'a, T, P, N, Q, false>> {
+    ) -> Membership<'a, T, P, N, Q> {
         if self.is_linked::<Q>() {
             map::Entry::Occupied(Plane(self))
         } else {
@@ -209,9 +209,7 @@ impl<P, const N: usize> Resident<'_, P, N> {
         &mut unsafe { self.store.block.get_unchecked_mut(self.index) }.state
     }
 
-    pub fn plane<const Q: usize>(
-        &mut self,
-    ) -> map::Entry<Plane<'_, (), P, N, Q, true>, Plane<'_, (), P, N, Q, false>> {
+    pub fn plane<const Q: usize>(&mut self) -> Membership<'_, (), P, N, Q> {
         // SAFETY: the same exclusive root retains this slot; no resident loan escapes here.
         unsafe {
             Entry {

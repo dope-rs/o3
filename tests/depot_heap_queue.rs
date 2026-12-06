@@ -30,12 +30,12 @@ fn keeps_two_orders() {
             let mut pass = queue.sweep();
             assert_eq!(pass.len(), 3);
             for (priority, expected) in [(30, "a"), (10, "b"), (20, "c")] {
-                let mut front = pass.next().expect("initial cardinality");
+                let mut front = pass.next_entry().expect("initial cardinality");
                 assert_eq!(*front.priority(), priority);
                 assert_eq!(front.get_mut().as_str(), expected);
                 front.rotate();
             }
-            assert!(pass.next().is_none());
+            assert!(pass.next_entry().is_none());
         }
         let b = queue
             .remove_min(&10)
@@ -45,24 +45,24 @@ fn keeps_two_orders() {
             let mut pass = queue.sweep();
             assert_eq!(pass.len(), 2);
             let a = pass
-                .next()
+                .next_entry()
                 .expect("first admitted head")
                 .remove()
                 .into_inner();
-            let mut second = pass.next().expect("remaining admitted head");
+            let mut second = pass.next_entry().expect("remaining admitted head");
             assert_eq!(second.get_mut().as_str(), "c");
             second.rotate();
-            assert!(pass.next().is_none());
+            assert!(pass.next_entry().is_none());
             a
         };
         let c = queue
             .sweep()
-            .next()
+            .next_entry()
             .expect("rotated survivor")
             .remove()
             .into_inner();
-        assert_eq!(queue.len(), 0);
-        assert!(queue.sweep().next().is_none());
+        assert!(queue.is_empty());
+        assert!(queue.sweep().next_entry().is_none());
         [a, b, c]
     });
     assert_eq!(counts, [0; 4]);
@@ -76,15 +76,13 @@ fn retires_once() {
     let mut queue = Min::try_new(Count::new(3)).expect("shared allocation");
     for (priority, value) in [(30, 3), (10, 1), (20, 2)] {
         let mut entry = queue.vacant().expect("admitted free slot");
-        let mut slot = entry.slot();
-        let value = slot.get_mut().write(common::Owner {
+        let address = ptr::from_mut(entry.slot().get_mut().write(common::Owner {
             value,
             drops: Counted(&values),
-        });
+        }));
         if priority == 10 {
-            selected = value as *mut _;
+            selected = address;
         }
-        drop(slot);
         unsafe { entry.publish(priority) };
     }
     let mut removed = queue.remove_min(&10).expect("known minimum");

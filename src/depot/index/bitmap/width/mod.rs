@@ -9,7 +9,7 @@ pub trait Width:
     + Not<Output = Self>
     + Shl<usize, Output = Self>
 {
-    const BITS: u32 = Self::MAX.get().ilog2() + 1;
+    const BITS: u32 = Self::MAX.ilog2() + 1;
 }
 
 impl Width for usize {}

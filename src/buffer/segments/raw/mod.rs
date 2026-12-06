@@ -226,6 +226,12 @@ impl<'d> Retained<'d> {
     }
 }
 
+impl Default for Retained<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Retained<'_> {
     fn drop(&mut self) {
         if let Some(pool) = self.pool() {
@@ -261,6 +267,10 @@ impl<'pool, 'd> Partition<'pool, 'd> {
 
     pub fn len(&self) -> usize {
         unsafe { self.root.len(&self.key) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.key.is_empty()
     }
 
     pub fn chunks(&self) -> Cursor<'_, 'd, Infallible> {

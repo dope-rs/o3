@@ -49,8 +49,7 @@ impl<'a> TryFrom<&'a mut [MaybeUninit<u8>]> for Value<&'a mut [MaybeUninit<u8>]>
 impl<'d, L: provided::raw::Layout> provided::Mutable<'d>
     for Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
 {
-    type Account =
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
+    type Account = Value<account::Bytes<'d, L>>;
     type Frozen = Value<storage::Shared<provided::raw::Owner<'d, L>>>;
     type Prefix<'a>
         = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
@@ -126,8 +125,7 @@ impl<T: buffer::Residency> buffer::Residency for Value<T> {
 impl<'d, L: provided::raw::Layout> provided::Frozen<'d>
     for Value<storage::Shared<provided::raw::Owner<'d, L>>>
 {
-    type Account =
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
+    type Account = Value<account::Bytes<'d, L>>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
@@ -139,27 +137,18 @@ impl<'d, L: provided::raw::Layout> Value<storage::Shared<provided::raw::Owner<'d
         &self,
         range: ops::Range<usize>,
         budget: &resident::Budget<'d>,
-    ) -> Result<
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
-        account::Error,
-    > {
+    ) -> Result<Value<account::Bytes<'d, L>>, account::Error> {
         Ok(Value(self.0.try_get(range, budget)?))
     }
 }
 
-impl<L: provided::raw::Layout> Default
-    for Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'_, L>>>>>
-{
+impl<L: provided::raw::Layout> Default for Value<account::Bytes<'_, L>> {
     fn default() -> Self {
-        Value(storage::Shared::<
-            Option<mem::raw::Owner<provided::raw::Registration<'_, L>>>,
-        >::new())
+        Value(account::Bytes::<'_, L>::new())
     }
 }
 
-impl<'d, L: provided::raw::Layout>
-    Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>
-{
+impl<'d, L: provided::raw::Layout> Value<account::Bytes<'d, L>> {
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Value(self.0.try_clone()?))
     }
@@ -192,20 +181,8 @@ impl Source for Value<&[u8]> {}
 
 const _: () = {
     assert!(size_of::<Value<&[u8]>>() == 2 * size_of::<usize>());
-    assert!(
-        size_of::<
-            Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'static>>>>>,
-        >() == 3 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<
-            Option<
-                Value<
-                    storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'static>>>>,
-                >,
-            >,
-        >() == 3 * size_of::<usize>()
-    );
+    assert!(size_of::<Value<account::Bytes<'static>>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Option<Value<account::Bytes<'static>>>>() == 3 * size_of::<usize>());
 };
 
 // SAFETY: this selected bounded slice copies its bytes without retaining a source edge.
@@ -272,8 +249,7 @@ where
 impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
     for Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    type Account =
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
+    type Account = Value<account::Bytes<'d, L>>;
     type Frozen = Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>;
     type Prefix<'b>
         = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
@@ -288,8 +264,7 @@ impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
 impl<'a, 'd, L: provided::raw::Layout> provided::Frozen<'d>
     for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>
 {
-    type Account =
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>;
+    type Account = Value<account::Bytes<'d, L>>;
 
     fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
@@ -346,18 +321,8 @@ impl<T: AsRef<[u8]>> Value<T> {
 
 impl<T> Source for buffer::View<'_, Value<T>> {}
 
-impl<'d, L: provided::raw::Layout>
-    buffer::View<
-        '_,
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
-    >
-{
-    pub fn try_retain(
-        self,
-    ) -> Result<
-        Value<storage::Shared<Option<mem::raw::Owner<provided::raw::Registration<'d, L>>>>>,
-        rc::Error,
-    > {
+impl<'d, L: provided::raw::Layout> buffer::View<'_, Value<account::Bytes<'d, L>>> {
+    pub fn try_retain(self) -> Result<Value<account::Bytes<'d, L>>, rc::Error> {
         Ok(Value(
             buffer::View {
                 source: &self.source.0,

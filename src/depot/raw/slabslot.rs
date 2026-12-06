@@ -6,7 +6,7 @@ use crate::{
     alloc,
     base::num,
     depot::{
-        arena::slab::{self, entries, external, key::cycle},
+        arena::slab::{self, external, key::cycle},
         capacity,
         queue::links,
     },
@@ -41,7 +41,7 @@ impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
             metadata: SlabMetadata {
                 state: cell::Cell::new(slab::State::Free),
                 generation: cell::Cell::new(epoch),
-                position: cell::Cell::new(entries::NONE),
+                position: cell::Cell::new(links::Index::END),
             },
             data: cell::UnsafeCell::new(Data {
                 links: SlabLinks { next, prev },
@@ -93,8 +93,10 @@ impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
 
 pub(in crate::depot) struct SlabCapacity<T, G: Copy, B: Copy, R: Copy> {
     pub(in crate::depot) count: capacity::Count,
-    slot: marker::PhantomData<fn() -> SlabSlot<T, G, B, R>>,
+    slot: SlotMarker<SlabSlot<T, G, B, R>>,
 }
+
+type SlotMarker<S> = marker::PhantomData<fn() -> S>;
 
 impl<T, G: Copy, B: Copy, R: Copy> SlabCapacity<T, G, B, R> {
     pub(in crate::depot) fn new(count: capacity::Count) -> Result<Self, alloc::Overflow> {

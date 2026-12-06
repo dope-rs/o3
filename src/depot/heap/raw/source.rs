@@ -10,6 +10,10 @@ pub unsafe trait Source: Sized {
 
     fn len(&self) -> u32;
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// # Safety
     /// Restore the initialized prefix and reverse map before releasing this loan.
     unsafe fn len_mut(&mut self) -> &mut u32;

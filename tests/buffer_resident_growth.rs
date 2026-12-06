@@ -116,8 +116,7 @@ fn refunds_charge() {
             let mut charge = budget.try_charge(8).expect("peak admission");
             let output = charge.try_split(4).expect("output debit");
             let error = Tracker::fail_after(0, || storage::Owned::try_charge(output))
-                .err()
-                .expect("allocation failure");
+                .expect_err("allocation failure");
             assert_eq!(error, storage::AllocError::Exhausted(alloc::Exhausted));
             assert_eq!((charge.capacity(), budget.resident()), (4, 4));
             let owner = storage::Owned::try_charge(charge).expect("remaining debit");
@@ -133,9 +132,7 @@ fn refunds_charge() {
         .try_scope(|budget| {
             let charge = budget.try_charge(capacity).expect("wide debit");
             let (error, allocs) = Tracker::count(|| {
-                storage::Owned::try_charge(charge)
-                    .err()
-                    .expect("capacity representation")
+                storage::Owned::try_charge(charge).expect_err("capacity representation")
             });
             assert!(matches!(error, storage::AllocError::Capacity(error) if {
                 let (required, room) = error.into_parts();

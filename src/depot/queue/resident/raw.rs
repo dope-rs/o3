@@ -1,6 +1,6 @@
 //! Unsafe boundary for borrowed resident nodes and their stable hooks.
 
-use std::{cell, convert::Infallible, mem, num, ops, ptr};
+use std::{cell, convert::Infallible, marker::PhantomData, mem, num, ops, ptr};
 
 use crate::{
     alloc,
@@ -228,6 +228,7 @@ pub(super) struct Binding<'a, T> {
     owner: &'a T,
     index: links::Index,
     lane: links::Index,
+    target: PhantomData<cell::Cell<&'a T>>,
 }
 
 impl<'a, W, L, G, P: Grant> Binding<'a, Lanes<W, L, G, P>> {
@@ -293,6 +294,7 @@ impl<'a, W, L, G, P: Grant> Binding<'a, Lanes<W, L, G, P>> {
                     owner: lane.owner,
                     index: view.key,
                     lane: lane.index,
+                    target: PhantomData,
                 });
                 view
             }

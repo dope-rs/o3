@@ -9,7 +9,11 @@ pub struct Frame<'frame, 'pool> {
 
 impl Frame<'_, '_> {
     pub fn len(&self) -> usize {
-        self.payload.len() + self.prefix as usize + self.suffix as usize
+        self.payload_end() + self.suffix as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn payload_end(&self) -> usize {

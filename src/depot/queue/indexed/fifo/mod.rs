@@ -4,10 +4,9 @@ use crate::depot::map::Entry;
 
 use crate::depot::{
     capacity,
-    index::Initialized,
     queue::{
         self,
-        indexed::{exact, fifo},
+        indexed::{Live, exact, fifo},
         links,
     },
 };
@@ -87,11 +86,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         self.store.queue::<0>().chain().is_empty()
     }
 
-    pub fn entry(
-        &mut self,
-        index: I,
-    ) -> Option<Entry<store::Plane<'_, T, (), 1, 0, true>, store::Plane<'_, T, (), 1, 0, false>>>
-    {
+    pub fn entry(&mut self, index: I) -> Option<store::Membership<'_, T, (), 1, 0>> {
         let slot = self.store.get(index.into_raw() as usize)?;
         // SAFETY: the original exclusive FIFO loan retains this plane until the result is consumed.
         Some(unsafe { slot.classify::<0>() })
@@ -135,9 +130,7 @@ impl<T: Copy + Eq, I: crate::depot::raw::Compact> fifo::List<T, I> {
     }
 
     /// Removes the head while retaining its original physical-slot admission.
-    pub fn pop(
-        &mut self,
-    ) -> Option<(crate::depot::raw::Proof<(&mut Self, I), Initialized<()>>, T)> {
+    pub fn pop(&mut self) -> Option<(Live<&mut Self, I>, T)> {
         let (index, value) = self.pop_head()?;
         // SAFETY: the retained owner still contains the exact initialized physical node.
         Some((

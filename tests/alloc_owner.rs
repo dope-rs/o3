@@ -323,9 +323,10 @@ fn block_vec_layouts() {
         assert_eq!(zst.as_ptr().addr() % mem::align_of::<AlignedZst>(), 0);
         assert_eq!((zst.len(), zst.capacity()), (7, usize::MAX));
 
-        let maximum = array::raw::Block::<mem::MaybeUninit<AlignedZst>, usize>::try_new(usize::MAX, ())
-            .expect("maximum zero-sized backing")
-            .into_vec();
+        let maximum =
+            array::raw::Block::<mem::MaybeUninit<AlignedZst>, usize>::try_new(usize::MAX, ())
+                .expect("maximum zero-sized backing")
+                .into_vec();
         assert_eq!(
             (maximum.len(), maximum.capacity()),
             (usize::MAX, usize::MAX)

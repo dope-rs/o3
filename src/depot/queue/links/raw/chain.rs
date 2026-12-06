@@ -59,7 +59,10 @@ impl<C: depot::raw::ChainCount> Chain<C> {
     /// Distinguishes the first insertion from an already active chain.
     /// # Safety
     /// The detached hook and this chain's reciprocal tail belong to the same store.
-    pub(in crate::depot) unsafe fn push<const PLANE: usize, H: depot::raw::Hooks<PLANE> + ?Sized>(
+    pub(in crate::depot) unsafe fn push<
+        const PLANE: usize,
+        H: depot::raw::Hooks<PLANE> + ?Sized,
+    >(
         &self,
         hooks: &H,
         vacant: links::Detached<'_>,

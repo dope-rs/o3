@@ -49,6 +49,9 @@ pub struct Indexed;
 /// An initialized slot absent from its resident directory.
 pub struct Staged;
 
+pub(in crate::depot::arena::hash) type Reservation<E, Tag> =
+    Result<map::Vacancy<E, u64>, (E, key::Handle<runtime::Domain<Tag>>)>;
+
 impl<'a, T, Tag> entry::Live<'a, T, Tag, Occupied> {
     /// Points to this live row without borrowing any field of the value.
     pub fn as_ptr(&self) -> *mut T {
@@ -89,11 +92,7 @@ const _: () = {
 };
 
 impl<'a, T, Tag> Live<'a, T, Tag, Staged> {
-    pub fn try_reserve<Q: Eq + ?Sized>(
-        self,
-        hash: u64,
-        key: &Q,
-    ) -> Result<map::Vacancy<Self, u64>, (Self, key::Handle<runtime::Domain<Tag>>)>
+    pub fn try_reserve<Q: Eq + ?Sized>(self, hash: u64, key: &Q) -> Reservation<Self, Tag>
     where
         T: AsRef<Q>,
     {

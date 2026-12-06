@@ -128,13 +128,15 @@ fn reuse_keeps_membership() {
 
     let entry =
         set::Set::try_entry(unsafe { Proof::new((&mut owner, old)) }).expect("first generation");
-    let admitted = entry.try_reuse()
+    let admitted = entry
+        .try_reuse()
         .map_err(|entry| entry.key())
         .expect("successor");
     forget(admitted);
     let entry = set::Set::try_entry(unsafe { Proof::new((&mut owner, old)) })
         .expect("abandoned admitted preserves identity");
-    let reuse = entry.try_reuse()
+    let reuse = entry
+        .try_reuse()
         .map_err(|entry| entry.key())
         .expect("successor");
     assert_eq!(reuse.key(), old);
@@ -144,7 +146,8 @@ fn reuse_keeps_membership() {
     assert_eq!(key.generation().get(), 2);
     assert_eq!(old_drop.get(), Some(0));
     drop(prior);
-    let retained = last.try_reuse()
+    let retained = last
+        .try_reuse()
         .err()
         .expect("terminal generation returns its owner");
     assert_eq!(retained.key(), key);

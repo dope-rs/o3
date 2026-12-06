@@ -65,7 +65,7 @@ fn preserves_copy_failure() {
             let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
             retain.try_bind(budget).expect("copy authority");
             let copy = retain.try_copy(b"abc").expect("initial copy");
-            let failure = retain.try_copy(b"de").err().expect("resident limit");
+            let failure = retain.try_copy(b"de").expect_err("resident limit");
             let cause = match failure {
                 hold::CopyError::Resident(resident::AllocError::Budget(cause)) => Some(cause),
                 _ => None,
@@ -161,10 +161,7 @@ fn narrows_borrowed_bytes() {
                 .expect("borrowed projection must fit");
             assert_eq!(part.as_ref(), b"scoped");
             assert_eq!(part.resident(), 0);
-            let scoped = scoped
-                .try_detach()
-                .err()
-                .expect("borrowed owner stays bound");
+            let scoped = scoped.try_detach().expect_err("borrowed owner stays bound");
             assert_eq!(scoped.as_ref().as_ptr(), ptr);
             let owner = storage::Shared::try_copy(scoped.as_ref()).expect("copy borrowed owner");
             assert_eq!(owner.as_ref(), bytes);

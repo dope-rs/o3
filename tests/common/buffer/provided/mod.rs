@@ -86,9 +86,8 @@ unsafe impl native::raw::Context for Native {
         NonZero::<u32>::MIN.saturating_add(3)
     }
 
-    unsafe fn project(&self, bid: u16, len: usize) -> &mut [u8] {
-        // SAFETY: native admission bounds BID and len and grants this cell exclusively.
-        unsafe { (&mut *self.0.get_unchecked(usize::from(bid)).get()).get_unchecked_mut(..len) }
+    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
+        UnsafeCell::raw_get(self.0.as_ptr().wrapping_add(usize::from(bid))).cast()
     }
 }
 

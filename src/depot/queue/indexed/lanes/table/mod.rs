@@ -2,12 +2,18 @@ use std::{mem, ops::ControlFlow, ptr};
 
 use node::Node;
 
-use crate::depot::{array::Index, queue::links};
 pub(in crate::depot) mod node;
 
-use lanes::entry;
+use crate::depot::{
+    array::Index,
+    capacity,
+    index::Initialized,
+    map::direct,
+    queue::{indexed::lanes::entry, links},
+};
 
-use crate::depot::{capacity, index::Initialized, map::direct, queue::indexed::lanes};
+type Selection<'a, K, V, const N: usize> =
+    ControlFlow<entry::raw::Slot<'a, K, V, N, true>, entry::raw::Slot<'a, K, V, N, false>>;
 
 /// Key-indexed values and their exclusive FIFO membership.
 pub struct Table<K: crate::depot::raw::Key, V, const N: usize> {
@@ -50,6 +56,10 @@ impl<K: crate::depot::raw::Key, V, const N: usize> Table<K, V, N> {
         self.values.len()
     }
 
+    pub const fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
     pub fn get(&self, key: K) -> Option<&V> {
         self.values.get(key).map(|node| &node.value)
     }
@@ -84,13 +94,7 @@ impl<K: crate::depot::raw::Key, V, const N: usize> Table<K, V, N> {
         self.select(key).ok()?.break_value()
     }
 
-    pub fn select(
-        &mut self,
-        key: K,
-    ) -> Result<
-        ControlFlow<entry::raw::Slot<'_, K, V, N, true>, entry::raw::Slot<'_, K, V, N, false>>,
-        direct::Error<K>,
-    > {
+    pub fn select(&mut self, key: K) -> Result<Selection<'_, K, V, N>, direct::Error<K>> {
         Ok(match self.values.select_row(key)? {
             ControlFlow::Break(row) => ControlFlow::Break(entry::raw::Slot {
                 root: self,
@@ -134,7 +138,7 @@ impl<K: crate::depot::raw::Key, V, const N: usize> Table<K, V, N> {
     }
 
     pub fn clear(&mut self) {
-        if self.values.is_empty() {
+        if self.is_empty() {
             return;
         }
         self.queues = [const { links::raw::Chain::new() }; N];

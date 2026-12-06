@@ -15,6 +15,11 @@ use crate::{
 mod order;
 pub(super) use order::Order;
 
+type Rejected<Tag, const MAX: u32> = (
+    key::Handle<Tag, MAX>,
+    key::Observation<MAX, Infallible, (), Infallible>,
+);
+
 /// Generation-addressed residents and their insertion-ordered fair schedule.
 pub struct Set<T, Tag = (), const MAX: u32 = { u32::MAX }> {
     values: slab::Store<T, Tag, MAX>,
@@ -88,13 +93,7 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
 
     pub fn try_entry(
         proof: depot::raw::Proof<(&mut Self, key::Handle<Tag, MAX>), capacity::Physical>,
-    ) -> Result<
-        Occupied<'_, T, Tag, (), MAX>,
-        (
-            key::Handle<Tag, MAX>,
-            key::Observation<MAX, Infallible, (), Infallible>,
-        ),
-    > {
+    ) -> Result<Occupied<'_, T, Tag, (), MAX>, Rejected<Tag, MAX>> {
         let (set, key) = proof.into_inner();
         let entry = slab::raw::Occupied::try_from(unsafe {
             depot::raw::Proof::new((&mut set.values, key))

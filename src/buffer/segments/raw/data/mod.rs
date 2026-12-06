@@ -419,25 +419,18 @@ impl<'d, I: Copy> Data<'d, I, Infallible> {
     }
 }
 
+type Page<'a, 'd, N> = buffer::raw::Input<
+    (Option<Data<'d>>, super::part::Frozen<'a, 'd, N>),
+    (NonZero<usize>, NonZero<u32>, NonZero<u32>),
+>;
+
 impl<'d> Data<'d> {
     /// # Safety
     /// page contains at least one admitted range. Its bytes and source remain unchanged.
     pub unsafe fn try_page<'a, N: buffer::raw::Length, E>(
         source: &mut Option<Data<'d>>,
         page: hold::raw::Set<'a, &mut storage::Owned, N>,
-    ) -> Result<
-        buffer::raw::Input<
-            (
-                Option<Data<'d>>,
-                base::Either<
-                    super::Run<'d>,
-                    buffer::raw::Input<mem::raw::Owner<ranges::raw::Header<'d>>, &'a [(N, N)]>,
-                >,
-            ),
-            (NonZero<usize>, NonZero<u32>, NonZero<u32>),
-        >,
-        E,
-    >
+    ) -> Result<Page<'a, 'd, N>, E>
     where
         E: From<alloc::Error> + From<assembly::Error>,
     {

@@ -9,6 +9,8 @@ use crate::{
     },
 };
 
+type Entry<Q> = map::Entry<map::Found<Q>, map::Vacancy<Q, u64>>;
+
 /// A bounded hash table owning its directory, payloads and exact live count.
 pub struct Flat<V, C: depot::raw::Count = map::Plan> {
     table: map::raw::Table<V>,
@@ -63,7 +65,7 @@ impl<V, C: depot::raw::Count> Flat<V, C> {
         &mut self,
         hash: u64,
         matches: impl Fn(&V) -> bool,
-    ) -> Option<map::Entry<map::Found<&mut Self>, map::Vacancy<&mut Self, u64>>> {
+    ) -> Option<Entry<&mut Self>> {
         match map::raw::Insertion::entry(self, hash, matches) {
             map::Entry::Occupied(occupied) => Some(map::Entry::Occupied(occupied)),
             map::Entry::Vacant(vacant) => vacant.map(map::Entry::Vacant),
@@ -91,10 +93,7 @@ impl<V, C: depot::raw::Count> Flat<V, C> {
         &mut self,
         hash: u64,
         matches: impl Fn(&V) -> bool,
-    ) -> Result<
-        map::Entry<map::Found<&mut Self>, map::Vacancy<&mut Self, u64>>,
-        map::Found<&mut Self>,
-    >
+    ) -> Result<Entry<&mut Self>, map::Found<&mut Self>>
     where
         V: Borrow<K>,
     {
@@ -165,14 +164,7 @@ impl<'a, V, C: depot::raw::Count, D> depot::raw::Proof<(&'a mut Flat<V, C>, D), 
         (unsafe { owner.insert_new(hash, value) }, context)
     }
 
-    pub fn admit(
-        self,
-        hash: u64,
-        matches: impl Fn(&V) -> bool,
-    ) -> (
-        map::Entry<map::Found<&'a mut Flat<V, C>>, map::Vacancy<&'a mut Flat<V, C>, u64>>,
-        D,
-    ) {
+    pub fn admit(self, hash: u64, matches: impl Fn(&V) -> bool) -> (Entry<&'a mut Flat<V, C>>, D) {
         let (owner, context) = self.into_inner();
         // SAFETY: the admitted owner retains a spare physical bucket throughout the probe.
         let entry = match unsafe { map::raw::spare(owner, hash, matches) } {
@@ -276,7 +268,7 @@ unsafe impl<'a, V, C: depot::raw::Count> map::raw::Query for &'a Flat<V, C> {
 }
 
 // SAFETY: the exclusive loan retains the same bounds, payloads and vacancy guarantee.
-unsafe impl<'a, V, C: depot::raw::Count> map::raw::Query for &'a mut Flat<V, C> {
+unsafe impl<V, C: depot::raw::Count> map::raw::Query for &mut Flat<V, C> {
     const SPARE: bool = true;
     const NONEMPTY: bool = C::MIN != 0;
     type Payload = V;
@@ -297,7 +289,7 @@ unsafe impl<'a, V, C: depot::raw::Count> map::raw::Query for &'a mut Flat<V, C> 
 }
 
 // SAFETY: a physical vacancy gains insertion authority only while logical room remains.
-unsafe impl<'a, V, C: depot::raw::Count> map::raw::Insertion for &'a mut Flat<V, C> {
+unsafe impl<V, C: depot::raw::Count> map::raw::Insertion for &mut Flat<V, C> {
     type Vacant = map::Vacancy<Self, u64>;
 
     fn vacant(entry: map::Vacancy<Self>, hash: u64) -> Option<Self::Vacant> {

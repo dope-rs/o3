@@ -73,8 +73,7 @@ fn prefix_reuses_backing() {
     use o3::alloc::BoxArrayExt as _;
 
     let orders = [const { Cell::new(Some(0)) }; 2];
-    let mut backing = Box::<[Order<'static>; 3]>::try_uninit()
-        .expect("reusable prefix backing");
+    let mut backing = Box::<[Order<'static>; 3]>::try_uninit().expect("reusable prefix backing");
     let pointer = backing.as_ptr().cast::<()>();
     for (index, order) in orders.iter().enumerate() {
         let (result, activity) = Tracker::measure(|| {
@@ -141,8 +140,7 @@ fn mapped_prefix_reuses() {
     use o3::alloc::BoxArrayExt as _;
 
     let mut input = [const { mem::MaybeUninit::<Cell<Option<usize>>>::uninit() }; 4];
-    let mut backing =
-        Box::<[[usize; 2]; 4]>::try_uninit().expect("reusable mapping backing");
+    let mut backing = Box::<[[usize; 2]; 4]>::try_uninit().expect("reusable mapping backing");
     let pointer = backing.as_ptr().cast::<()>();
     let ((), activity) = Tracker::measure(|| {
         init::Prefix::<Cell<Option<usize>>, 4>::with(&mut input, |source| {

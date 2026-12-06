@@ -17,10 +17,7 @@ pub struct RoomAtDrop<'a>(
 
 impl Drop for RoomAtDrop<'_> {
     fn drop(&mut self) {
-        let room = match self.0.upgrade() {
-            Some(owner) => Some(owner.available()),
-            None => None,
-        };
+        let room = self.0.upgrade().map(|owner| owner.available());
         assert_eq!(self.1.replace(room), None);
     }
 }

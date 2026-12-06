@@ -7,10 +7,12 @@ use crate::depot::{
     capacity,
 };
 
+type Entry<'a, T, G, Tag> = external::Occupied<'a, T, G, Tag, entries::Interior<true>>;
+
 /// Interior-mutable storage with independent non-wrapping logical identities.
 pub struct Storage<T, G: num::Step, Tag = ()> {
     pub(in crate::depot::arena::slab::external) core:
-        entries::Core<external::Stamped<T, G>, 1, entries::Interior<true>>,
+        slab::raw::Core<external::Stamped<T, G>, 1, entries::Interior<true>>,
     tag: marker::PhantomData<fn() -> Tag>,
     pub(in crate::depot::arena::slab::external) next: cell::Cell<Option<G>>,
 }
@@ -18,7 +20,7 @@ pub struct Storage<T, G: num::Step, Tag = ()> {
 impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            core: entries::Core::try_new(cap)?,
+            core: slab::raw::Core::try_new(cap)?,
             tag: marker::PhantomData,
             next: cell::Cell::new(Some(G::INITIAL)),
         })
@@ -50,10 +52,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
     pub fn try_entry(
         &self,
         key: external::Key<G, Tag>,
-    ) -> Result<
-        external::Occupied<'_, T, G, Tag, entries::Interior<true>>,
-        errors::Lookup<G, Tag, ()>,
-    > {
+    ) -> Result<Entry<'_, T, G, Tag>, errors::Lookup<G, Tag, ()>> {
         Ok(external::Occupied::new(
             slab::raw::Position::stamped(
                 key,
@@ -66,10 +65,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
     pub fn try_entry_at(
         &self,
         index: u32,
-    ) -> Result<
-        external::Occupied<'_, T, G, Tag, entries::Interior<true>>,
-        lookup::Error<(), convert::Infallible>,
-    > {
+    ) -> Result<Entry<'_, T, G, Tag>, lookup::Error<(), convert::Infallible>> {
         Ok(external::Occupied::new(
             slab::raw::Position::try_at(&self.core, index)?.take(),
         ))
@@ -77,15 +73,6 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
 }
 
 const _: () = {
-    assert!(
-        size_of::<external::Occupied<'_, u64, crate::base::num::Epoch, (), entries::Interior<true>>>(
-        ) == 2 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<
-            Option<
-                external::Occupied<'_, u64, crate::base::num::Epoch, (), entries::Interior<true>>,
-            >,
-        >() == 2 * size_of::<usize>()
-    );
+    assert!(size_of::<Entry<'_, u64, num::Epoch, ()>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Option<Entry<'_, u64, num::Epoch, ()>>>() == 2 * size_of::<usize>());
 };

@@ -8,8 +8,7 @@ use crate::{
             owners::{Edge, Header, Key, Plain, Resident, Shape, sealed},
             state,
         },
-        resident,
-        storage,
+        resident, storage,
     },
     mem::rc,
 };

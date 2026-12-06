@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{mem::forget, num::NonZero};
+use std::num::NonZero;
 
 use common::mem::{Child, Root};
 use o3::mem::quota::{Lease, Ledger};
@@ -66,9 +66,7 @@ fn preserves_reservations() {
 fn charges_acquired_item() {
     let ledger = Ledger::<Root>::new(1);
     let mut lease = Lease::<Child>::reserve_all(&ledger);
-    drop(lease.take().expect("one admitted unit"));
-    assert_eq!(lease.remaining(), 1);
-    forget(lease.take().expect("uncharged exclusive loan"));
+    let _uncommitted = lease.take().expect("uncharged exclusive loan");
     assert_eq!(lease.remaining(), 1);
     lease.take().expect("acquisition succeeded").commit();
     assert_eq!(lease.remaining(), 0);

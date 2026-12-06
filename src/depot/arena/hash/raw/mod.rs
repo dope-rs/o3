@@ -166,13 +166,7 @@ pub(super) fn reserve<'a, T, Tag, Q: Eq + ?Sized>(
     entry: entry::Live<'a, T, Tag, entry::Staged>,
     hash: u64,
     key: &Q,
-) -> Result<
-    map::Vacancy<entry::Live<'a, T, Tag, entry::Staged>, u64>,
-    (
-        entry::Live<'a, T, Tag, entry::Staged>,
-        key::Handle<runtime::Domain<Tag>>,
-    ),
->
+) -> entry::Reservation<entry::Live<'a, T, Tag, entry::Staged>, Tag>
 where
     T: AsRef<Q>,
 {

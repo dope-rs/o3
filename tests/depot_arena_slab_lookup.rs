@@ -11,7 +11,8 @@ use o3::depot::{
         self,
         external::{self, errors, shared},
         key::{self, Generation, Observation},
-        lookup, raw::Occupied,
+        lookup,
+        raw::Occupied,
     },
     capacity,
 };
@@ -143,8 +144,8 @@ fn splits_disjoint_slots() {
             },
         ),
     ] {
-        let vacant =
-            slab::raw::Vacant::try_new(&mut table).expect("reservation returned after every rejection");
+        let vacant = slab::raw::Vacant::try_new(&mut table)
+            .expect("reservation returned after every rejection");
         let attempt = key::Handle::from_parts(key::Parts::new(index, actual));
         assert!(
             vacant
@@ -204,10 +205,9 @@ fn rejects_stale_split() {
 
 #[test]
 fn rejects_absence() {
-    let storage = shared::Storage::<usize, Generation<{ u8::MAX as u32 }>>::try_new(
-        capacity::Count::new(1),
-    )
-    .expect("shared storage allocation");
+    let storage =
+        shared::Storage::<usize, Generation<{ u8::MAX as u32 }>>::try_new(capacity::Count::new(1))
+            .expect("shared storage allocation");
     let key = external::Key::new(0, Generation::<{ u8::MAX as u32 }>::MIN);
     assert!(matches!(
         storage.try_entry(key),

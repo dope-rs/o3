@@ -113,7 +113,9 @@ impl<'a, H, T> Iterator for Iter<'a, H, T> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<tail::raw::Block<Node<usize, usize>, usize>>() == mem::size_of::<usize>());
+    assert!(
+        mem::size_of::<tail::raw::Block<Node<usize, usize>, usize>>() == mem::size_of::<usize>()
+    );
     assert!(mem::size_of::<List<usize, usize>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Link<'_, usize, usize>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Link<'_, usize, usize>>>() == mem::size_of::<usize>());

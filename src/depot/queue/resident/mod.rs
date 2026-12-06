@@ -1,7 +1,7 @@
 //! Fixed-domain resident values scheduled through an insertion-ordered round-robin
 //! lane ring.
 
-use std::{cell, convert::Infallible, marker, mem, num};
+use std::{convert::Infallible, marker, mem, num};
 
 use crate::{
     alloc,
@@ -176,15 +176,11 @@ impl<W, L, G> Lane<'_, Lanes<W, L, G, usize>> {
 #[repr(transparent)]
 pub struct Lease<'a, W, L = num::NonZero<usize>, G = Infallible, P: Grant = Infallible> {
     active: Option<raw::Binding<'a, Lanes<W, L, G, P>>>,
-    target: marker::PhantomData<cell::Cell<raw::Binding<'a, Lanes<W, L, G, P>>>>,
 }
 
 impl<'a, W, L, G, P: Grant> Lease<'a, W, L, G, P> {
     pub const fn new() -> Self {
-        Self {
-            active: None,
-            target: marker::PhantomData,
-        }
+        Self { active: None }
     }
 }
 

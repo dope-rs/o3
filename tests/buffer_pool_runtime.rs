@@ -56,8 +56,7 @@ fn prefix_keeps_spare() {
             edit.write_slice(b"gh").expect("staged bytes fit");
             let error = edit
                 .write_slice(b"too-long")
-                .err()
-                .expect("staged suffix exceeds the remaining spare capacity");
+                .expect_err("staged suffix exceeds the remaining spare capacity");
             let (required, spare) = error.into_parts();
             assert_eq!((required.get(), spare), (8, 4));
             assert_eq!(edit.len(), 2);
@@ -92,8 +91,7 @@ fn copies_with_ownership() {
     let pool = (pool::Pool::try_new(1, 4)).expect("the single-slot copy pool must allocate");
     let error = pool
         .try_copy(b"large")
-        .err()
-        .expect("a five-byte source must not fit the four-byte slot");
+        .expect_err("a five-byte source must not fit the four-byte slot");
     assert_eq!(
         {
             let (required, spare) = error.into_parts();
@@ -273,10 +271,11 @@ fn reject_keeps_payload() {
                 available: 8
             }
         );
-        let frame = slot.try_frame(&[0x41; 8], 8).expect("frame");
-        assert_eq!(frame.len(), 32);
-        assert_eq!(frame.payload_end(), 24);
-        drop(frame);
+        {
+            let frame = slot.try_frame(&[0x41; 8], 8).expect("frame");
+            assert_eq!(frame.len(), 32);
+            assert_eq!(frame.payload_end(), 24);
+        }
         assert_eq!(slot.len(), 16);
         assert_eq!(slot.as_slice().as_ptr(), base);
         assert_eq!(slot.as_slice(), [0x42; 16]);

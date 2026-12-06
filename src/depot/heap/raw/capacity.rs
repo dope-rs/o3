@@ -5,10 +5,12 @@ use crate::{
     depot::{capacity, heap, index::Position},
 };
 
+type Planes<E, I, R> = marker::PhantomData<fn() -> (E, I, R)>;
+
 #[repr(transparent)]
 pub struct Capacity<E, I, R, C = capacity::Count, const INDEXED: bool = false> {
     count: C,
-    shape: marker::PhantomData<fn() -> (E, I, R)>,
+    shape: Planes<E, I, R>,
 }
 
 impl<E, I, R, C: Copy, const INDEXED: bool> Clone for Capacity<E, I, R, C, INDEXED> {
