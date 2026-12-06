@@ -28,6 +28,12 @@ mod uninit;
 pub struct Vacant<'a, T>(&'a mut Vec<T>, ThreadBound);
 
 impl<'a, T> Vacant<'a, T> {
+    pub(in crate::alloc) fn reserve(values: &'a mut Vec<T>) -> Result<Self, crate::alloc::Error> {
+        crate::alloc::VecExt::try_reserve(values, 1)?;
+        // SAFETY: this same exclusive loan retains the admitted spare slot.
+        Ok(unsafe { Self::new(values) })
+    }
+
     /// Retains one previously admitted insertion.
     /// # Safety
     /// This vector's length is strictly below its capacity.

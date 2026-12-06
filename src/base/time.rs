@@ -82,27 +82,21 @@ pub struct Seconds;
 pub struct Unix<U>(u64, marker::PhantomData<fn(U) -> U>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offset {
+    pub at: Unix<Nanos>,
+    pub duration: time::Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Add {
-    Scale {
-        at: Unix<Nanos>,
-        duration: time::Duration,
-    },
-    Range {
-        at: Unix<Nanos>,
-        duration: time::Duration,
-    },
+    Scale(Offset),
+    Range(Offset),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sub {
-    Scale {
-        at: Unix<Nanos>,
-        duration: time::Duration,
-    },
-    Range {
-        at: Unix<Nanos>,
-        duration: time::Duration,
-    },
+    Scale(Offset),
+    Range(Offset),
 }
 
 impl<U> Unix<U> {
@@ -119,23 +113,21 @@ impl<U> Unix<U> {
 
 impl Unix<Nanos> {
     pub fn try_add(self, duration: time::Duration) -> Result<Self, Add> {
+        let offset = Offset { at: self, duration };
         let Ok(ticks) = u64::try_from(duration.as_nanos()) else {
-            return Err(Add::Scale { at: self, duration });
+            return Err(Add::Scale(offset));
         };
-        match self.0.checked_add(ticks) {
-            Some(ticks) => Ok(Self::new(ticks)),
-            None => Err(Add::Range { at: self, duration }),
-        }
+        let at = self.0.checked_add(ticks).ok_or(Add::Range(offset))?;
+        Ok(Self::new(at))
     }
 
     pub fn try_sub(self, duration: time::Duration) -> Result<Self, Sub> {
+        let offset = Offset { at: self, duration };
         let Ok(ticks) = u64::try_from(duration.as_nanos()) else {
-            return Err(Sub::Scale { at: self, duration });
+            return Err(Sub::Scale(offset));
         };
-        match self.0.checked_sub(ticks) {
-            Some(ticks) => Ok(Self::new(ticks)),
-            None => Err(Sub::Range { at: self, duration }),
-        }
+        let at = self.0.checked_sub(ticks).ok_or(Sub::Range(offset))?;
+        Ok(Self::new(at))
     }
 
     pub const fn floor_millis(self) -> Unix<Millis> {

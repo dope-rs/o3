@@ -15,7 +15,7 @@ use crate::{
 #[repr(transparent)]
 pub struct Proof<S, P: depot::Predicate> {
     value: S,
-    invariant: Domain<S, P>,
+    invariant: marker::PhantomData<fn(*mut S, *mut P)>,
 }
 
 impl<'a, T, G: num::Step, Tag, const N: usize>
@@ -140,5 +140,3 @@ mod values;
 
 mod count;
 pub(in crate::depot) use count::ChainCount;
-
-pub(in crate::depot) type Domain<S, P> = marker::PhantomData<fn(S, P) -> (S, P)>;

@@ -16,7 +16,7 @@ static ALLOCATOR: Tracker = Tracker;
 fn rejects_bounds() {
     let queue = values::Values::<u64, 2>::try_new(2, num::NonZero::<usize>::MIN.saturating_add(1))
         .expect("queue allocation");
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for index in [2, usize::MAX] {
             let error = queue.try_slot(index).err().expect("resident bounds");
             assert_eq!(
@@ -42,7 +42,6 @@ fn rejects_bounds() {
         assert_eq!(queue.group::<1>().next(), Some(0));
         assert!(queue.group::<1>().active().is_none());
     });
-    assert_eq!(counts, [0; 4]);
     let empty = values::Values::<u64, 1>::try_new(0, num::NonZero::<usize>::MIN)
         .expect("empty domain allocation");
     let error = empty

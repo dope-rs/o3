@@ -69,11 +69,11 @@ impl Count {
         Self::try_narrow(count, Error::new(count.get()))
     }
 
-    pub(in crate::depot) fn try_narrow<E: Copy>(
+    pub(in crate::depot) fn try_narrow<E>(
         count: NonZero<usize>,
         error: E,
     ) -> Result<NonZero<u32>, E> {
-        NonZero::<u32>::try_from(count).map_err(|_| error)
+        NonZero::<u32>::try_from(count).ok().ok_or(error)
     }
 
     #[must_use]

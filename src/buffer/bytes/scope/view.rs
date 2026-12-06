@@ -16,11 +16,7 @@ impl<'a, 'id> View<'a, 'id> {
 
     /// Projects an admitted selection from this same immutable source identity.
     pub fn get<P: scope::raw::Select<'id>>(self, proof: P) -> (&'a [u8], scope::Range<'id>) {
-        let bounds = proof.bounds();
-        // SAFETY: the selection retains this identity's immutable original
-        // extent and its admitted range throughout this operation.
-        let bytes = unsafe { self.bytes.get_unchecked(bounds.clone()) };
-        (bytes, scope::Range::new(self, bounds))
+        scope::raw::get(self, proof)
     }
 
     pub fn try_get(self, bounds: ops::Range<usize>) -> Result<scope::Range<'id>, range::Error> {

@@ -17,10 +17,10 @@ mod layout;
 mod owner;
 mod slice;
 
+use crate::buffer::storage::provided::Loan;
 pub use layout::Layout;
 pub use owner::Owner;
 pub use slice::Slice;
-pub(super) type Loan<'d, L = cell::Cell<u32>> = Slice<&'d mut [u8], Owner<'d, L>>;
 
 use domain::{Data, Phase};
 pub(super) use domain::{Domain, Entry};

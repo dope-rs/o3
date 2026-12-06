@@ -5,10 +5,7 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{array, cell, collections::VecDeque, ptr};
 
-use common::{
-    alloc::system::{Activity, Tracker},
-    depot::model::Lcg,
-};
+use common::{alloc::system::Tracker, depot::model::Lcg};
 use o3::depot::{
     index::Initialized,
     map,
@@ -130,7 +127,7 @@ fn shared_allocates_once() {
         let queue = created.expect("four resident slots");
         assert_eq!(cold, [1, 96, 0, 0]);
         let slot = queue.try_entry(2).expect("admitted slot");
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for value in 0..1_000 {
                 slot.push::<0>(value);
                 slot.state().set(value);
@@ -143,18 +140,9 @@ fn shared_allocates_once() {
                 slot.clear::<0>();
             }
         });
-        assert_eq!(hot, [0; 4]);
         Tracker::begin()
     };
-    let freed = freed.finish();
-    assert_eq!(
-        freed,
-        Activity {
-            deallocations: 1,
-            deallocated_bytes: 96,
-            ..Activity::default()
-        }
-    );
+    freed.assert_freed(1, 96);
 }
 
 #[test]
@@ -168,15 +156,7 @@ fn shared_drops_state() {
         slot.push::<0>(5);
         Tracker::begin()
     };
-    let freed = freed.finish();
-    assert_eq!(
-        freed,
-        Activity {
-            deallocations: 3,
-            deallocated_bytes: 192,
-            ..Activity::default()
-        }
-    );
+    freed.assert_freed(3, 192);
 }
 
 #[test]
@@ -187,7 +167,7 @@ fn shared_planes_allocate() {
         let queue = created.expect("co-owned planes");
         assert_eq!(cold, [1, 160, 0, 0]);
         let slot = queue.try_entry(2).expect("admitted slot");
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for value in 0..1_000 {
                 slot.push::<0>(value);
                 slot.push::<1>(value + 1);
@@ -197,18 +177,9 @@ fn shared_planes_allocate() {
                 taken.clear::<1>();
             }
         });
-        assert_eq!(hot, [0; 4]);
         Tracker::begin()
     };
-    let freed = freed.finish();
-    assert_eq!(
-        freed,
-        Activity {
-            deallocations: 1,
-            deallocated_bytes: 160,
-            ..Activity::default()
-        }
-    );
+    freed.assert_freed(1, 160);
 }
 
 #[test]

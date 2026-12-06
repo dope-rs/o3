@@ -35,7 +35,7 @@ fn allocation_is_shared() {
     let ready = Index::at::<0>();
     let wait = Index::at::<1>();
 
-    let (_, counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let vacant = (table.try_vacant(first)).expect("first key is vacant");
         let entry = vacant.insert(10);
         assert!(entry.key() == first);
@@ -66,7 +66,6 @@ fn allocation_is_shared() {
         assert!(table.back(ready) == Some(first));
         assert_eq!(table.move_all(ready, wait), 2);
     });
-    assert_eq!(counts, [0; 4]);
 
     assert!(table.front(wait).map(|entry| entry.key()) == Some(third));
     assert_eq!(table.front(wait).map(|entry| entry.remove()), Some(30));
@@ -105,7 +104,7 @@ fn entries_are_atomic() {
         .expect("the selected slot must be vacant")
         .insert(9)
         .unlink::<false>();
-    assert!(table.key_at(0) == Some(next));
+    assert!(table.values().eq([&9]));
     assert_eq!(table.get(old), None);
     assert_eq!(table.get(next), Some(&9));
 }
@@ -143,7 +142,7 @@ fn retains_schedule() {
         .expect("lane table allocates");
     let key = Id::try_new(1, 7).expect("identity components fit");
     let ready = Index::at::<0>();
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let vacant = (table.try_vacant(key)).expect("direct key must retain its complete identity");
 
         let mut occupied = vacant.insert(11);
@@ -157,7 +156,6 @@ fn retains_schedule() {
         assert!(front.key() == key);
         assert_eq!(front.remove(), 13);
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(table.len(), 0);
     assert!(table.is_vacant(ready));
     assert_eq!(

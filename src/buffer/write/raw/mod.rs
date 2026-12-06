@@ -183,12 +183,6 @@ unsafe impl<L: BorrowMut<N>, N: buffer::raw::Length> Writer for Slice<'_, L, N> 
     }
 }
 
-impl<L: BorrowMut<N>, N: buffer::raw::Length> write::Init for Slice<'_, L, N> {
-    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), consume::Error> {
-        initialize(self, source)
-    }
-}
-
 /// An unpublished suffix retained by its original writer.
 pub struct Stage<'writer, 'target, L = usize, N = usize> {
     parent: &'writer mut Slice<'target, L, N>,
@@ -259,20 +253,18 @@ pub(in crate::buffer) unsafe fn try_append<L: buffer::raw::Length, const N: usiz
     Ok(())
 }
 
-/// # Safety
-/// The original count and exclusive suffix together fit L's domain.
-pub(in crate::buffer) unsafe fn try_initialize<
-    L: buffer::raw::Length,
-    I: buffer::raw::Initializer,
->(
-    (len, out): (&mut L, &mut [mem::MaybeUninit<u8>]),
+pub(super) fn initialize<W: Writer, I: buffer::raw::Initializer>(
+    writer: &mut W,
     source: I,
 ) -> Result<(), consume::Error> {
+    use buffer::raw::Length;
+
+    let (len, out) = writer.parts();
     let added = source.len();
     consume::Error::check(added, out.len())?;
-    // SAFETY: the exclusive suffix admits the initializer's exact stable length.
-    unsafe { source.initialize(slice::from_raw_parts_mut(out.as_mut_ptr(), added)) };
-    *len = L::from_usize(len.into_usize() + added);
+    // SAFETY: this writer owns the admitted, disjoint suffix and its initialized count.
+    unsafe { source.initialize(out.get_unchecked_mut(..added)) };
+    *len = W::Len::from_usize(len.into_usize() + added);
     Ok(())
 }
 
@@ -286,14 +278,6 @@ unsafe fn copy<L: buffer::raw::Length, T: buffer::raw::Transfer + ?Sized>(
     // SAFETY: the caller admitted the complete source in this original destination.
     unsafe { source.copy_to(out.as_mut_ptr().cast()) };
     *len = L::from_usize(len.into_usize() + added);
-}
-
-pub(in crate::buffer::write) fn initialize<W: Writer, I: buffer::raw::Initializer>(
-    out: &mut W,
-    source: I,
-) -> Result<(), consume::Error> {
-    // SAFETY: Writer retains the original count and disjoint suffix.
-    unsafe { try_initialize(out.parts(), source) }
 }
 
 pub(in crate::buffer::write) fn edit<'a, const N: usize>(

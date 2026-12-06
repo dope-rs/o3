@@ -28,9 +28,11 @@ fn allocation_is_compact() {
     assert_eq!(counts[0], 1);
     let mut cell = (cell).expect("the three-entry lane slab must allocate");
 
-    let (_, counts) = Tracker::measure(|| {
-        let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
-            .expect("the empty slab has a vacancy");
+    Tracker::assert_idle(|| {
+        let vacant = cell
+            .vacant()
+            .expect("the empty slab has a vacancy")
+            .select(READY);
         let key = vacant.insert(1).key();
         let read = (cell.try_get(key)).expect("queue handle must retain its original generation");
 
@@ -40,7 +42,6 @@ fn allocation_is_compact() {
 
         assert_eq!(entry.remove(), 1);
     });
-    assert_eq!(counts, [0; 4]);
 }
 
 #[test]
@@ -49,11 +50,15 @@ fn generation_routes_value() {
         Count::<3>::try_new(capacity::Count::new(3)).expect("count fits bound"),
     ))
     .expect("the three-entry lane slab must allocate");
-    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
-        .expect("the first slot is vacant");
+    let vacant = cell
+        .vacant()
+        .expect("the first slot is vacant")
+        .select(READY);
     let first = vacant.insert(10).key();
-    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
-        .expect("the second slot is vacant");
+    let vacant = cell
+        .vacant()
+        .expect("the second slot is vacant")
+        .select(READY);
     let second = vacant.insert(20).key();
 
     assert_eq!(cell.len(), 2);
@@ -84,11 +89,15 @@ fn removal_retires_key() {
         Count::<2>::try_new(capacity::Count::new(2)).expect("count fits bound"),
     ))
     .expect("the two-entry lane slab must allocate");
-    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
-        .expect("the initial slot is vacant");
+    let vacant = cell
+        .vacant()
+        .expect("the initial slot is vacant")
+        .select(READY);
     let stale = vacant.insert(7).key();
-    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
-        .expect("the second slot is vacant");
+    let vacant = cell
+        .vacant()
+        .expect("the second slot is vacant")
+        .select(READY);
     let next = vacant.insert(8).key();
     let entry = (cell.try_entry(stale)).expect("queue handle must retain its original generation");
 
@@ -102,8 +111,10 @@ fn removal_retires_key() {
             if key == stale && Some(actual) == stale.generation().checked_add(1)
     ));
 
-    let vacant = (slab::Reserved::new(&mut cell).map(|batch| batch.into_entry(READY)))
-        .expect("the removed slot is reusable");
+    let vacant = cell
+        .vacant()
+        .expect("the removed slot is reusable")
+        .select(READY);
     let current = vacant.insert(9).key();
     assert_eq!(current.index(), stale.index());
     assert!(current != stale);
@@ -129,7 +140,7 @@ fn classifies_index() {
         let capacity = capacity::Count::new(count);
         let mut target = slab::Slab::<usize, Tag>::try_from(capacity).expect("target allocation");
         assert!(target.entry(key).is_none());
-        if count <= key.index() {
+        if count <= key.index().raw() {
             assert!(matches!(target.try_entry(key),
                 Err(slab::Error::Index { key: actual, capacity: bound })
                     if actual == key && bound == capacity));
@@ -154,7 +165,7 @@ fn classifies_index() {
 
 #[test]
 fn empty_allocates_nothing() {
-    let (built, counts) = Tracker::measure(|| {
+    let built = Tracker::assert_idle(|| {
         (
             slab::Slab::<usize, Tag>::try_from(capacity::Count::new(0)),
             slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 0, capacity::Count>::try_from(
@@ -162,7 +173,6 @@ fn empty_allocates_nothing() {
             ),
         )
     });
-    assert_eq!(counts, [0; 4]);
     let (fifo, fixed) = match built {
         (Ok(fifo), Ok(fixed)) => Some((fifo, fixed)),
         _ => None,
@@ -180,7 +190,7 @@ fn edits_owned_slot() {
         (fifo.vacant().map(|slot| slot.insert(1).key())).expect("the first vacancy must exist");
     let second =
         (fifo.vacant().map(|slot| slot.insert(2).key())).expect("the second vacancy must exist");
-    let (result, hot) = Tracker::measure(|| {
+    let (result, hot) = Tracker::activity(|| {
         let address = {
             let mut entry = fifo.try_entry(first)?;
             let address = entry.as_ref() as *const usize;
@@ -202,7 +212,7 @@ fn edits_owned_slot() {
         Ok::<(), slab::Error<Tag, 1>>(())
     });
     result.as_ref().expect("required fixture outcome");
-    assert_eq!(hot, [0; 4]);
+    hot.assert_idle();
 }
 
 #[test]

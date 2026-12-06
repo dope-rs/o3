@@ -3,19 +3,22 @@ use std::convert::Infallible;
 use crate::{
     base::num::Step,
     depot::{
+        self,
         arena::slab::{
             self, Plane, entries, external,
             external::errors,
             key::{self, cycle, cycle::Policy},
             lookup,
         },
+        capacity::Physical,
+        index::Initialized,
         queue::links,
     },
     mem::Rejected,
 };
 
 /// One initialized physical position in its original slab and phase.
-pub(in crate::depot) struct Position<
+pub struct Position<
     'a,
     T,
     const MAX: u32,
@@ -129,7 +132,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     pub(in crate::depot) fn try_key<Tag>(
         core: &'a slab::raw::Core<T, MAX, M, N, S>,
         key: key::Handle<Tag, MAX>,
-    ) -> Lookup<Self, Tag, MAX, M> {
+    ) -> slab::Lookup<Self, Tag, MAX, M> {
         if key.index() >= core.slots.built() {
             return Err(Rejected::new(
                 key,
@@ -165,14 +168,85 @@ impl<'a, T, const MAX: u32, const RECYCLE: bool, const N: usize, S: slab::Storag
 where
     cycle::Mode<RECYCLE>: Policy,
 {
-    pub(in crate::depot) fn read(self) -> &'a T {
+    pub fn read(self) -> &'a T {
         // SAFETY: the observed slot retains its exclusive owner's shared loan.
         unsafe { self.slot().value() }
     }
+}
 
-    pub(in crate::depot::arena::slab) fn as_mut_ptr(&self) -> *mut T {
-        // SAFETY: only a pointer to the admitted live UnsafeCell escapes.
-        unsafe { self.slot().value_ptr() }
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize> From<Position<'a, T, MAX, M, N>>
+    for *mut T
+{
+    fn from(position: Position<'a, T, MAX, M, N>) -> Self {
+        // SAFETY: this admitted slot retains initialized storage; no reference is issued.
+        unsafe { position.slot().value_ptr() }
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32, const N: usize, M: entries::Mode, P>
+    From<depot::raw::Proof<(&'a slab::Store<T, Tag, MAX, N, M>, links::Index), Initialized<P>>>
+    for Position<'a, T, MAX, M, N>
+{
+    fn from(
+        live: depot::raw::Proof<(&'a slab::Store<T, Tag, MAX, N, M>, links::Index), Initialized<P>>,
+    ) -> Self {
+        let (owner, index) = live.into_inner();
+        Self {
+            core: &owner.core,
+            index,
+        }
+    }
+}
+
+// SAFETY: an initialized proof selects exactly this store's live slot under its original loan.
+unsafe impl<T, Tag, const MAX: u32, const N: usize, M: entries::Mode, P>
+    depot::raw::Project<links::Index, P> for &slab::Store<T, Tag, MAX, N, M>
+{
+    type Output = *mut T;
+
+    unsafe fn project(self, index: links::Index) -> Self::Output {
+        Position {
+            core: &self.core,
+            index,
+        }
+        .into()
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32>
+    TryFrom<depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>>
+    for Position<'a, T, MAX, entries::Exclusive, 1>
+{
+    type Error = BoundError<Tag, MAX, entries::Exclusive, Infallible>;
+
+    fn try_from(
+        proof: depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>,
+    ) -> Result<Self, Self::Error> {
+        let (owner, key) = proof.into_inner();
+        // SAFETY: this eager store owns the retained key's physical header.
+        unsafe { Self::try_bound(&owner.core, key) }
+    }
+}
+
+impl<'a, T, const MAX: u32, const N: usize> Position<'a, T, MAX, entries::Exclusive, N> {
+    pub(in crate::depot::arena::slab) fn values<Tag>(
+        owner: &'a slab::Store<T, Tag, MAX, N>,
+    ) -> impl Iterator<Item = &'a T> {
+        // SAFETY: the shared owner loan retains every occupied value through the iteration.
+        owner
+            .core
+            .slots
+            .as_ref()
+            .iter()
+            .filter_map(|slot| unsafe { slot.occupied() })
+    }
+
+    pub(in crate::depot::arena::slab) fn value_at<Tag>(
+        owner: &'a slab::Store<T, Tag, MAX, N>,
+        index: u32,
+    ) -> Option<&'a T> {
+        // SAFETY: the shared owner loan retains this physical slot's value when occupied.
+        unsafe { owner.core.slots.get(index)?.occupied() }
     }
 }
 
@@ -201,5 +275,3 @@ type Observed<const MAX: u32, M, C> = key::Observation<
     C,
 >;
 type BoundError<Tag, const MAX: u32, M, C> = (key::Handle<Tag, MAX>, Observed<MAX, M, C>);
-pub(super) type Lookup<S, Tag, const MAX: u32, M> =
-    Result<S, Rejected<key::Handle<Tag, MAX>, Observed<MAX, M, crate::depot::capacity::Count>>>;

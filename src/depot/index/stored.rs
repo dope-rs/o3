@@ -4,8 +4,10 @@ use std::marker;
 #[repr(transparent)]
 pub struct Stored<K: crate::depot::raw::Key> {
     raw: K::Raw,
-    marker: crate::depot::raw::KeyDomain<K>,
+    marker: KeyDomain<K>,
 }
+
+type KeyDomain<K> = marker::PhantomData<(K, fn(K) -> K)>;
 
 impl<K: crate::depot::raw::Key> Stored<K> {
     /// # Safety

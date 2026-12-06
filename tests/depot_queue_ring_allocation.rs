@@ -15,7 +15,7 @@ fn ring_allocates_once() {
     assert_eq!(alloc, [1, 96, 0, 0]);
     let mut queue = (created).expect("the measured four-slot ring must allocate once");
 
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         queue
             .push_back([1, 0, 0])
             .expect("the ring back must be vacant");
@@ -30,7 +30,6 @@ fn ring_allocates_once() {
         assert_eq!(queue.pop_front(), Some([1, 0, 0]));
         assert_eq!(queue.pop_front(), Some([0, 0, 0]));
     });
-    assert_eq!(hot, [0; 4]);
 
     let ((), drops) = Tracker::measure(|| {
         let released = queue;
@@ -72,9 +71,9 @@ fn ring_rejects_allocation() {
     assert!(matches!(result, Err(alloc::Error::Exhausted)));
     assert_eq!(activity, [0, 0, 1, 3]);
     let (queue, activity) =
-        Tracker::measure(|| ring::Fifo::try_with(NonZero::<u32>::MAX, Some(())));
+        Tracker::activity(|| ring::Fifo::try_with(NonZero::<u32>::MAX, Some(())));
     let mut queue = queue.expect("ZST initialization needs no backing");
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.pop_front(), Some(()));
 }

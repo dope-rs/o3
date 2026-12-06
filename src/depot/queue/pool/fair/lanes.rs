@@ -41,13 +41,8 @@ impl<'d, T, S> Lanes<'d, T, S> {
     }
 
     pub fn bind(&self, lane: usize) -> Option<fair::raw::Binding<'_, 'd, T, S>> {
-        if lane >= self.capacity().get() as usize {
-            return None;
-        }
-        // SAFETY: admission bounds this lane in its exact immutable owner.
-        Some(fair::raw::Binding::from_source(unsafe {
-            crate::depot::raw::Proof::new((self, lane))
-        }))
+        let slot = self.inner.cells().get(lane)?;
+        Some(fair::raw::Binding { owner: self, slot })
     }
 }
 

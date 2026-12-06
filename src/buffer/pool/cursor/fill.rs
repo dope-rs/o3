@@ -1,11 +1,8 @@
-use crate::{
-    buffer,
-    buffer::{bytes, pool, pool::owners},
-};
+use crate::buffer::{bytes, pool};
 
 /// A cleared fixed-width cursor with a compile-time remaining write bound.
 pub struct Fill<'a, const CAP: usize, const LEFT: usize = CAP> {
-    target: &'a mut pool::Cursor<pool::Width<CAP>>,
+    pub(in crate::buffer::pool) target: &'a mut pool::Cursor<pool::Width<CAP>>,
 }
 
 impl<'a, const CAP: usize> Fill<'a, CAP> {
@@ -20,23 +17,8 @@ impl<'a, const CAP: usize, const LEFT: usize> Fill<'a, CAP, LEFT> {
         self,
         source: bytes::Prefix<'_, MAX>,
     ) -> (Fill<'a, CAP, NEXT>, &'a mut [u8]) {
-        const { assert!(MAX <= LEFT && NEXT == LEFT - MAX) }
-        let target = &mut self.target.lease;
-        // SAFETY: Fill retains the exact suffix admitted by this static transition.
-        let pointer = unsafe { target.slots.data(target.key).add(target.len()) };
-        let input = owners::Measured::slice(source.as_slice());
-        let len = input.len();
-        pool::Append { target, input }.commit();
-        // SAFETY: publication initialized only this disjoint suffix under the retained loan.
-        let copied = unsafe { buffer::raw::range_mut(pointer, 0, len) };
-        (
-            Fill {
-                target: self.target,
-            },
-            copied,
-        )
+        pool::raw::fill(self, source)
     }
-
     pub fn finish(self, source: bytes::Prefix<'_, LEFT>) {
         let _ = self.write::<LEFT, 0>(source);
     }

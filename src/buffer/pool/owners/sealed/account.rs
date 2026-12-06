@@ -64,9 +64,11 @@ impl<'d> Accounts<'d> {
         let seed = unsafe { owners::raw::Seed::from_ptr(next) };
         // SAFETY: Slot retains this span's initialized suffix and admitted target.
         let bytes = unsafe { span.as_slice().get_unchecked(*head as usize..) };
-        let next = seed
-            .into_span()
-            .copy_in((bytes, input.input()), bytes.len() + input.len());
+        let next = pool::raw::copy_in(
+            seed.into_span(),
+            (bytes, input.input()),
+            bytes.len() + input.len(),
+        );
         // SAFETY: the copy ended every payload borrow. The sole old edge and
         // its transferred root must not run Drop after deallocation.
         unsafe {

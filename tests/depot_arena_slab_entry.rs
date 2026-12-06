@@ -9,6 +9,7 @@ use std::{
 };
 
 use common::{Counted, alloc::system::Tracker};
+use o3::depot::arena::slab::entries::Interior;
 use o3::depot::{
     arena::slab::{
         self, external,
@@ -78,7 +79,9 @@ fn retains_reservations() {
 fn drops_forgotten() {
     let count = Cell::new(Some(0));
     {
-        let table = slab::Cell::<_>::try_new(capacity::Count::new(3)).expect("slab allocation");
+        let table =
+            slab::Store::<_, (), { u32::MAX }, 1, Interior>::try_new(capacity::Count::new(3))
+                .expect("slab allocation");
         let vacancy = (table.vacancy()).expect("vacancy");
         mem::forget(vacancy.stage(Counted(&count)));
         let vacancy = (table.vacancy()).expect("second insertion");
@@ -187,11 +190,10 @@ fn restores_exact_identity() {
         let entry = Occupied::try_new(&mut table, middle)
             .expect("slab key must retain its original slot observation");
 
-        let ((entry, prior), delta) = Tracker::measure(|| {
+        let (entry, prior) = Tracker::assert_idle(|| {
             let (slot, prior) = entry.take();
             (slot.occupy(prior + 1), prior)
         });
-        assert_eq!(delta, [0; 4]);
         assert_eq!(prior, 23);
         assert!((entry.key()) == (middle));
         assert_eq!(*entry.get(), 24);

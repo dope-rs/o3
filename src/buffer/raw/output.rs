@@ -33,14 +33,19 @@ unsafe impl<'d> buffer::raw::Backing for owners::Resident<'d> {
 
 /// # Safety
 /// The nonnull initialized prefix stays immutable during shared access and satisfies all slice rules.
-/// A nonempty prefix stays retained in one live allocation for the complete loan.
+/// The visible start never exceeds the physical initialized prefix. Its allocation stays live for the loan.
 pub(in crate::buffer) unsafe trait Prefix {
     fn prefix(&self) -> (*mut MaybeUninit<u8>, u32);
 
+    fn start(&self) -> u32 {
+        0
+    }
+
     fn as_slice(&self) -> &[u8] {
-        let (pointer, len) = self.prefix();
+        let (pointer, end) = self.prefix();
+        let start = self.start();
         // SAFETY: the backend retains this exact initialized prefix for this borrow.
-        unsafe { buffer::raw::range(pointer.cast(), 0, len as usize) }
+        unsafe { buffer::raw::range(pointer.cast(), start as usize, (end - start) as usize) }
     }
 }
 

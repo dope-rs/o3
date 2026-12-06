@@ -1,8 +1,13 @@
-use std::{cell, num::NonZero, ops, ptr};
+use std::{cell, num::NonZero, ops, ptr, slice, str};
 
 use crate::{
-    buffer::{self, storage},
+    buffer::{
+        self, bytes, resident,
+        storage::{self, inline, range},
+        write::consume,
+    },
     mem,
+    mem::rc,
 };
 
 mod from;
@@ -13,6 +18,68 @@ mod tag;
 pub(in crate::buffer) use init::{Complete, Init};
 pub use tag::Tag;
 
+pub(super) fn inline_parts<const CAP: usize, L: buffer::raw::Length>(
+    value: &mut inline::Bytes<CAP, L>,
+) -> (&mut L, &mut [u8], &mut [u8]) {
+    let len = value.len();
+    // SAFETY: every operation on this owner publishes a length within its fixed backing.
+    let (used, spare) = unsafe { value.bytes.split_at_mut_unchecked(len) };
+    (&mut value.len, used, spare)
+}
+
+pub(super) fn inline_bytes<const CAP: usize, L: buffer::raw::Length>(
+    value: &inline::Bytes<CAP, L>,
+) -> &[u8] {
+    // SAFETY: only the initialized prefix of this exact live owner is exposed.
+    unsafe { value.bytes.get_unchecked(..value.len()) }
+}
+
+pub(super) fn fill_inline<
+    'a,
+    const LEFT: usize,
+    const MAX: usize,
+    const NEXT: usize,
+    L: buffer::raw::Length,
+>(
+    fill: inline::Fill<'a, LEFT, L>,
+    source: bytes::Prefix<'_, MAX>,
+) -> (inline::Fill<'a, NEXT, L>, &'a mut [u8]) {
+    const { assert!(MAX <= LEFT && NEXT == LEFT - MAX) }
+    let bytes = source.as_slice();
+    let pointer = fill.output.as_mut_ptr();
+    // SAFETY: len <= MAX <= LEFT. The written prefix and NEXT-byte suffix are disjoint
+    // regions of this consuming exclusive array loan, and neither outlives that loan.
+    let (written, output) = unsafe {
+        buffer::raw::Transfer::copy_to(bytes, pointer);
+        (
+            slice::from_raw_parts_mut(pointer, bytes.len()),
+            &mut *pointer.add(bytes.len()).cast::<[u8; NEXT]>(),
+        )
+    };
+    *fill.len = L::from_usize(fill.len.into_usize() + written.len());
+    (
+        inline::Fill {
+            output,
+            len: fill.len,
+        },
+        written,
+    )
+}
+
+pub(super) fn replace_inline<const CAP: usize, L: buffer::raw::Length, const N: usize>(
+    target: &mut inline::Bytes<CAP, L>,
+    start: usize,
+    limit: usize,
+    slices: [&[u8]; N],
+) -> Result<(), consume::Error> {
+    let start = start.min(target.len());
+    let end = consume::Error::checked_end(start, limit.min(CAP), &slices)?;
+    // SAFETY: all source extents fit in order within the same exclusive backing.
+    unsafe { buffer::raw::Transfer::copy_to(&slices, target.bytes.as_mut_ptr().add(start)) };
+    target.len = L::from_usize(end);
+    Ok(())
+}
+
 /// Opaque byte coordinates, usable only under an exact backing-owner proof.
 /// Public raw contracts may borrow this representation; it exposes no safe views.
 #[derive(Debug)]
@@ -20,6 +87,58 @@ pub use tag::Tag;
 pub struct Extent(pub(super) ptr::NonNull<[u8]>);
 
 impl Extent {
+    pub(in crate::buffer) fn split<O: range::End, const N: usize>(
+        mut owner: storage::Shared<O>,
+    ) -> Result<([u8; N], storage::Shared<O>), consume::Error> {
+        let (&head, tail) = buffer::View::new(&owner).try_split::<N>()?;
+        let len = N + tail.len();
+        // SAFETY: the fixed split admitted this prefix of the same unchanged owner.
+        buffer::raw::Store::project(unsafe { buffer::raw::Input::from_parts(&mut owner, N..len) });
+        Ok((head, owner))
+    }
+
+    pub(in crate::buffer) fn bytes<O>(owner: &storage::Shared<O>) -> &[u8] {
+        // SAFETY: the owner's borrow retains these initialized immutable bytes.
+        unsafe { owner.bytes.0.as_ref() }
+    }
+
+    pub(in crate::buffer) fn text<O: buffer::raw::Source>(text: &storage::Str<O>) -> &str {
+        // SAFETY: Str admitted the unchanged source extent as UTF-8.
+        unsafe { str::from_utf8_unchecked(text.as_bytes()) }
+    }
+
+    pub(in crate::buffer) fn retain<O: buffer::raw::Retain>(
+        view: buffer::View<'_, storage::Shared<O>>,
+    ) -> Result<storage::Shared<O>, rc::Error> {
+        let owner = buffer::raw::Retain::try_retain(view.source.owner())?;
+        // SAFETY: both the selected bytes and retaining edge come from this view.
+        Ok(unsafe { Self::from_bytes(view.proof).bind(owner) })
+    }
+
+    /// Retains this validated range when its existing owner is independent.
+    /// A scoped owner returns `None` without retaining or copying its bytes.
+    pub(in crate::buffer) fn try_own(
+        view: buffer::View<'_, storage::Shared<resident::State<'_>>>,
+    ) -> Result<Option<storage::Shared>, rc::Error> {
+        if view.is_empty() {
+            return Ok(Some(storage::Shared::new()));
+        }
+        let owner = match &view.source.owner().0 {
+            resident::Kind::Owned(owner) => Some(owner.try_clone()?),
+            resident::Kind::Static => None,
+            resident::Kind::Slice
+            | resident::Kind::Resident(_)
+            | resident::Kind::Accounted(_)
+            | resident::Kind::Provided(_)
+            | resident::Kind::Fixed(_) => return Ok(None),
+        };
+        // SAFETY: this view retains the exact source borrow and validated slice;
+        // the selected independent edge keeps that same immutable extent live.
+        Ok(Some(unsafe {
+            Self::from_bytes(view.as_slice()).bind(owner)
+        }))
+    }
+
     pub(in crate::buffer) const EMPTY: Self = Self(ptr::NonNull::slice_from_raw_parts(
         ptr::NonNull::dangling(),
         0,

@@ -1,7 +1,5 @@
 //! Compact external forward-chain states over one exact fixed node store.
 
-use std::{iter, mem};
-
 use crate::depot;
 
 pub mod chain;
@@ -9,60 +7,7 @@ pub mod fifo;
 pub mod head;
 pub mod raw;
 
-/// Immutable forward traversal retaining the linked store lifetime.
-///
-/// The traversal also retains the borrow of its exact topology owner.
-pub struct Iter<'a, T, Tag = ()> {
-    store: &'a raw::Store<T>,
-    current: raw::Index<Tag>,
-}
-
-impl<'a, T, Tag> Iter<'a, T, Tag> {
-    pub fn next_entry(&mut self) -> Option<(raw::Index<Tag>, &'a T)> {
-        let index = self.current;
-        self.next().map(|value| (index, value))
-    }
-
-    /// # Safety
-    /// Reachable nodes form one acyclic live partition of `store`; values remain
-    /// shared and initialized and links unchanged for `'a`, even if the store outlives it.
-    pub(crate) unsafe fn new(store: &'a raw::Store<T>, current: raw::Index<Tag>) -> Self {
-        Self { store, current }
-    }
-
-    /// # Safety
-    /// The traversal's current index names a live node in its admitted partition.
-    pub(crate) unsafe fn next_live(&mut self) -> &'a T {
-        let slot = unsafe { self.store.slot(self.current.raw()) };
-        self.current = slot.next();
-        unsafe { &*slot.value_ptr() }
-    }
-}
-
-impl<'a, T: 'a, Tag> Iterator for Iter<'a, T, Tag> {
-    type Item = &'a T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.current == raw::Index::NONE {
-            return None;
-        }
-        // SAFETY: construction retains the exact immutable live partition,
-        // and the sentinel check proves that its current node is present.
-        Some(unsafe { self.next_live() })
-    }
-}
-
-impl<T, Tag> iter::FusedIterator for Iter<'_, T, Tag> {}
-
-impl<T, Tag> Clone for Iter<'_, T, Tag> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T, Tag> Copy for Iter<'_, T, Tag> {}
-
-const _: () = assert!(mem::size_of::<Iter<'static, u64, ()>>() == 2 * mem::size_of::<usize>());
+pub use sealed::iter::Iter;
 
 /// A closed owner retaining the exact store, accounting policy, and return rights.
 pub trait Source<T>: Sealed<T> {

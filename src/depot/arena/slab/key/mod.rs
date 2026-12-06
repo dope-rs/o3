@@ -1,10 +1,12 @@
-use crate::base::num::{self, sealed};
+use crate::base::num::{self, sealed::Sealed};
 use crate::mem::Rejected;
 use std::{convert, marker, mem, num::NonZero};
 
-use crate::depot::{capacity, index::Stored, queue::links};
+use crate::depot::{capacity, queue::links};
 
 pub mod cycle;
+mod sealed;
+pub use sealed::parts::Parts;
 
 /// The physical observation paired with the original branded key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,12 +23,12 @@ const _: () = assert!(mem::size_of::<Observation>() == 2 * mem::size_of::<u32>()
 
 #[derive(Debug)]
 #[repr(transparent)]
-pub struct Handle<Tag = (), const MAX: u32 = { u32::MAX }, const COMPACT: bool = false> {
-    parts: Parts<MAX>,
+pub struct Handle<Tag = (), const MAX: u32 = { u32::MAX }, I = u32> {
+    parts: Parts<MAX, I>,
     marker: marker::PhantomData<*mut Tag>,
 }
 
-impl<Tag, const MAX: u32> Handle<Tag, MAX, false> {
+impl<Tag, const MAX: u32> Handle<Tag, MAX> {
     pub(crate) const fn new(index: u32, epoch: Generation<MAX>) -> Self {
         Self::from_parts(Parts::new(index, epoch))
     }
@@ -39,70 +41,51 @@ impl<Tag, const MAX: u32> Handle<Tag, MAX, false> {
         }
     }
 
-    pub(in crate::depot) fn from_stored(raw: Stored<Self>) -> Self {
-        // SAFETY: Stored retains a complete identity emitted by this Handle domain.
-        let raw = unsafe { NonZero::<u64>::new_unchecked(raw.into_raw()) };
-        Self::from_parts(Parts { raw })
-    }
-
     pub const fn parts(self) -> Parts<MAX> {
         self.parts
     }
 }
 
-impl<Tag, const MAX: u32> From<Handle<Tag, MAX, false>> for Parts<MAX> {
-    fn from(key: Handle<Tag, MAX, false>) -> Self {
+impl<Tag, const MAX: u32> From<Handle<Tag, MAX>> for Parts<MAX> {
+    fn from(key: Handle<Tag, MAX>) -> Self {
         key.parts
     }
 }
 
-impl<Tag, const MAX: u32> Handle<Tag, MAX, true> {
+impl<Tag, const MAX: u32> Handle<Tag, MAX, links::Index> {
     pub(in crate::depot) const fn from_index(index: links::Index, epoch: Generation<MAX>) -> Self {
         Self {
-            parts: Parts::new(index.raw(), epoch),
+            parts: Parts { index, epoch },
             marker: marker::PhantomData,
         }
     }
 }
 
-impl<Tag, const MAX: u32> From<Handle<Tag, MAX, true>> for links::Index {
-    fn from(handle: Handle<Tag, MAX, true>) -> Self {
-        // SAFETY: the sole compact constructor excludes END.
-        unsafe { Self::new_raw(handle.index()) }
-    }
-}
-
-impl<Tag, const MAX: u32, const COMPACT: bool> Handle<Tag, MAX, COMPACT> {
-    pub const fn index(self) -> u32 {
-        self.parts.index()
+impl<Tag, const MAX: u32, I: Copy> Handle<Tag, MAX, I> {
+    pub const fn index(self) -> I {
+        self.parts.index
     }
 
     pub const fn generation(self) -> Generation<MAX> {
-        self.parts.generation()
+        self.parts.epoch
     }
 }
 
-impl<Tag, const MAX: u32, const COMPACT: bool> Clone for Handle<Tag, MAX, COMPACT> {
+impl<Tag, const MAX: u32, I: Copy> Clone for Handle<Tag, MAX, I> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<Tag, const MAX: u32, const COMPACT: bool> Copy for Handle<Tag, MAX, COMPACT> {}
+impl<Tag, const MAX: u32, I: Copy> Copy for Handle<Tag, MAX, I> {}
 
-impl<Tag, const MAX: u32, const COMPACT: bool> PartialEq for Handle<Tag, MAX, COMPACT> {
+impl<Tag, const MAX: u32, I: PartialEq> PartialEq for Handle<Tag, MAX, I> {
     fn eq(&self, other: &Self) -> bool {
         self.parts == other.parts
     }
 }
 
-impl<Tag, const MAX: u32, const COMPACT: bool> Eq for Handle<Tag, MAX, COMPACT> {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Parts<const MAX: u32 = { u32::MAX }> {
-    raw: NonZero<u64>,
-}
+impl<Tag, const MAX: u32, I: Eq> Eq for Handle<Tag, MAX, I> {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -143,48 +126,6 @@ impl<const MAX: u32> num::Step for Generation<MAX> {
 
     fn next(self) -> Option<Self> {
         self.checked_add(1)
-    }
-}
-
-impl<const MAX: u32> Parts<MAX> {
-    pub const fn new(index: u32, epoch: Generation<MAX>) -> Self {
-        let raw = ((epoch.get() as u64) << 32) | index as u64;
-        // SAFETY: the retained generation is nonzero, so the shifted epoch keeps the word nonzero.
-        Self {
-            raw: unsafe { NonZero::<u64>::new_unchecked(raw) },
-        }
-    }
-
-    #[must_use]
-    pub const fn from_raw(raw: NonZero<u64>) -> Option<Self> {
-        let epoch = (raw.get() >> 32) as u32;
-        if epoch == 0 || epoch > MAX {
-            return None;
-        }
-        let _ = Generation::<MAX>::MIN;
-        Some(Self { raw })
-    }
-
-    pub const fn into_raw(self) -> NonZero<u64> {
-        self.raw
-    }
-
-    /// Widens the generation domain while retaining the packed identity.
-    pub const fn widen<const TO: u32>(self) -> Parts<TO> {
-        const { assert!(MAX <= TO, "bounds") };
-        Parts { raw: self.raw }
-    }
-
-    pub const fn index(self) -> u32 {
-        self.raw.get() as u32
-    }
-
-    pub const fn generation(self) -> Generation<MAX> {
-        let _ = Generation::<MAX>::MIN;
-        Generation(
-            // SAFETY: the packed word retains a nonzero generation in its high half.
-            unsafe { NonZero::<u32>::new_unchecked((self.raw.get() >> 32) as u32) },
-        )
     }
 }
 
@@ -231,7 +172,7 @@ const _: () = {
     );
 };
 
-impl<const MAX: u32> sealed::Sealed for Generation<MAX> {}
+impl<const MAX: u32> Sealed for Generation<MAX> {}
 
 const _: () = assert!(
     size_of::<

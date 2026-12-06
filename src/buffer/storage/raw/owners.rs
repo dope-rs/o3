@@ -1,6 +1,22 @@
-use std::{mem::MaybeUninit, ptr};
+use std::{mem::MaybeUninit, ops, ptr};
 
-use crate::buffer::{self, storage};
+use crate::buffer::{
+    self,
+    storage::{self, Shared, range},
+};
+
+// SAFETY: the paired owner retains its initialized extent and empty-storage policy.
+unsafe impl<O: range::End> buffer::raw::Store for Shared<O> {
+    fn empty() -> Option<Self> {
+        O::EMPTY.map(Self::empty)
+    }
+
+    fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
+        let (target, range) = slice.into_parts();
+        // SAFETY: the exclusive operation retains this owner's selected initialized extent.
+        target.bytes = unsafe { target.bytes.restrict(range) };
+    }
+}
 
 // SAFETY: shared access cannot change the unique allocation or initialized range.
 unsafe impl<P: buffer::raw::Policy> buffer::raw::Source for storage::Owned<P> {}

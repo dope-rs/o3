@@ -19,9 +19,8 @@ impl<S: buffer::raw::Store> Consume for S {
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), Error> {
-        buffer::raw::Input::from(self)
-            .try_tail(amount)?
-            .project::<true>();
+        let tail = buffer::raw::Input::from(self).try_tail(amount)?;
+        buffer::raw::select::<true, _>(tail);
         Ok(())
     }
 

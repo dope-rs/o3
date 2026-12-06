@@ -1,7 +1,8 @@
 use crate::{
+    base,
     buffer::{
         self, resident,
-        segments::Count,
+        segments::{Count, ranges},
         storage::{self, inline},
     },
     depot::arena::linked,
@@ -65,6 +66,10 @@ impl<'d, R: Copy> Normalize<'d, R> {
 }
 
 type Run<'d> = storage::NonEmpty<storage::Shared<resident::State<'d>>>;
+type Frozen<'a, 'd, N> = base::Either<
+    Run<'d>,
+    buffer::raw::Input<mem::raw::Owner<ranges::raw::Header<'d>>, &'a [(N, N)]>,
+>;
 type Plain<'d> = Header<Run<'d>>;
 type Ranged<'d> = Header<Part<'d>, NonZero<u32>>;
 

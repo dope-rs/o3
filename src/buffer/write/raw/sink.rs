@@ -46,6 +46,18 @@ impl<W: write::raw::Writer> write::Sink for W {
         Ok(())
     }
 
+    fn write_pair(&mut self, first: &[u8], second: &[u8]) -> Result<(), Self::Error> {
+        let parts = self.parts();
+        let total = first.len() + second.len();
+        if total > parts.1.len() {
+            self.write_slice(first)?;
+            return self.write_slice(second);
+        }
+        // SAFETY: both lengths fit isize, and their sum fits the checked disjoint suffix.
+        unsafe { write::raw::copy(parts, &[first, second], total) };
+        Ok(())
+    }
+
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         // SAFETY: Writer retains the original count and disjoint suffix.
         unsafe { write::raw::try_append(self.parts(), slices) }

@@ -60,7 +60,7 @@ fn aligned_layouts_match() {
 
 #[test]
 fn zsts_allocate_nothing() {
-    let (built, activity) = Tracker::measure(|| {
+    let built = Tracker::assert_idle(|| {
         let boxed: Result<Box<AlignedZst>, alloc::Exhausted> = alloc::BoxExt::try_new(AlignedZst);
         let slice: Result<Box<[AlignedZst]>, alloc::Error> =
             alloc::BoxSliceExt::try_repeat(8, AlignedZst);
@@ -69,7 +69,6 @@ fn zsts_allocate_nothing() {
         let values: Result<Vec<AlignedZst>, alloc::Error> = alloc::VecExt::try_new(usize::MAX);
         (boxed, slice, empty, values)
     });
-    assert_eq!(activity, [0; 4]);
     let boxed = built.0.expect("zero-sized box");
     let slice = built.1.expect("zero-sized slice");
     let empty = built.2.expect("empty slice");
@@ -108,14 +107,20 @@ fn array_uninit_keeps_rows() {
 }
 
 #[test]
+fn fills_fixed_array() {
+    let rows: Box<[u16; 3]> = alloc::BoxArrayExt::try_repeat(0x1234).expect("three fixed rows");
+    assert_eq!(*rows, [0x1234; 3]);
+}
+
+#[test]
 fn array_uninit_failure() {
-    let (failed, activity) = Tracker::measure(|| {
+    let (failed, activity) = Tracker::activity(|| {
         let rows: Result<Box<[mem::MaybeUninit<u8>; 4]>, alloc::Exhausted> =
             Tracker::fail_after(0, <Box<[u8; 4]> as alloc::BoxArrayExt<_, 4>>::try_uninit);
         rows
     });
     assert!(matches!(failed, Err(alloc::Exhausted)));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
@@ -154,12 +159,11 @@ fn copy_keeps_borrows() {
 #[test]
 fn copy_allocates_no_zsts() {
     let zsts = [AlignedZst; usize::MAX];
-    let (copied, activity) = Tracker::measure(|| {
+    let copied = Tracker::assert_idle(|| {
         let zsts: Result<Box<[AlignedZst]>, alloc::Exhausted> = alloc::BoxSliceExt::try_copy(&zsts);
         let empty: Result<Box<[Aligned]>, alloc::Exhausted> = alloc::BoxSliceExt::try_copy(&[]);
         (zsts, empty)
     });
-    assert_eq!(activity, [0; 4]);
     let zsts = copied.0.expect("zero-sized copy");
     let empty = copied.1.expect("empty copy");
     assert_eq!((zsts.len(), empty.len()), (usize::MAX, 0));
@@ -170,7 +174,7 @@ fn copy_allocates_no_zsts() {
 #[test]
 fn copy_failure_is_inert() {
     let source = [3u64, 7];
-    let (copied, activity) = Tracker::measure(|| {
+    let (copied, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
             let copied: Result<Box<[u64]>, alloc::Exhausted> =
                 alloc::BoxSliceExt::try_copy(&source);
@@ -178,7 +182,7 @@ fn copy_failure_is_inert() {
         })
     });
     assert!(matches!(copied, Err(alloc::Exhausted)));
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
     assert_eq!(source, [3, 7]);
 }
 
@@ -189,7 +193,7 @@ fn init_failure_is_inert() {
         calls += 1;
         7_u16
     };
-    let (results, activity) = Tracker::measure(|| {
+    let (results, activity) = Tracker::activity(|| {
         let overflow: Result<Box<[u16]>, alloc::Error> =
             alloc::BoxSliceExt::try_init(usize::MAX, &mut init);
         let failed: Result<Box<[u16]>, alloc::Error> =
@@ -199,7 +203,7 @@ fn init_failure_is_inert() {
     assert!(matches!(results.0, Err(alloc::Error::Overflow)));
     assert!(matches!(results.1, Err(alloc::Error::Exhausted)));
     assert_eq!(calls, 0);
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
@@ -247,7 +251,7 @@ fn block_owns_elements() {
 #[test]
 fn block_zero_size() {
     let mut calls = 0;
-    let ((), activity) = Tracker::measure(|| {
+    let ((), activity) = Tracker::activity(|| {
         let empty = array::raw::Block::try_new(0_usize, ())
             .expect("empty allocation")
             .init(|_| {
@@ -267,7 +271,7 @@ fn block_zero_size() {
         assert_eq!(zst.as_ptr().addr() % mem::align_of::<AlignedZst>(), 0);
     });
     assert_eq!(calls, 7);
-    assert_eq!(activity, [0; 4]);
+    activity.assert_idle();
 }
 
 #[test]
@@ -277,8 +281,7 @@ fn block_vec_owners() {
         .expect("owner allocation")
         .init(|index| Order(&drops, index as u64 + 1));
     let pointer = block.as_ptr();
-    let (values, transfer) = Tracker::measure(|| block.into_vec());
-    assert_eq!(transfer, [0; 4]);
+    let values = Tracker::assert_idle(|| block.into_vec());
     assert_eq!(values.as_ptr(), pointer);
     assert_eq!((values.len(), values.capacity()), (3, 3));
     assert_eq!(drops.get(), Some(0));
@@ -294,8 +297,7 @@ fn block_vec_layouts() {
         .expect("aligned allocation")
         .init(|index| Aligned(index as u8));
     let pointer = block.as_ptr();
-    let (values, transfer) = Tracker::measure(|| block.into_vec());
-    assert_eq!(transfer, [0; 4]);
+    let values = Tracker::assert_idle(|| block.into_vec());
     assert_eq!(values.as_ptr(), pointer);
     assert_eq!(values.as_ptr().addr() % mem::align_of::<Aligned>(), 0);
     assert_eq!((values.len(), values.capacity()), (3, 3));
@@ -305,7 +307,7 @@ fn block_vec_layouts() {
     let ((), released) = Tracker::measure(|| drop(values));
     assert_eq!(released, [0, 0, 1, 3 * mem::size_of::<Aligned>()]);
 
-    let ((), activity) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let empty = array::raw::Block::try_new(0_usize, ())
             .expect("empty backing")
             .repeat_with(|| Aligned(0));
@@ -333,7 +335,6 @@ fn block_vec_layouts() {
         );
         assert_eq!(maximum.as_ptr().addr() % mem::align_of::<AlignedZst>(), 0);
     });
-    assert_eq!(activity, [0; 4]);
 }
 
 #[test]

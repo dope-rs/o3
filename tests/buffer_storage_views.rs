@@ -5,8 +5,9 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{cell::Cell, hint, num::NonZero, pin::Pin};
 
+use common::buffer::domain::Capacity;
 use common::{
-    alloc::system::{Activity, Tracker},
+    alloc::system::Tracker,
     buffer::provided::{Fixed, Item},
 };
 use o3::buffer::{
@@ -157,14 +158,12 @@ fn exact_text_keeps_owner() {
 fn split_keeps_owned_tail() {
     let source = (storage::Shared::try_copy(b"abcdef")).expect("source allocation");
     let start = source.as_ref().as_ptr();
-    let (split, activity) = Tracker::activity(|| source.try_split::<0>());
-    assert!(activity == Activity::default());
+    let split = Tracker::assert_idle(|| source.try_split::<0>());
     let (head, source) = split.expect("an empty prefix preserves the complete owner");
     assert!(head.is_empty());
     assert_eq!(source.as_ref(), b"abcdef");
     assert_eq!(source.as_ref().as_ptr(), start);
-    let (split, activity) = Tracker::activity(|| source.try_split::<2>());
-    assert!(activity == Activity::default());
+    let split = Tracker::assert_idle(|| source.try_split::<2>());
     let (head, tail) = (split).expect("the fixed prefix fits");
     assert_eq!(head, *b"ab");
     assert_eq!(tail.as_ref(), b"cdef");
@@ -173,13 +172,10 @@ fn split_keeps_owned_tail() {
     assert_eq!(head, *b"cdef");
     assert!(tail.is_empty());
     assert!(backing::View::from_plain(&tail).is_none());
-    let (split, activity) = Tracker::activity(|| tail.try_split::<0>());
-    assert!(activity == Activity::default());
+    let split = Tracker::assert_idle(|| tail.try_split::<0>());
     let (head, tail) = split.expect("an exhausted owner admits an empty prefix");
     assert!(head.is_empty());
     assert!(tail.is_empty());
     assert!(backing::View::from_plain(&tail).is_none());
-    let result = tail.try_split::<1>();
-    let cause = result.expect_err("the exhausted owner has no prefix");
-    assert_eq!(cause.into_parts(), (NonZero::<usize>::MIN, 0));
+    Capacity(0).rejects(tail.try_split::<1>(), 1);
 }

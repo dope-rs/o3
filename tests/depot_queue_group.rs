@@ -49,7 +49,7 @@ fn drains_only_owner_lane() {
 fn restores_wire_position() {
     let capacity = capacity::Count::try_from(4).expect("tagged capacity");
     let mut ledger = Ledger::<usize, 1>::try_new(capacity).expect("ledger allocation");
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         assert!(
             (ledger.push_back(Index::at::<0>(), 7, 70)).is_ok(),
             "required fixture outcome"
@@ -67,7 +67,6 @@ fn restores_wire_position() {
         assert!(ledger.pop_front(Index::at::<0>()) == Some((7, 70)));
         assert!(ledger.pop_front(Index::at::<0>()) == Some((8, 80)));
     });
-    assert_eq!(counts, [0; 4]);
 }
 
 #[test]
@@ -131,7 +130,7 @@ fn publishes_linked_batch() {
         "required fixture outcome"
     );
     let mut places = [(first, None); 4];
-    let ((), activity) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut next = places.iter_mut();
         group::Batch::new(&mut ledger)
             .expect("the prepared batch must be available")
@@ -141,7 +140,6 @@ fn publishes_linked_batch() {
                 *next.next().expect("one visit per slot") = (lane, Some(ptr::from_ref(value)));
             });
     });
-    assert_eq!(activity, [0; 4]);
     let mut same = ledger.iter_owner(9, first);
     assert_eq!(same.next(), Some(&1));
     let rows = [
@@ -216,7 +214,7 @@ fn clears_owned_slots() {
     }
     let pointer = ptr::from_ref(ledger.front(Index::at::<0>()).expect("first value"));
     let mut released = Vec::with_capacity(keys.len());
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         ledger.clear(|value| {
             if released.is_empty() {
                 assert_eq!(ptr::from_ref(&*value), pointer);
@@ -224,7 +222,6 @@ fn clears_owned_slots() {
             released.push(value.into_inner());
         })
     });
-    assert_eq!(counts, [0; 4]);
     assert_eq!(released, keys);
     assert_eq!(ledger.lane_len(Index::at::<0>()), 0);
     assert_eq!(ledger.available(), keys.len());
@@ -455,13 +452,12 @@ fn cancels_owner_insertion() {
                 "required fixture outcome"
             );
         }
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             let vacant =
                 group::Batch::<_, 1, 1>::new(&mut ledger).expect("the third slot can be reserved");
             let entry = vacant.bind([(Index::at::<0>(), keys[2])]);
             assert!(entry.is_ok());
         });
-        assert_eq!(counts, [0; 4]);
         assert_eq!(ledger.available(), 1);
         assert_eq!(ledger.lane_len(Index::at::<0>()), 2);
         assert!(

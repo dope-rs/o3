@@ -1,7 +1,7 @@
 use std::{mem, num::NonZero, ops, ptr};
 
 use crate::{
-    buffer::{self, resident, storage, storage::range, write::consume},
+    buffer::{self, bytes::bounded::Value, resident, storage, storage::range, write::consume},
     mem::rc,
 };
 use consume::scope::{Error, Prefix};
@@ -11,13 +11,62 @@ use consume::scope::{Error, Prefix};
 #[repr(C)]
 #[derive(Debug)]
 pub struct Input<S, P = ()> {
-    pub(in crate::buffer) source: S,
-    pub(in crate::buffer) proof: P,
+    pub(super) source: S,
+    pub(super) proof: P,
 }
 
 impl<'a, R> From<&'a mut R> for Input<&'a mut R> {
     fn from(source: &'a mut R) -> Self {
         Self { source, proof: () }
+    }
+}
+
+// SAFETY: consuming a prefix of the same bounded source cannot enlarge its extent.
+unsafe impl<T: buffer::raw::Consume> buffer::raw::Consume for Value<T> {
+    fn consume<const MAX: u32>(prefix: Input<&mut Self, Prefix<MAX>>) {
+        T::consume(Input {
+            source: &mut prefix.source.0,
+            proof: prefix.proof,
+        });
+    }
+}
+
+// SAFETY: the affine input preserves the bounds of the exact inner owner's selection.
+unsafe impl<T: buffer::raw::Store> buffer::raw::Store for Value<T> {
+    fn empty() -> Option<Self> {
+        T::empty().map(Self)
+    }
+
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>) {
+        T::restrict(Input {
+            source: &mut slice.source.0,
+            proof: slice.proof,
+        });
+    }
+}
+
+// SAFETY: advancing or restricting this view only narrows its source borrow.
+unsafe impl<S: ?Sized> buffer::raw::Consume for buffer::View<'_, S> {
+    fn consume<const MAX: u32>(prefix: Input<&mut Self, Prefix<MAX>>) {
+        buffer::raw::Store::advance(prefix);
+    }
+}
+
+// SAFETY: this range is admitted for the unchanged view's initialized bytes.
+unsafe impl<S: ?Sized> buffer::raw::Store for buffer::View<'_, S> {
+    fn restrict(slice: Input<&mut Self, ops::Range<usize>>) {
+        let view = slice.source;
+        view.proof = unsafe { view.proof.get_unchecked(slice.proof) };
+    }
+}
+
+impl<T: buffer::raw::Segment> Input<&mut T, ops::RangeTo<usize>> {
+    pub(in crate::buffer) fn commit(self) {
+        let end = self.source.as_ref().len();
+        T::restrict(Input {
+            source: self.source,
+            proof: self.proof.end..end,
+        });
     }
 }
 
@@ -71,6 +120,14 @@ impl<'a, R: buffer::raw::Consume, const MAX: u32> Input<&'a mut R, Prefix<MAX>> 
 
 const _: () = {
     assert!(size_of::<Input<&'static mut storage::Shared>>() == size_of::<usize>());
+    assert!(
+        size_of::<Input<&'static mut storage::Shared, ops::RangeTo<usize>>>()
+            == 2 * size_of::<usize>()
+    );
+    assert!(
+        size_of::<Option<Input<&'static mut storage::Shared, ops::RangeTo<usize>>>>()
+            == 2 * size_of::<usize>()
+    );
     assert!(size_of::<Prefix<{ u32::MAX }>>() == 8);
     assert!(size_of::<Option<Prefix<{ u32::MAX }>>>() == 8);
 };
@@ -131,22 +188,6 @@ impl<'a, S: buffer::raw::Store> Input<&'a mut S> {
             source: self.source,
             proof: (start, len - start),
         })
-    }
-}
-
-impl<S: buffer::raw::Store> Input<&mut S, (usize, usize)> {
-    pub(in crate::buffer) fn project<const SUFFIX: bool>(self) -> usize {
-        let (start, rest) = self.proof;
-        let proof = if SUFFIX {
-            start..start + rest
-        } else {
-            0..start
-        };
-        S::project(Input {
-            source: self.source,
-            proof,
-        });
-        start
     }
 }
 

@@ -45,3 +45,12 @@ impl<'a, const P: usize, const N: usize> Measured<([u8; P], [&'a [u8]; N])> {
         Ok(Self { input, len })
     }
 }
+
+impl<'a, 'src, const N: usize> Measured<&'a [&'src [u8]; N]> {
+    pub(in crate::buffer::pool) fn slices(src: &'a crate::buffer::raw::Slices<'src, N>) -> Self {
+        Self {
+            input: src.slices(),
+            len: src.len().get() as usize,
+        }
+    }
+}

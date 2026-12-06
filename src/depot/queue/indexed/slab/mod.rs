@@ -3,7 +3,6 @@
 use std::mem;
 
 pub use error::Error;
-pub use reserved::Reserved;
 
 use crate::depot::{
     arena::slab::key,
@@ -16,7 +15,6 @@ mod error;
 
 pub mod phase;
 pub mod raw;
-mod reserved;
 
 pub struct Slab<
     T,
@@ -63,9 +61,9 @@ impl<
     }
 
     pub fn vacant(&mut self) -> Option<raw::Vacant<'_, T, Tag, MAX, H, N, C>> {
-        let (core, [index]) = Reserved::admit(self)?.into_parts();
+        let index = self.block.claim_one()?;
         Some(raw::Vacant {
-            core,
+            core: self,
             index,
             phase: phase::Vacant,
         })
@@ -81,14 +79,14 @@ impl<
 
     pub fn try_get(
         &self,
-        handle: key::Handle<Tag, MAX, true>,
+        handle: key::Handle<Tag, MAX, links::Index>,
     ) -> Result<&T, slab::Error<Tag, MAX, C>> {
         Ok(raw::resolve(self, handle)?.into())
     }
 
     pub fn try_entry(
         &mut self,
-        key: key::Handle<Tag, MAX, true>,
+        key: key::Handle<Tag, MAX, links::Index>,
     ) -> Result<raw::Slot<'_, T, Tag, MAX, H, N, C>, slab::Error<Tag, MAX, C>> {
         Ok(raw::resolve(self, key)?.into())
     }
@@ -97,14 +95,13 @@ impl<
 impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count> Slab<T, Tag, MAX, links::Hook, 0, C> {
     pub fn entry(
         &mut self,
-        key: key::Handle<Tag, MAX, true>,
+        key: key::Handle<Tag, MAX, links::Index>,
     ) -> Option<raw::Slot<'_, T, Tag, MAX, links::Hook, 0, C>> {
         Some(raw::resolve(self, key).ok()?.into())
     }
 
-    pub fn front_pair(&self) -> Option<(key::Handle<Tag, MAX, true>, &T)> {
-        let index = self.chain.first()?;
-        Some(unsafe { self.block.pair(index) })
+    pub fn front_pair(&self) -> Option<(key::Handle<Tag, MAX, links::Index>, &T)> {
+        raw::front(self)
     }
 }
 
@@ -124,11 +121,8 @@ impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
         }
         None
     }
-    pub fn front_pair(&self, lane: Index<N>) -> Option<(key::Handle<Tag, MAX, true>, &T)> {
-        // SAFETY: the admitted lane names this original head array.
-        let head = lane.get(self.block.heads());
-        let index = head.first()?;
-        Some(unsafe { self.block.pair(index) })
+    pub fn front_pair(&self, lane: Index<N>) -> Option<(key::Handle<Tag, MAX, links::Index>, &T)> {
+        raw::front_in(self, lane)
     }
 }
 

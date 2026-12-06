@@ -27,7 +27,7 @@ pub(in crate::depot) struct Core<
 {
     pub(in crate::depot) slots: S::Plane<T, MAX, M>,
     pub(in crate::depot::arena::slab) heads: [cell::Cell<u32>; PARTITIONS],
-    pub(in crate::depot::arena::slab) live: cell::Cell<u32>,
+    pub(in crate::depot::arena::slab) live: cell::Cell<capacity::Count>,
     _thread: ThreadBound,
 }
 
@@ -89,7 +89,7 @@ where
                     index as u32
                 })
             }),
-            live: cell::Cell::new(0),
+            live: cell::Cell::new(capacity::Count::EMPTY),
             _thread: ThreadBound::NEW,
         }
     }
@@ -102,19 +102,44 @@ where
         }
     }
 
-    pub(in crate::depot) fn len(&self) -> capacity::Count {
-        capacity::Count::new(self.live.get())
-    }
-
     pub(in crate::depot::arena::slab) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         let slots = self.slots.as_ref();
         // SAFETY: the exclusive core owns each initialized dense position exactly once.
-        let dense = unsafe { self.slots.tail().get_unchecked(..self.len().get()) };
+        let dense = unsafe { self.slots.tail().get_unchecked(..self.live.get().get()) };
         dense.iter().map(move |position| unsafe {
             &mut *slots
                 .get_unchecked(position.get().assume_init() as usize)
                 .value_ptr()
         })
+    }
+}
+
+impl<T, const MAX: u32> Core<T, MAX, Exclusive> {
+    pub(in crate::depot::arena::slab) fn entries<Tag>(
+        &mut self,
+    ) -> impl Iterator<Item = slab::Entry<'_, T, Tag, MAX>> {
+        let core = &*self;
+        core.slots
+            .as_ref()
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, slot)| {
+                // SAFETY: the admitted backing excludes END, and the exclusive iterator visits each slot once.
+                let index = unsafe { links::Index::new_usize(i) };
+                match slot.metadata.state.get() {
+                    slab::State::Occupied => {
+                        Some(slab::Entry::Occupied(slab::raw::Occupied::new(unsafe {
+                            slab::raw::Entry::new(core, index)
+                        })))
+                    }
+                    slab::State::Free => {
+                        // SAFETY: this free slot's header and reciprocal links belong to this exact core.
+                        let reserved = unsafe { slab::raw::Free::new(core, index).unlink(slot) };
+                        Some(slab::Entry::Vacant(slab::raw::Vacant::new(reserved)))
+                    }
+                    slab::State::Reserved | slab::State::Retired(()) => None,
+                }
+            })
     }
 }
 

@@ -114,7 +114,7 @@ impl Hook {
 
     /// # Safety
     /// This exact head owns this initialized front in the same exclusive root.
-    pub(in crate::depot::queue::tagged::raw) unsafe fn unlink_head<S: depot::raw::TagStore>(
+    pub(in crate::depot::queue) unsafe fn unlink_head<S: depot::raw::TagStore>(
         &self,
         store: &S,
         endpoint: NonZero<u32>,

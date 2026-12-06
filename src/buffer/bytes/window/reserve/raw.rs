@@ -103,11 +103,14 @@ impl<const N: usize> Ring<N> {
     }
 
     /// # Safety
-    /// `len` bytes were initialized at the start of `tail` on this same ring.
-    /// Its output and reservations have not changed since that borrow ended.
-    pub unsafe fn publish(&mut self, len: usize) {
-        // SAFETY: the caller owns the exact initialized and previously admitted suffix.
-        unsafe { self.state.extend(self.buf.len(), len) };
+    /// The ordinary contiguous tail admits the prefix followed by `len` initialized
+    /// bytes, excluding the terminal reservation.
+    pub unsafe fn publish<const H: usize>(&mut self, prefix: [u8; H], len: usize) {
+        let mut next = self.state;
+        let (start, _) = unsafe { next.extend(self.buf.len(), H + len) };
+        let base = self.buf.as_mut_ptr();
+        unsafe { base.add(start).cast::<[u8; H]>().write(prefix) };
+        self.state = next;
     }
 
     /// Publishes the reserved terminal bytes once, without capacity validation.

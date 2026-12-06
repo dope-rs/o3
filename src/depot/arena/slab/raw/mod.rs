@@ -5,6 +5,8 @@ use crate::depot::{
         self, Plane, entries, external,
         key::{self, cycle, cycle::Policy},
     },
+    capacity,
+    index::Unborrowed,
     queue::links,
 };
 use std::{marker, mem, mem::MaybeUninit, ops, pin::Pin, ptr};
@@ -13,13 +15,15 @@ mod entry;
 mod free;
 mod occupied;
 mod position;
+mod slots;
 pub(in crate::depot) use core::Core;
 pub(in crate::depot) use entry::Entry;
 pub(in crate::depot::arena::slab) use free::Free;
 pub use occupied::Occupied;
-pub(in crate::depot) use position::Position;
+pub use position::Position;
+pub use slots::Slots;
 
-type Split<'a, T, Tag, const MAX: u32, const N: usize> = position::Lookup<
+type Split<'a, T, Tag, const MAX: u32, const N: usize> = slab::Lookup<
     (
         Vacant<'a, T, Tag, MAX, entries::Exclusive, N, false>,
         Occupied<'a, T, Tag, MAX, entries::Exclusive, N, false>,
@@ -83,6 +87,18 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: b
 
     pub fn stage(self, value: T) -> Occupied<'a, T, Tag, MAX, M, N, ROOT, true> {
         Occupied::new(self.entry.install(value))
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32> TryFrom<&'a slab::Store<T, Tag, MAX, 1, entries::Interior>>
+    for Vacant<'a, T, Tag, MAX, entries::Interior>
+{
+    type Error = slab::Vacancy;
+
+    fn try_from(
+        owner: &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self::new(owner.core.try_free()?))
     }
 }
 
@@ -173,7 +189,7 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
     }
 }
 
-/// One initialized slot retaining its original pinned owner loan.
+/// One physical slot retaining its original pinned owner loan and initialization phase.
 pub struct Anchored<
     'a,
     T,
@@ -182,11 +198,11 @@ pub struct Anchored<
     const RECYCLE: bool = false,
     const N: usize = 1,
     S: slab::Storage = slab::Heap,
+    const LIVE: bool = true,
 > where
     cycle::Mode<RECYCLE>: Policy,
 {
-    pub(in crate::depot) entry:
-        slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>,
+    entry: slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, LIVE, false>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
@@ -196,15 +212,16 @@ where
     cycle::Mode<RECYCLE>: Policy,
     S: slab::Storage,
 {
-    /// # Safety
-    /// This initialized slot retains its original exclusive pinned store loan.
-    pub(in crate::depot) unsafe fn pinned(
-        entry: slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>,
-    ) -> Self {
-        Self {
-            entry,
+    pub fn at(
+        owner: Pin<&'a mut slab::Pinned<T, Tag, MAX, RECYCLE, N, S>>,
+        parts: key::Parts<MAX>,
+    ) -> Option<Self> {
+        let core = &owner.into_ref().get_ref().core;
+        let entry = Position::key(core, parts.index(), parts.generation())?;
+        Some(Self {
+            entry: entry.take(),
             tag: marker::PhantomData,
-        }
+        })
     }
 
     pub fn get(&self) -> &T {
@@ -232,38 +249,17 @@ where
     }
 }
 
-/// One reserved slot of a pinned store awaiting its first value.
-pub struct Anchor<
-    'a,
-    T,
-    Tag = (),
-    const MAX: u32 = { u32::MAX },
-    const RECYCLE: bool = false,
-    const N: usize = 1,
-    S: slab::Storage = slab::Heap,
-> where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    pub(in crate::depot) entry:
-        slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, false, false>,
-    tag: marker::PhantomData<fn() -> Tag>,
-}
-
 impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const N: usize, S>
-    Anchor<'a, T, Tag, MAX, RECYCLE, N, S>
+    Anchored<'a, T, Tag, MAX, RECYCLE, N, S, false>
 where
     cycle::Mode<RECYCLE>: Policy,
     S: slab::Storage,
 {
-    /// # Safety
-    /// The original exclusive store loan remains pinned for this lifetime.
-    pub(in crate::depot) unsafe fn pinned(
-        entry: slab::raw::Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, false, false>,
-    ) -> Self {
-        Self {
-            entry,
+    pub fn vacant(owner: Pin<&'a mut slab::Pinned<T, Tag, MAX, RECYCLE, N, S>>) -> Option<Self> {
+        Some(Self {
+            entry: owner.into_ref().get_ref().core.free()?,
             tag: marker::PhantomData,
-        }
+        })
     }
 
     pub fn index(&self) -> u32 {
@@ -300,7 +296,32 @@ where
     ) {
         // SAFETY: the initialized reservation retains its original pinned owner.
         let (key, entry) = unsafe { self.entry.publish_key() };
-        (key, unsafe { Anchored::pinned(entry) })
+        (
+            key,
+            Anchored {
+                entry,
+                tag: marker::PhantomData,
+            },
+        )
+    }
+}
+
+// SAFETY: the initialized proof retains this slot in the same exclusively pinned owner.
+unsafe impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const N: usize, S: slab::Storage>
+    depot::raw::Project<u32> for Pin<&'a mut slab::Pinned<T, Tag, MAX, RECYCLE, N, S>>
+where
+    cycle::Mode<RECYCLE>: Policy,
+{
+    type Output = Anchored<'a, T, Tag, MAX, RECYCLE, N, S>;
+
+    unsafe fn project(self, index: u32) -> Self::Output {
+        let store = self.into_ref().get_ref();
+        // SAFETY: this live proof supplies a non-sentinel index in the retained pinned owner.
+        let entry = unsafe { store.core.project(links::Index::new_raw(index)) };
+        Anchored {
+            entry,
+            tag: marker::PhantomData,
+        }
     }
 }
 
@@ -317,6 +338,18 @@ pub struct Retirement<
     core: &'a Core<T, MAX, M, N, S>,
     index: links::Index,
     slot: &'a slab::Slot<T, MAX, M>,
+}
+
+impl<'a, T, const MAX: u32, const N: usize>
+    Retirement<'a, T, MAX, entries::Exclusive, N, slab::Heap, true>
+{
+    pub fn discard<Tag, P>(
+        proof: depot::raw::Proof<(&'a slab::Store<T, Tag, MAX, N>, links::Index), Unborrowed<P>>,
+    ) {
+        let (owner, index) = proof.into_inner();
+        // SAFETY: the consumed proof retains the initialized slot without a live borrow.
+        unsafe { owner.core.project(index) }.issue();
+    }
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const LIVE: bool>
@@ -337,7 +370,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
         let core = self.core;
         let plane = &core.slots;
         let pos = self.slot.metadata.position.get();
-        let tail = core.live.get().wrapping_sub(1);
+        let tail = core.live.get().raw().wrapping_sub(1);
         if pos != tail {
             let dense = plane.tail();
             // SAFETY: both positions belong to the initialized prefix; last is its original slot.
@@ -354,7 +387,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
                     .set(pos);
             }
         }
-        core.live.set(tail);
+        core.live.set(capacity::Count::new(tail));
     }
 
     // SAFETY: this operation owns retirement; the payload and its loans have ended.

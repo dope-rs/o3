@@ -2,8 +2,7 @@ use std::num;
 
 use crate::{
     alloc::{self, tail},
-    depot,
-    depot::map::compact::{self, Found, Layout, Removed, Value},
+    depot::map::compact::{self, Found, Layout, RecordIndex, Removed, Value},
 };
 
 cfg_select! {
@@ -193,28 +192,24 @@ impl<Q: compact::raw::Read> Store<Q> {
         };
         Entry {
             bucket,
-            payload: Payload { index },
+            payload: RecordIndex(index),
         }
-    }
-
-    fn value(&self, payload: Payload) -> compact::Value<'_, Q> {
-        compact::Value::new(unsafe { depot::raw::Proof::new((&self.owner, payload.index)) })
     }
 }
 
 impl<Q: compact::raw::Write> Store<Q> {
-    fn write(&mut self, bucket: Bucket, control: u8, payload: Payload) {
+    fn write(&mut self, bucket: Bucket, control: u8, payload: RecordIndex) {
         self.mark(bucket, control);
         let width = compact::Width::new(self.layout.domain);
         let start = self.layout.plane() + bucket.index * width as usize;
         let bytes = unsafe { self.owner.bytes_mut().as_mut_ptr().add(start) };
         unsafe {
             match width {
-                compact::Width::One => bytes.write(payload.index as u8),
+                compact::Width::One => bytes.write(payload.0 as u8),
                 compact::Width::Two => bytes
                     .cast::<u16>()
-                    .write_unaligned((payload.index as u16).to_le()),
-                compact::Width::Four => bytes.cast::<u32>().write_unaligned(payload.index.to_le()),
+                    .write_unaligned((payload.0 as u16).to_le()),
+                compact::Width::Four => bytes.cast::<u32>().write_unaligned(payload.0.to_le()),
             }
         }
     }
@@ -231,10 +226,8 @@ impl<Q: compact::raw::Write> Store<Q> {
 
 impl<Q: compact::raw::Insert> Store<Q> {
     pub(in crate::depot::map::compact) fn insert(mut self) -> Q::Output {
-        let mut payload = Payload {
-            index: self.owner.input().index,
-        };
-        let hash = Q::hash(self.value(payload));
+        let mut payload = self.owner.input().index;
+        let hash = Q::hash(payload.value(&self.owner));
         let mut bucket = self.bucket(hash as usize);
         let mut home = bucket;
         let mut control = (hash >> 57) as u8;
@@ -245,7 +238,7 @@ impl<Q: compact::raw::Insert> Store<Q> {
             };
             let current = resident.0.value;
             let stored = self.read(resident).payload;
-            let origin = self.bucket(Q::hash(self.value(stored)) as usize);
+            let origin = self.bucket(Q::hash(stored.value(&self.owner)) as usize);
             if (bucket.index.wrapping_sub(home.index) & (self.layout.buckets as usize - 1))
                 > (bucket.index.wrapping_sub(origin.index) & (self.layout.buckets as usize - 1))
             {
@@ -261,10 +254,8 @@ impl<Q: compact::raw::Insert> Store<Q> {
 
 impl<Q: compact::raw::Member> Store<Q> {
     pub(in crate::depot::map::compact) fn locate(self) -> compact::Found<Q> {
-        let payload = Payload {
-            index: self.owner.input().index,
-        };
-        let hash = Q::hash(self.value(payload));
+        let payload = self.owner.input().index;
+        let hash = Q::hash(payload.value(&self.owner));
         let mut bucket = self.bucket(hash as usize);
         loop {
             if let Some(resident) = self.control(bucket).matching(hash) {
@@ -287,7 +278,7 @@ impl<Q: compact::raw::Remove> Store<Q> {
         while let Some(resident) = store.control(store.bucket(hole.index + 1)).occupied() {
             let control = resident.0.value;
             let entry = store.read(resident);
-            let home = store.bucket(Q::hash(store.value(entry.payload)) as usize);
+            let home = store.bucket(Q::hash(entry.payload.value(&store.owner)) as usize);
             if entry.bucket.index == home.index {
                 break;
             }
@@ -305,11 +296,6 @@ impl<Q: compact::raw::Remove> Store<Q> {
 #[derive(Clone, Copy)]
 struct Bucket {
     index: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Payload {
-    index: u32,
 }
 
 struct Resident(Control);
@@ -337,7 +323,7 @@ impl Control {
 
 struct Entry {
     bucket: Bucket,
-    payload: Payload,
+    payload: RecordIndex,
 }
 
 impl Entry {
@@ -347,7 +333,7 @@ impl Entry {
         compact::Found {
             owner: store.owner,
             bucket,
-            payload: self.payload.index,
+            payload: self.payload,
         }
     }
 }
@@ -429,11 +415,9 @@ impl<Q: compact::raw::Source> Iter<Q> {
             let mask = u32::MAX >> (32 - width * 8);
             let entry = Entry {
                 bucket,
-                payload: Payload {
-                    index: (word >> ((offset & 3) * 8)) & mask,
-                },
+                payload: RecordIndex((word >> ((offset & 3) * 8)) & mask),
             };
-            if Q::hash(self.store.value(entry.payload)) == self.hash {
+            if Q::hash(entry.payload.value(&self.store.owner)) == self.hash {
                 return Some(entry);
             }
         }
@@ -445,11 +429,9 @@ impl<Q: compact::raw::Query> Iterator for Iter<Q> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let entry = self.next_entry()?;
-        Some(Q::get(self.store.value(entry.payload)))
+        Some(Q::get(entry.payload.value(&self.store.owner)))
     }
 }
-
-const _: () = assert!(size_of::<Payload>() == size_of::<u32>());
 
 impl<Q: compact::raw::Query> Store<Q> {
     pub(in crate::depot::map::compact) fn find(
@@ -472,7 +454,9 @@ impl<Q: compact::raw::Query> Store<Q> {
             if resident.0.value == tag {
                 let entry = store.read(resident);
                 let payload = entry.payload;
-                if Q::hash(store.value(payload)) == hash && Q::get(store.value(payload)) == *key {
+                if Q::hash(payload.value(&store.owner)) == hash
+                    && Q::get(payload.value(&store.owner)) == *key
+                {
                     return Some(entry.finish(store));
                 }
             }
@@ -487,7 +471,7 @@ impl<Q: compact::raw::Query> Iter<Q> {
         Q::Item: Eq,
     {
         while let Some(entry) = self.next_entry() {
-            if Q::get(self.store.value(entry.payload)) == *key {
+            if Q::get(entry.payload.value(&self.store.owner)) == *key {
                 return compact::Entry::Occupied(entry.finish(self.store));
             }
         }

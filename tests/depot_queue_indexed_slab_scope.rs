@@ -16,45 +16,13 @@ use o3::depot::{
 };
 
 #[test]
-fn returns_reservations() {
-    let mut queue = slab::Slab::<usize, (), 3, tagged::raw::Hook, 2, _>::try_from(Count::<3>::FULL)
-        .expect("three queue slots must allocate");
-    assert!(matches!(
-        slab::Reserved::<_, _, 3, tagged::raw::Hook, 2, 4, _>::new(&mut queue),
-        Err(capacity::Shortage {
-            requested,
-            available: 3
-        }) if requested.get() == 4
-    ));
-    assert_eq!(queue.available(), 3);
-    let ((), counts) = Tracker::measure(|| {
-        assert!(slab::Reserved::<_, _, 3, tagged::raw::Hook, 2, 3, _>::new(&mut queue).is_ok());
-    });
-    assert_eq!(counts, [0; 4]);
-    assert_eq!(queue.available(), 3);
-    assert_eq!(queue.len(), 0);
-
-    for value in 1..=3 {
-        let batch = slab::Reserved::new(&mut queue).expect("one queue slot remains");
-        let entry = batch.into_entry(READY).insert(value);
-        assert_eq!(*entry.as_ref(), value);
-    }
-    assert!(queue.is_full());
-    let ((), counts) = Tracker::measure(|| {
-        assert!(slab::Reserved::<_, _, 3, tagged::raw::Hook, 2, 0, _>::new(&mut queue).is_ok());
-    });
-    assert_eq!(counts, [0; 4]);
-    assert_eq!(queue.len(), 3);
-    assert_eq!(queue.available(), 0);
-    assert_eq!(queue.front_pair(READY).map(|pair| *pair.1), Some(1));
-}
-
-#[test]
 fn restores_last_generation() {
     let mut queue = slab::Slab::<usize, (), 1, tagged::raw::Hook, 2, _>::try_from(Count::<3>::FULL)
         .expect("three queue slots must allocate");
-    let slot = (slab::Reserved::new(&mut queue).map(|batch| batch.into_entry(READY)))
-        .expect("the empty queue has a slot");
+    let slot = queue
+        .vacant()
+        .expect("the empty queue has a slot")
+        .select(READY);
     let key = slot.insert(7).key();
     for value in 8..12 {
         let entry =
@@ -62,8 +30,7 @@ fn restores_last_generation() {
 
         let (previous, pending) = entry.take(READY);
         assert_eq!(previous + 1, value);
-        let (_, counts) = Tracker::measure(|| pending.restore(value));
-        assert_eq!(counts, [0; 4]);
+        Tracker::assert_idle(|| pending.restore(value));
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.available(), 2);
         assert!((queue.front_pair(READY)) == (Some((key, &value))));
@@ -84,8 +51,10 @@ fn restores_last_generation() {
 fn retires_extracted_slot() {
     let mut queue = slab::Slab::<usize, (), 3, tagged::raw::Hook, 2, _>::try_from(Count::<3>::FULL)
         .expect("three queue slots must allocate");
-    let slot = (slab::Reserved::new(&mut queue).map(|batch| batch.into_entry(READY)))
-        .expect("the empty queue has a slot");
+    let slot = queue
+        .vacant()
+        .expect("the empty queue has a slot")
+        .select(READY);
     let entry = slot.insert(1);
     let key = entry.key();
     {
@@ -93,8 +62,10 @@ fn retires_extracted_slot() {
         assert_eq!(taken.0, 1);
     }
     assert_eq!(queue.available(), 3);
-    let slot = (slab::Reserved::new(&mut queue).map(|batch| batch.into_entry(WAITING)))
-        .expect("the abandoned extraction returns its slot");
+    let slot = queue
+        .vacant()
+        .expect("the abandoned extraction returns its slot")
+        .select(WAITING);
     let current = slot.insert(2).key();
     assert_eq!(current.index(), key.index());
     assert!((Some(current.generation())) == (key.generation().checked_add(1)));
@@ -106,8 +77,10 @@ fn retires_extracted_slot() {
 fn selects_ordered_policy() {
     let mut queue = slab::Slab::<usize, (), 3, tagged::raw::Hook, 2, _>::try_from(Count::<3>::FULL)
         .expect("three queue slots must allocate");
-    let slot = (slab::Reserved::new(&mut queue).map(|batch| batch.into_entry(WAITING)))
-        .expect("the empty queue has a slot");
+    let slot = queue
+        .vacant()
+        .expect("the empty queue has a slot")
+        .select(WAITING);
     let waiting = slot.insert(20).key();
     let order = [
         (READY, String::from("ready")),
@@ -120,8 +93,10 @@ fn selects_ordered_policy() {
         assert_eq!(policy, "waiting");
         assert!((entry.key()) == (waiting));
     }
-    let slot = (slab::Reserved::new(&mut queue).map(|batch| batch.into_entry(READY)))
-        .expect("the first lane has space");
+    let slot = queue
+        .vacant()
+        .expect("the first lane has space")
+        .select(READY);
     let ready = slot.insert(10).key();
     let (policy, entry) =
         (queue.select([(READY, 1), (WAITING, 2)])).expect("both lanes contain a value");
@@ -148,7 +123,7 @@ fn owned_alloc_is_exact() {
     assert_eq!(alloc, [1, ALLOCATION_BYTES, 0, 0]);
     let mut queue = (queue).expect("the owned FIFO must allocate");
 
-    let ((), alloc) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut slots = [None; 257];
         for (index, slot) in slots.iter_mut().enumerate() {
             let vacant = (queue.vacant()).expect("each modeled index has a vacancy");
@@ -170,7 +145,6 @@ fn owned_alloc_is_exact() {
         while queue.pop_front().is_some() {}
         assert!(queue.is_empty());
     });
-    assert_eq!(alloc, [0, 0, 0, 0]);
 
     let ((), alloc) = Tracker::measure(move || {
         assert_eq!(queue.available(), CAPACITY);

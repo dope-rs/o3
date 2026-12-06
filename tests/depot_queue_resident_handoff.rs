@@ -104,7 +104,7 @@ fn drain_retains_grant() {
     let registry = resident::Lanes::try_new(2, Fixed::<2>).expect("registry");
     let first = registry.lane::<0>();
     let second = registry.lane::<1>();
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut sent = resident::Lease::new();
         let mut waiting = resident::Lease::new();
         first.try_keep(&mut sent, 10).expect("first");
@@ -126,7 +126,6 @@ fn drain_retains_grant() {
         assert!(first.offer_one(5) == handoff::Offer::Value(3));
         assert!(waiting.take_grant() == handoff::Grant::Ready(5));
     });
-    assert_eq!(hot, [0; 4]);
 }
 
 #[test]
@@ -148,7 +147,7 @@ fn storage_keeps_alignment() {
     });
     assert_eq!(cold, [1, 512, 0, 0]);
     let registry = result.expect("aligned grant storage");
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let mut slot = resident::Lease::new();
         registry
             .lane::<4>()
@@ -162,7 +161,6 @@ fn storage_keeps_alignment() {
         ));
         assert_eq!(drops.get(), Some(0));
     });
-    assert_eq!(hot, [0; 4]);
     assert_eq!(drops.get(), Some(1));
     let ((), freed) = Tracker::measure(move || assert!(!registry.has_waiters()));
     assert_eq!(freed, [0, 0, 1, 512]);

@@ -1,8 +1,6 @@
-use std::ptr;
-
 use crate::{
     buffer::{
-        pool,
+        self, pool,
         pool::{owners, state},
         resident,
         resident::{
@@ -47,18 +45,14 @@ impl<'d> Pool<'d> {
             )));
         }
         let warm = pool::Pool::try_account(pool::Tally::from(layout), *budget)?;
-        let state = <Box<Header<'d>> as crate::alloc::BoxExt<Header<'d>>>::try_new(Header {
+        let inner = buffer::raw::staging_owner(Header {
             refs: mem::raw::Count::one(),
             budget: *budget,
             warm,
             plan: layout.plan(),
             mode,
-        })
-        .map_err(resident::AllocError::Exhausted)?;
-        Ok(Self {
-            // SAFETY: the initialized box transfers its initial counted edge.
-            inner: unsafe { mem::raw::Owner::from_raw(ptr::NonNull::from(Box::leak(state))) },
-        })
+        })?;
+        Ok(Self { inner })
     }
 
     pub(in crate::buffer) const fn budget(&self) -> resident::Budget<'d> {

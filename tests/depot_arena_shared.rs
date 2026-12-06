@@ -179,7 +179,7 @@ fn shared_is_cold() {
     assert_eq!(build[2], 0);
     let pool = (created).expect("the measured two-slot shared pool must allocate");
 
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         {
             let vacancy = (pool.vacancy()).expect("a fresh two-slot shared pool has a vacancy");
             let first = vacancy.reserve().commit(7_u64);
@@ -193,7 +193,6 @@ fn shared_is_cold() {
         assert_eq!(*first, 0);
         assert_eq!(*second, 0);
     });
-    assert_eq!(hot, [0; 4]);
 
     let bytes = build[1];
     let ((), freed) = Tracker::measure(|| {
@@ -211,7 +210,7 @@ fn recycle_is_cold() {
     assert_eq!(build[2], 0);
     let pool = (created).expect("the measured two-slot recycle pool must allocate");
 
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         {
             let lease = pool.take().expect("a fresh recyclable pool has a slot");
             let address = ptr::from_ref(lease.get().get_ref());
@@ -226,7 +225,6 @@ fn recycle_is_cold() {
         let lease = (pool.take()).expect("the released recyclable slot returns to the pool");
         assert_eq!(*lease.get(), 11);
     });
-    assert_eq!(hot, [0; 4]);
 
     let bytes = build[1];
     let ((), freed) = Tracker::measure(|| {

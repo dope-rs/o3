@@ -27,7 +27,7 @@ fn borrows_exact_planes() {
         let shape = bitmap::Shape::<u32>::new(capacity);
         let cells = vec![Cell::new(0); shape.words()];
         let source = unsafe { Borrowed::new(shape, &cells) };
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for index in 0..capacity as usize {
                 let row = bitmap::raw::Row::try_new(&source, index).expect("bounded row");
                 assert!(!row.contains(()));
@@ -42,7 +42,6 @@ fn borrows_exact_planes() {
             assert!(bitmap::Access::find(&source, (), 0).is_none());
             assert!(bitmap::Access::is_empty(&source, ()));
         });
-        assert_eq!(counts, [0; 4]);
         assert!(cells.iter().all(|word| word.get() == 0));
     }
 }
@@ -111,7 +110,7 @@ fn consumes_occupancy() {
     let row = bitmap::raw::Row::try_new(&owner, 4096).expect("row");
     row.update::<true>(());
     row.update::<true>(());
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let row = bitmap::raw::Row::try_new(&mut owner, 4096).expect("row");
         let result = row.occupied(());
         let occupied = result
@@ -122,7 +121,6 @@ fn consumes_occupancy() {
         let removed = occupied.remove();
         assert_eq!(removed.index(), 4096);
     });
-    assert_eq!(counts, [0; 4]);
     assert!(bitmap::Access::is_empty(&owner, ()));
     let row = bitmap::raw::Row::try_new(&owner, 4096).expect("row");
     row.update::<false>(());
@@ -135,7 +133,7 @@ fn traverses_summaries() {
     for capacity in [0, 1, 63, 64, 65, 4095, 4096, 4097, 262145] {
         let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Full)
             .expect("bitmap storage allocates");
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for index in 0..capacity {
                 let member = bitmap::Access::first(&mut owner, ()).expect("remaining member");
                 assert_eq!(member.index(), index as usize);
@@ -144,7 +142,6 @@ fn traverses_summaries() {
             assert!(bitmap::Access::is_empty(&owner, ()));
             assert!(bitmap::Access::pop_from(&owner, (), usize::MAX).is_none());
         });
-        assert_eq!(counts, [0; 4]);
     }
 }
 
@@ -160,7 +157,7 @@ fn retains_nonempty_domain() {
             bitmap::Fill::Empty,
         )
         .expect("bitmap storage allocates");
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             let entry = bitmap::raw::Row::clamp(&owner, usize::MAX);
             assert_eq!(entry.index(), capacity.get() as usize - 1);
             let position = entry.position();
@@ -175,7 +172,6 @@ fn retains_nonempty_domain() {
             entry.update::<true>(());
             entry.update::<false>(());
         });
-        assert_eq!(counts, [0; 4]);
     }
 }
 
@@ -186,7 +182,7 @@ fn preserves_summaries() {
             .expect("bitmap storage allocates");
         let mut model = vec![false; capacity as usize];
         let mut rng = Lcg::<1>::new(0xc37a_0b15_91d4_ee6du64);
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for step in 0..4096 {
                 let seed = rng.advance();
                 let index = (seed >> 32) as usize % model.len();
@@ -226,7 +222,6 @@ fn preserves_summaries() {
                 );
             }
         });
-        assert_eq!(counts, [0; 4]);
     }
 }
 
@@ -261,9 +256,8 @@ fn preserves_count_domain() {
         assert_eq!(o3::alloc::raw::Extent::len(&count), len as usize);
         assert!(o3::alloc::raw::TailExtent::indices(count).eq(0..len));
     }
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         const EMPTY: array::raw::Block<u64, Count> = array::raw::Block::empty(Empty::EMPTY, ());
         assert!(EMPTY.is_empty());
     });
-    assert_eq!(counts, [0; 4]);
 }

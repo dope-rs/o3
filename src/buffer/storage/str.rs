@@ -26,8 +26,7 @@ impl<O: buffer::raw::Source> Str<O> {
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: construction proves UTF-8 and Source preserves the complete range.
-        unsafe { str::from_utf8_unchecked(self.owner.as_ref()) }
+        storage::raw::Extent::text(self)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -56,9 +55,7 @@ impl TryFrom<&mut String> for Str {
 
     /// Transfers the text on success; allocation failure leaves it unchanged.
     fn try_from(value: &mut String) -> Result<Self, Self::Error> {
-        // SAFETY: failure leaves the vector unchanged; success empties it.
-        // Both outcomes preserve UTF-8 before the String is used again.
-        let owner = storage::Shared::try_from(unsafe { value.as_mut_vec() })?;
+        let owner = storage::raw::Tag::try_vec(value)?;
         Ok(Self { owner })
     }
 }

@@ -1,4 +1,4 @@
-use std::{marker, mem::ManuallyDrop, num, ptr};
+use std::{alloc::Layout, marker, mem::ManuallyDrop, num, ptr};
 
 use crate::{
     alloc,
@@ -13,6 +13,13 @@ use crate::{
     mem::rc,
 };
 
+fn allocation<K>(shape: Shape<K>) -> Layout {
+    let bytes = shape.slots() as usize * shape.capacity().get() as usize;
+    let align = num::NonZero::<usize>::MIN.saturating_add(align_of::<Header>() - 1);
+    // SAFETY: Shape admits the exact slot product, data extent and padded Header alignment.
+    unsafe { alloc::raw::Layout::<u8>::at(shape.data_offset().get(), bytes, align).pad_to_align() }
+}
+
 /// The header and its initialized slot array. The resident account table is
 /// unpublished until it receives its root debit.
 pub(in crate::buffer::pool) struct Block<K: crate::buffer::raw::Backing, S> {
@@ -24,7 +31,7 @@ pub(in crate::buffer::pool) struct Block<K: crate::buffer::raw::Backing, S> {
 impl<K: crate::buffer::raw::Backing + Default, S: state::State> Block<K, S> {
     pub(super) fn allocate(shape: Shape<K>) -> Result<Self, alloc::Exhausted> {
         // SAFETY: Shape admits the complete nonempty allocation, header and slot array.
-        let base = unsafe { alloc::raw::try_new::<Header<K>>(shape.allocation(), S::ZEROED) }?;
+        let base = unsafe { alloc::raw::try_new::<Header<K>>(allocation(shape), S::ZEROED) }?;
         let slots = shape.slots();
         // SAFETY: the allocation is exclusively held and still unpublished.
         let mut tail = unsafe {
@@ -220,7 +227,7 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
     }
 
     pub(in crate::buffer) unsafe fn deallocate(self) {
-        let layout = Shape::from_ptr(self).allocation();
+        let layout = allocation(Shape::from_ptr(self));
         // SAFETY: the terminal owner exclusively holds the allocation with its original layout.
         unsafe { alloc::raw::dealloc(layout, self.raw) };
     }
@@ -241,7 +248,7 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
 
     pub(super) fn data_offset(self) -> num::NonZero<usize> {
         match K::SLOTS {
-            Some(slots) => pool::Layout::offset(slots),
+            Some(slots) => pool::Layout::offset::<K>(slots),
             None => self.header().data_offset(),
         }
     }

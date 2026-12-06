@@ -1,5 +1,5 @@
 use std::{
-    convert, marker,
+    marker,
     mem::MaybeUninit,
     num::NonZero,
     ops, ptr,
@@ -11,7 +11,8 @@ use crate::{
     buffer::{
         self,
         pool::owners,
-        segments::{self, scatter::Take},
+        resident::{self, staging},
+        segments::scatter::Take,
         storage::{self, provided, range::Error},
         write::consume::{self, scope},
     },
@@ -23,20 +24,22 @@ mod input;
 mod length;
 mod limit;
 mod output;
+mod policy;
 mod seal;
 mod slices;
-mod store;
 
 pub use chunks::Chunks;
 pub use input::Input;
+
 pub use length::Length;
 pub use limit::Limit;
 pub use output::Output;
 pub(in crate::buffer) use output::{Exclusive, Prefix};
+pub use policy::Policy;
+pub(in crate::buffer) use policy::{Header, Heap, Window};
 pub(in crate::buffer) use seal::Seal;
 pub use slices::Slices;
 pub(in crate::buffer) use slices::Transfer;
-pub(in crate::buffer) use store::{Header, Heap};
 
 /// # Safety
 /// The Source contract holds and `AsRef` exposes that exact initialized range.
@@ -186,19 +189,6 @@ pub unsafe trait Store: AsRef<[u8]> + Sized {
     fn restrict(slice: Input<&mut Self, ops::Range<usize>>);
 }
 
-pub(in crate::buffer) fn select_max<const SUFFIX: bool, S: Store>(
-    source: &mut S,
-    max: usize,
-) -> usize {
-    let end = source.as_ref().len();
-    let start = max.min(end);
-    Input {
-        source,
-        proof: (start, end - start),
-    }
-    .project::<SUFFIX>()
-}
-
 /// # Safety
 /// Release the same backing once after all access ends; static dimensions match its Header/Slot geometry.
 /// COUNTED is true whenever a live Span can share its slot before consuming publication.
@@ -218,34 +208,54 @@ pub unsafe trait Backing {
     }
 }
 
-pub trait Policy: Copy {
-    type Failure;
-    type Debit: Into<Self>;
-
-    fn available(self) -> usize;
-
-    fn try_acquire(self, amount: NonZero<u32>) -> Result<Self::Debit, Self::Failure>;
-
-    /// # Safety
-    /// Own this policy's terminal header allocation and its exact capacity debit.
-    unsafe fn deallocate(self, pointer: ptr::NonNull<u8>, capacity: NonZero<u32>);
+pub(in crate::buffer) fn staging_owner(
+    header: staging::Header<'_>,
+) -> Result<mem::raw::Owner<staging::Header<'_>>, resident::AllocError> {
+    let state = <Box<_> as crate::alloc::BoxExt<_>>::try_new(header)
+        .map_err(resident::AllocError::Exhausted)?;
+    // SAFETY: this freshly initialized Header transfers its initial counted edge and its box.
+    Ok(unsafe { mem::raw::Owner::from_raw(ptr::NonNull::from(Box::leak(state))) })
 }
 
-impl Policy for () {
-    type Failure = convert::Infallible;
-    type Debit = ();
+pub(in crate::buffer) fn select<const SUFFIX: bool, S: Store>(
+    input: Input<&mut S, (usize, usize)>,
+) -> usize {
+    let (start, rest) = input.proof;
+    let proof = if SUFFIX {
+        start..start + rest
+    } else {
+        0..start
+    };
+    S::project(Input {
+        source: input.source,
+        proof,
+    });
+    start
+}
 
-    fn available(self) -> usize {
-        usize::MAX
-    }
+pub(in crate::buffer) fn select_max<const SUFFIX: bool, S: Store>(
+    source: &mut S,
+    max: usize,
+) -> usize {
+    let end = source.as_ref().len();
+    let start = max.min(end);
+    select::<SUFFIX, _>(Input {
+        source,
+        proof: (start, end - start),
+    })
+}
 
-    fn try_acquire(self, _: NonZero<u32>) -> Result<Self::Debit, Self::Failure> {
-        Ok(())
-    }
-
-    unsafe fn deallocate(self, pointer: ptr::NonNull<u8>, capacity: NonZero<u32>) {
-        // SAFETY: this terminal plain header retains its exact original allocation.
-        unsafe { Header::<Self>::free(pointer.cast(), capacity) };
+pub(in crate::buffer) fn strict_prefix<S: Segment>(
+    source: &mut S,
+    end: usize,
+) -> Option<Input<&mut S, ops::RangeTo<usize>>> {
+    if end < source.as_ref().len() {
+        Some(Input {
+            source,
+            proof: ..end,
+        })
+    } else {
+        None
     }
 }
 
@@ -288,19 +298,21 @@ pub unsafe trait Segment:
 
     /// Splits off at most `limit` visible bytes without copying the payload.
     fn try_split(mut self, limit: usize) -> Result<(Self, Option<Self>), (rc::Error, Self)> {
-        let Some(tail) = segments::Tail::new(&mut self, limit) else {
+        let Some(tail) = strict_prefix(&mut self, limit) else {
             return Ok((self, None));
         };
-        let prefix = match tail.try_commit() {
+        // SAFETY: strict_prefix admitted these bytes on the exclusively held source.
+        let prefix = match unsafe { Source::view(&*tail.source, 0..tail.proof.end) }.try_retain() {
             Ok(result) => result,
             Err(error) => return Err((error, self)),
         };
+        tail.commit();
         Ok((prefix, Some(self)))
     }
 
     /// Removes at most `amount` visible bytes without copying the payload.
     fn suffix(mut self, amount: usize) -> Option<Self> {
-        segments::Tail::new(&mut self, amount)?.commit();
+        strict_prefix(&mut self, amount)?.commit();
         Some(self)
     }
 }

@@ -12,22 +12,6 @@ pub mod set;
 mod stored;
 pub use stored::Stored;
 
-/// Safe projections of a capability retaining one initialized slot.
-pub trait Access<P = ()>: crate::depot::raw::Source<P> {
-    fn into_live(self) -> crate::depot::raw::Proof<(Self, Self::Key), Initialized<P>> {
-        let key = self.key();
-        // SAFETY: consuming the nominal retains its complete owner and proof.
-        unsafe { crate::depot::raw::Proof::new((self, key)) }
-    }
-
-    fn read(&self) -> crate::depot::raw::Proof<(&Self, Self::Key), Initialized<P>> {
-        // SAFETY: the nominal source retains its checked slot and operation.
-        unsafe { crate::depot::raw::Proof::new((self, self.key())) }
-    }
-}
-
-impl<S: crate::depot::raw::Source<P>, P> Access<P> for S {}
-
 /// The retained (owner, key) pair names an initialized slot in that exact owner and plane.
 /// Every ownership, lifetime, and state condition of the operation P is retained.
 pub struct Initialized<P>(marker::PhantomData<fn(P) -> P>);

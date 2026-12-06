@@ -1,22 +1,27 @@
 use crate::{
     depot::{
-        arena::slab::{self, Plane, Vacancy, entries, key},
+        arena::slab::{self, Plane, Vacancy, entries, key, key::cycle},
         capacity,
-        capacity::Physical,
-        index::{Initialized, Unborrowed},
-        queue::links,
     },
     mem::Rejected,
 };
 use std::{convert, marker};
 
-/// Exclusive slots with bounded, non-wrapping generations.
-pub struct Store<T, Tag = (), const MAX: u32 = { u32::MAX }, const PARTITIONS: usize = 1> {
-    pub(in crate::depot::arena::slab) core: slab::raw::Core<T, MAX, entries::Exclusive, PARTITIONS>,
+/// Heap slots with bounded, non-wrapping generations and type-selected access.
+pub struct Store<
+    T,
+    Tag = (),
+    const MAX: u32 = { u32::MAX },
+    const PARTITIONS: usize = 1,
+    M: entries::Mode = entries::Exclusive,
+> {
+    pub(in crate::depot::arena::slab) core: slab::raw::Core<T, MAX, M, PARTITIONS>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
-impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PARTITIONS> {
+impl<T, Tag, const MAX: u32, const N: usize, M: entries::Mode<Cycle = cycle::Mode<false>>>
+    Store<T, Tag, MAX, N, M>
+{
     /// Reserves every slot and dense index entry transactionally.
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
@@ -35,7 +40,11 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
     }
 
     pub fn len(&self) -> capacity::Count {
-        self.core.len()
+        self.core.live.get()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == capacity::Count::EMPTY
     }
 
     pub fn is_full(&self) -> bool {
@@ -50,7 +59,9 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
             Ok(())
         }
     }
+}
 
+impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PARTITIONS> {
     pub fn insert(&mut self, value: T) -> Result<key::Handle<Tag, MAX>, T> {
         let Some(pending) = self.core.free() else {
             return Err(value);
@@ -60,14 +71,7 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
 
     /// Borrows occupied values in physical slot order from this exact shared owner.
     pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.core.slots.as_ref().iter().filter_map(|slot| {
-            if slot.metadata.state.get() == slab::State::Occupied {
-                // SAFETY: this state and the exclusive owner's shared loan retain the value.
-                Some(unsafe { slot.value() })
-            } else {
-                None
-            }
-        })
+        slab::raw::Position::values(self)
     }
 
     pub fn try_get_ptr(
@@ -78,7 +82,7 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
         Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>,
     > {
         let entry = slab::raw::Position::try_key(&self.core, key)?;
-        Ok(entry.as_mut_ptr())
+        Ok(entry.into())
     }
 
     pub fn remove(&mut self, key: key::Handle<Tag, MAX>) -> Option<T> {
@@ -86,80 +90,38 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
         Some(entry.take().remove())
     }
 
-    /// Consumes an initialized-slot proof without repeating its lookup.
-    pub fn value<P>(
-        live: crate::depot::raw::Proof<
-            (&'a slab::Store<T, Tag, MAX, PARTITIONS>, links::Index),
-            Initialized<P>,
-        >,
-    ) -> &'a T {
-        let (owner, index) = live.into_inner();
-        // SAFETY: the original initialized proof retains this shared owner loan.
-        unsafe { owner.core.read(index) }
-    }
-
-    pub fn value_ptr<P>(
-        live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>,
-    ) -> *mut T {
-        let (store, index) = live.into_inner();
-        unsafe {
-            store
-                .core
-                .slots
-                .as_ref()
-                .get_unchecked(index.get())
-                .value_ptr()
-        }
-    }
-
-    pub fn discard<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Unborrowed<P>>) {
-        let (store, index) = live.into_inner();
-        // SAFETY: the original unborrowed proof retains this initialized slot and plane P.
-        unsafe { store.core.project(index) }.issue();
-    }
-
     /// Borrows the current value at a physical slot through the owner's shared loan.
     /// Checks occupancy without matching a generation.
     pub fn value_at(&'a self, index: u32) -> Option<&'a T> {
-        Some(slab::raw::Position::at(&self.core, index)?.read())
+        slab::raw::Position::value_at(self, index)
     }
 }
 
 impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX> {
     /// Borrows each usable physical slot once, retaining disjoint entry proofs.
     pub fn entries(&'a mut self) -> impl Iterator<Item = slab::Entry<'a, T, Tag, MAX>> {
-        let core = &self.core;
-        core.slots
-            .as_ref()
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, slot)| {
-                match slot.metadata.state.get() {
-                    slab::State::Occupied => Some(slab::Entry::Occupied(slab::raw::Occupied::new(
-                        // SAFETY: this exclusive iteration yields each occupied position once.
-                        unsafe { slab::raw::Entry::new(core, links::Index::new_usize(index)) },
-                    ))),
-                    slab::State::Free => {
-                        // SAFETY: this unique visit proved the original slot's free membership.
-                        let entry = unsafe {
-                            slab::raw::Free::new(core, links::Index::new_usize(index)).unlink(slot)
-                        };
-                        Some(slab::Entry::Vacant(slab::raw::Vacant::new(entry)))
-                    }
-                    slab::State::Reserved | slab::State::Retired(()) => None,
-                }
-            })
-    }
-
-    pub(in crate::depot) fn contains(proof: PhysicalSlot<'a, T, Tag, MAX>) -> bool {
-        let (source, key) = proof.into_inner();
-        let slots = source.core.slots.as_ref();
-        // SAFETY: the retained bound selects this eager owner's initialized extent.
-        let slot = unsafe { slots.get_unchecked(key.index() as usize) };
-        slot.metadata.state.get() == slab::State::Occupied
-            && slot.metadata.generation.get() == key.generation()
+        self.core.entries()
     }
 }
 
-type PhysicalSlot<'a, T, Tag, const MAX: u32> =
-    crate::depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>;
+impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX, 1, entries::Interior> {
+    pub fn vacancy(&self) -> Option<slab::raw::Vacant<'_, T, Tag, MAX, entries::Interior>> {
+        Some(slab::raw::Vacant::new(self.core.free()?))
+    }
+
+    pub fn entry(
+        &'a self,
+        parts: key::Parts<MAX>,
+    ) -> Option<slab::raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
+        let entry = slab::raw::Position::key(&self.core, parts.index(), parts.generation())?;
+        Some(slab::raw::Occupied::new(entry.take()))
+    }
+
+    pub fn entry_at(
+        &'a self,
+        index: u32,
+    ) -> Option<slab::raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
+        let entry = slab::raw::Position::at(&self.core, index)?;
+        Some(slab::raw::Occupied::new(entry.take()))
+    }
+}

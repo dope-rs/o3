@@ -149,100 +149,76 @@ impl<'d, R: Copy> Part<'d, R> {
         let source = ptr::from_mut(input);
         let input = input.as_mut()?;
         let part = match &mut input.state {
-            super::State::Contiguous { owner, .. } => {
-                let owner = unsafe { ptr::read(owner) };
-                unsafe { ptr::write(source, None) };
-                Part::Contiguous(owner)
-            }
+            super::State::Contiguous { owner, .. } => Part::Contiguous(unsafe { ptr::read(owner) }),
             super::State::Ranges { owner, ranges } => {
-                let owner = unsafe { ptr::read(owner) };
-                let ranges = *ranges;
-                unsafe { ptr::write(source, None) };
-                Part::Ranges(owner, ranges)
+                Part::Ranges(unsafe { ptr::read(owner) }, *ranges)
             }
             super::State::Plain { root, key } => {
-                let input = root.get();
-                let owner = match unsafe { key.occupied() } {
-                    super::Occupied::Single(index) => {
-                        let owner = unsafe { input.nodes.take::<_, true>(index) };
-                        let original = unsafe { ptr::read(root) };
-                        unsafe { ptr::write(source, None) };
-                        drop(original);
-                        owner
-                    }
-                    super::Occupied::Multi(index) => {
-                        let row = unsafe { &mut *input.rows.value_ptr(index) };
-                        let head = row.links.head_raw();
-                        let next = unsafe { input.nodes.next(head) };
-                        let owner = unsafe { input.nodes.take::<_, true>(head) };
-                        if row.totals.nodes.get() == 2 {
-                            drop(unsafe { linked::raw::Live::detached(&input.rows, index) });
-                            *key = super::Key::single(next);
-                        } else {
-                            unsafe {
-                                row.remove_front(
-                                    next,
-                                    owner.len().get(),
-                                    buffer::Residency::resident(&owner),
-                                )
-                            };
-                        }
-                        owner
-                    }
-                };
-                Part::Contiguous(owner)
+                return Some(Part::Contiguous(unsafe { take_node(source, root, key) }));
             }
             super::State::Ranged { root, key, ranges } => {
                 let proof = *ranges;
-                let input = root.get();
-                let part = match unsafe { key.occupied() } {
-                    super::Occupied::Single(index) => {
-                        let part = unsafe { input.nodes.take::<_, true>(index) };
-                        let original = unsafe { ptr::read(root) };
-                        unsafe { ptr::write(source, None) };
-                        drop(original);
-                        part
-                    }
-                    super::Occupied::Multi(index) => {
-                        let row = unsafe { &mut *input.rows.value_ptr(index) };
-                        let head = row.links.head_raw();
-                        let next = unsafe { input.nodes.next(head) };
-                        let part = unsafe { input.nodes.take::<_, true>(head) };
-                        if row.totals.nodes.get() == 2 {
-                            drop(unsafe { linked::raw::Live::detached(&input.rows, index) });
-                            *key = super::Key::single(next);
-                        } else {
-                            row.totals.logical = unsafe {
-                                NonZero::new_unchecked(
-                                    row.totals.logical.get() - part.count().get(),
-                                )
-                            };
-                            unsafe { row.remove_front(next, part.len().get(), part.resident()) };
-                        }
-                        part
-                    }
-                };
-                match part {
+                return Some(match unsafe { take_node(source, root, key) } {
                     Part::Contiguous(owner) => Part::Contiguous(owner),
                     Part::Ranges(owner, ()) => Part::Ranges(owner, proof),
-                }
+                });
             }
         };
+        unsafe { ptr::write(source, None) };
         Some(part)
     }
 }
 
-pub(super) type Frozen<'a, 'd, N> = base::Either<
-    super::Run<'d>,
-    buffer::raw::Input<mem::raw::Owner<ranges::raw::Header<'d>>, &'a [(N, N)]>,
->;
+/// # Safety
+/// The source owns this nonempty key and root. The last node consumes both fields.
+unsafe fn take_node<'d, T, L: super::Logical>(
+    source: *mut Option<super::Data<'d, impl Copy, impl Copy>>,
+    root: *const mem::raw::Owner<super::Header<T, L>>,
+    key: *mut super::Key,
+) -> T
+where
+    for<'a> Group<'a, 'd>: From<&'a T>,
+{
+    let pool = unsafe { (*root).get() };
+    match unsafe { (*key).occupied() } {
+        super::Occupied::Single(index) => {
+            let owner = unsafe { pool.nodes.take::<_, true>(index) };
+            let original = unsafe { ptr::read(root) };
+            unsafe { ptr::write(source, None) };
+            drop(original);
+            owner
+        }
+        super::Occupied::Multi(index) => {
+            let row = unsafe { &mut *pool.rows.value_ptr(index) };
+            let head = row.links.head_raw();
+            let next = unsafe { pool.nodes.next(head) };
+            let owner = unsafe { pool.nodes.take::<_, true>(head) };
+            if row.totals.nodes.get() == 2 {
+                drop(unsafe { linked::raw::Live::detached(&pool.rows, index) });
+                unsafe { *key = super::Key::single(next) };
+            } else {
+                let (count, len, resident) = match Group::from(&owner) {
+                    Group::Contiguous(owner) => (
+                        NonZero::<u32>::MIN,
+                        owner.len(),
+                        buffer::Residency::resident(owner),
+                    ),
+                    Group::Ranges(owner, ()) => (owner.count(), owner.len, owner.resident()),
+                };
+                row.totals.logical = unsafe { row.totals.logical.remaining(count) };
+                unsafe { row.remove_front(next, len.get(), resident) };
+            }
+            owner
+        }
+    }
+}
 
 impl<'d> Part<'d> {
     pub(super) unsafe fn freeze<'a, N: buffer::raw::Length>(
         page: &mut storage::Owned,
         spans: &'a [(N, N)],
         logical: NonZero<u32>,
-    ) -> Result<Frozen<'a, 'd, N>, alloc::Error> {
+    ) -> Result<super::Frozen<'a, 'd, N>, alloc::Error> {
         Ok(if logical.get() == 1 {
             // SAFETY: the Set admitted this sole nonempty range.
             let &(start, end) = unsafe { &*spans.as_ptr() };

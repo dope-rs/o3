@@ -2,8 +2,6 @@ use crate::{buffer, buffer::pool::owners};
 pub(in crate::buffer::pool) mod fill;
 pub(in crate::buffer::pool) mod limit;
 
-use std::ptr;
-
 use pool::state;
 
 use crate::buffer::{
@@ -17,7 +15,7 @@ where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
     pub(in crate::buffer::pool) lease: pool::Span<owners::Plain<L>, M>,
-    head: u32,
+    pub(in crate::buffer::pool) head: u32,
 }
 
 impl<L, M> Cursor<L, M>
@@ -38,27 +36,14 @@ where
     }
 
     pub fn spare(&mut self) -> write::raw::Spare<'_> {
-        self.compact();
+        pool::raw::compact(self);
         self.lease.spare()
     }
 
     pub(in crate::buffer::pool) fn compact_for(&mut self, len: usize) {
         if len > self.lease.capacity().get() as usize - self.lease.len() {
-            self.compact();
+            pool::raw::compact(self);
         }
-    }
-
-    fn compact(&mut self) {
-        if self.head == 0 {
-            return;
-        }
-        let len = self.len();
-        let data = self.lease.as_mut_slice().as_mut_ptr();
-        // SAFETY: the initialized suffix lies in this exclusive lease, and
-        // ptr::copy permits its overlap with the destination prefix.
-        unsafe { ptr::copy(data.add(self.head as usize), data, len) };
-        self.head = 0;
-        self.lease.len = len as u32;
     }
 }
 
@@ -126,10 +111,7 @@ where
 {
     #[must_use]
     pub fn freeze(self) -> storage::Shared {
-        let start = self.head as usize;
-        let len = self.lease.len() - start;
-        // SAFETY: consuming the cursor retains the initialized suffix at its admitted head.
-        unsafe { pool::raw::into_shared(self.lease, start, len) }.into()
+        pool::raw::into_shared(self.lease, self.head as usize).into()
     }
 }
 
@@ -141,21 +123,25 @@ where
     pub fn freeze(
         self,
     ) -> storage::Shared<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>>> {
-        let start = self.head as usize;
-        let len = self.lease.len() - start;
-        // SAFETY: consuming the cursor retains the initialized suffix at its admitted head.
-        unsafe { pool::raw::into_shared(self.lease, start, len) }
+        pool::raw::into_shared(self.lease, self.head as usize)
     }
 }
 
 impl<L, M> AsRef<[u8]> for Cursor<L, M>
 where
-    owners::Plain<L>: crate::buffer::raw::Backing,
+    owners::Plain<L>: buffer::raw::Backing,
 {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: From, advance, clear, and compact keep head within this
-        // owner's initialized prefix; append only extends that prefix.
-        unsafe { self.lease.as_slice().get_unchecked(self.head as usize..) }
+        pool::raw::view(self)
+    }
+}
+
+impl<L, M> AsMut<[u8]> for Cursor<L, M>
+where
+    owners::Plain<L>: buffer::raw::Backing,
+{
+    fn as_mut(&mut self) -> &mut [u8] {
+        pool::raw::view_mut(self)
     }
 }
 
@@ -209,16 +195,5 @@ where
 {
     fn from(lease: pool::Span<owners::Plain<L>, M, state::Uninit>) -> Self {
         Self { lease, head: 0 }
-    }
-}
-
-impl<L, M> AsMut<[u8]> for Cursor<L, M>
-where
-    owners::Plain<L>: crate::buffer::raw::Backing,
-{
-    fn as_mut(&mut self) -> &mut [u8] {
-        let head = self.head as usize;
-        // SAFETY: the same bounded suffix remains exclusively borrowed here.
-        unsafe { self.lease.as_mut_slice().get_unchecked_mut(head..) }
     }
 }

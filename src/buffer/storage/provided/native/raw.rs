@@ -12,9 +12,8 @@ use std::{
 };
 
 /// # Safety
-/// During entry, `resident()` and each admitted BID's address stay fixed.
-/// Each selected region is disjoint and valid for a mutable `[MaybeUninit<u8>]`
-/// of that length through its final returned edge.
+/// `resident()` and each admitted BID's address stay fixed while entered.
+/// Each disjoint region remains writable for `resident()` bytes through its final returned edge.
 pub unsafe trait Context {
     fn resident(&self) -> NonZero<u32>;
     fn buffer_ptr(&self, bid: u16) -> *mut u8;
@@ -224,9 +223,8 @@ impl<'d, C: Context> Pending<'d, C> {
         self,
         bid: u16,
         len: usize,
-        output: slot::raw::Vacant<'event, provided::raw::Loan<'d, ()>>,
-    ) -> Result<slot::Occupied<'event, provided::raw::Loan<'d, ()>>, (Self, view::LengthError)>
-    {
+        output: slot::raw::Vacant<'event, provided::Loan<'d, ()>>,
+    ) -> Result<slot::Occupied<'event, provided::Loan<'d, ()>>, (Self, view::LengthError)> {
         let root = self.root();
         let capacity = root.view.header().domain.resident.get();
         if len > capacity as usize {

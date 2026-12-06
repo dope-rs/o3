@@ -48,7 +48,7 @@ fn planes_are_independent() {
     row.set(Id::at::<1>());
     assert!(!sets.get::<0>().is_empty());
     assert!(!sets.get::<1>().is_empty());
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         {
             let claim = Entry::take_front(&mut sets, Id::at::<0>()).expect("first member");
             assert_eq!(claim.index().raw(), 3);
@@ -58,7 +58,6 @@ fn planes_are_independent() {
         let claim = Entry::take_front(&mut sets, Id::at::<0>()).expect("restored member");
         assert_eq!(claim.index().raw(), 3);
     });
-    assert_eq!(counts, [0; 4]);
     assert!(sets.get::<0>().is_empty());
     assert!(!sets.get::<1>().is_empty());
 }
@@ -104,7 +103,7 @@ fn transfers_membership() {
     });
     let sets = (result).expect("the two planes must allocate");
     assert_eq!(counts, [1, 112, 0, 0]);
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for expected in 0..257 {
             let member = (Entry::take_front(&sets, Id::at::<1>()))
                 .expect("every initialized membership must be available");
@@ -121,7 +120,6 @@ fn transfers_membership() {
         assert!(sets.is_empty(Id::at::<0>()));
         assert!(!sets.is_empty(Id::at::<1>()));
     });
-    assert_eq!(counts, [0; 4]);
 }
 
 #[test]
@@ -149,7 +147,7 @@ fn retains_rows() {
     let entry = planes
         .try_entry(Ordinal::new(64))
         .expect("last bounded row");
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         entry.set(Id::at::<0>());
         entry.set(Id::at::<1>());
         entry.clear(Id::at::<0>());
@@ -168,7 +166,6 @@ fn retains_rows() {
         row.clear(Id::at::<0>());
         row.set(Id::at::<1>());
     });
-    assert_eq!(counts, [0; 4]);
     assert!(planes.get::<0>().is_empty());
     assert!(planes.get::<2>().is_empty());
     assert_eq!(
@@ -189,7 +186,7 @@ fn matches_partition() {
         let domain = Domain::<(), u16>::try_new(capacity).expect("domain");
         let pool = State::try_disjoint(domain, ids[0]).expect("pool");
         let mut model = vec![0; capacity];
-        let ((), counts) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             for step in 0..5000 {
                 let source = step % 3;
                 let start = (step * 811 + 31) % 65536;
@@ -211,7 +208,6 @@ fn matches_partition() {
                 }
             }
         });
-        assert_eq!(counts, [0; 4]);
         for (plane, id) in ids.into_iter().enumerate() {
             for index in (0..capacity).filter(|&index| model[index] == plane) {
                 let removed = pool.take_from(id, Ordinal::new(0)).expect("modeled member");
@@ -303,7 +299,7 @@ fn transfers_round_robin() {
     let domain = (Domain::<Key, u16>::try_new(130)).expect("the fixture capacity must fit");
     let pool = State::<Key, u16, 2, set::Disjoint>::try_disjoint(domain, Id::at::<0>())
         .expect("the 130-key pool must allocate");
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for index in [3, 65, 129] {
             let removed = (pool.take_from(Id::at::<0>(), Ordinal::new(index)))
                 .expect("the full source must contain the requested member");
@@ -315,7 +311,6 @@ fn transfers_round_robin() {
             assert_eq!(removed.index().raw(), expected);
         }
     });
-    assert_eq!(counts, [0; 4]);
     assert!(pool.is_empty(Id::at::<1>()));
 }
 

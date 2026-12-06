@@ -26,7 +26,7 @@ fn keeps_hot_allocation() {
     let (created, cold) = Tracker::measure(|| set::Set::<u64>::try_new(capacity));
     assert_eq!(cold, [baseline[0] + 1, baseline[1] + 64 * 8, 0, 0]);
     let mut owner = created.expect("allocate joint owner");
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         for (index, entry) in owner.entries().enumerate() {
             let entry = match entry {
                 set::Entry::Vacant(entry) => Some(entry),
@@ -45,21 +45,19 @@ fn keeps_hot_allocation() {
             head.remove().discard();
         }
     });
-    assert_eq!(hot, [0; 4]);
     let ((), freed) = Tracker::measure(move || assert!(owner.is_empty()));
     assert_eq!(freed, [0, 0, cold[0], cold[1]]);
 }
 
 #[test]
 fn empty_never_allocates() {
-    let (created, cold) = Tracker::measure(|| {
+    let (created, cold) = Tracker::activity(|| {
         Tracker::fail_after(0, || set::Set::<u64>::try_new(capacity::Count::EMPTY))
     });
     let mut owner = created.expect("empty owner requests no memory");
-    assert_eq!(cold, [0; 4]);
+    cold.assert_idle();
     assert!(owner.turn().is_none());
-    let ((), freed) = Tracker::measure(move || assert!(owner.is_empty()));
-    assert_eq!(freed, [0; 4]);
+    Tracker::assert_idle(move || assert!(owner.is_empty()));
 }
 
 #[test]
@@ -80,7 +78,7 @@ fn exhaustion_keeps_failure() {
 #[test]
 fn lanes_reject_before_init() {
     for capacity in [0, 1, 257] {
-        let (result, counts) = Tracker::measure(|| {
+        let (result, counts) = Tracker::activity(|| {
             Tracker::fail_after(0, || {
                 values::Values::<num::NonZero<u64>, 1>::try_new(
                     capacity,
@@ -89,14 +87,14 @@ fn lanes_reject_before_init() {
             })
         });
         assert!(matches!(result, Err(alloc::Error::Exhausted)));
-        assert_eq!(counts, [0; 4]);
+        counts.assert_idle();
     }
     for (capacity, lanes) in [(usize::MAX, 1), (0, usize::MAX)] {
         let lanes = num::NonZero::<usize>::MIN.saturating_add(lanes - 1);
         let (result, counts) =
-            Tracker::measure(|| values::Values::<num::NonZero<u64>, 1>::try_new(capacity, lanes));
+            Tracker::activity(|| values::Values::<num::NonZero<u64>, 1>::try_new(capacity, lanes));
         assert!(matches!(result, Err(alloc::Error::Overflow)));
-        assert_eq!(counts, [0; 4]);
+        counts.assert_idle();
     }
 }
 
@@ -106,7 +104,7 @@ fn values_keep_layout() {
     let (created, cold) = Tracker::measure(|| values::Values::<Payload, 2, 2>::try_fixed(3));
     let queue = created.expect("value owner");
     assert_eq!((cold[0], cold[2], cold[3]), (1, 0, 0));
-    let ((), hot) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let first = queue.try_slot(0).expect("first resident");
         let second = queue.try_slot(1).expect("second resident");
         let third = queue.try_slot(2).expect("third resident");
@@ -117,7 +115,6 @@ fn values_keep_layout() {
         assert!(second.get().is_none());
         assert_eq!(first.get(), Some(Payload::MIN));
     });
-    assert_eq!(hot, [0; 4]);
     let ((), freed) = Tracker::measure(move || drop(queue));
     assert_eq!(freed, [0, 0, 1, cold[1]]);
 }

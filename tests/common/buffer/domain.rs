@@ -1,11 +1,23 @@
 use std::pin::Pin;
 
-use o3::{base::cell::region, buffer::resident};
+use o3::{
+    base::cell::region,
+    buffer::{resident, write::consume},
+};
 
 /// Capacity of a scoped resident test domain.
 pub struct Capacity(pub usize);
 
 impl Capacity {
+    #[track_caller]
+    pub fn rejects<T>(self, result: Result<T, consume::Error>, need: usize) {
+        let actual = result.err().map(|error| {
+            let (need, room) = error.into_parts();
+            (need.get(), room)
+        });
+        assert_eq!(actual, Some((need, self.0)));
+    }
+
     pub fn try_scope<R>(
         self,
         op: impl for<'d> FnOnce(resident::Budget<'d>) -> R,

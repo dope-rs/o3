@@ -41,13 +41,11 @@ fn bounds_fit_u32() {
         .as_ref()
         .expect("required fixture outcome");
     let map = map::Plan::new(limit).expect("the shared index limit must fit");
-    let (hash, counts) = Tracker::measure(|| hash::Plan::try_from(map));
+    let (hash, counts) = Tracker::activity(|| hash::Plan::try_from(map));
     assert!((hash.expect("the resident layout must fit").capacity()) == (map.capacity()));
-    assert_eq!(counts, [0; 4]);
-    let expected = map::Plan::new(excess).expect_err("domain rejection");
-    assert_eq!(expected.requested(), excess);
+    counts.assert_idle();
     assert!(
-        matches!(hash::Plan::new(excess), Err(map::Capacity::Domain(error)) if error == expected)
+        matches!(hash::Plan::new(excess), Err(map::Capacity::Domain(error)) if error.requested() == excess)
     );
 }
 
@@ -58,7 +56,7 @@ fn allocations_are_exact() {
     let ((), counts) = Tracker::measure(|| {
         let mut map =
             runtime::Map::<u64>::try_new(plan).expect("the sixty-four-resident map must allocate");
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             let mut keys = [None; 64];
             for value in 0..64_u64 {
                 let key = map
@@ -80,7 +78,6 @@ fn allocations_are_exact() {
                 assert!(map.entry(key).ok().map(entry::Live::remove).is_some());
             }
         });
-        assert_eq!(hot, [0; 4]);
     });
     assert_eq!((counts[0], counts[2]), (1, 1));
     assert!(counts[1] >= 64 * std::mem::size_of::<u64>());
@@ -92,7 +89,7 @@ fn fullness_tracks_reuse() {
     for capacity in [0, 1, 4] {
         let plan = (hash::Plan::new(capacity)).expect("fixture capacity must fit");
         let mut store = runtime::Map::<usize>::try_new(plan).expect("map");
-        let ((), hot) = Tracker::measure(|| {
+        Tracker::assert_idle(|| {
             let mut first = None;
             for value in 0..capacity {
                 let key = store
@@ -121,7 +118,6 @@ fn fullness_tracks_reuse() {
                 assert_eq!(store.values().count(), capacity);
             }
         });
-        assert_eq!(hot, [0; 4]);
     }
 }
 
@@ -137,7 +133,7 @@ fn stops_before_mutation() {
         .try_vacant(15, |stored| *stored == 9)
         .map(|slot| slot.insert(9).key())
         .expect("second resident");
-    let ((), counts) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         let calls = cell::Cell::new(0);
         let error = map::raw::Query::try_find(&store, 15, |stored| {
             calls.set(calls.get() + 1);
@@ -188,7 +184,6 @@ fn stops_before_mutation() {
             matches!(store.try_entry(15, |stored| Ok::<_, Failure>(*stored == 11)), Ok(map::Entry::Occupied(entry)) if entry.key() == key)
         );
     });
-    assert_eq!(counts, [0; 4]);
 }
 
 #[test]

@@ -1,30 +1,24 @@
 use std::{marker, ops, pin::Pin};
 
 pub use grant::Grant;
-pub use occupied::Occupied;
-pub use staged::Staged;
-pub use vacant::Vacant;
+pub use sealed::entries::{Occupied, Vacant};
 
 use crate::{
     base::num,
     depot::{
-        self,
         arena::slab::{self, Plane, entries, external},
         capacity,
-        index::Initialized,
     },
 };
 
 pub mod errors;
 mod grant;
-mod occupied;
 pub mod raw;
+mod sealed;
 pub mod shared;
-mod staged;
-mod vacant;
 
-type Allocated<'a, T, G, Tag> =
-    depot::raw::Proof<(&'a shared::Storage<T, G, Tag>, u32), Initialized<entries::Allocated>>;
+type Entry<'a, T, G, M, const N: usize, const LIVE: bool, const ISSUED: bool> =
+    slab::raw::Entry<'a, Stamped<T, G>, 1, M, N, slab::Heap, LIVE, ISSUED>;
 
 /// A typed external identity independent of the slab's private generation.
 #[repr(C)]
@@ -115,7 +109,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
     }
 
     pub fn len(&self) -> capacity::Count {
-        self.core.len()
+        self.core.live.get()
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {

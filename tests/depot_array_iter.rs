@@ -76,7 +76,7 @@ fn prefix_reuses_backing() {
     let mut backing = Box::<[Order<'static>; 3]>::try_uninit().expect("reusable prefix backing");
     let pointer = backing.as_ptr().cast::<()>();
     for (index, order) in orders.iter().enumerate() {
-        let (result, activity) = Tracker::measure(|| {
+        let result = Tracker::assert_idle(|| {
             init::Prefix::<Order<'_>, 3>::with(&mut backing, |prefix| {
                 assert!(prefix.as_slice().is_empty());
                 let first = prefix
@@ -101,7 +101,6 @@ fn prefix_reuses_backing() {
                 Ok(prefix.as_slice().len())
             })
         });
-        assert_eq!(activity, [0; 4]);
         assert_eq!(
             result,
             if index == 0 {
@@ -142,7 +141,7 @@ fn mapped_prefix_reuses() {
     let mut input = [const { mem::MaybeUninit::<Cell<Option<usize>>>::uninit() }; 4];
     let mut backing = Box::<[[usize; 2]; 4]>::try_uninit().expect("reusable mapping backing");
     let pointer = backing.as_ptr().cast::<()>();
-    let ((), activity) = Tracker::measure(|| {
+    Tracker::assert_idle(|| {
         init::Prefix::<Cell<Option<usize>>, 4>::with(&mut input, |source| {
             for _ in 0..4 {
                 source
@@ -196,7 +195,6 @@ fn mapped_prefix_reuses() {
             ]));
         });
     });
-    assert_eq!(activity, [0; 4]);
 }
 
 #[test]

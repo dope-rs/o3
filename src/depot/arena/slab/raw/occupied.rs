@@ -1,7 +1,7 @@
 use crate::depot::{
     arena::slab::{self, entries, key, lookup},
     capacity::Physical,
-    index::Initialized,
+    index::{Initialized, Unborrowed},
     queue::links,
 };
 use crate::mem::Rejected;
@@ -123,6 +123,53 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
         let (owner, index) = live.into_inner();
         // SAFETY: this initialized neighbor stays in the same exclusive root loan.
         unsafe { owner.entry.core().read(index) }
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32>
+    TryFrom<(
+        &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
+        key::Handle<Tag, MAX>,
+    )> for Occupied<'a, T, Tag, MAX, entries::Interior>
+{
+    type Error = Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, (), ()>>;
+
+    fn try_from(
+        (owner, key): (
+            &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
+            key::Handle<Tag, MAX>,
+        ),
+    ) -> Result<Self, Self::Error> {
+        Ok(Self::new(
+            slab::raw::Position::try_key(&owner.core, key)?.take(),
+        ))
+    }
+}
+
+impl<'a, T, Tag, const MAX: u32, P>
+    From<
+        crate::depot::raw::Proof<
+            (
+                &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
+                links::Index,
+            ),
+            Unborrowed<P>,
+        >,
+    > for Occupied<'a, T, Tag, MAX, entries::Interior>
+{
+    fn from(
+        live: crate::depot::raw::Proof<
+            (
+                &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
+                links::Index,
+            ),
+            Unborrowed<P>,
+        >,
+    ) -> Self {
+        let (owner, index) = live.into_inner();
+        // SAFETY: the retained unborrowed proof admits exactly this initialized slot.
+        let position = unsafe { slab::raw::Position::new(&owner.core, index) };
+        Self::new(position.take())
     }
 }
 
