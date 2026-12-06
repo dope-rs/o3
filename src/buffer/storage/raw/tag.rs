@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     buffer,
-    buffer::{pool::owners, storage, storage::regions},
+    buffer::{pool::owners, storage},
     mem,
     mem::rc,
 };
@@ -30,11 +30,6 @@ impl Tag {
         }
     }
 
-    pub(super) fn vec(owner: mem::raw::Owner<Header>) -> Self {
-        Self {
-            pointer: owner.into_raw().cast().map_addr(|address| address | 0b010),
-        }
-    }
     pub(in crate::buffer) fn pool<L, M>(owner: owners::Edge<owners::Plain<L>, M>) -> Self
     where
         owners::Plain<L>: buffer::raw::Backing,
@@ -53,7 +48,7 @@ impl Tag {
                     .capacity()
                     .get() as usize
             }
-            Kind::Vec => unsafe { pointer.cast::<Header>().as_ref() }.capacity(),
+            Kind::Vec => unsafe { pointer.cast::<Header>().as_ref() }.buf.len(),
             Kind::Pool => unsafe { owners::raw::Slot::<owners::Plain>::capacity(pointer.cast()) }
                 .get() as usize,
         }
@@ -106,49 +101,42 @@ impl Drop for Tag {
 
 const _: () = {
     assert!(align_of::<crate::buffer::raw::Header<()>>() >= 8);
-    assert!(align_of::<regions::Prefix>() >= 8);
+    assert!(align_of::<storage::raw::Prefix>() >= 8);
     assert!(size_of::<Tag>() == size_of::<usize>());
     assert!(size_of::<Option<Tag>>() == size_of::<usize>());
 };
 
-impl buffer::Residency for Option<regions::Tag> {
+impl buffer::Residency for Option<Tag> {
     fn resident(&self) -> usize {
-        self.as_ref().map_or(0, regions::Tag::bytes)
+        self.as_ref().map_or(0, Tag::bytes)
     }
 }
 
 #[repr(C, align(8))]
-pub(in crate::buffer) struct Header {
+struct Header {
     refs: mem::raw::Count,
     buf: Box<[MaybeUninit<u8>]>,
 }
 
-impl Header {
-    pub(in crate::buffer) fn try_allocate(
+impl Tag {
+    pub(in crate::buffer) fn try_vec(
         source: &mut vec::Vec<u8>,
-    ) -> Result<storage::Shared<Option<regions::Tag>>, crate::alloc::Exhausted> {
+    ) -> Result<storage::Shared, crate::alloc::Exhausted> {
         let slot = crate::alloc::BoxExt::try_new(MaybeUninit::uninit())?;
         let (bytes, len, capacity) = take(source).into_raw_parts();
-        let pointer = ptr::NonNull::from(Box::leak(slot).write(Header {
+        let header = Box::leak(slot).write(Header {
             refs: mem::raw::Count::one(),
-            // SAFETY: this control block owns the exact Header layout. The full
-            // vector capacity has the same allocation layout as these uninitialized bytes.
+            // SAFETY: the vector transfers the complete allocation, including its spare capacity.
             buf: unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(bytes.cast(), capacity)) },
-        }));
-        // SAFETY: derive coordinates after the Box reaches its final address;
-        // the original initialized prefix remains within its complete allocation.
+        });
+        // SAFETY: the final backing retains the original initialized prefix unchanged.
         let extent =
-            unsafe { regions::Extent::new(ptr::NonNull::from(&*pointer.as_ref().buf).cast(), len) };
-        // SAFETY: the initialized header transfers its initial counted edge.
-        let owner = Some(regions::Tag::vec(unsafe {
-            mem::raw::Owner::from_raw(pointer)
-        }));
-        // SAFETY: the vector owner retains this exact initialized extent.
-        Ok(unsafe { extent.bind(owner) })
-    }
-
-    pub(in crate::buffer) fn capacity(&self) -> usize {
-        self.buf.len()
+            unsafe { storage::raw::Extent::new(ptr::NonNull::from(&*header.buf).cast(), len) };
+        let pointer = ptr::NonNull::from(header)
+            .cast()
+            .map_addr(|address| address | 0b010);
+        // SAFETY: this new vector edge owns the header and its initialized prefix.
+        Ok(unsafe { extent.bind(Some(Self { pointer })) })
     }
 }
 
@@ -172,3 +160,18 @@ const _: () = {
     assert!(align_of::<Header>() >= 8);
     assert!(offset_of!(Header, refs) == 0);
 };
+
+// SAFETY: each plain backing stores its exact Count at offset zero.
+unsafe impl mem::raw::Edge for Tag {
+    fn count(&self) -> &mem::raw::Count {
+        // SAFETY: the source edge keeps its initialized first field live.
+        unsafe { self.untag().cast().as_ref() }
+    }
+}
+
+// SAFETY: the concrete edge retains its original allocation, ownership, and lifetime.
+unsafe impl buffer::raw::Retain for Tag {
+    fn try_retain(&self) -> Result<Self, rc::Error> {
+        self.try_clone()
+    }
+}

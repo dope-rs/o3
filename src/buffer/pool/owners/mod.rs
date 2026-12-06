@@ -1,6 +1,6 @@
 use std::{cell, marker, ptr};
 
-use crate::buffer::{self, pool, storage::regions};
+use crate::buffer::{self, pool, storage};
 
 pub(in crate::buffer::pool) use header::Header;
 use header::Shape;
@@ -24,7 +24,7 @@ pub struct Edge<K: crate::buffer::raw::Backing = Plain, M = pool::Owned> {
 }
 
 impl<K: crate::buffer::raw::Backing, M> Edge<K, M> {
-    pub(in crate::buffer) fn into_raw(self) -> ptr::NonNull<regions::Prefix> {
+    pub(in crate::buffer) fn into_raw(self) -> ptr::NonNull<storage::raw::Prefix> {
         self.slot.into_raw().cast()
     }
 }

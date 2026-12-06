@@ -5,7 +5,7 @@ use crate::depot::{self, capacity};
 /// Exact-capacity ring position and occupancy.
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct State<W> {
+pub(crate) struct State<W> {
     head: W,
     len: W,
 }
@@ -30,18 +30,11 @@ impl<W: depot::raw::Word> State<W> {
         self.len.offset()
     }
 
-    pub fn is_empty(self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         self.len() == 0
     }
 
-    pub(crate) fn is_full(self, capacity: usize) -> bool {
-        self.len() == capacity
-    }
-
-    /// Returns a physical position for one in-range logical offset.
-    /// # Safety
-    /// `capacity != 0`, `head < capacity`, and `offset <= capacity`.
-    pub(crate) unsafe fn position(self, capacity: usize, offset: usize) -> usize {
+    pub(crate) fn position(self, capacity: usize, offset: usize) -> usize {
         let suffix = capacity - self.head();
         if offset < suffix {
             self.head() + offset
@@ -50,23 +43,14 @@ impl<W: depot::raw::Word> State<W> {
         }
     }
 
-    pub(crate) fn prefix(self, capacity: usize, len: usize) -> (usize, [usize; 2]) {
-        let head = self.head();
-        let first = len.min(capacity - head);
-        (head, [first, len - first])
-    }
-
     /// Claims one complete suffix and returns its two physical runs.
     /// # Safety
     /// `0 < capacity <= W::MAX`, `head < capacity`, `len <= capacity - self.len()`.
     pub(crate) unsafe fn extend(&mut self, capacity: usize, len: usize) -> (usize, [usize; 2]) {
-        let tail = unsafe { self.position(capacity, self.len()) };
-        let added = Self {
-            head: unsafe { W::from_offset(tail) },
-            len: unsafe { W::from_offset(len) },
-        };
-        self.len = unsafe { W::from_offset(self.len() + len) };
-        added.prefix(capacity, len)
+        let old = self.len();
+        let tail = self.position(capacity, old);
+        self.len = unsafe { W::from_offset(old + len) };
+        super::runs(tail, capacity, len)
     }
 
     /// Releases a complete prefix and resets an empty ring's origin.
@@ -77,7 +61,7 @@ impl<W: depot::raw::Word> State<W> {
         let head = if left == 0 {
             0
         } else {
-            unsafe { self.position(capacity, len) }
+            self.position(capacity, len)
         };
         self.head = unsafe { W::from_offset(head) };
         self.len = unsafe { W::from_offset(left) };
@@ -86,18 +70,18 @@ impl<W: depot::raw::Word> State<W> {
     /// Claims one end and increments occupancy in the retained direction.
     /// # Safety
     /// `len < capacity`, and `capacity` is representable by `W`.
-    pub(in crate::depot) unsafe fn push<const FRONT: bool>(&mut self, capacity: usize) -> usize {
-        if !FRONT {
-            return unsafe { self.extend(capacity, 1) }.0;
-        }
-        let head = if self.head() == 0 {
-            capacity - 1
+    pub(super) unsafe fn push<const FRONT: bool>(&mut self, capacity: usize) -> usize {
+        let len = self.len();
+        let index = if FRONT {
+            let head = self.head();
+            let previous = if head == 0 { capacity - 1 } else { head - 1 };
+            self.head = unsafe { W::from_offset(previous) };
+            previous
         } else {
-            self.head() - 1
+            self.position(capacity, len)
         };
-        self.head = unsafe { W::from_offset(head) };
-        self.len = unsafe { W::from_offset(self.len() + 1) };
-        head
+        self.len = unsafe { W::from_offset(len + 1) };
+        index
     }
 
     /// Releases and returns the physical head position.

@@ -38,8 +38,8 @@ unsafe impl mem::raw::Edge for Header<'_> {
 unsafe impl mem::raw::Target for Header<'_> {
     unsafe fn destroy(pointer: ptr::NonNull<Self>) {
         // SAFETY: Header is the first field of the original tail block.
-        let view: tail::View<'_, Header<'_>, (u32, u32)> =
-            unsafe { tail::View::from_raw(pointer.cast()) };
+        let view: tail::raw::View<'_, Header<'_>, (u32, u32)> =
+            unsafe { tail::raw::View::from_raw(pointer.cast()) };
         let layout = view.len_proof().layout();
         // SAFETY: all ranges are Copy; only the original source has a destructor.
         unsafe {
@@ -119,8 +119,8 @@ impl<'d> Owned<'d> {
 
     pub(in crate::buffer::segments) unsafe fn span(&self, index: u32) -> (u32, u32) {
         // SAFETY: this edge retains the original header and its immutable tail.
-        let view: tail::View<'_, Header<'d>, (u32, u32)> =
-            unsafe { tail::View::from_raw(self.owner.as_ptr().cast()) };
+        let view: tail::raw::View<'_, Header<'d>, (u32, u32)> =
+            unsafe { tail::raw::View::from_raw(self.owner.as_ptr().cast()) };
         // SAFETY: callers hold first <= index < end within the original tail.
         let (mut start, mut end) = unsafe { *view.as_slice().get_unchecked(index as usize) };
         if index == self.first {
@@ -265,7 +265,7 @@ impl<const RUNS: bool> iter::FusedIterator for Iter<'_, '_, RUNS> {}
 impl<'d> Header<'d> {
     pub(in crate::buffer) fn allocate(
         count: NonZero<u32>,
-    ) -> Result<tail::Uninit<Header<'d>, (u32, u32)>, alloc::Error> {
+    ) -> Result<tail::raw::Uninit<Header<'d>, (u32, u32)>, alloc::Error> {
         Ok(tail::Plan::<Header<'d>, (u32, u32)>::try_new(count.get() as usize)?.try_allocate()?)
     }
 }
@@ -274,7 +274,7 @@ impl<'d> Owned<'d> {
     /// # Safety
     /// The block, range count, sum, and source origin were admitted together.
     pub(in crate::buffer) unsafe fn initialize<N: buffer::raw::Length>(
-        block: tail::Uninit<Header<'d>, (u32, u32)>,
+        block: tail::raw::Uninit<Header<'d>, (u32, u32)>,
         source: storage::Shared<resident::State<'d>>,
         ranges: &[(N, N)],
         count: NonZero<u32>,

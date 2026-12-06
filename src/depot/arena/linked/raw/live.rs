@@ -43,7 +43,7 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
     pub fn append_ends(
         proof: depot::raw::Proof<
             (Self, &mut ends::Exclusive<linked::raw::Index<Tag>>),
-            fifo::Append,
+            fifo::Insert<false>,
         >,
     ) {
         let (node, ends) = proof.into_inner();
@@ -55,7 +55,7 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
     /// The queue belongs to this exact store and the claim has no next.
     pub(in crate::depot) unsafe fn append_to(self, queue: &mut fifo::Fifo<Tag>) {
         let (owner, index) = unsafe { self.0.into_parts() };
-        unsafe { queue.link::<_, false>(owner.store(), index) };
+        unsafe { index.link::<_, false>(queue, owner.store()) };
     }
 }
 
@@ -108,6 +108,6 @@ impl<T, Tag, const TRACK: bool> Live<T, linked::raw::Bound<'_, T, Tag, TRACK>, T
     pub fn publish<const FRONT: bool>(self) {
         let (owner, index) = unsafe { self.0.into_parts() };
         // SAFETY: the bound owner retains this detached node's queue and store.
-        unsafe { owner.state.link::<_, FRONT>(owner.store, index) };
+        unsafe { index.link::<_, FRONT>(owner.state, owner.store) };
     }
 }

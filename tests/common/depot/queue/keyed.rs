@@ -30,6 +30,10 @@ pub enum Error {
 }
 
 impl Slots {
+    pub fn initial(index: u32) -> key::Handle {
+        key::Handle::from_parts(key::Parts::new(index, key::Generation::MIN))
+    }
+
     pub fn queues<const REVERSE: bool>(&mut self) -> Queues<'_> {
         let (fifo, target) = if REVERSE {
             (&mut self.target, &mut self.fifo)
@@ -74,10 +78,7 @@ impl Slots {
                 // SAFETY: this range ends at or below the excluded sentinel.
                 let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
                 Node {
-                    key: key::Handle::from_parts(key::Parts::new(
-                        index.raw(),
-                        key::Generation::MIN,
-                    )),
+                    key: Self::initial(index.raw()),
                     link: Link::from(index),
                 }
             })?,

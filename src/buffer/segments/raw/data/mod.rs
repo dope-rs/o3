@@ -263,7 +263,7 @@ impl<I: Copy, R: Copy> Data<'_, I, R> {
             }
         };
         // SAFETY: every stored node and range was issued with positive length.
-        unsafe { storage::NonEmpty::assume(bytes) }
+        unsafe { storage::raw::present(bytes) }
     }
 
     pub fn contiguous(&self) -> Option<&[u8]> {

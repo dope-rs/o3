@@ -133,7 +133,10 @@ impl<'loan, 'source: 'loan, 'd, T, S> Front<'loan, 'source, 'd, T, S> {
         // SAFETY: the retained loan excludes this queue and its live values;
         // the disjoint fair state remains accessible without the token.
         let queue = unsafe { &mut *ptr::addr_of_mut!((*self.binding.slot.get()).queue) };
-        let value = unsafe { queue.pop::<_, false>(&self.binding.owner.inner.store, self.index) };
+        let value = unsafe {
+            self.index
+                .pop::<_, false>(queue, &self.binding.owner.inner.store)
+        };
         (
             value,
             Permit {
@@ -153,7 +156,7 @@ impl<'loan, 'source: 'loan, 'd, T, S> Front<'loan, 'source, 'd, T, S> {
         let store = &self.binding.owner.inner.store;
         // SAFETY: the retained loan excludes this queue and its live values.
         let queue = unsafe { &mut *ptr::addr_of_mut!((*self.binding.slot.get()).queue) };
-        unsafe { queue.unlink(store, self.index) };
+        unsafe { self.index.unlink(queue, store) };
         // SAFETY: conversion consumes this exact value once into disjoint storage.
         unsafe { T::take_into(store.value_ptr(self.index), place) };
         // SAFETY: ownership left the payload; return its physical slot before

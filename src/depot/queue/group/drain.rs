@@ -58,11 +58,8 @@ impl<'a, V, const LANES: usize> Item<'a, '_, V, LANES> {
 
     pub fn remove(self) -> slot::Occupied<'a, V> {
         let drain = self.drain;
-        let slot = self.entry.bind(&mut drain.ledger.entries).detach();
-        // SAFETY: the whole record is still initialized before the payload is lent.
-        let next = unsafe { (&mut *slot.value()).assume_init_mut() }
-            .owner_next
-            .take();
+        let mut slot = self.entry.bind(&mut drain.ledger.entries).detach();
+        let next = slot.as_mut().owner_next.take();
         let value = group::Entry::take(slot);
         drain
             .ledger

@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell, hint, mem, pin::Pin, ptr, rc::Rc};
+use std::{alloc::Layout, cell, hint, mem, pin::Pin, ptr, rc::Rc};
 
 use common::{
     alloc::system::Tracker,
@@ -12,7 +12,7 @@ use common::{
 use o3::{
     depot::{
         self,
-        arena::linked::{self, fifo, fifo::ends},
+        arena::linked::{self, fifo, fifo::ends, raw::Node},
         capacity, index,
         queue::pool,
         raw::Proof,
@@ -29,7 +29,7 @@ fn resumes_surviving_suffix() {
         .expect("node storage");
     let mut lane = hint::black_box(lanes.try_bind_mut(0).expect("allocated lane"));
     for value in [10, 20, 30] {
-        lane.vacant().expect("free node").push_back(value);
+        lane.vacant().expect("free node").append(value);
     }
     let index = {
         let mut iter = pool::View::from(&lane).iter();
@@ -39,7 +39,7 @@ fn resumes_surviving_suffix() {
         index
     };
     assert_eq!(lane.pop_front(), Some(10));
-    lane.vacant().expect("free node").push_back(40);
+    lane.vacant().expect("free node").append(40);
     // SAFETY: the selected node survives in this exact lane; its fresh borrow retains the suffix.
     let proof =
         unsafe { Proof::<_, index::Initialized<()>>::new((pool::View::from(&lane), index)) };
@@ -55,7 +55,7 @@ fn move_keeps_address() {
         .expect("lane zero")
         .vacant()
         .expect("free node")
-        .push_back(Pinned::default());
+        .append(Pinned::default());
     let address = {
         let resident = lanes
             .get(0)
@@ -176,7 +176,7 @@ fn skips_forgotten_removal() {
         let mut lane = lanes.try_bind_mut(0).expect("allocated lane");
         lane.vacant()
             .expect("free node")
-            .push_back(Tracked::try_new(0, &drops).expect("drop counter exists"));
+            .append(Tracked::try_new(0, &drops).expect("drop counter exists"));
         let removed = lane.front_entry().expect("initialized front").remove();
         let (vacant, value) = removed.into_parts();
         drop(value);
@@ -195,7 +195,7 @@ fn rejects_missing_lanes() {
         .expect("last lane")
         .vacant()
         .expect("free node")
-        .push_back(7);
+        .append(7);
     for index in [2, usize::MAX] {
         let error = lanes.try_bind(index).err().expect("outside lane domain");
         assert_eq!(error, pool::Missing { index, lanes: 2 });
@@ -217,9 +217,9 @@ fn reuses_bound_lane() {
     let ((), delta) = Tracker::measure(|| {
         let mut lane = lanes.try_bind_mut(1).expect("last lane");
         *lane.state_mut() = 10;
-        lane.vacant().expect("free node").push_back(3);
+        lane.vacant().expect("free node").append(3);
         for value in [5, 7] {
-            lane.vacant().expect("free node").push_back(value);
+            lane.vacant().expect("free node").append(value);
         }
         assert!(lane.vacant().is_none());
         *lane.state_mut() += 1;
@@ -247,7 +247,7 @@ fn borrowed_lane_indices() {
         pool::Lanes::<usize, _>::try_from_fn(plan, |index| index).expect("allocated lanes");
     for mut lane in lanes.iter_mut() {
         let index = lane.state().get();
-        lane.vacant().expect("free node").push_back(index);
+        lane.vacant().expect("free node").append(index);
     }
     assert_eq!(
         lanes
@@ -263,8 +263,8 @@ fn retains_head_transition() {
     let plan = pool::Plan::new(2, 1).expect("one lane");
     let mut lanes = pool::Lanes::<u64>::try_new(plan).expect("lane allocation");
     let mut lane = lanes.try_bind_mut(0).expect("only lane");
-    lane.vacant().expect("free node").push_back(3);
-    lane.vacant().expect("free node").push_back(5);
+    lane.vacant().expect("free node").append(3);
+    lane.vacant().expect("free node").append(5);
     let (_, head) = lane.front_mut().expect("nonempty lane").into_parts();
     // SAFETY: this exact lane and its current head remain borrowed and unchanged.
     let front = pool::Front::from_source(unsafe { Proof::new((lane.borrow_mut(), head)) });
@@ -284,15 +284,15 @@ fn mutate_front_in_place() {
         let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
         lane.vacant()
             .expect("free node")
-            .push_back(String::from("head"));
+            .append(String::from("head"));
         lane.vacant()
             .expect("free node")
-            .push_back(String::from("tail"));
+            .append(String::from("tail"));
     }
     let mut lane = (pool.get_mut(1)).expect("the plan contains lane one");
     lane.vacant()
         .expect("free node")
-        .push_back(String::from("other"));
+        .append(String::from("other"));
 
     let head = pool.get(0).and_then(|lane| lane.front());
     assert_eq!(head.map(String::as_str), Some("head"));
@@ -316,8 +316,8 @@ fn borrow_front_before_pop() {
     let mut pool =
         (pool::Lanes::<i32>::try_new(plan)).expect("the two-slot lane pool must allocate");
     let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
-    lane.vacant().expect("free node").push_back(1);
-    lane.vacant().expect("free node").push_back(2);
+    lane.vacant().expect("free node").append(1);
+    lane.vacant().expect("free node").append(2);
 
     assert_eq!(pool::View::from(&lane).front(), Some(&1));
     let tail = pool::View::from(&lane).back();
@@ -334,8 +334,8 @@ fn consume_front() {
     let mut pool =
         (pool::Lanes::<u8>::try_new(plan)).expect("the two-slot lane pool must allocate");
     let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
-    lane.vacant().expect("free node").push_back(1);
-    lane.vacant().expect("free node").push_back(2);
+    lane.vacant().expect("free node").append(1);
+    lane.vacant().expect("free node").append(2);
 
     let mut front = (lane.front_entry()).expect("the lane contains its first value");
     *front.get_mut() = 3;
@@ -356,10 +356,10 @@ fn restore_or_discard_front() {
     let mut lane = (pool.get_mut(0)).expect("the plan contains lane zero");
     lane.vacant()
         .expect("free node")
-        .push_back(String::from("first"));
+        .append(String::from("first"));
     lane.vacant()
         .expect("free node")
-        .push_back(String::from("second"));
+        .append(String::from("second"));
 
     {
         let removed = lane
@@ -417,10 +417,8 @@ fn reports_layout() {
     for count in [0, 3] {
         let count = hint::black_box(count);
         let ((layout, _arena), activity) = Tracker::measure(|| {
-            let layout = linked::raw::Capacity::<Aligned<'_>>::new(count)
-                .expect("representable node layout")
-                .bundle()
-                .layout();
+            let layout = Layout::array::<Node<Aligned<'_>>>(count)
+                .expect("representable node layout");
             let arena = depot::raw::Arena::<Aligned<'_>>::try_new(count).expect("node allocation");
             (layout, arena)
         });
@@ -509,7 +507,7 @@ fn lanes_pack_states() {
 
     let ((), hot) = Tracker::measure(|| {
         let mut first = (lanes.get_mut(0)).expect("the first lane must exist");
-        first.vacant().expect("free node").push_back([1, 0, 0]);
+        first.vacant().expect("free node").append([1, 0, 0]);
         let vacant = (first.vacant()).expect("the first lane has a spare slot");
         vacant.return_item([0, 0, 0]);
         let mut front = (first.front_entry()).expect("the returned value must occupy the front");

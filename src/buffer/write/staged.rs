@@ -1,20 +1,9 @@
-use std::{borrow::BorrowMut, mem::MaybeUninit, slice::from_raw_parts_mut};
+use std::borrow::BorrowMut;
 
 use write::{Reserved, consume};
 
 use crate::buffer::{self, write};
 use crate::mem::Rejected;
-
-/// # Safety
-/// Exclusively retain `len` initialized bytes beyond the unchanged vector length, within capacity.
-pub(in crate::buffer::write) unsafe fn publish_suffix(out: &mut Vec<u8>, len: usize) -> &mut [u8] {
-    let start = out.len();
-    // SAFETY: the caller retained this initialized suffix within capacity.
-    unsafe { out.set_len(start + len) };
-    // SAFETY: publication cannot reallocate; this initialized suffix retains out's
-    // exclusive borrow. An empty suffix uses the valid end or dangling empty pointer.
-    unsafe { buffer::raw::range_mut(out.as_mut_ptr(), start, len) }
-}
 
 /// Retains a vector's reserved suffix without publishing bytes until `commit`.
 #[derive(Debug)]
@@ -43,10 +32,7 @@ impl<'a, L: buffer::raw::Length> Staged<&'a mut Vec<u8>, L> {
 
     /// Publishes and returns only the initialized staged prefix under the original borrow.
     pub fn commit(self) -> &'a mut [u8] {
-        let len = self.len();
-        // SAFETY: admission bounds the suffix by this retained vector's capacity;
-        // consuming the stage transfers its exclusive initialized prefix for 'a.
-        unsafe { publish_suffix(self.out, len) }
+        write::raw::commit(self)
     }
 }
 
@@ -74,11 +60,8 @@ impl<L: buffer::raw::Length> Staged<Vec<u8>, L> {
         })
     }
 
-    pub fn commit(mut self) -> Vec<u8> {
-        let len = self.len();
-        // SAFETY: this owner retains its complete initialized suffix until publication.
-        unsafe { publish_suffix(&mut self.out, len) };
-        self.out
+    pub fn commit(self) -> Vec<u8> {
+        write::raw::finish(self)
     }
 
     pub fn into_inner(self) -> Vec<u8> {
@@ -100,10 +83,7 @@ impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> Staged<B, L> {
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        let len = self.len();
-        let out: &mut Vec<u8> = self.out.borrow_mut();
-        // SAFETY: this stage exclusively retains its initialized unpublished suffix.
-        unsafe { buffer::raw::range_mut(out.as_mut_ptr(), out.len(), len) }
+        write::raw::staged_bytes(self)
     }
 
     /// Admits a fully initialized suffix without publishing it.
@@ -111,37 +91,11 @@ impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> Staged<B, L> {
         consume::Error::check(self.capacity(), self.len())?;
         Ok(self)
     }
-
-    fn spare_parts(&mut self) -> (&mut L, &mut [MaybeUninit<u8>]) {
-        let used = self.len();
-        let capacity = self.capacity();
-        let vector: &mut Vec<u8> = self.out.borrow_mut();
-        let start = vector.len() + used;
-        // SAFETY: the reservation retains this suffix within its admitted capacity.
-        let out =
-            unsafe { from_raw_parts_mut(vector.as_mut_ptr().add(start).cast(), capacity - used) };
-        (&mut self.len, out)
-    }
-}
-
-impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> write::Sink for Staged<B, L> {
-    type Error = consume::Error;
-
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        // SAFETY: the reservation retains this original count and bounded suffix.
-        unsafe { write::raw::try_slice(self.spare_parts(), bytes) }
-    }
-
-    fn write_slices<const S: usize>(&mut self, slices: [&[u8]; S]) -> Result<(), Self::Error> {
-        // SAFETY: the reservation retains this original count and bounded suffix.
-        unsafe { write::raw::try_append(self.spare_parts(), slices) }
-    }
 }
 
 impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> write::Init for Staged<B, L> {
     fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
-        // SAFETY: the reservation retains this original count and bounded suffix.
-        unsafe { write::raw::try_initialize(self.spare_parts(), source) }
+        write::raw::initialize(self, source)
     }
 }
 
@@ -159,34 +113,3 @@ const _: () = {
     );
     assert!(!std::mem::needs_drop::<Staged<&'static mut Vec<u8>, usize>>());
 };
-
-// SAFETY: the vector's unchanged length selects the stage's exclusive suffix;
-// its staged count advances only after these exact bytes are initialized.
-unsafe impl<B: BorrowMut<Vec<u8>>> buffer::raw::Prefix for Staged<B, u32> {
-    fn prefix(&self) -> (*mut MaybeUninit<u8>, u32) {
-        let out: &Vec<u8> = self.out.borrow();
-        // SAFETY: the vector's original initialized length is within its allocation.
-        let pointer = unsafe { out.as_ptr().add(out.len()) };
-        (pointer.cast_mut().cast(), self.len)
-    }
-}
-
-// SAFETY: the retained vector cannot grow or publish during this stage. Its
-// admitted suffix is exclusive, isize-bounded and disjoint from the staged count.
-unsafe impl<B: BorrowMut<Vec<u8>>> buffer::raw::Exclusive for Staged<B, u32> {
-    fn as_mut_ptr(&mut self) -> *mut MaybeUninit<u8> {
-        let out: &mut Vec<u8> = self.out.borrow_mut();
-        let start = out.len();
-        // SAFETY: the unchanged original length selects the admitted suffix.
-        let pointer = unsafe { out.as_mut_ptr().add(start) };
-        pointer.cast()
-    }
-
-    fn len_mut(&mut self) -> &mut u32 {
-        &mut self.len
-    }
-
-    fn capacity(&self) -> u32 {
-        self.capacity
-    }
-}

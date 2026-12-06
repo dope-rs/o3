@@ -13,7 +13,6 @@ use crate::{
 };
 mod layout;
 pub(crate) use layout::Root;
-pub use resident::Resident;
 
 /// Initialization proof for an auxiliary plane reconstructed from its shape.
 #[derive(Debug)]
@@ -21,7 +20,6 @@ pub struct Initialized;
 
 mod bundle;
 mod extent;
-mod resident;
 mod rows;
 mod shape;
 mod uninit;

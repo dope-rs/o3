@@ -1,6 +1,6 @@
 use std::num;
 
-use storage::{alloc, regions};
+use storage::alloc;
 
 use crate::{
     buffer,
@@ -167,7 +167,7 @@ impl<const MAX_CAPACITY: usize> buffer::View<'_, Snapshot<MAX_CAPACITY>> {
                 // SAFETY: this view borrows the original Snapshot and its exact
                 // initialized selection; the retained edge keeps that backing live.
                 Ok(storage::Shared::from(unsafe {
-                    regions::Extent::from_bytes(self.as_slice()).bind(owner)
+                    storage::raw::Extent::from_bytes(self.as_slice()).bind(owner)
                 }))
             }
             _ => Ok(storage::Shared::new()),

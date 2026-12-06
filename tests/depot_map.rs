@@ -16,11 +16,7 @@ use o3::{
     alloc,
     depot::{
         capacity::{Count, Limit},
-        map::{
-            self, Entry, Plan,
-            flat::{Table, errors::Insert},
-            priority,
-        },
+        map::{self, Entry, Plan, flat::errors::Insert, priority},
         raw::Proof,
     },
 };
@@ -42,7 +38,7 @@ fn keeps_element_bounds() {
 
     let plan = Plan::fixed::<{ 1 << 30 }>();
     let (flat, counts) =
-        Tracker::measure(|| Table::<[u8; 1 << (usize::BITS / 2 + 2)]>::try_new(plan));
+        Tracker::measure(|| map::raw::Flat::<[u8; 1 << (usize::BITS / 2 + 2)]>::try_new(plan));
     assert!(matches!(flat, Err(o3::alloc::Error::Overflow)));
     assert_eq!(counts, [0; 4]);
 }
@@ -51,7 +47,7 @@ fn keeps_element_bounds() {
 fn allocations_are_exact() {
     let shape = Plan::fixed::<64>();
     let (freed, bytes) = {
-        let (map, alloc) = Tracker::measure(|| Table::try_new(shape));
+        let (map, alloc) = Tracker::measure(|| map::raw::Flat::try_new(shape));
         let mut map = map.expect("the sixty-four-slot flat table must allocate");
         let [allocs, bytes, frees, freed] = alloc;
         assert_eq!((allocs, frees, freed), (1, 0, 0));
@@ -85,7 +81,8 @@ fn allocations_are_exact() {
 #[test]
 fn fingerprints_remain() {
     let plan = Plan::fixed::<2>();
-    let mut map = Table::try_new(plan).expect("the two-slot fingerprint table must allocate");
+    let mut map =
+        map::raw::Flat::try_new(plan).expect("the two-slot fingerprint table must allocate");
     let compared = Cell::new(false);
     let first = map.try_insert(u64::MAX, 1, |_| {
         compared.set(true);
@@ -103,11 +100,11 @@ fn fingerprints_remain() {
 
 #[test]
 fn retains_flat_admission() {
-    let mut table = Table::<u32>::try_new(Plan::fixed::<2>()).expect("table");
+    let mut table = map::raw::Flat::<u32>::try_new(Plan::fixed::<2>()).expect("table");
     for value in [1, 1, 2] {
         // SAFETY: there is one unused logical slot before every query, including the duplicate.
         let source = unsafe { Proof::new((&mut table, value)) };
-        let (entry, value) = Table::admit(source, 7, |stored| *stored == value);
+        let (entry, value) = source.admit(7, |stored| *stored == value);
         match entry {
             Entry::Occupied(entry) => assert_eq!(entry.get(), &value),
             Entry::Vacant(entry) => {
@@ -123,20 +120,20 @@ fn retains_flat_admission() {
             *value == 2
         }))
     };
-    let (entry, held) = Table::member(source);
+    let (entry, held) = source.member();
     assert_eq!((entry.remove(), held.as_str()), (2, "held"));
 }
 
 #[test]
 fn restores_flat_slot() {
-    let mut table = Table::try_new(Plan::fixed::<2>()).expect("table");
+    let mut table = map::raw::Flat::try_new(Plan::fixed::<2>()).expect("table");
     for value in [1, 2] {
         table.try_insert(7, value, |_| false).expect("capacity");
     }
     assert_eq!(table.remove(7, |value| *value == 1), Some(1));
     // SAFETY: removal released one logical entry in this exact retained table.
     let source = unsafe { Proof::new((&mut table, String::from("held"))) };
-    let (value, held) = Table::insert(source, 7, 3);
+    let (value, held) = source.insert(7, 3);
     assert_eq!((*value, held.as_str()), (3, "held"));
     assert_eq!(table.len(), 2);
     assert_eq!(table.remove(7, |value| *value == 2), Some(2));
@@ -146,7 +143,7 @@ fn restores_flat_slot() {
 #[test]
 fn binds_probe_to_mutation() {
     let plan = Plan::fixed::<1>();
-    let mut table = (Table::try_new(plan)).expect("the one-slot flat table must allocate");
+    let mut table = (map::raw::Flat::try_new(plan)).expect("the one-slot flat table must allocate");
 
     let compared = Cell::new(false);
     let Some(Entry::Vacant(entry)) = table.try_entry(7, |_| compared.replace(true)) else {
@@ -190,7 +187,7 @@ fn binds_probe_to_mutation() {
 
 #[test]
 fn replaces_full_minimum() -> Result<(), alloc::Error> {
-    let mut table = Table::try_new(Limit::<3>::fixed::<3>())?;
+    let mut table = map::raw::Flat::try_new(Limit::<3>::fixed::<3>())?;
     let hashes = [
         u64::MAX,
         u64::MAX - (1 << 32),
@@ -225,8 +222,8 @@ fn reuses_wrapped_clusters() {
     let error = Plan::new(usize::MAX).err().expect("index domain overflow");
     assert_eq!(error.requested(), usize::MAX);
     assert!((plan.capacity()) == (Count::new(8)));
-    let mut table =
-        (Table::<(u32, u32)>::try_new(plan)).expect("the eight-slot flat table must allocate");
+    let mut table = (map::raw::Flat::<(u32, u32)>::try_new(plan))
+        .expect("the eight-slot flat table must allocate");
     for epoch in 0..256u32 {
         for key in 0..8u32 {
             assert!(table.try_insert(15, (epoch, key), |entry| entry.1 == key) == Ok(()));
@@ -244,7 +241,7 @@ fn reuses_wrapped_clusters() {
 
 #[test]
 fn matcher_releases_capture() {
-    let mut table = Table::try_new(Plan::fixed::<1>()).expect("table");
+    let mut table = map::raw::Flat::try_new(Plan::fixed::<1>()).expect("table");
     let life = Rc::new(());
     let held = Rc::clone(&life);
     assert_eq!(
@@ -289,7 +286,7 @@ fn clear_restores_table() {
     let drops = [Cell::new(Some(0)), Cell::new(Some(0)), Cell::new(Some(0))];
     {
         let plan = Plan::fixed::<2>();
-        let mut table = (Table::<Tracked<'_>>::try_new(plan))
+        let mut table = (map::raw::Flat::<Tracked<'_>>::try_new(plan))
             .expect("the two-slot clearable flat table must allocate");
         for index in 0..2 {
             let value = Tracked::try_new(index, &drops).expect("drop counter exists");

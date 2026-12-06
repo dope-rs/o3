@@ -4,7 +4,7 @@ mod transfer;
 pub(in crate::buffer) use transfer::Transfer;
 
 use crate::mem::credit;
-use storage::{alloc, regions};
+use storage::alloc;
 
 use crate::buffer::{self, bytes::bounded, resident, storage, write::consume};
 
@@ -53,9 +53,9 @@ impl<const N: usize> Slices<'_, N> {
     pub(in crate::buffer) fn try_init<P: buffer::raw::Policy>(
         self,
         seed: P,
-    ) -> Result<regions::Init<P>, alloc::Error<P::Failure>> {
+    ) -> Result<storage::raw::Init<P>, alloc::Error<P::Failure>> {
         // SAFETY: admission retains every source and their exact nonzero byte sum.
-        unsafe { regions::try_init(self.len(), self.slices(), seed) }
+        unsafe { storage::raw::Init::try_copy(self.len(), self.slices(), seed) }
     }
 
     /// Allocates and initializes the exact admitted source without revalidation.

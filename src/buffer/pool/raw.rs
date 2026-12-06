@@ -2,7 +2,7 @@ use std::{num::NonZero, ptr};
 
 use crate::buffer::{
     pool::{Span, owners},
-    storage::{self, regions},
+    storage,
 };
 
 /// # Safety
@@ -35,5 +35,5 @@ pub(in crate::buffer) unsafe fn into_nonempty<K: crate::buffer::raw::Backing, M,
     let edge = Some(owners::Edge::from(span));
     // SAFETY: edge retains the exact live slot containing this initialized
     // range and is installed atomically with its extent.
-    unsafe { regions::Extent::new(data, len.get()).bind(edge) }
+    unsafe { storage::raw::Extent::new(data, len.get()).bind(edge) }
 }

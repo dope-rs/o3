@@ -123,12 +123,14 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
         values: [T; N],
         mut stored: impl FnMut(Index<LANES>, &V),
     ) {
-        for (index, value) in values.into_iter().enumerate() {
+        let mut index = 0;
+        let _: [(); N] = values.map(|value| {
             let lane = self.lanes[index];
             // SAFETY: the array visits each of these N exclusive vacancies exactly once.
             let slot = unsafe { self.value_ptr(index).cast::<mem::MaybeUninit<V>>().as_mut() };
             stored(lane, slot.write(value.into()));
-        }
+            index += 1;
+        });
         // SAFETY: every reserved value was initialized exactly once above.
         unsafe { self.assume_init() };
     }

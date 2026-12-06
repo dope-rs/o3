@@ -1,6 +1,6 @@
 use crate::{
     buffer,
-    buffer::{resident, storage, storage::regions},
+    buffer::{resident, storage},
     mem::rc,
 };
 
@@ -8,18 +8,18 @@ use crate::{
 #[derive(Debug, Default)]
 #[repr(transparent)]
 pub struct Exact<'d> {
-    owner: Option<regions::Complete<'d>>,
+    owner: Option<storage::raw::Complete<'d>>,
 }
 
 impl<'d> Exact<'d> {
     #[must_use]
     pub fn from_plain(plain: storage::Exact) -> Self {
         Self {
-            owner: plain.inner.map(regions::Init::<()>::bind),
+            owner: plain.inner.map(storage::raw::Init::<()>::bind),
         }
     }
 
-    pub(in crate::buffer) fn from_init(inner: regions::Init<resident::Budget<'d>>) -> Self {
+    pub(in crate::buffer) fn from_init(inner: storage::raw::Init<resident::Budget<'d>>) -> Self {
         Self {
             owner: Some(inner.bind()),
         }
@@ -53,12 +53,12 @@ impl<'d> Exact<'d> {
     pub fn into_shared(self) -> storage::Shared<resident::State<'d>> {
         self.owner.map_or_else(
             storage::Shared::<resident::State<'d>>::new,
-            regions::Complete::into_buf,
+            storage::raw::Complete::into_buf,
         )
     }
 
     pub fn bytes(&self) -> usize {
-        self.owner.as_ref().map_or(0, regions::Complete::bytes)
+        self.owner.as_ref().map_or(0, storage::raw::Complete::bytes)
     }
 }
 
@@ -68,7 +68,7 @@ impl Exact<'_> {
             owner: self
                 .owner
                 .as_ref()
-                .map(regions::Complete::try_clone)
+                .map(storage::raw::Complete::try_clone)
                 .transpose()?,
         })
     }
@@ -78,7 +78,9 @@ const _: () = assert!(size_of::<Exact<'static>>() == size_of::<usize>());
 
 impl AsRef<[u8]> for Exact<'_> {
     fn as_ref(&self) -> &[u8] {
-        self.owner.as_ref().map_or(&[], regions::Complete::as_slice)
+        self.owner
+            .as_ref()
+            .map_or(&[], storage::raw::Complete::as_slice)
     }
 }
 

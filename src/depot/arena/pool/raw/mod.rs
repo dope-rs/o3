@@ -311,7 +311,7 @@ impl<T, C> Entry<T, C> {
         capacity: capacity::Count,
         context: C,
         mut init: impl FnMut(u32) -> T,
-    ) -> Result<tail::Block<recycle::Header<T, C>, Self, capacity::Count>, crate::alloc::Error>
+    ) -> Result<tail::raw::Block<recycle::Header<T, C>, Self, capacity::Count>, crate::alloc::Error>
     {
         let mut block = tail::Plan::try_new(capacity)?
             .try_allocate()?

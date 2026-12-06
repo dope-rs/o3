@@ -1,6 +1,6 @@
 //! Fixed-capacity, ownership-preserving protocol group queues.
 
-use std::{mem, ptr};
+use std::{mem, ops, ptr};
 
 pub use batch::Batch;
 
@@ -15,7 +15,7 @@ use crate::{
             links, tagged,
         },
     },
-    mem::slot,
+    mem::{Lease, Return, lease, slot},
 };
 
 pub mod capacity;
@@ -67,51 +67,26 @@ pub struct Rejected<V, const LANES: usize> {
     pub value: V,
 }
 
-/// A selected record retaining its ledger and consumption phase.
+/// A selected record still linked in its ledger.
 #[must_use]
-pub struct Front<'a, V, const LANES: usize, const OWNED: bool = false> {
+pub struct Front<'a, V, const LANES: usize> {
     ledger: &'a mut Ledger<V, LANES>,
     entry: map::Node<EntryTag>,
     lane: Index<LANES>,
 }
 
-impl<V, const LANES: usize, const OWNED: bool> Front<'_, V, LANES, OWNED> {
-    fn value(&self) -> *mut mem::MaybeUninit<Entry<V>> {
-        // SAFETY: both phases retain this initialized slot under the original exclusive ledger loan.
-        unsafe {
-            self.ledger
-                .entries
-                .block
-                .values()
-                .as_ptr()
-                .add(self.entry.index().get())
-        }
-    }
-
-    pub fn get(&self) -> &V {
-        // SAFETY: the unchanged slot cannot be consumed while this Front is borrowed.
-        &unsafe { (&*self.value()).assume_init_ref() }.value
-    }
-}
-
 impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
-    pub fn unlink(self) -> Front<'a, V, LANES, true> {
-        let front = mem::ManuallyDrop::new(self);
-        // SAFETY: this consuming transition transfers the sole ledger loan without running Drop.
-        let ledger = unsafe { ptr::read(&front.ledger) };
-        let slot = front.entry.bind(&mut ledger.entries).detach();
-        // SAFETY: unlink changes only topology; this same slot still owns the initialized record.
-        let entry = unsafe { (&mut *slot.value()).assume_init_mut() };
-        let owner = map::Node::new(entry.owner.index());
+    pub fn get(&self) -> &V {
+        &self.entry.bind(&self.ledger.entries).value
+    }
+
+    pub fn unlink(self) -> Detached<'a, V, LANES> {
+        let mut slot = self.entry.bind(&mut self.ledger.entries).detach();
+        let entry = slot.as_mut();
         let next = entry.owner_next.take();
-        let (_, index) = slot.into_owner();
-        ledger.map.detach(owner, front.lane, next);
-        *front.lane.get_mut(&mut ledger.lane_lengths) -= 1;
-        Front {
-            ledger,
-            entry: map::Node::new(index),
-            lane: front.lane,
-        }
+        self.ledger.map.detach(&entry.owner, self.lane, next);
+        *self.lane.get_mut(&mut self.ledger.lane_lengths) -= 1;
+        Detached(Lease::open(slot, ()))
     }
 
     pub fn remove(self) -> V {
@@ -125,68 +100,58 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
     }
 
     pub fn take(self) -> (V, Vacancy<'a, V, LANES>) {
-        let front = mem::ManuallyDrop::new(self);
-        // SAFETY: the retained vacancy receives this exact original ledger loan.
-        let ledger = unsafe { ptr::read(&front.ledger) };
-        let (entry, slot) = front.entry.bind(&mut ledger.entries).take(front.lane);
+        let ledger = self.ledger;
+        let (entry, slot) = self.entry.bind(&mut ledger.entries).take(self.lane);
         let (_, index) = slot.into_owner();
         ledger
             .map
             .get_mut(&entry.owner)
-            .detach(front.lane, entry.owner_next);
-        *front.lane.get_mut(&mut ledger.lane_lengths) -= 1;
+            .detach(self.lane, entry.owner_next);
+        *self.lane.get_mut(&mut ledger.lane_lengths) -= 1;
         (
             entry.value,
             Vacancy {
                 ledger,
                 index,
                 owner: entry.owner,
-                lane: front.lane,
+                lane: self.lane,
             },
         )
     }
 }
 
-impl<V, const LANES: usize> Front<'_, V, LANES, true> {
-    pub fn get_mut(&mut self) -> &mut V {
-        // SAFETY: this owning phase retains the detached initialized slot and excludes other loans.
-        &mut unsafe { (&mut *self.value()).assume_init_mut() }.value
-    }
+/// Owns the unlinked payload and its physical slot until disposal.
+#[must_use]
+pub struct Detached<'a, V, const LANES: usize>(Lease<Record<'a, V, LANES>, lease::Open>);
 
-    pub fn remove(self) -> V {
-        let front = mem::ManuallyDrop::new(self);
-        // SAFETY: this transition consumes the record and transfers its sole physical return right.
-        let ledger = unsafe { ptr::read(&front.ledger) };
-        slab::raw::Slot {
-            core: &mut ledger.entries,
-            index: front.entry.index(),
-        }
-        .read()
-        .value
-    }
+impl<V, const LANES: usize> ops::Deref for Detached<'_, V, LANES> {
+    type Target = V;
 
-    pub fn forget(self) {
-        let front = mem::ManuallyDrop::new(self);
-        // SAFETY: the consumed front transfers only its original physical return
-        // right; the payload is deliberately neither read nor dropped.
-        let ledger = unsafe { ptr::read(&front.ledger) };
-        slab::raw::Slot {
-            core: &mut ledger.entries,
-            index: front.entry.index(),
-        }
-        .forget();
+    fn deref(&self) -> &V {
+        &self.0.sink().as_ref().value
     }
 }
 
-impl<V, const LANES: usize, const OWNED: bool> Drop for Front<'_, V, LANES, OWNED> {
-    fn drop(&mut self) {
-        if OWNED {
-            slab::raw::Slot {
-                core: &mut self.ledger.entries,
-                index: self.entry.index(),
-            }
-            .discard();
-        }
+impl<V, const LANES: usize> Detached<'_, V, LANES> {
+    pub fn get_mut(&mut self) -> &mut V {
+        &mut self.0.parts_mut().0.as_mut().value
+    }
+
+    pub fn remove(self) -> V {
+        self.0.into_parts().0.read().value
+    }
+
+    /// Releases the slot without running the payload's destructor.
+    pub fn forget(self) {
+        self.0.into_parts().0.forget();
+    }
+}
+
+impl<V, const LANES: usize> Return for Record<'_, V, LANES> {
+    type Item = ();
+
+    fn return_item(self, (): ()) {
+        self.discard();
     }
 }
 
@@ -197,18 +162,7 @@ struct Entry<V> {
 }
 
 impl<V> Entry<V> {
-    fn take<'a, const LANES: usize>(
-        slot: slab::raw::Slot<
-            'a,
-            Self,
-            EntryTag,
-            { u32::MAX },
-            tagged::raw::Hook,
-            LANES,
-            capacity::Count<LANES>,
-            false,
-        >,
-    ) -> slot::Occupied<'a, V> {
+    fn take<'a, const LANES: usize>(slot: Record<'a, V, LANES>) -> slot::Occupied<'a, V> {
         // SAFETY: the detached slot retains this exact initialized payload field.
         let value = unsafe { ptr::addr_of_mut!((*slot.value().cast::<Self>()).value) };
         slot.forget();
@@ -399,6 +353,7 @@ impl<V> Ledger<V, 1> {
 const _: () = {
     assert!(mem::size_of::<Entry<u64>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Front<'static, u64, 2>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Detached<'static, u64, 2>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Vacancy<'static, u64, 2>>() == 3 * mem::size_of::<usize>());
     assert!(mem::size_of::<Index<2>>() == 1);
     assert!(mem::size_of::<Option<Index<2>>>() == 1);
@@ -409,6 +364,9 @@ mod batch;
 /// One reserved slot retaining its admission or restoration phase.
 type Vacant<'a, V, const N: usize, P> =
     slab::raw::Vacant<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, P>;
+
+type Record<'a, V, const N: usize> =
+    slab::raw::Slot<'a, Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>, false>;
 
 type Entries<V, const N: usize> =
     slab::Slab<Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>>;

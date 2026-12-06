@@ -7,7 +7,7 @@ use common::{
     buffer::{Local, domain::Capacity},
 };
 use o3::buffer::{
-    Input, Residency as _, View,
+    Residency as _, View, raw::Input,
     resident::{
         self,
         staging::{self, reserve},
@@ -149,7 +149,7 @@ fn retains_ranges() {
                         });
                         assert_eq!(activity, [0; 4]);
                         assert!(match result {
-                            Ok(()) => unsafe { output.assume_init() }.as_slice().is_empty(),
+                            Ok(()) => unsafe { output.assume_init() }.as_ref().is_empty(),
                             Err(_) => false,
                         });
                         let ((), activity) = Tracker::measure(|| {
@@ -171,8 +171,8 @@ fn retains_ranges() {
                         empty(&mut source, &budget);
                         (retained, pointer)
                     };
-                    assert_eq!(retained.as_slice(), b"cd");
-                    assert_eq!(retained.as_slice().as_ptr(), pointer);
+                    assert_eq!(retained.as_ref(), b"cd");
+                    assert_eq!(retained.as_ref().as_ptr(), pointer);
                     assert_eq!(retained.resident(), capacity);
                 })
                 .expect("resident test domain must admit its budget");

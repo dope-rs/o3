@@ -5,23 +5,23 @@ use crate::alloc::tail;
 /// Header and links owned by one chain allocation.
 #[repr(C)]
 pub struct Node<H, T> {
-    next: Option<tail::Block<Node<H, T>, T>>,
+    next: Option<tail::raw::Block<Node<H, T>, T>>,
     header: H,
 }
 
 /// Structural ownership of a linked set of tail allocations.
 #[repr(transparent)]
 pub struct List<H, T> {
-    head: cell::UnsafeCell<Option<tail::Block<Node<H, T>, T>>>,
+    head: cell::UnsafeCell<Option<tail::raw::Block<Node<H, T>, T>>>,
 }
 
 /// Physical identity of one allocation branded by its owning list borrow.
 pub struct Link<'a, H, T> {
-    view: tail::View<'a, Node<H, T>, T>,
+    view: tail::raw::View<'a, Node<H, T>, T>,
 }
 
 struct Iter<'a, H, T> {
-    next: Option<tail::View<'a, Node<H, T>, T>>,
+    next: Option<tail::raw::View<'a, Node<H, T>, T>>,
 }
 
 impl<H, T> Node<H, T> {
@@ -52,17 +52,17 @@ impl<H, T> List<H, T> {
         // allocation, and a shared list borrow excludes terminal list drop.
         let head = unsafe { &*self.head.get() };
         Iter {
-            next: head.as_ref().map(tail::View::new),
+            next: head.as_ref().map(tail::raw::View::new),
         }
     }
 
-    pub fn push(&self, mut block: tail::Block<Node<H, T>, T>) -> Link<'_, H, T> {
+    pub fn push(&self, mut block: tail::raw::Block<Node<H, T>, T>) -> Link<'_, H, T> {
         // SAFETY: this leaf invokes no callbacks; links borrow allocations,
         // never the head token, and a shared list borrow prevents teardown.
         let head = unsafe { &mut *self.head.get() };
         block.header_mut().next = head.take();
         Link {
-            view: tail::View::new(head.insert(block)),
+            view: tail::raw::View::new(head.insert(block)),
         }
     }
 }
@@ -107,13 +107,13 @@ impl<'a, H, T> Iterator for Iter<'a, H, T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let view = self.next?;
-        self.next = view.header().next.as_ref().map(tail::View::new);
+        self.next = view.header().next.as_ref().map(tail::raw::View::new);
         Some(Link { view })
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<tail::Block<Node<usize, usize>, usize>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<tail::raw::Block<Node<usize, usize>, usize>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<List<usize, usize>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Link<'_, usize, usize>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Link<'_, usize, usize>>>() == mem::size_of::<usize>());

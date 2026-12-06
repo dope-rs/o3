@@ -80,17 +80,31 @@ impl<'a, T, Tag, const MAX: u32, H: depot::raw::IndexedHook, const N: usize, C: 
     }
 }
 
-impl<T, Tag, const MAX: u32, H: depot::raw::IndexedHook, const N: usize, C: depot::raw::Count>
-    AsRef<T> for Slot<'_, T, Tag, MAX, H, N, C>
+impl<
+    T,
+    Tag,
+    const MAX: u32,
+    H: depot::raw::IndexedHook,
+    const N: usize,
+    C: depot::raw::Count,
+    const LINKED: bool,
+> AsRef<T> for Slot<'_, T, Tag, MAX, H, N, C, LINKED>
 {
     fn as_ref(&self) -> &T {
-        // SAFETY: this index identifies the occupied row under the shared loan.
-        unsafe { depot::raw::Project::project(&*self.core, self.index) }
+        // SAFETY: either membership phase retains the initialized payload for this loan.
+        unsafe { (&*self.value()).assume_init_ref() }
     }
 }
 
-impl<T, Tag, const MAX: u32, H: depot::raw::IndexedHook, const N: usize, C: depot::raw::Count>
-    AsMut<T> for Slot<'_, T, Tag, MAX, H, N, C>
+impl<
+    T,
+    Tag,
+    const MAX: u32,
+    H: depot::raw::IndexedHook,
+    const N: usize,
+    C: depot::raw::Count,
+    const LINKED: bool,
+> AsMut<T> for Slot<'_, T, Tag, MAX, H, N, C, LINKED>
 {
     fn as_mut(&mut self) -> &mut T {
         // SAFETY: this slot exclusively lends its initialized payload.

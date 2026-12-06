@@ -1,9 +1,19 @@
 use crate::{
-    buffer::{self, resident, segments::Count, storage},
+    buffer::{
+        self, resident,
+        segments::Count,
+        storage::{self, inline},
+    },
     depot::arena::linked,
-    mem::Rejected,
+    mem::{self, Rejected},
 };
-use std::{convert::Infallible, mem::replace, num::NonZero, ops::ControlFlow, ptr};
+use std::{
+    convert::Infallible,
+    mem::{MaybeUninit, replace},
+    num::NonZero,
+    ops::ControlFlow,
+    ptr,
+};
 mod cursor;
 mod cut;
 mod data;
@@ -57,6 +67,175 @@ impl<'d, R: Copy> Normalize<'d, R> {
 type Run<'d> = storage::NonEmpty<storage::Shared<resident::State<'d>>>;
 type Plain<'d> = Header<Run<'d>>;
 type Ranged<'d> = Header<Part<'d>, NonZero<u32>>;
+
+/// A segment partition which retains its pool only while it contains bytes.
+#[derive(Debug)]
+pub struct Retained<'d> {
+    root: MaybeUninit<mem::raw::Owner<Plain<'d>>>,
+    key: Key,
+}
+
+impl<'d> Retained<'d> {
+    pub const fn new() -> Self {
+        Self {
+            root: MaybeUninit::uninit(),
+            key: Key::EMPTY,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.key.is_empty()
+    }
+
+    fn pool(&self) -> Option<&Plain<'d>> {
+        if self.key.is_empty() {
+            None
+        } else {
+            // SAFETY: publishing the first key installs its edge in the same partition.
+            Some(unsafe { self.root.assume_init_ref() }.get())
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self.pool() {
+            Some(pool) => unsafe { pool.len(&self.key) },
+            None => 0,
+        }
+    }
+
+    pub fn count(&self) -> Count {
+        match self.pool() {
+            Some(pool) => unsafe { pool.count(&self.key) },
+            None => Count::EMPTY,
+        }
+    }
+
+    pub fn usage(&self) -> super::Plan {
+        let (segments, chains) = match self.key.state() {
+            None => (0, 0),
+            Some(Occupied::Single(_)) => (1, 0),
+            Some(Occupied::Multi(index)) => {
+                // SAFETY: this key owns this live descriptor in the retained pool.
+                let pool = unsafe { self.root.assume_init_ref() }.get();
+                (
+                    unsafe { pool.rows.value(index) }.totals.nodes.get() as usize,
+                    1,
+                )
+            }
+        };
+        super::Plan { segments, chains }
+    }
+
+    pub fn contiguous(&self) -> Option<&[u8]> {
+        match self.pool() {
+            Some(pool) => unsafe { pool.contiguous(&self.key) },
+            None => Some(&[]),
+        }
+    }
+
+    pub fn chunks(&self) -> Cursor<'_, 'd, Infallible> {
+        match self.pool() {
+            Some(pool) => unsafe { Cursor::from_key(pool, &self.key) },
+            None => Cursor::empty(),
+        }
+    }
+
+    pub fn take(&mut self) -> Option<Data<'d, Infallible, Infallible>> {
+        if self.key.is_empty() {
+            return None;
+        }
+        let key = replace(&mut self.key, Key::EMPTY);
+        // SAFETY: the nonempty key and its edge transfer together exactly once.
+        Some(unsafe { key.into_data(self.root.assume_init_read()) })
+    }
+
+    /// # Safety
+    /// Both nonempty partitions belong to the same pool.
+    pub unsafe fn try_join(&mut self, source: &mut Self) -> Result<(), super::Error> {
+        let Some(right) = source.key.state() else {
+            return Ok(());
+        };
+        let Some(left) = self.key.state() else {
+            self.root.write(unsafe { source.root.assume_init_read() });
+            self.key = replace(&mut source.key, Key::EMPTY);
+            return Ok(());
+        };
+        unsafe {
+            let pool = self.root.assume_init_ref().get();
+            self.key.join(pool, left, right)?;
+            source.key = Key::EMPTY;
+            source.root.assume_init_drop();
+        }
+        Ok(())
+    }
+
+    pub fn copy_prefix<const CAP: usize, L: buffer::raw::Length>(
+        &mut self,
+        bytes: &mut inline::Bytes<CAP, L>,
+    ) {
+        let whole = self.len();
+        let mut output = bytes.fit(whole);
+        let amount = output.as_mut().len();
+        if amount == 0 {
+            return;
+        }
+        unsafe {
+            self.key
+                .copy_prefix(self.root.assume_init_ref().get(), output.as_mut(), whole);
+            if amount == whole {
+                self.root.assume_init_drop();
+            }
+        }
+        output.commit();
+    }
+
+    /// # Safety
+    /// Source and destination pools are distinct. A nonempty target retains its original pool.
+    pub unsafe fn try_move(
+        &mut self,
+        target: &mut Self,
+        first: &Plain<'d>,
+        limit: usize,
+    ) -> Result<usize, super::Error> {
+        let whole = self.len();
+        let Some(amount) = NonZero::new(limit.min(whole)) else {
+            return Ok(0);
+        };
+        unsafe {
+            let source = self.root.assume_init_ref().get();
+            if target.key.is_empty() {
+                target.key.try_move::<1>(
+                    first,
+                    source,
+                    &mut self.key,
+                    amount,
+                    whole,
+                    [&mut target.root],
+                )?;
+            } else {
+                let pool = target.root.assume_init_ref().get();
+                target
+                    .key
+                    .try_move::<0>(pool, source, &mut self.key, amount, whole, [])?;
+            }
+            if amount.get() == whole {
+                self.root.assume_init_drop();
+            }
+        }
+        Ok(amount.get())
+    }
+}
+
+impl Drop for Retained<'_> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool() {
+            unsafe {
+                self.key.clear(pool);
+                self.root.assume_init_drop();
+            }
+        }
+    }
+}
 
 /// One exclusively owned partition of a borrowed segment pool.
 pub struct Partition<'pool, 'd> {

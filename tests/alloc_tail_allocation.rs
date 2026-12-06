@@ -32,7 +32,7 @@ fn initializes_exact_tail() {
                 )
             });
             assert_eq!(init, [0; 4]);
-            let values = tail::View::new(&block).as_slice();
+            let values = tail::raw::View::new(&block).as_slice();
             assert_eq!(values.len(), count);
             assert_eq!(values.as_ptr().addr() % 128, 0);
             for (index, slot) in values.iter().enumerate() {
@@ -84,7 +84,7 @@ fn recovers_aligned_owner() {
             );
         for index in 0..count.get() {
             // SAFETY: the loop visits each exact initialized resident once.
-            let resident = unsafe { alloc::raw::Resident::new(tail::View::new(&block), index) };
+            let resident = unsafe { tail::raw::Resident::new(tail::raw::View::new(&block), index) };
             let entry = resident.get();
             entry.drops.set(Some(&drops));
             entry.value.set(index as usize + 7);
@@ -92,11 +92,11 @@ fn recovers_aligned_owner() {
             let view = unsafe { resident.view(entry.index as u32) };
             assert!(std::ptr::eq(
                 view.header(),
-                tail::View::new(&block).header()
+                tail::raw::View::new(&block).header()
             ));
             assert!(std::ptr::eq(
                 view.as_slice(),
-                tail::View::new(&block).as_slice()
+                tail::raw::View::new(&block).as_slice()
             ));
             assert_eq!(
                 view.as_slice()[index as usize].value.get(),
@@ -114,10 +114,10 @@ fn preserves_header_address() {
         .try_allocate()
         .expect("header with three resident pointers");
     let block = memory.fill(23, |header, _| ptr::NonNull::from(header));
-    for pointer in tail::View::new(&block).as_slice() {
+    for pointer in tail::raw::View::new(&block).as_slice() {
         assert_eq!(
             *pointer,
-            ptr::NonNull::from(tail::View::new(&block).header())
+            ptr::NonNull::from(tail::raw::View::new(&block).header())
         );
     }
 }
@@ -135,6 +135,6 @@ fn initializes_zero_sizes() {
             written += 1;
         });
         assert_eq!(written, count);
-        assert_eq!(tail::View::new(&block).as_slice().len(), count);
+        assert_eq!(tail::raw::View::new(&block).as_slice().len(), count);
     }
 }

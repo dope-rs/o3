@@ -109,7 +109,7 @@ impl<'d> Input<&mut storage::Shared<resident::State<'d>>, ops::Range<usize>> {
         }
         .try_clone()?;
         // SAFETY: the admitted range is nonempty and retaining preserves its exact extent.
-        Ok(Some(unsafe { storage::NonEmpty::assume(owner) }))
+        Ok(Some(unsafe { storage::raw::present(owner) }))
     }
 }
 
@@ -120,17 +120,33 @@ impl AsRef<[u8]> for Input<&mut storage::Shared<resident::State<'_>>, ops::Range
     }
 }
 
-impl<'a> Input<&'a mut storage::Shared> {
+impl<'a, S: buffer::raw::Store> Input<&'a mut S> {
     pub fn try_tail(
         self,
         start: usize,
-    ) -> Result<Input<&'a mut storage::Shared, (usize, usize)>, consume::Error> {
-        let len = self.source.len();
+    ) -> Result<Input<&'a mut S, (usize, usize)>, consume::Error> {
+        let len = self.source.as_ref().len();
         consume::Error::check(start, len)?;
         Ok(Input {
             source: self.source,
             proof: (start, len - start),
         })
+    }
+}
+
+impl<S: buffer::raw::Store> Input<&mut S, (usize, usize)> {
+    pub(in crate::buffer) fn project<const SUFFIX: bool>(self) -> usize {
+        let (start, rest) = self.proof;
+        let proof = if SUFFIX {
+            start..start + rest
+        } else {
+            0..start
+        };
+        S::project(Input {
+            source: self.source,
+            proof,
+        });
+        start
     }
 }
 
@@ -221,7 +237,7 @@ impl Input<&mut storage::Shared, (usize, usize)> {
             Input::from_parts(&mut owner, start..start + amount.get())
         });
         // SAFETY: this same original projection contains the positive clamped prefix.
-        Ok(Some(unsafe { storage::NonEmpty::assume(owner) }))
+        Ok(Some(unsafe { storage::raw::present(owner) }))
     }
 }
 

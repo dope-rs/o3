@@ -1,5 +1,5 @@
 use crate::{
-    buffer::{self, hold::Charge, segments},
+    buffer::{self, hold::Charge, segments, storage},
     depot::{arena::linked, capacity},
 };
 use std::{
@@ -92,7 +92,7 @@ impl<'d, const N: usize> Cut<'_, 'd, N> {
                 let edge = buffer::raw::Retain::try_retain(owner.as_inner().owner())
                     .map_err(segments::Error::Retain)?;
                 // SAFETY: the original exclusive loan retains this strict prefix.
-                let owner = unsafe { owner.split(amount, edge) };
+                let owner = unsafe { storage::raw::split(owner, amount, edge) };
                 unsafe { ptr::write(output, super::State::Contiguous { owner, inline: () }) };
                 Ok(())
             }
@@ -205,7 +205,9 @@ impl<const N: usize> Cut<'_, '_, N> {
         } = self;
         let output = ptr::addr_of_mut!(source.state);
         match &mut source.state {
-            super::State::Contiguous { owner, .. } => unsafe { owner.consume(detail.contiguous) },
+            super::State::Contiguous { owner, .. } => unsafe {
+                storage::raw::consume(owner, detail.contiguous)
+            },
             super::State::Plain { root, key } => {
                 let selected = unsafe { ManuallyDrop::into_inner(detail.plain) };
                 if let Some(boundary) = selected.boundary {

@@ -1,15 +1,15 @@
 use std::{alloc::Layout, mem, num, ops, ptr};
 
 use crate::buffer::{
-    self, resident, storage,
-    storage::{alloc, regions},
+    self, resident,
+    storage::{self, alloc},
     write::consume,
 };
 
 #[repr(C)]
 #[derive(Debug)]
 pub(in crate::buffer) struct Header<P: buffer::raw::Policy> {
-    pub(super) prefix: regions::Prefix<num::NonZero<u32>>,
+    pub(super) prefix: storage::raw::Prefix<num::NonZero<u32>>,
     pub(super) policy: P,
 }
 
@@ -57,7 +57,7 @@ impl<P: buffer::raw::Policy> Header<P> {
         // SAFETY: this fresh region receives its initialized header before publication.
         unsafe {
             pointer.write(Self {
-                prefix: regions::Prefix::one(capacity),
+                prefix: storage::raw::Prefix::one(capacity),
                 policy: debit.into(),
             });
         }
@@ -110,9 +110,13 @@ impl<P: buffer::raw::Policy> Header<P> {
 }
 
 const _: () = {
-    assert!(size_of::<Header<()>>() == size_of::<regions::Prefix>());
-    assert!(size_of::<regions::Prefix<num::NonZero<u32>>>() == size_of::<regions::Prefix>());
-    assert!(align_of::<regions::Prefix<num::NonZero<u32>>>() == align_of::<regions::Prefix>());
+    assert!(size_of::<Header<()>>() == size_of::<storage::raw::Prefix>());
+    assert!(
+        size_of::<storage::raw::Prefix<num::NonZero<u32>>>() == size_of::<storage::raw::Prefix>()
+    );
+    assert!(
+        align_of::<storage::raw::Prefix<num::NonZero<u32>>>() == align_of::<storage::raw::Prefix>()
+    );
 };
 const _: () = assert!(align_of::<Header<()>>() >= 8);
 const _: () = assert!(size_of::<Header<resident::Budget<'static>>>() == size_of::<usize>() * 2);
@@ -296,7 +300,7 @@ impl<P: buffer::raw::Policy> Header<P> {
     ) -> storage::Shared<crate::mem::raw::Owner<Self>> {
         // SAFETY: the caller retains the initialized range in this exact allocation.
         let pointer = unsafe { Self::data(owner.as_ptr()).add(start as usize) };
-        unsafe { regions::Extent::new(pointer, len as usize).bind(owner) }
+        unsafe { storage::raw::Extent::new(pointer, len as usize).bind(owner) }
     }
 }
 
@@ -354,4 +358,3 @@ const _: () = {
 
 mod headers;
 mod loans;
-mod tags;

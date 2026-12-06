@@ -29,16 +29,16 @@ struct Header<C, D = mem::MaybeUninit<provided::raw::Domain<()>>> {
 }
 
 pub struct Allocation<C> {
-    memory: tail::Uninit<Header<C>, provided::raw::Entry<()>, NonZero<u16>>,
+    memory: tail::raw::Uninit<Header<C>, provided::raw::Entry<()>, NonZero<u16>>,
 }
 
 pub struct Arena<C> {
-    entries: tail::Block<Header<C>, mem::MaybeUninit<provided::raw::Entry<()>>, NonZero<u16>>,
+    entries: tail::raw::Block<Header<C>, mem::MaybeUninit<provided::raw::Entry<()>>, NonZero<u16>>,
 }
 
 pub struct Root<'d, C> {
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
-    view: tail::View<
+    view: tail::raw::View<
         'd,
         Header<C, provided::raw::Domain<()>>,
         provided::raw::Entry<()>,
@@ -65,7 +65,7 @@ impl<C> Arena<C> {
     }
 
     pub fn context(&self) -> &C {
-        &tail::View::new(&self.entries).header().context
+        &tail::raw::View::new(&self.entries).header().context
     }
 
     pub fn capacity(&self) -> NonZero<u32> {
@@ -102,7 +102,7 @@ impl<C: Context> Arena<C> {
         }
         let capacity = self.entries.extent();
         let resident = self.context().resident();
-        let base = tail::View::new(&self.entries).as_ptr();
+        let base = tail::raw::View::new(&self.entries).as_ptr();
         let (header, entries) = self.entries.parts_mut();
         header.domain.write(provided::raw::Domain::new(
             resident,
@@ -118,7 +118,7 @@ impl<C: Context> Arena<C> {
         }
         Root {
             // SAFETY: this original allocation now contains its admitted active layout.
-            view: unsafe { tail::View::from_raw(base) },
+            view: unsafe { tail::raw::View::from_raw(base) },
             scope: marker::PhantomData,
         }
     }
@@ -197,7 +197,7 @@ impl<C> Clone for Root<'_, C> {
 impl<'d, C> Pending<'d, C> {
     fn root(&self) -> Root<'d, C> {
         // SAFETY: select binds this entry to its original complete header-and-tail allocation.
-        let view = unsafe { tail::View::from_raw(self.entry.as_ref().domain.cast()) };
+        let view = unsafe { tail::raw::View::from_raw(self.entry.as_ref().domain.cast()) };
         Root {
             view,
             scope: marker::PhantomData,

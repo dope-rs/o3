@@ -20,7 +20,7 @@ pub unsafe trait Project<K, P = ()> {
 
 use crate::depot::{
     arena::{
-        linked::{self, head},
+        linked::{self, fifo, head},
         pool::shared,
     },
     capacity,
@@ -73,6 +73,14 @@ pub unsafe trait Link: Copy + Eq {
     /// # Safety
     /// `item` must be live in this link's exact domain.
     unsafe fn some(item: Self::Item) -> Self;
+}
+
+pub(in crate::depot) fn inserted<L: Link, O, const FRONT: bool>(
+    proof: Proof<(O, L::Item, Option<L::Item>), fifo::Insert<FRONT>>,
+) -> (O, L, bool) {
+    let (owner, item, previous) = proof.into_inner();
+    // SAFETY: Insert retains this live item in its original link domain until publication.
+    (owner, unsafe { L::some(item) }, previous.is_none())
 }
 
 unsafe impl<Tag> Link for linked::raw::Index<Tag> {
@@ -167,8 +175,6 @@ pub unsafe trait TagStore {
     /// The index names an initialized node in this exact owner.
     unsafe fn hook(&self, index: Index) -> &tagged::raw::Hook;
 }
-mod ringedit;
-pub use ringedit::RingEdit;
 
 /// Detaches one exact external head slot.
 /// # Safety

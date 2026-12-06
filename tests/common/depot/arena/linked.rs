@@ -111,14 +111,10 @@ impl Slots<'_> {
     }
 
     /// # Safety
-    /// `chain` and every retained node must belong to these exact links.
-    pub unsafe fn pop_front(self, chain: &mut ends::Exclusive) -> Option<u32> {
-        let front = chain.front()?;
-        Some(unsafe {
-            ends::Front::pop(depot::raw::Proof::new((front, (), |index, ()| {
-                (self.0[index as usize].replace(NONE), index)
-            })))
-        })
+    /// The front stays current and belongs to these exact links.
+    pub unsafe fn advance<'a>(self, front: ends::Front<'a>) -> Option<ends::Front<'a>> {
+        let next = self.0[front.get() as usize].replace(NONE);
+        ends::Front::advance(unsafe { depot::raw::Proof::new((front, next)) })
     }
 }
 
@@ -190,7 +186,7 @@ unsafe impl<const ID: u8> depot::raw::Link for Branded<'_, ID> {
 pub struct FixedNode<'a> {
     pub value: u32,
     counts: &'a Cell<(usize, usize)>,
-    next: Option<NonZero<u32>>,
+    next: Option<NonZero<u16>>,
 }
 
 // SAFETY: only the owner changes the private link; initialization clears it,
@@ -215,11 +211,11 @@ unsafe impl<'a> arena::raw::LinkedNode for FixedNode<'a> {
         self.counts.set((new, reset.saturating_add(1)));
     }
 
-    fn next(&self) -> Option<NonZero<u32>> {
+    fn next(&self) -> Option<NonZero<u16>> {
         self.next
     }
 
-    unsafe fn set_next(&mut self, next: Option<NonZero<u32>>) {
+    unsafe fn set_next(&mut self, next: Option<NonZero<u16>>) {
         self.next = next;
     }
 }

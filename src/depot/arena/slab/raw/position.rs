@@ -1,4 +1,4 @@
-use std::{convert::Infallible, mem::MaybeUninit};
+use std::convert::Infallible;
 
 use crate::{
     base::num::Step,
@@ -55,31 +55,6 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
 
     pub(in crate::depot) fn generation(&self) -> key::Generation<MAX> {
         <M::Cycle as Policy>::generation(self.slot().metadata.generation.get())
-    }
-    /// # Safety
-    /// This position holds the live prefix member at `slot` under its sole removal authority.
-    pub(super) unsafe fn unlink(&self, slot: &slab::Slot<T, MAX, M>) {
-        let core = self.core;
-        let plane = &core.slots;
-        let pos = slot.metadata.position.get();
-        let tail = core.live.get().wrapping_sub(1);
-        if pos != tail {
-            let dense = plane.tail();
-            // SAFETY: both positions belong to the initialized prefix; last is its original slot.
-            unsafe {
-                let last = dense.get_unchecked(tail as usize).get().assume_init();
-                dense
-                    .get_unchecked(pos as usize)
-                    .set(MaybeUninit::new(last));
-                plane
-                    .as_ref()
-                    .get_unchecked(last as usize)
-                    .metadata
-                    .position
-                    .set(pos);
-            }
-        }
-        core.live.set(tail);
     }
 }
 
