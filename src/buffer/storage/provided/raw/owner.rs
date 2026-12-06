@@ -1,7 +1,7 @@
 use crate::{
     buffer::{
         self,
-        storage::{provided, regions},
+        storage::{provided, range},
     },
     mem,
 };
@@ -16,7 +16,7 @@ pub struct Owner<'d, L: provided::raw::Layout = cell::Cell<u32>> {
 
 const _: () = assert!(size_of::<Owner<'_>>() == size_of::<usize>());
 
-impl<L: provided::raw::Layout> regions::End for Owner<'_, L> {
+impl<L: provided::raw::Layout> range::End for Owner<'_, L> {
     const EMPTY: Option<Self> = None;
 }
 

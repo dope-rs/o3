@@ -11,8 +11,8 @@ fn repeats_copy() {
     let header = Header(5);
     let memory = (plan.try_allocate()).expect("the fixed repeated tail block must allocate");
     let block = memory.repeat(header, 9);
-    assert_eq!(tail::View::new(&block).header().0, 5);
-    assert_eq!(tail::View::new(&block).as_slice(), &[9, 9, 9]);
+    assert_eq!(tail::raw::View::new(&block).header().0, 5);
+    assert_eq!(tail::raw::View::new(&block).as_slice(), &[9, 9, 9]);
 }
 
 #[test]
@@ -23,7 +23,7 @@ fn initializes_header() {
         .try_allocate()
         .expect("header and uninitialized tail")
         .init(common::Counted(&headers));
-    assert_eq!(tail::View::new(&block).header().0.get(), Some(0));
+    assert_eq!(tail::raw::View::new(&block).header().0.get(), Some(0));
     block.as_mut_slice()[0].write(common::Counted(&entries));
     drop(block);
     assert_eq!(headers.get(), Some(1));

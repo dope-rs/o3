@@ -14,7 +14,7 @@ fn alloc_empty_index() {
         let (layout, end) = compact::Layout::try_new(capacity, start).expect("layout fits");
         let plan = compact::raw::Plan::new(layout).expect("allocation fits");
         let block = plan.try_allocate(91_u64).expect("allocation succeeds");
-        let view = tail::View::new(&block);
+        let view = tail::raw::View::new(&block);
         assert_eq!(*view.header(), 91);
         assert_eq!(view.as_slice().len(), end);
         assert_eq!(layout.byte(end), 0);

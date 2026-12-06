@@ -90,9 +90,14 @@ fn pinned_issuance() {
         let live = unsafe {
             depot::raw::Proof::<_, Initialized<()>>::new((owner.as_mut(), second.index()))
         };
-        let mut entry = live.into();
-        assert!(ptr::eq(entry.value().as_ref().get_ref(), address));
-        entry.discard();
+        let mut retiring = live.into().retire();
+        let value = retiring.as_mut_ptr();
+        assert!(ptr::eq(value, address));
+        // SAFETY: this exclusive slot contains the pinned value at its original address.
+        unsafe {
+            value.drop_in_place();
+            retiring.release();
+        }
         assert_eq!(drops.get(), 2);
 
         let (last, value) = owner

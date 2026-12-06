@@ -35,7 +35,7 @@ type Ready<'d, L> = Node<'d, L, true>;
 /// Inactive allocation; no item or charge exists outside its private scope.
 #[repr(transparent)]
 pub struct Arena<T, C = (), L: Layout = cell::Cell<u32>> {
-    entries: tail::Block<Header<C, MaybeUninit<State<L>>>, MaybeUninit<Slot<T, L>>, NonZero<u32>>,
+    entries: tail::raw::Block<Header<C, MaybeUninit<State<L>>>, MaybeUninit<Slot<T, L>>, NonZero<u32>>,
 }
 
 #[repr(C)]
@@ -56,7 +56,7 @@ pub struct Full {
 }
 
 pub struct Allocation<T, C, L: Layout> {
-    memory: tail::Uninit<Header<C, MaybeUninit<State<L>>>, Slot<T, L>, NonZero<u32>>,
+    memory: tail::raw::Uninit<Header<C, MaybeUninit<State<L>>>, Slot<T, L>, NonZero<u32>>,
 }
 
 impl<T, C, L: Layout> Arena<T, C, L> {
@@ -68,7 +68,7 @@ impl<T, C, L: Layout> Arena<T, C, L> {
     }
 
     pub fn context(&self) -> &C {
-        &tail::View::new(&self.entries).header().context
+        &tail::raw::View::new(&self.entries).header().context
     }
     pub fn capacity(&self) -> NonZero<u32> {
         self.entries.extent()
@@ -117,7 +117,7 @@ impl<T, C, L: Layout> Arena<T, C, L> {
             );
         }
         let capacity = self.entries.extent();
-        let pointer = tail::View::new(&self.entries).as_ptr();
+        let pointer = tail::raw::View::new(&self.entries).as_ptr();
         let (header, values) = self.entries.parts_mut();
         let mut free = None;
         for slot in values.iter_mut() {
@@ -138,7 +138,7 @@ impl<T, C, L: Layout> Arena<T, C, L> {
         Root {
             // SAFETY: every Entry is initialized; the remaining Slot fields admit
             // uninitialized bytes. This allocation retains its exact active layout.
-            view: unsafe { tail::View::from_raw(pointer) },
+            view: unsafe { tail::raw::View::from_raw(pointer) },
             slots: marker::PhantomData,
         }
     }
@@ -169,10 +169,10 @@ impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
     /// Native completion ended every projection, account and root borrow from enter.
     /// Reclaim once before reentry or release, with the original paying budgets live.
     pub unsafe fn refund_ended(&mut self) {
-        let pointer = tail::View::new(&self.entries).as_ptr();
+        let pointer = tail::raw::View::new(&self.entries).as_ptr();
         let root: Root<'_, T, C, ()> = Root {
             // SAFETY: enter initialized this exact header and every slot; no access survives.
-            view: unsafe { tail::View::from_raw(pointer) },
+            view: unsafe { tail::raw::View::from_raw(pointer) },
             slots: marker::PhantomData,
         };
         for _item in root.scope() {}
@@ -254,7 +254,7 @@ impl<T, L: Layout> Slot<T, L> {
 /// Borrowed access to the exact active header and slot layout.
 #[repr(transparent)]
 pub struct Root<'d, T, C = (), L: Layout = cell::Cell<u32>> {
-    view: tail::View<'d, Header<C, State<L>>, Slot<T, L>, NonZero<u32>>,
+    view: tail::raw::View<'d, Header<C, State<L>>, Slot<T, L>, NonZero<u32>>,
     slots: SlotDomain<'d, T, L>,
 }
 

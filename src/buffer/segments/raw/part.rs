@@ -252,7 +252,7 @@ impl<'d> Part<'d> {
             buffer::raw::Store::project(unsafe {
                 buffer::raw::Input::from_parts(&mut owner, start.into_usize()..end.into_usize())
             });
-            base::Either::Left(unsafe { storage::NonEmpty::assume(owner) })
+            base::Either::Left(unsafe { storage::raw::present(owner) })
         } else {
             let owner = ranges::raw::Header::try_freeze(page)?;
             // SAFETY: freezing preserves this Set's origin and every admitted range.

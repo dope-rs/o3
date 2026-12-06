@@ -8,15 +8,23 @@ use crate::{
 };
 use std::{cell, marker, mem, ptr};
 
+mod batch;
+mod fixed;
+mod index;
 mod live;
 mod reserve;
 mod store;
 mod vacant;
 
+pub use batch::Batch;
+pub use fixed::Fixed;
+pub use index::Index;
 pub use live::Live;
 pub use reserve::Reserve;
 pub use store::Store;
 pub use vacant::Vacant;
+
+pub struct Released;
 
 #[repr(C)]
 pub struct Node<T> {
@@ -207,58 +215,6 @@ impl<T, const TRACK: bool> linked::Source<T> for Borrow<'_, T, TRACK> {
     }
 }
 
-#[repr(transparent)]
-#[derive(Debug)]
-pub struct Index<Tag = ()> {
-    raw: u32,
-    domain: marker::PhantomData<fn(Tag) -> Tag>,
-}
-
-impl<Tag> Index<Tag> {
-    /// The reserved absent link: every other value preserves its domain tag.
-    pub(crate) const NONE: Self = Self::new(u32::MAX);
-
-    pub(crate) const fn new(raw: u32) -> Self {
-        Self {
-            raw,
-            domain: marker::PhantomData,
-        }
-    }
-
-    pub(crate) const fn get(self) -> Option<u32> {
-        if self.raw == u32::MAX {
-            None
-        } else {
-            Some(self.raw)
-        }
-    }
-
-    pub(crate) const fn raw(self) -> u32 {
-        self.raw
-    }
-}
-
-impl<Tag> Clone for Index<Tag> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Tag> Copy for Index<Tag> {}
-
-impl<Tag> PartialEq for Index<Tag> {
-    fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
-    }
-}
-
-impl<Tag> Eq for Index<Tag> {}
-
-const _: () = {
-    assert!(mem::size_of::<Index>() == mem::size_of::<u32>());
-    assert!(mem::align_of::<Index>() == mem::align_of::<u32>());
-};
-
 pub struct Bound<'a, T, Tag = (), const TRACK: bool = true> {
     store: &'a Store<T>,
     state: &'a mut fifo::Fifo<Tag>,
@@ -285,7 +241,7 @@ impl<T, Tag, const TRACK: bool> linked::Source<T> for Bound<'_, T, Tag, TRACK> {
 impl<T, Tag, const TRACK: bool> Bound<'_, T, Tag, TRACK> {
     pub fn pop_front(&mut self) -> Option<T> {
         let index = self.state.links.head()?;
-        Some(unsafe { self.state.pop::<_, TRACK>(self.store, index) })
+        Some(unsafe { index.pop::<_, TRACK>(self.state, self.store) })
     }
 }
 
@@ -293,7 +249,7 @@ impl<'a, T, Tag> Bound<'a, T, Tag> {
     /// # Safety
     /// `index` is the unchanged front of this bound queue.
     pub(in crate::depot) unsafe fn detach(self, index: Index<Tag>) -> Live<T, Self, Tag> {
-        unsafe { self.state.unlink(self.store, index) };
+        unsafe { index.unlink(self.state, self.store) };
         unsafe { Live::detached(self, index) }
     }
 

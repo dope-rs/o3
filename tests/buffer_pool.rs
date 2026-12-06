@@ -114,7 +114,7 @@ fn zero_slots_stays_empty() {
     assert_eq!(plan.slots(), 0);
     let (result, activity) = Tracker::activity(|| Growing::try_new(plan));
     assert_eq!(activity, Activity::default());
-    let mut pool = result.expect("an empty pool must require no slot group");
+    let pool = result.expect("an empty pool must require no slot group");
     let result = pool.try_acquire();
     let lease = result.expect("an empty pool acquisition must require no allocation");
     assert!(lease.is_none());
@@ -132,7 +132,7 @@ fn grows_to_plan_limit() {
     let plan = result.expect("three eight-byte slots must form a valid pool");
     assert_eq!(plan.slots(), 3);
     let result = Growing::try_new(plan);
-    let mut pool = result.expect("the first slot group must allocate");
+    let pool = result.expect("the first slot group must allocate");
     let mut leases = Vec::new();
     for _ in 0..3 {
         let result = pool.try_acquire();
@@ -152,7 +152,7 @@ fn grows_to_plan_limit() {
 #[test]
 fn leases_survive_pool_drop() {
     let total = Tracker::begin();
-    let mut pool = Growing::try_new(Layout::constant::<64, 8>()).expect("bounded pool");
+    let pool = Growing::try_new(Layout::constant::<64, 8>()).expect("bounded pool");
     let mut leases: [pool::Span; 64] =
         array::from_fn(|_| pool.try_acquire().expect("allocation").expect("slot"));
     let owner = Tracker::begin();
@@ -238,7 +238,7 @@ fn preserves_alloc_failure() {
         .expect("nonempty copy source");
     let (result, activity) = Tracker::usage(|| source.try_owned());
     let owned = result.expect("source allocation");
-    assert_eq!(owned.as_slice(), b"abcd");
+    assert_eq!(owned.as_ref(), b"abcd");
     assert_eq!(activity.0, 1);
 }
 
@@ -259,7 +259,7 @@ fn rolls_back_growth() {
     }
 
     let plan = (pool::Layout::new(4, 32)).expect("the four-slot growing-pool plan must be valid");
-    let mut growing = (pool::Growing::try_new(plan))
+    let growing = (pool::Growing::try_new(plan))
         .expect("the growth rollback fixture must allocate initially");
     let observed = growing.try_acquire();
     let lease = observed
@@ -324,7 +324,7 @@ fn borrows_across_growth() {
         .expect("slot");
     span.try_append(b"body").expect("body fits").commit();
     let first = span.freeze();
-    let pointer = first.as_slice().as_ptr();
+    let pointer = first.as_ref().as_ptr();
     let clone = first.try_clone().expect("retained warm slot");
     let second = growing
         .try_borrow()
@@ -345,11 +345,11 @@ fn borrows_across_growth() {
     assert_eq!(growing.available(), 0);
     assert!(growing.is_full());
     assert!(growing.try_borrow().expect("logical exhaustion").is_none());
-    assert_eq!(first.as_slice(), b"body");
-    assert_eq!(first.as_slice().as_ptr(), pointer);
+    assert_eq!(first.as_ref(), b"body");
+    assert_eq!(first.as_ref().as_ptr(), pointer);
     drop(first);
     assert_eq!(growing.available(), 0);
-    assert_eq!(clone.as_slice(), b"body");
+    assert_eq!(clone.as_ref(), b"body");
     drop(clone);
     assert!(!growing.is_full());
     let ((), activity) = Tracker::activity(|| {

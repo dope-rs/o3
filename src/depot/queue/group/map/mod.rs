@@ -285,11 +285,11 @@ impl<const LANES: usize> Tree<LANES> {
 
     pub(in crate::depot::queue::group) fn detach(
         &mut self,
-        owner: Node<Tag>,
+        owner: &Node<Tag>,
         lane: Index<LANES>,
         next: Option<Node<group::EntryTag>>,
     ) {
-        let entry = self.get(&owner);
+        let entry = self.get(owner);
         if next.is_some()
             || entry
                 .heads
@@ -297,10 +297,10 @@ impl<const LANES: usize> Tree<LANES> {
                 .enumerate()
                 .any(|(index, head)| index != lane.index() && head.is_some())
         {
-            self.get_mut(&owner).detach(lane, next);
+            self.get_mut(owner).detach(lane, next);
             return;
         }
-        self.last(&owner);
+        self.last(owner);
     }
 
     pub(in crate::depot::queue::group) fn prune(&mut self, owner: &Node<Tag>) {

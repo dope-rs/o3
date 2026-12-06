@@ -4,7 +4,6 @@ use std::{
     ptr,
 };
 
-use crate::depot;
 use crate::depot::{
     arena::slab::{
         self, Plane, entries,
@@ -66,7 +65,9 @@ impl<
         }
     }
 
-    fn into_place(self) -> slab::raw::Position<'a, T, MAX, M, N, S, LIVE> {
+    pub(in crate::depot::arena::slab) fn into_place(
+        self,
+    ) -> slab::raw::Position<'a, T, MAX, M, N, S, LIVE> {
         let held = ManuallyDrop::new(self);
         // SAFETY: the consuming operation transfers this one position and disarms the old Drop.
         unsafe { ptr::read(&held.position) }
@@ -99,27 +100,26 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     Entry<'a, T, MAX, M, N, S, true, false>
 {
     pub(in crate::depot::arena::slab) fn withdraw(self) -> Entry<'a, T, MAX, M, N, S, false, true> {
-        let slot = self.slot();
+        let member = slab::raw::Retirement::new(&self.position);
         // SAFETY: this live entry solely owns removal of this exact dense member.
-        unsafe { self.position.unlink(slot) };
-        slot.metadata.state.set(slab::State::Reserved);
+        unsafe { member.unlink() };
+        member.slot.metadata.state.set(slab::State::Reserved);
         self.phase()
     }
 
     pub(in crate::depot) fn remove(self) -> T {
+        let member = slab::raw::Retirement::new(&self.into_place());
         // SAFETY: this live loan owns the value; detach transfers only physical retirement.
-        let value = unsafe { self.slot().take_value() };
+        let value = unsafe { member.slot.take_value() };
         // SAFETY: the value was transferred and no payload borrow survives.
-        unsafe { self.release() };
+        unsafe { member.recycle::<true>() };
         value
     }
 
     /// # Safety
     /// Destruction or transfer is complete and no value or pin loan remains.
     pub(in crate::depot::arena::slab) unsafe fn release(self) {
-        // SAFETY: the payload has ended and this exact member is still linked.
-        unsafe { self.position.unlink(self.slot()) };
-        self.phase::<false, true>();
+        unsafe { slab::raw::Retirement::new(&self.into_place()).recycle::<true>() };
     }
 }
 
@@ -226,42 +226,13 @@ impl<
             }
             return;
         }
-        let slot = self.slot();
-        if ISSUED {
-            if LIVE {
-                // SAFETY: this terminal phase owns the initialized value's sole destruction.
-                unsafe { slot.drop_value() };
-                // SAFETY: the original member stayed live until its destructor returned.
-                unsafe { self.position.unlink(slot) };
-            }
-            match <M::Cycle as Policy>::next::<MAX>(slot.metadata.generation.get()) {
-                Ok(epoch) => slot.metadata.generation.set(epoch),
-                Err(retired) => {
-                    slot.metadata.state.set(slab::State::Retired(retired));
-                    if let Some(count) = self.core().slots.retired() {
-                        count.set(count.get().wrapping_add(1));
-                    }
-                    return;
-                }
-            }
+        let member = slab::raw::Retirement::new(&self.position);
+        if ISSUED && LIVE {
+            // SAFETY: this terminal phase owns the initialized value's sole destruction.
+            unsafe { member.slot.drop_value() };
         }
-        let index = self.index().raw();
-        let head = self.core().partition(index).replace(index);
-        // SAFETY: the entry owns this non-value slot and the former head belongs to this free chain.
-        unsafe {
-            slot.set_links(depot::raw::SlabLinks {
-                next: head,
-                prev: entries::NONE,
-            });
-            slot.metadata.state.set(slab::State::Free);
-            if head != entries::NONE {
-                self.core()
-                    .slots
-                    .as_ref()
-                    .get_unchecked(head as usize)
-                    .set_prev(index);
-            }
-        }
+        // SAFETY: the reservation is empty or its initialized value just ended.
+        unsafe { member.recycle::<ISSUED>() };
     }
 }
 

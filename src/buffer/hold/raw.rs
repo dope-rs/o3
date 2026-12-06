@@ -12,8 +12,7 @@ use crate::{
         },
         resident,
         segments::{self, ranges},
-        storage::{self, Owned, Shared, provided, regions},
-        write::consume,
+        storage::{self, Owned, Shared, provided},
     },
     mem::Rejected,
 };
@@ -298,7 +297,7 @@ impl<'d, N: buffer::raw::Length> Set<'_, storage::Shared<resident::State<'d>>, N
                 buffer::raw::Input::from_parts(&mut source, start.into_usize()..end.into_usize())
             });
             // SAFETY: the admitted range is nonempty.
-            return Ok(Some(unsafe { storage::NonEmpty::assume(source) }.into()));
+            return Ok(Some(unsafe { storage::raw::present(source) }.into()));
         }
         // SAFETY: the source retains at least two admitted ranges and their exact sum.
         let owner = unsafe { ranges::raw::Owned::try_new(source, self.ranges, count, self.len) }?;
@@ -354,26 +353,15 @@ impl<S: buffer::raw::Source, N: buffer::raw::Length> buffer::raw::Transfer for S
 }
 
 impl<S: buffer::raw::Source, N: buffer::raw::Length> Set<'_, S, N> {
-    fn try_nonempty(
-        &self,
-        len: NonZero<usize>,
-    ) -> Result<storage::NonEmpty<storage::Shared>, storage::AllocError> {
-        let capacity = NonZero::<u32>::try_from(len).map_err(|_| {
-            storage::AllocError::Capacity(consume::Error::new(len, u32::MAX as usize))
-        })?;
-        // SAFETY: both callers derive len from this same Set after its existing
-        // empty/count classification; its immutable ranges retain that exact sum.
-        let init = unsafe { regions::try_init(capacity, self, ()) }?;
-        Ok(storage::NonEmpty::from(init))
-    }
-
     pub fn try_copy(
         &self,
     ) -> Result<Option<storage::NonEmpty<storage::Shared>>, storage::AllocError> {
         let Some(len) = NonZero::new(self.len()) else {
             return Ok(None);
         };
-        self.try_nonempty(len).map(Some)
+        // SAFETY: admission retained all ranges and their exact byte sum.
+        let init = unsafe { storage::raw::Init::try_bytes(len, self) }?;
+        Ok(Some(storage::NonEmpty::from(init)))
     }
 }
 
@@ -394,7 +382,9 @@ impl<'frame, N: buffer::raw::Length> Set<'_, &'frame [u8], N> {
             _ => {
                 // SAFETY: at least two admitted nonempty ranges give a positive exact sum.
                 let len = unsafe { NonZero::new_unchecked(self.len()) };
-                let owner = self.try_nonempty(len)?;
+                // SAFETY: these same admitted ranges retain exactly len bytes.
+                let init = unsafe { storage::raw::Init::try_bytes(len, &self) }?;
+                let owner = storage::NonEmpty::from(init);
                 Ok(ControlFlow::Break(T::from(owner.into_storage())))
             }
         }

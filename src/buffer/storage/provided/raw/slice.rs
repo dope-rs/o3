@@ -4,7 +4,6 @@ use crate::{
         storage::{
             self,
             provided::{self, Frozen, Mutable, account},
-            regions,
         },
         write::consume,
     },
@@ -93,7 +92,7 @@ impl<'d, L: provided::raw::Layout> Slice<&[u8], &'_ provided::raw::Owner<'d, L>>
         // SAFETY: admission transfers one edge to the first field of this repr(C) entry.
         let owner = unsafe { mem::raw::Owner::from_raw(pointer.cast()) };
         // SAFETY: the counted edge retains the same slot as these admitted prefix bytes.
-        let extent = unsafe { regions::Extent::from_bytes(self.bytes).bind(Some(owner)) };
+        let extent = unsafe { storage::raw::Extent::from_bytes(self.bytes).bind(Some(owner)) };
         place.write(T::from(F::from(extent)));
         Ok(ops::ControlFlow::Continue(()))
     }
@@ -155,7 +154,7 @@ impl<'d, L: provided::raw::Layout> Slice<&'d mut [u8], provided::raw::Owner<'d, 
 
     pub fn into_shared(self) -> storage::Shared<provided::raw::Owner<'d, L>> {
         // SAFETY: this slice transfers the initialized slice with the external edge that retains it.
-        unsafe { regions::Extent::from_bytes(self.bytes).bind(self.owner) }
+        unsafe { storage::raw::Extent::from_bytes(self.bytes).bind(self.owner) }
     }
 }
 

@@ -10,10 +10,9 @@ use crate::{
     base::num::bounded,
     buffer::{
         self,
-        bytes::scope::Range,
         pool::owners,
         segments::{self, scatter::Take},
-        storage::{self, provided, range::Error, regions},
+        storage::{self, provided, range::Error},
         write::consume::{self, scope},
     },
     mem::{self, Rejected, rc},
@@ -98,7 +97,7 @@ pub unsafe trait Source: AsRef<[u8]> {
         Self: Sized,
     {
         // SAFETY: the caller proved nonemptiness on this retained source.
-        unsafe { storage::NonEmpty::assume(self) }
+        unsafe { storage::raw::present(self) }
     }
 }
 
@@ -187,6 +186,19 @@ pub unsafe trait Store: AsRef<[u8]> + Sized {
     fn restrict(slice: Input<&mut Self, ops::Range<usize>>);
 }
 
+pub(in crate::buffer) fn select_max<const SUFFIX: bool, S: Store>(
+    source: &mut S,
+    max: usize,
+) -> usize {
+    let end = source.as_ref().len();
+    let start = max.min(end);
+    Input {
+        source,
+        proof: (start, end - start),
+    }
+    .project::<SUFFIX>()
+}
+
 /// # Safety
 /// Release the same backing once after all access ends; static dimensions match its Header/Slot geometry.
 /// COUNTED is true whenever a live Span can share its slot before consuming publication.
@@ -245,7 +257,7 @@ pub unsafe trait Segment:
 {
     /// # Safety
     /// Preserve this owner's exact initialized extent and its original backing.
-    unsafe fn extent(&mut self) -> &mut regions::Extent;
+    unsafe fn extent(&mut self) -> &mut storage::raw::Extent;
 
     fn try_share(view: &storage::NonEmpty<buffer::View<'_, Self>>) -> Result<Self, rc::Error>;
 
@@ -270,7 +282,7 @@ pub unsafe trait Segment:
 
     /// Retains at most `limit` leading bytes without copying the payload.
     fn prefix(mut self, limit: usize) -> Self {
-        Range::select_max::<false, _>(&mut self, limit);
+        select_max::<false, _>(&mut self, limit);
         self
     }
 
@@ -397,6 +409,14 @@ impl<'data, const MAX: usize> Chunk<'data, MAX> {
     pub const fn len(&self) -> bounded::NonZeroUsize<1, MAX> {
         // SAFETY: construction proves the retained span is non-empty and bounded by MAX.
         unsafe { bounded::raw::nonzero_usize(self.bytes.len()) }
+    }
+}
+
+impl<'a, T: AsRef<[u8]>> From<&'a storage::NonEmpty<T>> for Chunk<'a> {
+    fn from(owner: &'a storage::NonEmpty<T>) -> Self {
+        Self {
+            bytes: owner.as_ref(),
+        }
     }
 }
 

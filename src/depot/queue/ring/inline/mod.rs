@@ -6,7 +6,5 @@ pub use pool::Pool;
 
 mod full;
 
-mod index;
 mod lease;
 mod pool;
-mod slot;

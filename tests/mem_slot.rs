@@ -11,6 +11,21 @@ use common::{Counted, Owner, mem::Pinned};
 use o3::{depot::array::raw::Drain, mem::slot};
 
 #[test]
+fn splits_field_ownership() {
+    let drops = Cell::new(Some(0));
+    let mut backing = MaybeUninit::uninit();
+    let owner = slot::raw::Vacant::new(&mut backing).insert((Counted(&drops), Counted(&drops)));
+    let fields = (ptr::from_ref(&owner.0), ptr::from_ref(&owner.1));
+    let (first, second) = owner.split();
+    assert_eq!(fields, (ptr::from_ref(&*first), ptr::from_ref(&*second)));
+    let first = first.into_inner();
+    drop(second);
+    assert_eq!(drops.get(), Some(1));
+    drop(first);
+    assert_eq!(drops.get(), Some(2));
+}
+
+#[test]
 fn drains_original_array() {
     let drops = Cell::new(Some(0));
     let mut backing = MaybeUninit::<[Counted<&Cell<Option<usize>>>; 2]>::uninit();

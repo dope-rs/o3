@@ -8,7 +8,7 @@ use o3::{
 
 pub struct Store {
     layout: compact::Layout,
-    bytes: tail::Block<(), u8>,
+    bytes: tail::raw::Block<(), u8>,
     records: Box<[(u64, bool)]>,
     pub hash_reads: Cell<usize>,
 }
@@ -86,7 +86,7 @@ unsafe impl compact::raw::Read for Insert<'_> {
         self.store.layout
     }
     fn bytes(&self) -> &[u8] {
-        tail::View::new(&self.store.bytes).as_slice()
+        tail::raw::View::new(&self.store.bytes).as_slice()
     }
 }
 
@@ -128,7 +128,7 @@ unsafe impl compact::raw::Read for Read<'_> {
         self.0.layout
     }
     fn bytes(&self) -> &[u8] {
-        tail::View::new(&self.0.bytes).as_slice()
+        tail::raw::View::new(&self.0.bytes).as_slice()
     }
 }
 
@@ -154,7 +154,7 @@ unsafe impl compact::raw::Read for Remove<'_> {
         self.0.layout
     }
     fn bytes(&self) -> &[u8] {
-        tail::View::new(&self.0.bytes).as_slice()
+        tail::raw::View::new(&self.0.bytes).as_slice()
     }
 }
 

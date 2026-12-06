@@ -8,7 +8,7 @@ use crate::{
         pool::owners,
         resident,
         resident::staging::{Mode, Plan, Pool, reserve},
-        storage::{self, regions},
+        storage,
         write::{
             self, consume,
             consume::{Consume, scope::Prefix},
@@ -384,7 +384,7 @@ impl<'d> Buf<'d> {
         };
         let owner = hold::Owner(hold::Backing::Shared(resident::State(owner)));
         // SAFETY: the admitted owner retains this exact initialized selection.
-        let owner = unsafe { regions::Extent::from_bytes(plan.as_slice()).bind(owner) };
+        let owner = unsafe { storage::raw::Extent::from_bytes(plan.as_slice()).bind(owner) };
         place.write(T::from(owner));
         Ok(true)
     }

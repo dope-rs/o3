@@ -28,7 +28,7 @@ pub struct Header<T, C = ()> {
 /// Fixed initialized storage; leases return slots without changing their contents.
 #[repr(transparent)]
 pub struct Store<T> {
-    block: tail::Block<Header<T>, pool::raw::Entry<T>, capacity::Count>,
+    block: tail::raw::Block<Header<T>, pool::raw::Entry<T>, capacity::Count>,
 }
 
 impl<T> Store<T> {
@@ -51,7 +51,7 @@ impl<T> Store<T> {
     }
 
     pub fn vacancies(&self) -> &Header<T> {
-        tail::View::new(&self.block).header()
+        tail::raw::View::new(&self.block).header()
     }
 
     pub fn take(&self) -> Option<pool::raw::Unique<'_, T>> {

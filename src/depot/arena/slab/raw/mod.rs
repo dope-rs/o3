@@ -1,12 +1,14 @@
+use crate::base::num::Step;
 use crate::depot::{
+    self,
     arena::slab::{
-        self, entries,
+        self, Plane, entries, external,
         key::{self, cycle, cycle::Policy},
     },
     queue::links,
 };
 use crate::mem::Rejected;
-use std::{convert, marker, mem, ops, pin::Pin};
+use std::{convert, marker, mem, mem::MaybeUninit, ops, pin::Pin, ptr};
 mod entry;
 mod free;
 mod occupied;
@@ -316,5 +318,117 @@ where
         // SAFETY: the initialized reservation retains its original pinned owner.
         let (key, entry) = unsafe { self.entry.publish_key() };
         (key, unsafe { Anchored::pinned(entry) })
+    }
+}
+
+/// The admitted physical row, its dense prefix and the free-list owner.
+pub struct Retirement<
+    'a,
+    T,
+    const MAX: u32,
+    M: entries::Mode,
+    const N: usize,
+    S: slab::Storage,
+    const LIVE: bool,
+> {
+    core: &'a entries::Core<T, MAX, M, N, S>,
+    index: links::Index,
+    slot: &'a slab::Slot<T, MAX, M>,
+}
+
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const LIVE: bool>
+    Retirement<'a, T, MAX, M, N, S, LIVE>
+{
+    pub(in crate::depot::arena::slab) fn new(
+        position: &Position<'a, T, MAX, M, N, S, LIVE>,
+    ) -> Self {
+        Self {
+            core: position.core(),
+            index: position.index(),
+            slot: position.slot(),
+        }
+    }
+
+    // SAFETY: this member is live and this operation owns its removal.
+    pub(super) unsafe fn unlink(&self) {
+        let core = self.core;
+        let plane = &core.slots;
+        let pos = self.slot.metadata.position.get();
+        let tail = core.live.get().wrapping_sub(1);
+        if pos != tail {
+            let dense = plane.tail();
+            // SAFETY: both positions belong to the initialized prefix; last is its original slot.
+            unsafe {
+                let last = dense.get_unchecked(tail as usize).get().assume_init();
+                dense
+                    .get_unchecked(pos as usize)
+                    .set(MaybeUninit::new(last));
+                plane
+                    .as_ref()
+                    .get_unchecked(last as usize)
+                    .metadata
+                    .position
+                    .set(pos);
+            }
+        }
+        core.live.set(tail);
+    }
+
+    // SAFETY: this operation owns retirement; the payload and its loans have ended.
+    pub(super) unsafe fn recycle<const ISSUED: bool>(self) {
+        let slot = self.slot;
+        if ISSUED {
+            if LIVE {
+                unsafe { self.unlink() };
+            }
+            match <M::Cycle as Policy>::next::<MAX>(slot.metadata.generation.get()) {
+                Ok(epoch) => slot.metadata.generation.set(epoch),
+                Err(retired) => {
+                    slot.metadata.state.set(slab::State::Retired(retired));
+                    if let Some(count) = self.core.slots.retired() {
+                        count.set(count.get().wrapping_add(1));
+                    }
+                    return;
+                }
+            }
+        }
+        let index = self.index.raw();
+        let head = self.core.partition(index).replace(index);
+        // SAFETY: this non-value slot and the previous free head belong to this chain.
+        unsafe {
+            slot.set_links(depot::raw::SlabLinks {
+                next: head,
+                prev: entries::NONE,
+            });
+            slot.metadata.state.set(slab::State::Free);
+            if head != entries::NONE {
+                self.core
+                    .slots
+                    .as_ref()
+                    .get_unchecked(head as usize)
+                    .set_prev(index);
+            }
+        }
+    }
+}
+
+impl<T, G: Step>
+    Retirement<'_, external::Stamped<T, G>, 1, entries::Exclusive<true>, 1, slab::Lazy, true>
+{
+    pub(in crate::depot::arena::slab) fn payload(
+        slot: &slab::Slot<external::Stamped<T, G>, 1, entries::Exclusive<true>>,
+    ) -> *mut T {
+        // SAFETY: the original pinned allocation retains the complete stamped payload.
+        unsafe { ptr::addr_of_mut!((*slot.value_ptr()).value) }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        Self::payload(self.slot)
+    }
+
+    /// # Safety
+    /// T's destruction is complete and no value borrow or pin obligation remains.
+    pub unsafe fn release(self) {
+        unsafe { self.recycle::<true>() };
     }
 }

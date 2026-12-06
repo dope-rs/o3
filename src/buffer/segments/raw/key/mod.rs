@@ -1,5 +1,5 @@
 use crate::{
-    buffer::{self, segments, write::consume},
+    buffer::{self, segments, storage, write::consume},
     depot::{
         arena::linked::{self, fifo::ends},
         capacity,
@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     convert::Infallible,
-    mem::{ManuallyDrop, MaybeUninit, replace, swap},
+    mem::{ManuallyDrop, MaybeUninit, replace},
     num::NonZero,
     ptr,
 };
@@ -100,25 +100,17 @@ impl Key {
         linked::raw::Index::new(((self.0 & !Self::MULTI) - 1) as u32)
     }
 
-    /// # Safety
-    /// Both keys exclusively own disjoint partitions in this root; no node loans remain.
-    pub unsafe fn try_join<'d>(
+    pub(super) unsafe fn join<'d>(
         &mut self,
-        pool: &super::Plain<'d>,
-        source: &mut Key,
+        root: &super::Plain<'d>,
+        left: Occupied,
+        right: Occupied,
     ) -> Result<(), segments::Error> {
-        let target = self;
-        let Some(right) = source.state() else {
-            return Ok(());
-        };
-        let Some(left) = target.state() else {
-            swap(target, source);
-            return Ok(());
-        };
-        let total = unsafe { pool.totals(&left) }.try_join(unsafe { pool.totals(&right) })?;
-        unsafe { links::append::<_, _, 0, 0>(pool, target, Some(left), right, [], [], total) }?;
-        *source = Key::EMPTY;
-        Ok(())
+        // SAFETY: both occupied keys were read from distinct partitions of this pool.
+        unsafe {
+            let total = root.totals(&left).try_join(root.totals(&right))?;
+            links::append::<_, _, 0, 0>(root, self, Some(left), right, [], [], total)
+        }
     }
 
     /// # Safety
@@ -219,7 +211,7 @@ impl Key {
     /// # Safety
     /// key is the sole unchanged partition and whole is its exact length.
     /// output.len() <= whole; output does not overlap the retained source bytes.
-    pub unsafe fn copy_prefix<'d>(
+    pub(super) unsafe fn copy_prefix<'d>(
         &mut self,
         pool: &super::Plain<'d>,
         output: &mut [u8],
@@ -244,7 +236,7 @@ impl Key {
                         amount.get(),
                     );
                 }
-                unsafe { owner.consume(amount) };
+                unsafe { storage::raw::consume(owner, amount) };
             }
             Occupied::Multi(index) => {
                 let row = unsafe { pool.rows.value(index) };
@@ -279,7 +271,7 @@ impl Key {
                     }
                 };
                 if let Some(boundary) = boundary {
-                    unsafe { (&mut *pool.nodes.value_ptr(next)).consume(boundary) };
+                    unsafe { storage::raw::consume(&mut *pool.nodes.value_ptr(next), boundary) };
                 }
                 let rest = unsafe { NonZero::new_unchecked(before.get() - taken) };
                 unsafe {
@@ -305,7 +297,7 @@ impl Key {
                     unsafe { links::clear::<false, _, _>(pool, index) };
                     *key = Key::EMPTY;
                 } else {
-                    unsafe { (&mut *pool.nodes.value_ptr(index)).consume(amount) };
+                    unsafe { storage::raw::consume(&mut *pool.nodes.value_ptr(index), amount) };
                 }
             }
             Occupied::Multi(index) => {
@@ -355,7 +347,7 @@ impl Key {
     /// # Safety
     /// Keys are sole and disjoint in distinct roots; 0 < amount <= whole, the exact source length.
     /// EDGE is zero for a retained root or one for an empty target and disjoint uninitialized edge.
-    pub unsafe fn try_move<'d, const EDGE: usize>(
+    pub(super) unsafe fn try_move<'d, const EDGE: usize>(
         &mut self,
         pool: &super::Plain<'d>,
         input: &super::Plain<'d>,

@@ -1,6 +1,6 @@
 use std::{convert, num, ops};
 
-use storage::{inline, provided, range, regions};
+use storage::{inline, provided, range};
 use write::consume::{self, scope};
 
 use crate::{buffer::pool::owners, mem::rc};
@@ -114,7 +114,7 @@ impl View<'_, storage::Shared<resident::State<'_>>> {
         // SAFETY: this view retains the exact source borrow and validated slice;
         // the selected independent edge keeps that same immutable extent live.
         Ok(Some(unsafe {
-            regions::Extent::from_bytes(self.as_slice()).bind(owner)
+            storage::raw::Extent::from_bytes(self.as_slice()).bind(owner)
         }))
     }
 }
@@ -259,7 +259,7 @@ impl<O: raw::Retain> View<'_, storage::Shared<O>> {
     pub(in crate::buffer) fn try_clone(&self) -> Result<storage::Shared<O>, rc::Error> {
         let owner = raw::Retain::try_retain(self.source.owner())?;
         // SAFETY: this selection retains the original source and its admitted bytes.
-        Ok(unsafe { regions::Extent::from_bytes(self.proof).bind(owner) })
+        Ok(unsafe { storage::raw::Extent::from_bytes(self.proof).bind(owner) })
     }
 }
 

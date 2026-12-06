@@ -9,7 +9,7 @@ use crate::{
             state,
         },
         resident,
-        storage::regions,
+        storage,
     },
     mem::rc,
 };
@@ -36,7 +36,7 @@ impl<K: crate::buffer::raw::Backing + Default, S: state::State> Block<K, S> {
             // SAFETY: each iteration initializes the next cell of the exact array.
             unsafe {
                 tail.write(Slot {
-                    prefix: regions::Prefix::empty(sealed::link(index + 1, slots)),
+                    prefix: storage::raw::Prefix::empty(sealed::link(index + 1, slots)),
                     backing: K::default(),
                 });
                 tail = tail.add(1);
@@ -278,7 +278,7 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
 #[derive(Debug)]
 #[repr(C, align(8))]
 pub(in crate::buffer) struct Slot<K: crate::buffer::raw::Backing = Plain> {
-    pub(super) prefix: regions::Prefix,
+    pub(super) prefix: storage::raw::Prefix,
     pub(super) backing: K,
 }
 

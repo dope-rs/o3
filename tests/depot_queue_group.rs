@@ -1,7 +1,7 @@
 pub mod common;
 
 use core::iter;
-use std::{mem, ptr};
+use std::{cell::Cell, mem, ptr};
 
 use common::alloc::system::Tracker;
 use o3::depot::{
@@ -87,6 +87,24 @@ fn forgets_owner_vacancy() {
     }
     assert!(ledger.push_back(lane, 7, Box::new(30)).is_ok());
     assert_eq!(ledger.pop_front(lane).map(|(_, value)| *value), Some(30));
+}
+
+#[test]
+fn retires_detached_slots() {
+    let drops = Cell::new(Some(0));
+    let capacity = capacity::Count::try_from(3).expect("capacity");
+    let mut ledger = Ledger::try_new(capacity).expect("ledger");
+    let lane = Index::<1>::at::<0>();
+    for _ in 0..3 {
+        assert!(ledger.push_back(lane, 7, common::Counted(&drops)).is_ok());
+    }
+    drop(ledger.bind_front(lane).expect("first").unlink());
+    assert_eq!((ledger.available(), drops.get()), (1, Some(1)));
+    ledger.bind_front(lane).expect("second").unlink().forget();
+    mem::forget(ledger.bind_front(lane).expect("last").unlink());
+    assert_eq!((ledger.available(), ledger.lane_len(lane)), (2, 0));
+    drop(ledger);
+    assert_eq!(drops.get(), Some(1));
 }
 
 #[test]

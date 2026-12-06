@@ -58,7 +58,7 @@ impl<T> Fifo<T> {
     }
 
     #[must_use]
-    pub fn cursor(&self) -> Cursor<'_, T> {
+    pub const fn cursor(&self) -> Cursor<'_, T> {
         Cursor::new(self)
     }
 }
@@ -113,7 +113,7 @@ impl<T: buffer::raw::Segment> Consume for Fifo<T> {
         let amount = max.min(self.len());
         Drain {
             target: self,
-            amount,
+            amount: amount as u32,
         }
         .commit();
         amount

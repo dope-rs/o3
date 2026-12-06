@@ -47,7 +47,7 @@ pub(in crate::buffer::hold) unsafe fn collect<'d, N: buffer::raw::Length>(
             Err(error) => return Err(Error::Retain(error)),
         };
         // SAFETY: range admission proved this retained extent is nonempty.
-        return Ok(Some(unsafe { storage::NonEmpty::assume(owner) }.into()));
+        return Ok(Some(unsafe { storage::raw::present(owner) }.into()));
     }
     let alloc = ranges::raw::Header::allocate(count).map_err(Error::Metadata)?;
     let owner = match source.try_clone() {

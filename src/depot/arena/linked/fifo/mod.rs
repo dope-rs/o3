@@ -10,7 +10,7 @@ pub mod ends;
 #[repr(C)]
 pub struct Fifo<Tag = ()> {
     pub(in crate::depot) links: ends::Exclusive<linked::raw::Index<Tag>>,
-    len: u32,
+    pub(in crate::depot::arena::linked) len: u32,
 }
 
 impl<Tag> Default for Fifo<Tag> {
@@ -41,43 +41,6 @@ impl<Tag> Fifo<Tag> {
         Some(Back { index })
     }
 
-    /// # Safety
-    /// The queue owns a disjoint live partition in this store. The detached slot has no successor.
-    pub(in crate::depot) unsafe fn link<T, const FRONT: bool>(
-        &mut self,
-        store: &linked::raw::Store<T>,
-        index: linked::raw::Index<Tag>,
-    ) {
-        if FRONT {
-            unsafe { self.links.prepend_link(store, index) };
-        } else {
-            unsafe { self.links.append_end(store, index) };
-        }
-        self.len = self.len.wrapping_add(1);
-    }
-
-    /// # Safety
-    /// The index is the unchanged front of this queue in its original store.
-    pub(in crate::depot) unsafe fn unlink<T>(
-        &mut self,
-        store: &linked::raw::Store<T>,
-        index: linked::raw::Index<Tag>,
-    ) {
-        unsafe { self.links.unlink(store, index) };
-        self.len = self.len.wrapping_sub(1);
-    }
-
-    /// # Safety
-    /// The index is the original front with this store's exact accounting policy.
-    pub(in crate::depot) unsafe fn pop<T, const TRACK: bool>(
-        &mut self,
-        store: &linked::raw::Store<T>,
-        index: linked::raw::Index<Tag>,
-    ) -> T {
-        unsafe { self.unlink(store, index) };
-        unsafe { store.take::<_, TRACK>(index) }
-    }
-
     pub(in crate::depot) const fn count(&self) -> capacity::Count {
         capacity::Count::new(self.len)
     }
@@ -100,23 +63,16 @@ impl<Tag> Back<Tag> {
 
 const _: [(); mem::size_of::<Back<()>>()] = [(); mem::size_of::<u32>()];
 
-/// The retained front is current, or the retained FIFO may be empty.
-/// The callback detaches that exact stable front, returns its exact stored successor,
-/// and neither reenters nor invalidates the retained endpoints during the operation.
+/// The current front belongs to this owner. A supplied successor comes from that exact
+/// slot, after detachment and before the next endpoint or slot mutation.
 #[derive(Debug)]
 pub enum Detach {}
 
-/// The retained index is a valid detached slot disjoint from the stable destination chain.
-/// Its successor already equals the supplied exact previous head, which remains unchanged.
-/// Neither the slot nor the destination is reentered before endpoint publication.
+/// The live slot is detached from the stable destination in the same store.
+/// At the front it links to the prior head. At the back it has no successor.
+/// A supplied previous endpoint remains exact and linked through publication.
 #[derive(Debug)]
-pub enum Prepend {}
-
-/// The retained index is a valid detached tail slot disjoint from the stable destination chain.
-/// Its successor is absent. Link the exact prior tail before publishing endpoints;
-/// supplied prior-tail facts remain unchanged without reentry or invalidation.
-#[derive(Debug)]
-pub enum Append {}
+pub enum Insert<const FRONT: bool> {}
 
 /// The exact endpoints delimit a stable nonempty source disjoint from the destination.
 /// Its ownership transfers to that destination in the same store.
@@ -125,6 +81,5 @@ pub enum Append {}
 pub enum Join {}
 
 impl depot::raw::Sealed for Detach {}
-impl depot::raw::Sealed for Prepend {}
-impl depot::raw::Sealed for Append {}
+impl<const FRONT: bool> depot::raw::Sealed for Insert<FRONT> {}
 impl depot::raw::Sealed for Join {}

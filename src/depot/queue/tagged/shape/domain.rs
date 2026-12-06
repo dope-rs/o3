@@ -35,17 +35,14 @@ impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Clone
 }
 
 impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<H, C, L> {
-    pub(in crate::depot::queue) fn build(capacity: C, lanes: L) -> Result<Self, Error<C, L>> {
+    fn admit(self) -> Result<Self, Error<C, L>> {
+        let Self { capacity, lanes, .. } = self;
         if u64::from(capacity.count().raw()) + u64::from(lanes.count().raw())
             > u64::from(u32::MAX) + 1
         {
             return Err(Error::Overlap { capacity, lanes });
         }
-        Ok(Self {
-            capacity,
-            lanes,
-            heads: marker::PhantomData,
-        })
+        Ok(self)
     }
 
     pub const fn capacity(self) -> C {
@@ -58,6 +55,15 @@ impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain
 }
 
 impl<H, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<[H], C, L> {
+    pub fn try_from(capacity: C, lanes: L) -> Result<Self, Error<C, L>> {
+        Self {
+            capacity,
+            lanes,
+            heads: marker::PhantomData,
+        }
+        .admit()
+    }
+
     pub const fn bounded(capacity: C, lanes: L) -> Self {
         const { assert!(C::MAX as u64 + L::MAX as u64 <= u32::MAX as u64 + 1) };
         Self {
@@ -88,7 +94,12 @@ impl<H, const N: usize> Domain<[H; N]> {
             capacity,
             lanes: error.requested(),
         })?;
-        Self::build(capacity, lanes)
+        Self {
+            capacity,
+            lanes,
+            heads: marker::PhantomData,
+        }
+        .admit()
     }
 }
 

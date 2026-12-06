@@ -86,12 +86,10 @@ fn keeps_affine_chains() {
     }
 
     let mut actual = Vec::new();
-    while let Some(front) = queue.front() {
-        actual.push(unsafe {
-            ends::Front::pop(depot::raw::Proof::new((front, (), |index, ()| {
-                (links[index as usize].replace(NONE), index)
-            })))
-        });
+    let mut current = queue.front();
+    while let Some(front) = current {
+        actual.push(front.get());
+        current = unsafe { Slots(&links).advance(front) };
     }
     assert_eq!(actual, [0, 1, 2, 3]);
 
@@ -140,10 +138,10 @@ fn matches_fifo_churn() {
                 }
             }
             3 => {
-                let actual = queue.front().map(|front| unsafe {
-                    ends::Front::pop(depot::raw::Proof::new((front, (), |index, ()| {
-                        (links[index as usize].replace(NONE), index)
-                    })))
+                let actual = queue.front().map(|front| {
+                    let index = front.get();
+                    let _ = unsafe { Slots(&links).advance(front) };
+                    index
                 });
                 let wanted = model.pop_front();
                 assert_eq!(actual, wanted, "turn {turn}");
@@ -154,14 +152,10 @@ fn matches_fifo_churn() {
             _ => {
                 let mut next = queue.front();
                 while let Some(front) = next {
-                    let (index, rest) = unsafe {
-                        ends::Front::advance(depot::raw::Proof::new((front, (), |index, ()| {
-                            (links[index as usize].replace(NONE), index)
-                        })))
-                    };
+                    let index = front.get();
+                    next = unsafe { Slots(&links).advance(front) };
                     assert_eq!(Some(index), model.pop_front(), "turn {turn}");
                     free.push(index);
-                    next = rest;
                 }
             }
         }
@@ -182,53 +176,10 @@ fn retains_appended_front() {
     assert_eq!(tail, Some(0));
     links[0].set(1);
     unsafe { ends::Cell::push_back(depot::raw::Proof::new((&queue, 1, tail))) };
-    let (first, next) = unsafe {
-        ends::Front::advance(depot::raw::Proof::new((first, (), |index, ()| {
-            (links[index as usize].replace(NONE), index)
-        })))
-    };
-    assert_eq!(first, 0);
-    let next = (next).expect("appended successor");
-    let (last, next) = unsafe {
-        ends::Front::advance(depot::raw::Proof::new((next, (), |index, ()| {
-            (links[index as usize].replace(NONE), index)
-        })))
-    };
-    assert_eq!(last, 1);
-    assert!(next.is_none());
-    assert!(queue.is_empty());
-}
-
-#[test]
-fn reads_pending_ends() {
-    let links = [Cell::new(NONE), Cell::new(NONE)];
-    let queue = ends::Cell::empty();
-    for index in 0..2 {
-        let previous = queue.head();
-        let tail = queue.back();
-        assert_eq!(queue.head(), previous);
-        assert_eq!(queue.is_empty(), previous.is_none());
-        if let Some(tail) = tail {
-            links[tail as usize].set(index);
-        }
-        // SAFETY: each detached index is linked to this exact chain; observations
-        // read the retained endpoints without changing or invalidating them.
-        ends::Cell::push_back(unsafe { depot::raw::Proof::new((&queue, index, tail)) });
-        assert_eq!(queue.head(), Some(0));
-    }
-    for index in 0..2 {
-        // SAFETY: the callback consumes the exact front's stored successor and
-        // observes the old endpoints before the transition publishes new ones.
-        let removed = ends::Cell::pop_front(unsafe {
-            depot::raw::Proof::new((&queue, (), |head: u32, ()| {
-                assert_eq!(queue.head(), Some(index));
-                assert!(!queue.is_empty());
-                (links[head as usize].replace(NONE), head)
-            }))
-        });
-        assert_eq!(removed, Some(index));
-        assert_eq!(queue.head(), (index == 0).then_some(1));
-    }
+    assert_eq!(first.get(), 0);
+    let next = unsafe { Slots(&links).advance(first) }.expect("appended successor");
+    assert_eq!(next.get(), 1);
+    assert!(unsafe { Slots(&links).advance(next) }.is_none());
     assert!(queue.is_empty());
 }
 
@@ -254,19 +205,14 @@ fn keeps_branded_layout() {
     }
 
     assert!((queue.head()) == (Some(one)));
-    let first = (queue.front()).expect("first branded slot in queue");
-    let first = unsafe {
-        ends::Front::pop(depot::raw::Proof::new((first, (), |slot, ()| {
-            (links[slot.get() as usize].replace(Slot::NONE), slot)
-        })))
-    };
-    let second = (queue.front()).expect("second branded slot in queue");
-    let second = unsafe {
-        ends::Front::pop(depot::raw::Proof::new((second, (), |slot, ()| {
-            (links[slot.get() as usize].replace(Slot::NONE), slot)
-        })))
-    };
-    assert!(([first, second]) == ([one, six]));
+    let mut current = queue.front();
+    for expected in [one, six] {
+        let front = current.expect("branded slot");
+        assert_eq!(front.get().get(), expected.get());
+        let next = links[expected.get() as usize].replace(Slot::NONE);
+        current = ends::Front::advance(unsafe { depot::raw::Proof::new((front, next)) });
+    }
+    assert!(current.is_none());
     assert!(queue.is_empty());
     assert_eq!(mem::size_of::<Slot>(), mem::size_of::<u32>());
     assert_eq!(
@@ -373,7 +319,7 @@ fn reuses_sorted_slots() {
 #[test]
 fn fixed_keeps_owner() {
     use common::depot::arena::linked::FixedNode;
-    use o3::depot::{arena::linked::fixed::Fixed, array::copy, capacity::Count};
+    use o3::depot::{arena::linked::raw::Fixed, array::copy, capacity::Count};
 
     let counts = Cell::new((0, 0));
     let mut owner = Fixed::<FixedNode<'_>>::try_new(Count::new(3)).expect("three slots");
@@ -387,27 +333,30 @@ fn fixed_keeps_owner() {
         let mut inputs = copy::Vec::from([(1, &counts), (2, &counts), (3, &counts), (0, &counts)]);
         let _ = inputs.pop();
         let mut batch = owner.reserve(&inputs).expect("complete reservation");
-        let first = batch.take().expect("first publication");
-        assert_eq!(first.get(), 1);
+        let (first, node) = batch.take().expect("first publication");
+        assert_eq!((first.get(), node.value), (1, 1));
         drop(batch);
         assert_eq!(counts.get(), (3, 0));
 
         let mut inputs = copy::Vec::from([(4, &counts), (5, &counts), (0, &counts)]);
         let _ = inputs.pop();
         let mut batch = owner.reserve(&inputs).expect("unused slots returned");
-        let third = batch.take().expect("last refunded slot");
-        let second = batch.take().expect("first refunded slot");
-        assert_eq!((third.get(), second.get()), (3, 2));
+        let (third, node) = batch.take().expect("last refunded slot");
+        assert_eq!((third.get(), node.value), (3, 4));
+        let (second, node) = batch.take().expect("first refunded slot");
+        assert_eq!((second.get(), node.value), (2, 5));
         assert!(batch.take().is_none());
-        assert_eq!(batch.get(first).expect("retained publication").value, 1);
-        assert_eq!(batch.get(third).expect("reset third").value, 4);
-        assert_eq!(batch.get(second).expect("reset second").value, 5);
+        assert_eq!(batch.get_mut(first).expect("retained publication").value, 1);
         drop(batch);
         assert_eq!(counts.get(), (3, 2));
+        assert!(owner.pair_mut([first, first]).is_none());
+        let [left, right] = owner.pair_mut([third, first]).expect("distinct live slots");
+        assert_eq!((left.value, right.value), (4, 1));
 
-        owner.entry(first).expect("live entry").remove();
+        assert!(owner.remove(first).is_some());
+        assert!(owner.pair_mut([third, first]).is_none());
         assert!(owner.get(first).is_none());
-        assert!(owner.entry(first).is_none());
+        assert!(owner.remove(first).is_none());
         assert!(
             owner
                 .reserve::<2>(&copy::Vec::from([(6, &counts); 2]))
@@ -417,10 +366,37 @@ fn fixed_keeps_owner() {
         let mut batch = owner
             .reserve::<1>(&copy::Vec::from([(7, &counts)]))
             .expect("failed reservation retained the free tail");
-        assert_eq!(batch.take(), Some(first));
-        assert_eq!(batch.get(first).expect("reused first").value, 7);
+        let (index, node) = batch.take().expect("reused first");
+        assert_eq!((index, node.value), (first, 7));
         drop(batch);
         assert_eq!(counts.get(), (3, 3));
     });
     assert_eq!(activity, [0; 4]);
+
+    let one = copy::Vec::<_, 1>::from_one((0, &counts));
+    let mut empty = Fixed::<FixedNode<'_>>::try_new(Count::new(0)).expect("empty pool");
+    assert!(empty.reserve(&copy::Vec::<_, 1>::new()).is_some());
+    assert!(empty.reserve(&one).is_none());
+
+    let mut full = Fixed::<FixedNode<'_>>::try_new(Count::new(u32::from(u16::MAX)))
+        .expect("full index domain");
+    for _ in 1..u16::MAX {
+        assert!(full.reserve(&one).expect("available slot").take().is_some());
+    }
+    let last = full
+        .reserve(&one)
+        .expect("last reservation")
+        .take()
+        .expect("last slot")
+        .0;
+    assert_eq!(last.get(), u16::MAX);
+    assert!(full.reserve(&one).is_none());
+    assert!(full.remove(last).is_some());
+    let again = full
+        .reserve(&one)
+        .expect("last slot returned")
+        .take()
+        .expect("last slot reused")
+        .0;
+    assert_eq!(again, last);
 }

@@ -148,14 +148,13 @@ impl<T, L> Header<T, L> {
 
 impl<'d> Header<super::Run<'d>> {
     /// # Safety
-    /// root is the disjoint uninitialized final edge field and key is its EMPTY key.
+    /// The destination is empty.
     pub unsafe fn try_retain<S: hold::raw::Retain<'d> + ?Sized, E>(
         &self,
         view: buffer::View<'_, S>,
         budget: &resident::Budget<'d>,
         choice: bool,
-        root: &mut MaybeUninit<mem::raw::Owner<Self>>,
-        key: &mut super::Key,
+        target: &mut super::Retained<'d>,
     ) -> Result<(), E>
     where
         E: From<segments::Error> + From<hold::Error>,
@@ -172,49 +171,32 @@ impl<'d> Header<super::Run<'d>> {
         } else {
             S::try_copy(view, budget, &mut owner)?;
         }
-        let owner = unsafe { storage::NonEmpty::assume(owner.assume_init()) };
+        let owner = unsafe { storage::raw::present(owner.assume_init()) };
         let index = unsafe { node.insert(owner).into_index() };
-        root.write(edge);
-        *key = super::Key::single(index);
+        target.root.write(edge);
+        target.key = super::Key::single(index);
         Ok(())
     }
 }
 
 impl<'d> Header<super::Run<'d>> {
     /// # Safety
-    /// root is the disjoint uninitialized final edge field and key is EMPTY.
+    /// The destination is empty.
     pub unsafe fn try_bound<C>(
         &self,
         source: &queue::Slice<'_, C>,
         retain: &hold::Retention<C>,
         policy: hold::Policy,
-        root: &mut MaybeUninit<mem::raw::Owner<Self>>,
-        key: &mut super::Key,
+        target: &mut super::Retained<'d>,
     ) -> Result<(), queue::RetainError>
     where
         C: buffer::raw::Segment + Into<storage::Shared<resident::State<'d>>>,
     {
-        let (count, logical) = if source.end as usize == source.queue.len() {
-            let first = if source.start == 0 {
-                source.queue.cursor()
-            } else {
-                unsafe { source.queue.cursor().at(source.start) }
-            };
-            (
-                segments::Count::new(source.queue.segments() as u32 - first.segment),
-                first.start,
-            )
-        } else {
-            (segments::Count::new(source.views(0, 0).count() as u32), 0)
-        };
+        let mut parts = source.fragments();
+        let count = queue::raw::owner_count(&mut parts);
         if count.is_empty() {
             return Ok(());
         }
-        let first = if logical == 0 {
-            0
-        } else {
-            source.queue.segments() as u32 - count.into_raw()
-        };
         let mut reserve =
             linked::raw::Reserve::try_new(&self.nodes, capacity::Count::new(count.into_raw()))
                 .map_err(segments::Error::SegmentCapacity)?;
@@ -229,7 +211,7 @@ impl<'d> Header<super::Run<'d>> {
         let edge = self.try_hold().map_err(segments::Error::Retain)?;
         let mut links = ends::Exclusive::empty();
         let mut resident = 0usize;
-        for view in source.views(first, logical) {
+        while let Some(view) = queue::raw::next_view(&mut parts) {
             let logical = view.len();
             let result = if policy.can_share(logical, view.as_inner().source) {
                 view.try_retain()
@@ -263,7 +245,7 @@ impl<'d> Header<super::Run<'d>> {
             };
             let owner = owner.into_storage().into();
             // SAFETY: sealed Segment's Shared conversions preserve these nonempty bytes.
-            let owner = unsafe { storage::NonEmpty::assume(owner) };
+            let owner = unsafe { storage::raw::present(owner) };
             let index = unsafe {
                 linked::raw::Reserve::claim(depot::raw::Proof::new(&mut reserve), owner)
                     .into_index()
@@ -285,8 +267,8 @@ impl<'d> Header<super::Run<'d>> {
             }
             None => super::Key::single(links.head_raw()),
         };
-        root.write(edge);
-        *key = selected;
+        target.root.write(edge);
+        target.key = selected;
         Ok(())
     }
 }
@@ -372,27 +354,6 @@ impl<'d> Header<super::Run<'d>> {
                 Some(unsafe { self.nodes.value(index) }.as_ref())
             }
             Some(super::Occupied::Multi(_)) => None,
-        }
-    }
-}
-
-impl<T, L> Header<T, L> {
-    /// # Safety
-    /// key is the unchanged sole partition in this original root.
-    pub unsafe fn usage(&self, key: &super::Key) -> segments::Plan {
-        match key.state() {
-            None => segments::Plan {
-                segments: 0,
-                chains: 0,
-            },
-            Some(super::Occupied::Single(_)) => segments::Plan {
-                segments: 1,
-                chains: 0,
-            },
-            Some(super::Occupied::Multi(index)) => segments::Plan {
-                segments: unsafe { self.rows.value(index) }.totals.nodes.get() as usize,
-                chains: 1,
-            },
         }
     }
 }

@@ -10,35 +10,38 @@ use std::{
     pin::Pin,
     ptr,
 };
+type Entry<'a, T, G, const LIVE: bool> = slab::raw::Entry<
+    'a,
+    external::Stamped<T, G>,
+    1,
+    entries::Exclusive<true>,
+    1,
+    slab::Lazy,
+    LIVE,
+    false,
+>;
+
 pub struct Anchor<'a, T, G: num::Step, Tag = ()> {
-    entry: slab::raw::Entry<
-        'a,
-        external::Stamped<T, G>,
-        1,
-        entries::Exclusive<true>,
-        1,
-        slab::Lazy,
-        false,
-        false,
-    >,
+    entry: Entry<'a, T, G, false>,
     next: &'a mut Option<G>,
     generation: G,
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
 pub struct Anchored<'a, T, G: num::Step, Tag = ()> {
-    entry: slab::raw::Entry<
-        'a,
-        external::Stamped<T, G>,
-        1,
-        entries::Exclusive<true>,
-        1,
-        slab::Lazy,
-        true,
-        false,
-    >,
+    entry: Entry<'a, T, G, true>,
     tag: marker::PhantomData<fn() -> Tag>,
 }
+
+type Retirement<'a, T, G> = slab::raw::Retirement<
+    'a,
+    external::Stamped<T, G>,
+    1,
+    entries::Exclusive<true>,
+    1,
+    slab::Lazy,
+    true,
+>;
 
 impl<'a, T, G: num::Step, Tag> Anchor<'a, T, G, Tag> {
     pub(super) fn try_new(
@@ -134,8 +137,11 @@ impl<'a, T, G: num::Step, Tag> Anchored<'a, T, G, Tag> {
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut T {
-        // SAFETY: the original pinned guard owns this stamped payload storage.
-        unsafe { ptr::addr_of_mut!((*self.entry.slot().value_ptr()).value) }
+        Retirement::payload(self.entry.slot())
+    }
+
+    pub fn retire(self) -> Retirement<'a, T, G> {
+        Retirement::new(&self.entry.into_place())
     }
 
     pub fn project<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>) -> &T {
@@ -146,14 +152,6 @@ impl<'a, T, G: num::Step, Tag> Anchored<'a, T, G, Tag> {
 
     pub fn discard(self) {
         self.entry.issue();
-    }
-}
-
-impl<T, G: num::Step, Tag> Anchored<'_, T, G, Tag> {
-    /// # Safety
-    /// T's destruction is complete and no value borrow or pin obligation remains.
-    pub unsafe fn release(self) {
-        unsafe { self.entry.release() };
     }
 }
 

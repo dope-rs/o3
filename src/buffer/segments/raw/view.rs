@@ -1,5 +1,5 @@
 use crate::{
-    buffer::{self, segments::ranges, storage::NonEmpty},
+    buffer::{self, segments::ranges, storage},
     depot::arena::linked,
     mem::rc,
 };
@@ -60,7 +60,7 @@ impl<'d, R: Copy> View<'_, 'd, R> {
                     proof: bytes,
                 }
                 .try_clone()?;
-                super::Part::Contiguous(unsafe { NonEmpty::assume(owner) })
+                super::Part::Contiguous(unsafe { storage::raw::present(owner) })
             }
             Span::Ranges {
                 owner,

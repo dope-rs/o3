@@ -1,13 +1,10 @@
-use crate::{
-    buffer,
-    buffer::{storage, storage::regions, write::consume},
-};
+use crate::buffer::{self, storage, write::consume};
 
 /// Lifetime-independent one-word exact allocation owner.
 #[derive(Debug, Default)]
 #[repr(transparent)]
 pub struct Exact {
-    pub(in crate::buffer) inner: Option<regions::Init>,
+    pub(in crate::buffer) inner: Option<storage::raw::Init>,
 }
 
 impl Exact {
@@ -39,19 +36,17 @@ impl TryFrom<storage::Owned> for Exact {
     type Error = consume::Error;
 
     fn try_from(owned: storage::Owned) -> Result<Self, Self::Error> {
-        consume::Error::check(owned.capacity(), owned.len())?;
         Ok(Self {
-            // SAFETY: this same owner's initialized length fills its complete capacity.
-            inner: owned
-                .allocation
-                .map(|heap| unsafe { regions::Init::new(heap) }),
+            inner: storage::raw::Init::try_full(owned)?,
         })
     }
 }
 
 impl AsRef<[u8]> for Exact {
     fn as_ref(&self) -> &[u8] {
-        self.inner.as_ref().map_or(&[], regions::Init::as_slice)
+        self.inner
+            .as_ref()
+            .map_or(&[], storage::raw::Init::as_slice)
     }
 }
 
@@ -64,6 +59,3 @@ impl buffer::Residency for Exact {
 }
 
 const _: () = assert!(size_of::<Exact>() == size_of::<usize>());
-
-// SAFETY: the exact owner exposes its complete initialized allocation immutably.
-unsafe impl buffer::raw::Source for Exact {}
