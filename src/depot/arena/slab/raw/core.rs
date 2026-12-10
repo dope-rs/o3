@@ -119,13 +119,10 @@ impl<T, const MAX: u32> Core<T, MAX, Exclusive> {
         &mut self,
     ) -> impl Iterator<Item = slab::Entry<'_, T, Tag, MAX>> {
         let core = &*self;
-        core.slots
-            .as_ref()
-            .iter()
-            .enumerate()
-            .filter_map(move |(i, slot)| {
-                // SAFETY: the admitted backing excludes END, and the exclusive iterator visits each slot once.
-                let index = unsafe { links::Index::new_usize(i) };
+        let slots = core.slots.as_ref();
+        links::Index::positions(0..slots.len() as u32)
+            .zip(slots)
+            .filter_map(move |(index, slot)| {
                 match slot.metadata.state.get() {
                     slab::State::Occupied => {
                         Some(slab::Entry::Occupied(slab::raw::Occupied::new(unsafe {
@@ -260,7 +257,6 @@ where
         if index >= self.slots.built() {
             return None;
         }
-        // SAFETY: the exact core lookup admitted this initialized backing slot.
         unsafe { self.allocated(index) }
     }
 

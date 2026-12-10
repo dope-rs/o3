@@ -1,132 +1,30 @@
 pub mod common;
 
-use std::{
-    cell::{Cell, RefCell},
-    rc::{Rc, Weak},
-    slice,
-};
-
-use common::depot::arena::pool::{Reentry, Releases};
 use o3::depot::{
-    arena::pool::recycle::{self, release},
+    arena::pool::{raw::Unique, recycle},
     capacity::Count,
 };
 
 #[test]
-fn fills_disjoint_borrows() {
-    let mut values = [0; 4];
-    let pool = {
-        let pointer = values.as_mut_ptr();
-        let mut next = 0;
-        let pool = recycle::Store::try_from_fn(Count::new(2), |index| {
-            assert_eq!(index, next);
-            next += 1;
-            // SAFETY: the two admitted positions partition these four elements once.
-            unsafe { slice::from_raw_parts_mut(pointer.add(index as usize * 2), 2) }
-        })
-        .expect("two borrowed residents");
-        assert_eq!(next, 2);
-        pool
-    };
+fn fills_disjoint_residents() {
+    let pool = recycle::Store::<[u8; 2]>::try_new(Count::new(2)).expect("two residents");
     let header = pool.vacancies();
     {
         let mut first = header.take().expect("first resident");
-        let mut second = header.take().expect("second resident");
+        // SAFETY: one of the two entries is retained and the pool is exclusively local.
+        let mut second = unsafe { Unique::take(header) };
         first.get_mut().get_mut().copy_from_slice(&[10, 11]);
         second.get_mut().get_mut().copy_from_slice(&[20, 21]);
         assert!(header.take().is_none());
     }
-    drop(pool);
-    assert!(matches!(values, [10, 11, 20, 21] | [20, 21, 10, 11]));
-    let mut calls = 0;
-    let empty = recycle::Store::try_from_fn(Count::EMPTY, |index| {
-        calls += 1;
-        index
-    })
-    .expect("zero resident allocation");
-    assert_eq!(calls, 0);
+    let first = header.take().expect("recycled resident");
+    let second = header.take().expect("second recycled resident");
+    assert!(header.take().is_none());
+    let values = [*first.get().get_ref(), *second.get().get_ref()];
+    assert!(matches!(
+        values,
+        [[10, 11], [20, 21]] | [[20, 21], [10, 11]]
+    ));
+    let empty = recycle::Store::<[u8; 2]>::try_new(Count::EMPTY).expect("zero resident allocation");
     assert!(empty.take().is_none());
-}
-
-#[test]
-fn observes_each_release() {
-    let resets = Cell::new(Some(0));
-    let seen = Cell::new((Some(0), true));
-    let closed = Cell::new(Some(0));
-    {
-        let result = release::Store::try_init(
-            Count::new(1),
-            Releases {
-                closed: &closed,
-                released: &seen,
-            },
-            &resets,
-        );
-        let pool = result.expect("the observed store must admit one slot");
-        {
-            let vacancy = (pool.vacancy()).expect("the slot is initially vacant");
-            let claim = vacancy.reserve();
-            assert_eq!(claim.get().value.get(), 0);
-            assert_eq!(resets.get(), Some(0));
-            assert_eq!(seen.get(), (Some(0), true));
-        }
-        assert_eq!(resets.get(), Some(1));
-        assert_eq!(seen.get(), (Some(1), true));
-        {
-            let vacancy = (pool.vacancy()).expect("the recycled slot is vacant");
-            let mut claim = vacancy.reserve();
-            assert_eq!(claim.get().value.get(), 0);
-            let (stored, current) = claim.get().bind();
-            assert_eq!(stored, current);
-            claim.get_mut().set(7);
-            let lease = claim.commit();
-            assert_eq!(lease.get().value.get(), 7);
-            assert_eq!(resets.get(), Some(1));
-            assert_eq!(seen.get(), (Some(1), true));
-        }
-        assert_eq!(resets.get(), Some(2));
-        assert_eq!(seen.get(), (Some(2), true));
-        assert_eq!(closed.get(), Some(0));
-    }
-    assert_eq!(closed.get(), Some(1));
-}
-
-#[test]
-fn publishes_before_notify() {
-    let owner = Rc::new(RefCell::new(Weak::new()));
-    let closed = Rc::new(Cell::new(Some(0)));
-    let ran = Rc::new(Cell::new(false));
-    let status = Rc::new(Cell::new(Ok(())));
-    {
-        let result = release::Store::try_init(
-            Count::new(1),
-            Reentry {
-                owner: Rc::clone(&owner),
-                closed: Rc::clone(&closed),
-                entered: Rc::clone(&ran),
-                status: Rc::clone(&status),
-            },
-            (),
-        );
-        let pool = result.expect("the reentrant store must admit one slot");
-        let pool = Rc::new(pool);
-        *owner.borrow_mut() = Rc::downgrade(&pool);
-
-        {
-            let vacancy =
-                (pool.vacancy()).expect("the slot must be vacant before the first release");
-            {
-                assert!(pool.vacancy().is_none());
-                let claim = vacancy.reserve();
-                assert!(pool.vacancy().is_none());
-                drop(claim);
-            }
-        }
-        assert!(ran.get());
-        assert_eq!(status.get(), Ok(()));
-        assert!(pool.vacancy().is_some());
-        assert_eq!(closed.get(), Some(0));
-    }
-    assert_eq!(closed.get(), Some(1));
-    assert_eq!(status.get(), Ok(()));
 }

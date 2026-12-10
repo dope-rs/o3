@@ -85,12 +85,17 @@ impl<T> Store<T> {
         (linked::raw::Index::new(index), node.value.get())
     }
 
-    pub(in crate::depot::arena::linked) fn recycle(
+    /// # Safety
+    /// This detached node belongs to this store at index, with the specified live state.
+    pub(in crate::depot) unsafe fn recycle<const LIVE: bool>(
         &self,
         index: u32,
         node: &linked::raw::Node<T>,
         refund: bool,
     ) {
+        if LIVE {
+            unsafe { (&mut *node.value.get()).assume_init_drop() };
+        }
         node.next.set(self.free.replace(index));
         if refund {
             self.refund(1);
@@ -102,7 +107,7 @@ impl<T> Store<T> {
     pub(crate) unsafe fn take<Tag, const TRACK: bool>(&self, index: linked::raw::Index<Tag>) -> T {
         let node = unsafe { self.slot(index.raw()) };
         let value = unsafe { (&*node.value.get()).assume_init_read() };
-        self.recycle(index.raw(), node, TRACK);
+        unsafe { self.recycle::<false>(index.raw(), node, TRACK) };
         value
     }
 

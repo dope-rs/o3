@@ -79,25 +79,17 @@ fn compacts_scoped_indices() {
             let index = fifo.try_index(index).expect("admitted lane");
             assert!(fifo::Compact::try_from(index).is_err());
         }
-        let [first, upper, last] = [1, 3, max].map(|index| {
-            let index = fifo.try_index(index).expect("admitted lane");
-            fifo::Compact::try_from(index).expect("positive compact lane")
-        });
-        assert_eq!(first.get(), NonZero::<u16>::MIN);
-        assert_eq!(last.get(), NonZero::<u16>::MAX);
-        for compact in [first, upper, last] {
-            let index = compact.into_index();
+        let [first, upper, last] = [1, 3, max].map(|position| {
+            let index = fifo.try_index(position).expect("admitted lane");
+            let compact = fifo::Compact::try_from(index).expect("positive compact lane");
+            assert_eq!(usize::from(compact.get().get()), position);
             assert_eq!(fifo::Compact::try_from(index), Ok(compact));
             assert!(fifo.lane(index).take_one().is_none());
-        }
-        assert_eq!(upper.after(None), Some(first));
-        assert_eq!(
-            upper.after(Some(first)).map(|index| index.get()),
-            NonZero::new(2)
-        );
-        assert_eq!(upper.after(Some(upper)), None);
-        assert_eq!(upper.after(Some(last)), None);
-        assert_eq!(last.after(Some(last)), None);
+            compact
+        });
+        assert_eq!(first.get(), NonZero::<u16>::MIN);
+        assert_eq!(upper.get(), NonZero::new(3).expect("positive lane"));
+        assert_eq!(last.get(), NonZero::<u16>::MAX);
     })
     .expect("scoped lane extent");
 }

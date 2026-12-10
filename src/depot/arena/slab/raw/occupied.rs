@@ -1,4 +1,5 @@
 use crate::depot::{
+    self,
     arena::slab::{self, entries, key, lookup},
     capacity::Physical,
     index::{Initialized, Unborrowed},
@@ -126,18 +127,18 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
     }
 }
 
-impl<'a, T, Tag, const MAX: u32>
+impl<'a, T, Tag, const MAX: u32, I: depot::raw::Compact>
     TryFrom<(
         &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
-        key::Handle<Tag, MAX>,
+        key::Handle<Tag, MAX, I>,
     )> for Occupied<'a, T, Tag, MAX, entries::Interior>
 {
-    type Error = Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, (), ()>>;
+    type Error = Rejected<key::Handle<Tag, MAX, I>, key::Observation<MAX, (), ()>>;
 
     fn try_from(
         (owner, key): (
             &'a slab::Store<T, Tag, MAX, 1, entries::Interior>,
-            key::Handle<Tag, MAX>,
+            key::Handle<Tag, MAX, I>,
         ),
     ) -> Result<Self, Self::Error> {
         Ok(Self::new(
@@ -194,9 +195,10 @@ impl<'a, T, Tag, const MAX: u32>
     ) -> Result<Self, Self::Error> {
         let (owner, key) = proof.into_inner();
         // SAFETY: the original physical proof bounds this key in the same owner.
-        Ok(Self::new(
-            unsafe { slab::raw::Position::try_bound(&owner.core, key) }?.take(),
-        ))
+        let entry =
+            unsafe { slab::raw::Position::try_bound(&owner.core, key.index(), key.generation()) }
+                .map_err(|seen| (key, seen))?;
+        Ok(Self::new(entry.take()))
     }
 }
 

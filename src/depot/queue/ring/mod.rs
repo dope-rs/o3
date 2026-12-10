@@ -9,7 +9,6 @@ pub use pool::Pool;
 use crate::{alloc, depot::capacity};
 
 mod full;
-pub mod inline;
 mod lease;
 mod pool;
 pub mod raw;
@@ -46,14 +45,6 @@ impl<T> Fifo<T> {
             return Err(Full { capacity });
         }
         Ok(raw::Vacant(self))
-    }
-
-    pub fn push_back(&mut self, value: T) -> Result<(), T> {
-        let Some(vacant) = self.vacant() else {
-            return Err(value);
-        };
-        vacant.push_back(value);
-        Ok(())
     }
 
     pub fn pop_front(&mut self) -> Option<T> {
@@ -99,10 +90,6 @@ impl<T> Fifo<T> {
 
     pub fn front(&self) -> Option<&T> {
         raw::Storage::front(self)
-    }
-
-    pub fn get(&self, index: usize) -> Option<&T> {
-        raw::Storage::get(self, index)
     }
 
     pub fn as_slices(&self) -> (&[T], &[T]) {

@@ -16,7 +16,6 @@ use o3::depot::{
     capacity,
     index::Initialized,
     queue::links,
-    raw::Source as _,
 };
 
 #[test]
@@ -187,7 +186,9 @@ fn keeps_disjoint_slots() {
 fn remove_sees_busy_slot() {
     let slab = slab::Store::<u32, (), { u32::MAX }, 1, Interior>::try_new(capacity::Count::new(1))
         .expect("one slot");
-    let key = slab.vacancy().expect("empty slab").insert(42);
+    let key = slab::raw::Vacant::try_from(&slab)
+        .expect("empty slab")
+        .insert(42);
     let address = {
         let mut entry = slab.entry(key.parts()).expect("inserted slot");
         assert!(slab.entry(key.parts()).is_none());
@@ -195,7 +196,7 @@ fn remove_sees_busy_slot() {
         ptr::from_mut(entry.get_mut())
     };
     assert_eq!(slab.len(), capacity::Count::new(1));
-    let mut entry = slab.entry_at(key.index()).expect("released borrow");
+    let mut entry = slab.entry(key.parts()).expect("released borrow");
     assert_eq!(ptr::from_mut(entry.get_mut()), address);
     assert_eq!(entry.remove(), 999);
     assert_eq!(slab.len(), capacity::Count::EMPTY);
@@ -210,10 +211,11 @@ fn retains_owner_and_plane() {
     let key = (table.insert(17)).expect("the vacant slot must accept its value");
     let mut context = 29;
     let ((value, observed), delta) = Tracker::activity(|| {
-        let live = unsafe { Slot::new(&mut table, key) }.into_live();
+        let live =
+            unsafe { depot::raw::Proof::<_, Initialized<Sent>>::new((Slot::new(&mut table), key)) };
         // SAFETY: this shared view retains the original slab and the same initialized slot and plane.
         let read = unsafe {
-            let (slot, key) = live.as_ref().into_inner();
+            let (slot, key) = (live.source(), *live.key());
             depot::raw::Proof::<_, Initialized<Sent>>::new((
                 slot.owner(),
                 <links::Index as depot::raw::Word>::from_offset(key.index() as usize),

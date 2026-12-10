@@ -33,8 +33,9 @@ fn preserves_rotation() {
         };
         // SAFETY: the asserted active front retains its nonempty FIFO until
         // this consuming removal; neither store is changed between them.
-        let removed = round::raw::Join::active::<true>(unsafe { raw::Proof::new(join) });
-        assert_eq!(removed.index(), expected);
+        let front = entries[lane].first().expect("active lane front");
+        assert_eq!(front, expected);
+        let removed = round::raw::Join::head::<true>(unsafe { raw::Proof::new((join, front)) });
         removed.idle();
     }
     assert!(active.is_empty());

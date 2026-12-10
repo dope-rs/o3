@@ -70,7 +70,7 @@ impl<T, M: Copy, Tag, const TRACK: bool> Live<(T, M), linked::raw::Borrow<'_, (T
                 .as_mut_ptr()
                 .write(ptr::addr_of!((*node.value_ptr()).0).read());
         }
-        store.recycle(index.raw(), node, TRACK);
+        unsafe { store.recycle::<false>(index.raw(), node, TRACK) };
     }
 }
 
@@ -81,7 +81,7 @@ impl<T, Tag, const TRACK: bool> Live<T, linked::raw::Borrow<'_, T, TRACK>, Tag> 
     pub unsafe fn recycle(self) {
         let (linked::raw::Borrow(store), index) = unsafe { self.0.into_parts() };
         let index = index.raw();
-        store.recycle(index, unsafe { store.slot(index) }, TRACK);
+        unsafe { store.recycle::<false>(index, store.slot(index), TRACK) };
     }
 
     pub fn into_inner(self) -> T {

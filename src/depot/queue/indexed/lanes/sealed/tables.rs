@@ -1,4 +1,4 @@
-use std::{cell::Cell, mem, ops::ControlFlow, ptr};
+use std::{cell::Cell, ops::ControlFlow, ptr};
 
 use crate::depot::{
     array::Index,
@@ -33,9 +33,6 @@ unsafe impl<K: crate::depot::raw::Key, V, const N: usize> crate::depot::raw::Hoo
 }
 
 impl<K: crate::depot::raw::Key, V, const N: usize> Table<K, V, N> {
-    /// Bytes reserved for each exact key, value, and its lane links.
-    pub const NODE_BYTES: usize = mem::size_of::<direct::raw::Entry<K, Node<V, N>>>();
-
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         const { assert!(N <= u8::MAX as usize) };
         Ok(Self {

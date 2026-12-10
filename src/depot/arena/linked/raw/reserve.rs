@@ -48,12 +48,25 @@ impl<'a, T, Tag> Reserve<T, &'a linked::raw::Store<T>, Tag> {
         // SAFETY: this proof transfers the slot back to this traversal's reserved count.
         let (store, index) = unsafe { slot.0.into_parts() };
         let index = index.raw();
-        store.recycle(index, unsafe { store.slot(index) }, false);
+        unsafe { store.recycle::<false>(index, store.slot(index), false) };
         reserve.remaining = reserve.remaining.wrapping_add(1);
     }
 }
 
 impl<T, Tag> Reserve<T, linked::raw::Bound<'_, T, Tag>, Tag> {
+    pub fn vacant<'a>(
+        proof: depot::raw::Proof<&'a mut mem::ManuallyDrop<Self>, linked::Available>,
+    ) -> linked::raw::Vacant<T, linked::raw::Bound<'a, T, Tag>, Tag> {
+        let owner = &mut proof.into_inner().owner;
+        // SAFETY: this bound queue retains the exact debit and its unique ends.
+        unsafe {
+            linked::raw::Vacant::claim(linked::raw::Bound {
+                store: owner.store,
+                state: owner.state,
+            })
+        }
+    }
+
     pub fn append(
         proof: depot::raw::Proof<&mut mem::ManuallyDrop<Self>, linked::Available>,
         value: T,

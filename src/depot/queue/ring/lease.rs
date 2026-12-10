@@ -11,10 +11,6 @@ impl<T> Lease<'_, T> {
         ring::raw::Storage::publish::<false>(self, value);
     }
 
-    pub fn push_front(self, value: T) {
-        ring::raw::Storage::publish::<true>(self, value);
-    }
-
     pub fn release(self) {
         let free = self.pool.storage.free();
         free.set(free.get() + 1);

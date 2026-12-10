@@ -1,3 +1,4 @@
+use crate::base::num::bounded;
 use crate::depot::{
     capacity,
     map::priority,
@@ -48,5 +49,19 @@ unsafe impl crate::depot::raw::Compact for links::Index {
 unsafe impl crate::depot::raw::Count<links::Index> for capacity::Count {
     fn count(self) -> capacity::Count {
         self
+    }
+}
+
+// SAFETY: every scalar through MAX is exactly one admitted index and round-trips unchanged.
+unsafe impl<const MAX: u32> crate::depot::raw::Compact for bounded::raw::U32<0, MAX> {
+    const MAX: u32 = MAX;
+
+    fn into_raw(self) -> u32 {
+        self.get()
+    }
+
+    unsafe fn from_raw(raw: u32) -> Self {
+        // SAFETY: the Compact caller retains an index in 0..=MAX.
+        unsafe { Self::from_proven(raw) }
     }
 }

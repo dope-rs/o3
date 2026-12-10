@@ -17,10 +17,6 @@ impl List {
         Self(cell::Cell::new(links::Index::END))
     }
 
-    pub fn front(&self) -> Option<usize> {
-        self.first().map(links::Index::get)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.0.get() == links::Index::END
     }

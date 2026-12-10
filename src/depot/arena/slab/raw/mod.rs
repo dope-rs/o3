@@ -48,6 +48,24 @@ pub struct Vacant<
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
+/// An unissued reservation whose original store is retained by its enclosing owner.
+#[must_use = "keep the reservation with its original store"]
+pub struct Detached<V>(links::Index, marker::PhantomData<V>);
+
+type Unissued<'a, T, Tag, const MAX: u32> = Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false>;
+
+impl<'a, T, Tag, const MAX: u32> Detached<Unissued<'a, T, Tag, MAX>> {
+    pub fn new(slot: Unissued<'a, T, Tag, MAX>) -> Self {
+        Self(slot.entry.into_place().index(), marker::PhantomData)
+    }
+
+    /// # Safety
+    /// `owner` must be the original store of this still exclusively reserved position.
+    pub unsafe fn attach(self, owner: &'a slab::Store<T, Tag, MAX>) -> Unissued<'a, T, Tag, MAX> {
+        Vacant::new(unsafe { Entry::new(&owner.core, self.0) })
+    }
+}
+
 impl<
     'a,
     T,
@@ -105,10 +123,6 @@ impl<'a, T, Tag, const MAX: u32> TryFrom<&'a slab::Store<T, Tag, MAX, 1, entries
 impl<'a, T, Tag, const MAX: u32> Vacant<'a, T, Tag, MAX, entries::Interior> {
     pub fn reserve(self) -> Vacant<'a, T, Tag, MAX, entries::Interior, 1, true, true> {
         Vacant::new(self.entry.issue())
-    }
-
-    pub fn occupy(self, value: T) -> Occupied<'a, T, Tag, MAX, entries::Interior> {
-        Occupied::new(self.entry.install(value))
     }
 }
 
@@ -266,24 +280,8 @@ where
         self.entry.index().raw()
     }
 
-    pub fn insert(self, value: T) -> key::Handle<Tag, MAX> {
-        self.occupy(value).0
-    }
-
     pub fn uninit(&mut self) -> &mut mem::MaybeUninit<T> {
         self.entry.uninit()
-    }
-
-    pub fn occupy(
-        mut self,
-        value: T,
-    ) -> (
-        key::Handle<Tag, MAX>,
-        Anchored<'a, T, Tag, MAX, RECYCLE, N, S>,
-    ) {
-        self.uninit().write(value);
-        // SAFETY: this exact reserved value is initialized without outstanding loans.
-        unsafe { self.publish() }
     }
 
     /// # Safety
@@ -329,11 +327,11 @@ where
 pub struct Retirement<
     'a,
     T,
-    const MAX: u32,
-    M: entries::Mode,
-    const N: usize,
-    S: slab::Storage,
-    const LIVE: bool,
+    const MAX: u32 = { u32::MAX },
+    M: entries::Mode = entries::Exclusive,
+    const N: usize = 1,
+    S: slab::Storage = slab::Heap,
+    const LIVE: bool = true,
 > {
     core: &'a Core<T, MAX, M, N, S>,
     index: links::Index,
@@ -343,12 +341,22 @@ pub struct Retirement<
 impl<'a, T, const MAX: u32, const N: usize>
     Retirement<'a, T, MAX, entries::Exclusive, N, slab::Heap, true>
 {
-    pub fn discard<Tag, P>(
+    pub fn from_live<Tag, P>(
         proof: depot::raw::Proof<(&'a slab::Store<T, Tag, MAX, N>, links::Index), Unborrowed<P>>,
-    ) {
+    ) -> Self {
         let (owner, index) = proof.into_inner();
         // SAFETY: the consumed proof retains the initialized slot without a live borrow.
-        unsafe { owner.core.project(index) }.issue();
+        Self::new(&unsafe { Position::new(&owner.core, index) })
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        // SAFETY: this live position retains the exclusive loan.
+        unsafe { &mut *self.slot.value_ptr() }
+    }
+
+    pub fn discard(self) {
+        // SAFETY: the unborrowed proof transfers destruction and recycling.
+        unsafe { self.finish::<true>() }
     }
 }
 
@@ -363,6 +371,14 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
             index: position.index(),
             slot: position.slot(),
         }
+    }
+
+    // SAFETY: this operation owns the slot and any remaining payload destruction.
+    pub(super) unsafe fn finish<const ISSUED: bool>(self) {
+        if ISSUED && LIVE {
+            unsafe { self.slot.drop_value() };
+        }
+        unsafe { self.recycle::<ISSUED>() };
     }
 
     // SAFETY: this member is live and this operation owns its removal.

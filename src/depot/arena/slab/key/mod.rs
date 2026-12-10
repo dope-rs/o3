@@ -1,8 +1,8 @@
-use crate::base::num::{self, sealed::Sealed};
+use crate::base::num::{self, bounded, sealed::Sealed};
 use crate::mem::Rejected;
 use std::{convert, marker, mem, num::NonZero};
 
-use crate::depot::{capacity, queue::links};
+use crate::depot::{self, capacity};
 
 pub mod cycle;
 mod sealed;
@@ -28,17 +28,16 @@ pub struct Handle<Tag = (), const MAX: u32 = { u32::MAX }, I = u32> {
     marker: marker::PhantomData<*mut Tag>,
 }
 
-impl<Tag, const MAX: u32> Handle<Tag, MAX> {
-    pub(crate) const fn new(index: u32, epoch: Generation<MAX>) -> Self {
-        Self::from_parts(Parts::new(index, epoch))
+impl<Tag, const MAX: u32, const END: u32> Handle<Tag, MAX, bounded::raw::U32<0, END>> {
+    pub const fn from_index(index: bounded::raw::U32<0, END>, epoch: Generation<MAX>) -> Self {
+        Self::new(index, epoch)
     }
+}
 
+impl<Tag, const MAX: u32> Handle<Tag, MAX> {
     #[doc(hidden)]
     pub const fn from_parts(parts: Parts<MAX>) -> Self {
-        Self {
-            parts,
-            marker: marker::PhantomData,
-        }
+        Self::new(parts.index, parts.epoch)
     }
 
     pub const fn parts(self) -> Parts<MAX> {
@@ -46,14 +45,14 @@ impl<Tag, const MAX: u32> Handle<Tag, MAX> {
     }
 }
 
-impl<Tag, const MAX: u32> From<Handle<Tag, MAX>> for Parts<MAX> {
-    fn from(key: Handle<Tag, MAX>) -> Self {
-        key.parts
+impl<Tag, const MAX: u32, I: depot::raw::Compact> From<Handle<Tag, MAX, I>> for Parts<MAX> {
+    fn from(key: Handle<Tag, MAX, I>) -> Self {
+        Self::new(key.index().into_raw(), key.generation())
     }
 }
 
-impl<Tag, const MAX: u32> Handle<Tag, MAX, links::Index> {
-    pub(in crate::depot) const fn from_index(index: links::Index, epoch: Generation<MAX>) -> Self {
+impl<Tag, const MAX: u32, I> Handle<Tag, MAX, I> {
+    pub(in crate::depot) const fn new(index: I, epoch: Generation<MAX>) -> Self {
         Self {
             parts: Parts { index, epoch },
             marker: marker::PhantomData,
@@ -79,13 +78,13 @@ impl<Tag, const MAX: u32, I: Copy> Clone for Handle<Tag, MAX, I> {
 
 impl<Tag, const MAX: u32, I: Copy> Copy for Handle<Tag, MAX, I> {}
 
-impl<Tag, const MAX: u32, I: PartialEq> PartialEq for Handle<Tag, MAX, I> {
+impl<Tag, const MAX: u32, I: depot::raw::Compact> PartialEq for Handle<Tag, MAX, I> {
     fn eq(&self, other: &Self) -> bool {
-        self.parts == other.parts
+        Parts::from(*self).into_raw() == Parts::from(*other).into_raw()
     }
 }
 
-impl<Tag, const MAX: u32, I: Eq> Eq for Handle<Tag, MAX, I> {}
+impl<Tag, const MAX: u32, I: depot::raw::Compact> Eq for Handle<Tag, MAX, I> {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]

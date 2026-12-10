@@ -29,12 +29,8 @@ impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
     }
 
     pub fn front(self) -> Option<&'a T> {
-        Some(self.front_entry()?.1)
-    }
-
-    pub fn front_entry(self) -> Option<(linked::raw::Index, &'a T)> {
         let index = self.slot.queue.links.head()?;
-        Some((index, unsafe { self.store.value(index) }))
+        Some(unsafe { self.store.value(index) })
     }
 
     pub fn back(self) -> Option<&'a T> {

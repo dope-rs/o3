@@ -34,12 +34,6 @@ pub enum Entry<O, V> {
 impl<'a, P, const N: usize, const Q: usize>
     Entry<store::Plane<'a, (), P, N, Q, true>, store::Plane<'a, (), P, N, Q, false>>
 {
-    pub fn link_back(self) {
-        if let Self::Vacant(vacant) = self {
-            vacant.link_back();
-        }
-    }
-
     pub fn unlink(self) -> store::Plane<'a, (), P, N, Q, false> {
         match self {
             Self::Occupied(linked) => linked.unlink(),
@@ -127,10 +121,6 @@ impl<Q, P> Vacancy<Q, P> {
 
     pub(crate) fn source(&self) -> &Q {
         &self.owner
-    }
-
-    pub(crate) fn source_mut(&mut self) -> &mut Q {
-        &mut self.owner
     }
 }
 

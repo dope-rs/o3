@@ -77,10 +77,10 @@ pub enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
     Occupied(raw::Occupied<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
 }
 
-type Lookup<T, Tag, const MAX: u32, M> = Result<
+type Lookup<T, Tag, const MAX: u32, M, I = u32> = Result<
     T,
     Rejected<
-        key::Handle<Tag, MAX>,
+        key::Handle<Tag, MAX, I>,
         key::Observation<
             MAX,
             <M as entries::Mode>::Busy,

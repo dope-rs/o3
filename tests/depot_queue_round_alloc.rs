@@ -5,6 +5,7 @@ use std::num;
 use common::alloc::system::Tracker;
 use o3::{
     alloc,
+    base::num::bounded,
     depot::{
         arena::slab,
         capacity,
@@ -109,9 +110,12 @@ fn values_keep_layout() {
         let second = queue.try_slot(1).expect("second resident");
         let third = queue.try_slot(2).expect("third resident");
         first.write(Payload::MIN);
-        second.try_lane(0).expect("first lane").push(Payload::MIN);
-        third.try_lane(1).expect("second lane").push(Payload::MIN);
-        assert_eq!(queue.group::<0>().next(), Some(Payload::MIN));
+        let lanes = [0, 1].map(|lane| bounded::raw::U32::<0, 1>::new(lane).expect("lane"));
+        second.lane(lanes[0]).push(Payload::MIN);
+        third.lane(lanes[1]).push(Payload::MIN);
+        assert_eq!(queue.lane(lanes[0]).pop_front(), Some(Payload::MIN));
+        assert!(queue.lane(lanes[0]).front().is_none());
+        assert_eq!(queue.lane(lanes[1]).front(), Some(Payload::MIN));
         assert!(second.get().is_none());
         assert_eq!(first.get(), Some(Payload::MIN));
     });

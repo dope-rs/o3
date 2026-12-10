@@ -86,8 +86,15 @@ impl<L: depot::raw::Link> Exclusive<L> {
         self.head_raw() == L::NONE
     }
 
-    pub fn front(&mut self) -> Option<Front<'_, L>> {
-        Front::new(cell::Cell::from_mut(&mut self.0))
+    /// # Safety
+    /// `next` is the stored successor of this live head being removed.
+    pub(crate) unsafe fn advance(&mut self, next: L) {
+        publish::<true, _>(
+            cell::Cell::from_mut(&mut self.0),
+            next,
+            L::NONE,
+            next == L::NONE,
+        );
     }
 
     pub fn push_back(proof: fifo::Insertion<&mut Self, L::Item, false>) {
@@ -99,12 +106,6 @@ impl<L: depot::raw::Link> Exclusive<L> {
 impl<L: depot::raw::Link> Cell<L> {
     pub const fn empty() -> Self {
         Self(cell::Cell::new([L::NONE; 2]))
-    }
-
-    /// # Safety
-    /// Both ends delimit one valid chain in its original store, or both are absent.
-    pub(in crate::depot) const unsafe fn from_parts(head: L, tail: L) -> Self {
-        Self(cell::Cell::new([head, tail]))
     }
 
     pub fn head(&self) -> Option<L::Item> {
@@ -136,17 +137,6 @@ impl<L: depot::raw::Link> Cell<L> {
     pub fn append(proof: fifo::Joined<&Self, L>) {
         let (owner, head, tail, previous) = proof.into_inner();
         publish::<false, _>(&owner.0, head, tail, previous.is_none());
-    }
-}
-
-unsafe impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &mut Exclusive<L> {
-    unsafe fn advance(self, next: L) {
-        publish::<true, _>(
-            cell::Cell::from_mut(&mut self.0),
-            next,
-            L::NONE,
-            next == L::NONE,
-        );
     }
 }
 

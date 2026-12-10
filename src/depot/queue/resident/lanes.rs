@@ -1,4 +1,4 @@
-use std::{cell, convert::Infallible, marker, num};
+use std::{cell, convert::Infallible, marker, num, ops::ControlFlow};
 
 use crate::{
     alloc,
@@ -62,6 +62,18 @@ impl<W, L, G, P> Lanes<W, L, G, P> {
 
     pub fn is_draining(&self) -> bool {
         self.draining.get()
+    }
+
+    /// Reports whether draining has work and settles an empty drain.
+    pub fn drain_ready(&self) -> ControlFlow<()> {
+        if !self.is_draining() {
+            return ControlFlow::Break(());
+        }
+        if self.has_waiters() {
+            return ControlFlow::Continue(());
+        }
+        self.draining.set(false);
+        ControlFlow::Break(())
     }
 
     /// Takes the next value in drain order and ends draining at quiescence.

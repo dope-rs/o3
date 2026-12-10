@@ -21,13 +21,7 @@ pub enum Linked {}
 #[derive(Debug)]
 pub enum Head {}
 
-/// Ready holds and this lane is the active ring's front, proving its FIFO nonempty.
-/// Both memberships remain unchanged until the consuming removal.
-#[derive(Debug)]
-pub enum Active {}
-
 impl depot::raw::Sealed for Ready {}
 impl depot::raw::Sealed for Vacant {}
 impl depot::raw::Sealed for Linked {}
 impl depot::raw::Sealed for Head {}
-impl depot::raw::Sealed for Active {}

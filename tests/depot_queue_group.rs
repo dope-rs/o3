@@ -3,71 +3,18 @@ pub mod common;
 use core::iter;
 use std::{cell::Cell, mem, ptr};
 
-use common::alloc::system::Tracker;
-use o3::depot::{
-    array::Index,
-    capacity::Count,
-    queue::group::{self, Ledger, capacity, drain::Drain},
+use common::{alloc::system::Tracker, depot::queue::group::Owned as _};
+use o3::{
+    depot::{
+        array::Index,
+        capacity::Count,
+        queue::group::{self, Ledger, capacity, drain::Drain},
+    },
+    mem::slot::raw::Vacant,
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
-
-#[test]
-fn drains_only_owner_lane() {
-    let capacity = capacity::Count::try_from(8).expect("tagged capacity");
-    let mut ledger = Ledger::<usize, 2>::try_new(capacity).expect("ledger allocation");
-    for (owner, value) in [(1, 10), (2, 20), (1, 11), (3, 30), (1, 12)] {
-        assert!(
-            (ledger.push_back(Index::at::<0>(), owner, value)).is_ok(),
-            "required fixture outcome"
-        );
-    }
-    assert!(
-        (ledger.push_back(Index::at::<1>(), 1, 99)).is_ok(),
-        "required fixture outcome"
-    );
-    {
-        let (policy, front) = ledger
-            .select([(Index::at::<1>(), 17), (Index::at::<0>(), 29)])
-            .expect("queued front");
-        assert_eq!((policy, *front.get()), (17, 99));
-    }
-    let mut released = Vec::new();
-    {
-        let mut drain = Drain::new(&mut ledger, 1, Index::at::<0>()).expect("owner lane");
-        while let Some(item) = drain.next_entry() {
-            released.push(item.remove().into_inner());
-        }
-    }
-    assert_eq!(released, [10, 11, 12]);
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((2, 20)));
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((3, 30)));
-    assert!(ledger.pop_front(Index::at::<1>()) == Some((1, 99)));
-}
-#[test]
-fn restores_wire_position() {
-    let capacity = capacity::Count::try_from(4).expect("tagged capacity");
-    let mut ledger = Ledger::<usize, 1>::try_new(capacity).expect("ledger allocation");
-    Tracker::assert_idle(|| {
-        assert!(
-            (ledger.push_back(Index::at::<0>(), 7, 70)).is_ok(),
-            "required fixture outcome"
-        );
-        assert!(
-            (ledger.push_back(Index::at::<0>(), 8, 80)).is_ok(),
-            "required fixture outcome"
-        );
-        let (value, vacancy) = ledger
-            .bind_front(Index::at::<0>())
-            .map(group::Front::take)
-            .expect("the seeded front must resolve");
-        assert_eq!(value, 70);
-        vacancy.restore(value);
-        assert!(ledger.pop_front(Index::at::<0>()) == Some((7, 70)));
-        assert!(ledger.pop_front(Index::at::<0>()) == Some((8, 80)));
-    });
-}
 
 #[test]
 fn forgets_owner_vacancy() {
@@ -85,7 +32,7 @@ fn forgets_owner_vacancy() {
         assert_eq!(ledger.lane_len(lane), usize::from(expected.is_some()));
     }
     assert!(ledger.push_back(lane, 7, Box::new(30)).is_ok());
-    assert_eq!(ledger.pop_front(lane).map(|(_, value)| *value), Some(30));
+    assert_eq!(ledger.pop_front(lane, 7).map(|value| *value), Some(30));
 }
 
 #[test]
@@ -129,35 +76,67 @@ fn publishes_linked_batch() {
         (ledger.push_back(first, 9, 1)).is_ok(),
         "required fixture outcome"
     );
-    let mut places = [(first, None); 4];
+    let mut places = [None; 4];
     Tracker::assert_idle(|| {
-        let mut next = places.iter_mut();
-        group::Batch::new(&mut ledger)
+        let mut place = mem::MaybeUninit::uninit();
+        let mut bound = group::Batch::<_, _, 4>::new(&mut ledger)
             .expect("the prepared batch must be available")
-            .bind([(first, 9), (second, 2), (first, 9), (first, 3)])
-            .expect("the whole owner batch must bind")
-            .insert_with([2_u8, 3, 4, 5], |lane, value| {
-                *next.next().expect("one visit per slot") = (lane, Some(ptr::from_ref(value)));
-            });
+            .bind_in(
+                Vacant::new(&mut place),
+                [(first, 9), (second, 2), (first, 9), (first, 3)],
+            )
+            .expect("the whole owner batch must bind");
+        for (index, value) in [2, 3, 4, 5].into_iter().enumerate() {
+            let slot = unsafe { bound.get_mut().value_ptr(index) };
+            unsafe { slot.write(value) };
+            places[index] = Some(slot.as_ptr().cast_const());
+        }
+        unsafe { group::raw::Entry::publish_in(bound) };
     });
     let mut same = ledger.iter_owner(9, first);
     assert_eq!(same.next(), Some(&1));
     let rows = [
-        (first, same.next()),
-        (second, ledger.get(2, second)),
-        (first, same.next()),
-        (first, ledger.get(3, first)),
+        same.next(),
+        ledger.get(2, second),
+        same.next(),
+        ledger.get(3, first),
     ];
-    assert_eq!(
-        places,
-        rows.map(|(lane, slot)| (lane, slot.map(ptr::from_ref)))
-    );
-    assert!(ledger.pop_front(second) == Some((2, 3)));
-    for expected in [(9, 1), (9, 2), (9, 4), (3, 5)] {
-        assert!(ledger.pop_front(first) == Some(expected));
+    assert_eq!(places, rows.map(|slot| slot.map(ptr::from_ref)));
+    assert!(ledger.pop_front(second, 2) == Some(3));
+    for (owner, value) in [(9, 1), (9, 2), (9, 4), (3, 5)] {
+        assert!(ledger.pop_front(first, owner) == Some(value));
     }
     assert!(ledger.is_empty());
     assert_eq!(ledger.available(), 6);
+}
+
+#[test]
+fn publishes_owner_run() {
+    let cap = capacity::Count::try_from(4).expect("capacity");
+    let mut ledger = Ledger::<u8, 1>::try_new(cap).expect("ledger");
+    let lane = Index::at::<0>();
+    assert!(ledger.push_back(lane, 7, 1).is_ok());
+    assert!(ledger.push_back(lane, 8, 2).is_ok());
+    let mut place = mem::MaybeUninit::uninit();
+    let first = group::Batch::<_, 1, 2>::new(&mut ledger).expect("two slots");
+    drop(
+        first
+            .bind_in(Vacant::new(&mut place), [(lane, 9)])
+            .expect("new owner"),
+    );
+    let mut place = mem::MaybeUninit::uninit();
+    let next = group::Batch::<_, 1, 2>::new(&mut ledger).expect("returned slots");
+    let run = next
+        .bind_in(Vacant::new(&mut place), [(lane, 7)])
+        .expect("existing owner");
+    run.into_inner().insert([3, 4]);
+    assert_eq!(ledger.lane_len(lane), 4);
+    assert!(ledger.iter_owner(7, lane).copied().eq([1, 3, 4]));
+    for (owner, value) in [(7, 1), (8, 2), (7, 3), (7, 4)] {
+        assert_eq!(ledger.pop_front(lane, owner), Some(value));
+    }
+    assert!(ledger.get(9, lane).is_none());
+    assert_eq!(ledger.available(), 4);
 }
 
 #[test]
@@ -195,8 +174,8 @@ fn rolls_back_batch() {
     }
     for expected in [3, 7, 8, 9] {
         assert_eq!(
-            ledger.pop_front(lane).map(|(key, value)| (key, *value)),
-            Some((expected, expected)),
+            ledger.pop_front(lane, expected).map(|value| *value),
+            Some(expected),
         );
     }
 }
@@ -231,7 +210,7 @@ fn clears_owned_slots() {
             (ledger.push_back(Index::at::<0>(), key, key)).is_ok(),
             "required fixture outcome"
         );
-        assert!(ledger.pop_front(Index::at::<0>()) == Some((key, key)));
+        assert!(ledger.pop_front(Index::at::<0>(), key) == Some(key));
     }
     ledger.clear(|value| released.push(value.into_inner()));
     assert_eq!(released, keys, "clearing an empty ledger releases nothing");
@@ -256,7 +235,7 @@ fn commits_and_reuses_node() {
         (ledger.push_back(Index::at::<0>(), 8, 80)).is_ok(),
         "required fixture outcome"
     );
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((8, 80)));
+    assert!(ledger.pop_front(Index::at::<0>(), 8) == Some(80));
 }
 #[test]
 fn proves_capacity_domain() {
@@ -293,10 +272,9 @@ fn keeps_borrowed_address() {
         (ledger.push_back(Index::at::<0>(), 1, source.as_str())).is_ok(),
         "required fixture outcome"
     );
-    let (owner, retained) = ledger
-        .pop_front(Index::at::<0>())
+    let retained = ledger
+        .pop_front(Index::at::<0>(), 1)
         .expect("the borrowed front must resolve");
-    assert_eq!(owner, 1);
     assert_eq!(retained.as_ptr(), pointer);
     assert_eq!(retained, "lexical-owner");
 }
@@ -329,7 +307,7 @@ fn cancels_prepared_owners() {
     });
     assert_eq!(usage, (0, 0));
     for key in [0, 128, 129] {
-        assert!(ledger.pop_front(Index::at::<0>()) == Some((key, key)));
+        assert!(ledger.pop_front(Index::at::<0>(), key) == Some(key));
     }
     assert!(ledger.is_empty());
     assert!(
@@ -344,7 +322,7 @@ fn cancels_prepared_owners() {
         (ledger.push_back(Index::at::<0>(), 43, 43)).is_ok(),
         "required fixture outcome"
     );
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((43, 43)));
+    assert!(ledger.pop_front(Index::at::<0>(), 43) == Some(43));
 }
 #[test]
 fn preserves_sparse_lookup() {
@@ -439,7 +417,7 @@ fn drop_finishes_extraction() {
         (ledger.push_back(Index::at::<1>(), 8, 80)).is_ok(),
         "required fixture outcome"
     );
-    assert!(ledger.pop_front(Index::at::<1>()) == Some((8, 80)));
+    assert!(ledger.pop_front(Index::at::<1>(), 8) == Some(80));
 }
 #[test]
 fn cancels_owner_insertion() {
@@ -465,9 +443,9 @@ fn cancels_owner_insertion() {
             "required fixture outcome"
         );
         for key in &keys[..2] {
-            assert!(ledger.pop_front(Index::at::<0>()) == Some((*key, *key)));
+            assert!(ledger.pop_front(Index::at::<0>(), *key) == Some(*key));
         }
-        assert!(ledger.pop_front(Index::at::<0>()) == Some((keys[2], 99)));
+        assert!(ledger.pop_front(Index::at::<0>(), keys[2]) == Some(99));
         assert_eq!(ledger.available(), 3);
     }
     let capacity = capacity::Count::try_from(1).expect("tagged capacity");
@@ -484,5 +462,5 @@ fn cancels_owner_insertion() {
         (ledger.push_back(Index::at::<0>(), 8, 80)).is_ok(),
         "required fixture outcome"
     );
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((8, 80)));
+    assert!(ledger.pop_front(Index::at::<0>(), 8) == Some(80));
 }

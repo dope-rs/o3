@@ -1,6 +1,5 @@
 use o3::depot::{
-    self,
-    queue::links,
+    queue::links::{self, raw::Detached},
     raw::{Hooks as _, Node},
 };
 
@@ -13,8 +12,9 @@ fn ring_singleton_endpoints() {
         let ring = links::raw::Cycle::new();
         // SAFETY: both hooks are detached and belong to this reciprocal ring store.
         unsafe {
-            ring.push(hooks.as_slice(), first);
-            ring.push(hooks.as_slice(), second);
+            for (index, node) in [first, second].into_iter().zip(&hooks) {
+                ring.push(hooks.as_slice(), Detached::new(node.hook(), index));
+            }
         }
         let removed = [first, second][1 - slot];
         // SAFETY: the two-node ring is reciprocal and `removed` is its front or back.
@@ -43,7 +43,7 @@ fn retains_nonempty_head() {
         // SAFETY: each detached hook belongs to this exact reciprocal list plane.
         unsafe { hooks.link_raw(&list, index, hooks[index.get()].hook()) };
     }
-    assert_eq!(list.front(), Some(keys[2].get()));
+    assert!(!list.is_empty());
     // SAFETY: this original list still owns its initialized head without intervening mutation.
     let head = unsafe { list.front_key() };
     assert_eq!(head, keys[2]);
@@ -56,13 +56,15 @@ fn retains_nonempty_head() {
     assert_eq!(hooks[0].hook().prev_index(), Some(head));
     // SAFETY: removing the middle preserved this original head's membership.
     unsafe { hooks.unlink_raw(&list, hooks[head.get()].hook()) };
-    assert_eq!(list.front(), Some(keys[0].get()));
+    assert!(!list.is_empty());
+    assert_eq!(unsafe { list.front_key() }, keys[0]);
     // SAFETY: keys[1] is detached; keys[0] is the resulting reciprocal tail.
     unsafe {
         hooks.link_raw(&list, keys[1], hooks[keys[1].get()].hook());
         hooks.unlink_raw(&list, hooks[keys[0].get()].hook());
     }
-    assert_eq!(list.front(), Some(keys[1].get()));
+    assert!(!list.is_empty());
+    assert_eq!(unsafe { list.front_key() }, keys[1]);
     assert_eq!(hooks[1].hook().next_index(), None);
     // SAFETY: keys[1] is now this list's sole live member.
     unsafe { hooks.unlink_raw(&list, hooks[keys[1].get()].hook()) };
@@ -70,7 +72,7 @@ fn retains_nonempty_head() {
 }
 
 #[test]
-fn try_unpark_once() {
+fn parks_then_becomes_idle() {
     let index = links::Index::try_new(0).expect("parked ring index");
     let hooks = [0, 1].map(|index| Node::vacant((), index, u32::MAX));
     let chain = links::raw::Chain::<()>::new();
@@ -79,8 +81,11 @@ fn try_unpark_once() {
     // SAFETY: the hook is the sole reciprocal member of this chain.
     let vacant = unsafe { hooks.chain_unlink(&chain, index) };
     vacant.park();
-    assert!(hooks[0].hook().try_unpark(index).is_some());
-    assert!(hooks[0].hook().try_unpark(index).is_none());
+    let hook = hooks[0].hook();
+    let detached = hook.try_unpark(index).expect("parked");
+    assert!(hook.try_unpark(index).is_none());
+    detached.idle();
+    assert!(hook.is_vacant(index.get()));
 }
 
 #[test]
@@ -94,8 +99,8 @@ fn ring_progress() {
     let ring = links::raw::Cycle::new();
     // SAFETY: all hooks are detached and belong to this reciprocal ring store.
     unsafe {
-        for key in keys {
-            ring.push(hooks.as_slice(), key);
+        for (key, node) in keys.into_iter().zip(&hooks) {
+            ring.push(hooks.as_slice(), Detached::new(node.hook(), key));
         }
     }
     assert_eq!(ring.first(), Some(keys[0]));
@@ -115,16 +120,4 @@ fn ring_progress() {
     // SAFETY: the singleton head is the only live member.
     unsafe { ring.unlink::<true, 0>(hooks.as_slice(), keys[1]) };
     assert!(ring.is_empty());
-}
-
-#[test]
-fn parks_then_becomes_idle() {
-    let index = links::Index::try_new(3).expect("index");
-    let hook = links::Hook::new(index);
-    // SAFETY: this fresh local hook has no topology or other detached capability.
-    links::Detached::from_source(unsafe { depot::raw::Proof::new((&hook, index)) }).park();
-    let detached = hook.try_unpark(index).expect("parked");
-    assert!(hook.try_unpark(index).is_none());
-    detached.idle();
-    assert!(hook.is_vacant(index.get()));
 }

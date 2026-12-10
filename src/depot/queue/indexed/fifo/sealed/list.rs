@@ -5,7 +5,7 @@ use crate::depot::map::Entry;
 use crate::depot::{
     capacity,
     queue::{
-        indexed::{Live, Membership, exact, fifo, fifo::store},
+        indexed::{Live, Membership, exact, fifo::store},
         links,
     },
 };
@@ -93,14 +93,6 @@ const _: () = {
 };
 
 impl<T: Copy + Eq, I: crate::depot::raw::Compact> List<T, I> {
-    pub fn sweep(&mut self, limit: usize) -> fifo::Sweep<'_, Self> {
-        let left = limit.min(self.len());
-        fifo::Sweep {
-            owner: self,
-            remaining: left,
-        }
-    }
-
     pub fn try_entry(&mut self, index: I) -> Result<exact::Entry<'_, T, I>, exact::Bounds<I>> {
         let row = self
             .store
@@ -111,10 +103,6 @@ impl<T: Copy + Eq, I: crate::depot::raw::Compact> List<T, I> {
             })?;
         let index = row.position();
         Ok(exact::Entry { owner: self, index })
-    }
-
-    pub fn front(&self) -> Option<T> {
-        self.store.queue::<0>().front()
     }
 
     /// Removes the head while retaining its original physical-slot admission.

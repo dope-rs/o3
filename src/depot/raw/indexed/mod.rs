@@ -180,7 +180,7 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
         index: links::Index,
     ) -> key::Handle<Tag, MAX, links::Index> {
         let epoch = unsafe { self.metadata.add(index.get()).as_ref() }.generation;
-        key::Handle::from_index(index, epoch)
+        key::Handle::new(index, epoch)
     }
 
     /// # Safety
@@ -200,10 +200,7 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
         }
         let state = unsafe { self.state_mut() };
         let next = state.free;
-        meta.hook = H::new(
-            index,
-            (next != links::Index::END).then(|| unsafe { links::Index::new_raw(next) }),
-        );
+        meta.hook = H::new(index, links::Index::decode(next));
         state.free = index.raw();
         state.available += 1;
     }
@@ -239,15 +236,12 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
             slice::from_raw_parts(self.metadata.as_ptr(), self.state().initialized as usize)
         };
         let values = unsafe { self.values() };
-        for (index, meta) in metadata.iter().enumerate() {
-            // SAFETY: every visited metadata index belongs to the initialized prefix.
-            if meta
-                .hook
-                .is_linked(unsafe { links::Index::new_raw(index as u32) })
-            {
+        let count = metadata.len() as u32;
+        for (index, meta) in links::Index::positions(0..count).zip(metadata) {
+            if meta.hook.is_linked(index) {
                 // SAFETY: non-vacancy marks an initialized live value; each
                 // initialized index is visited exactly once during terminal drop.
-                unsafe { values.add(index).as_mut().assume_init_drop() };
+                unsafe { values.add(index.get()).as_mut().assume_init_drop() };
             }
         }
         // SAFETY: this owner retains the capacity admitted by its allocation recipe.

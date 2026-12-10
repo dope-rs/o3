@@ -144,12 +144,6 @@ impl<O: depot::raw::KeyOwner<P>, P, const LINKED: bool> Slot<O, P, LINKED> {
     }
 }
 
-impl<O: depot::raw::KeyOwner<P>, P> Slot<O, P> {
-    pub fn owner_mut(source: depot::raw::Proof<&mut Self, keyed::Exclusive>) -> &mut O {
-        &mut source.into_inner().owner
-    }
-}
-
 // SAFETY: a linked slot retains the owner's live, stable mapping of members in this plane.
 unsafe impl<
     O: depot::raw::KeyOwner<P, Fifo = keyed::Fifo<<O as depot::raw::KeyOwner<P>>::Key, P>>,

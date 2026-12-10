@@ -3,46 +3,14 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, collections::VecDeque, mem, num};
+use std::{cell::Cell, collections::VecDeque};
 
-use common::{Counted, Order, alloc::system::Tracker, depot::model::Lcg};
-use o3::depot::{
-    capacity::Count,
-    queue::ring::{self, inline},
+use common::{
+    Order,
+    alloc::system::Tracker,
+    depot::{model::Lcg, queue::ring::PushBack as _},
 };
-
-#[test]
-fn bounded_queues_are_fifo() {
-    let mut queue =
-        (ring::Fifo::try_new(Count::new(3))).expect("the three-slot FIFO ring must allocate");
-    assert!(queue.is_empty());
-    assert_eq!(queue.push_back(1), Ok(()));
-    assert_eq!(queue.push_back(2), Ok(()));
-    assert_eq!(queue.len(), 2);
-    assert!((&queue).into_iter().any(|value| value == &1));
-    assert_eq!(queue.pop_front(), Some(1));
-    assert!(!(&queue).into_iter().any(|value| value == &1));
-    assert_eq!(queue.push_back(3), Ok(()));
-    assert_eq!(queue.push_back(4), Ok(()));
-    assert!(queue.is_full());
-    assert_eq!(queue.len(), 3);
-    assert_eq!(queue.push_back(5), Err(5));
-    let full = queue.try_vacant();
-    assert!(
-        full.is_err_and(|full| (full.used(), full.capacity()) == (3, 3)),
-        "full reservation must retain its occupancy"
-    );
-    assert_eq!(queue.pop_front(), Some(2));
-    assert_eq!(queue.pop_front(), Some(3));
-    assert_eq!(queue.pop_front(), Some(4));
-    assert_eq!(queue.pop_front(), None);
-
-    queue
-        .try_vacant()
-        .expect("drained queue has a vacancy")
-        .push_back(6);
-    assert_eq!(queue.pop_front(), Some(6));
-}
+use o3::depot::{capacity::Count, queue::ring};
 
 #[test]
 fn reserves_pop_vacancy() {
@@ -98,6 +66,31 @@ fn mutates_wrapped_ranges() {
 }
 
 #[test]
+fn stops_wrapped_scan() {
+    let order = Cell::new(Some(0));
+    let mut queue = ring::Fifo::try_new(Count::new(6)).expect("ring capacity");
+    for value in 1..=8 {
+        queue.push_back(Order(&order, value)).expect("vacancy");
+        if value <= 3 {
+            drop(queue.pop_front());
+        }
+    }
+    Tracker::assert_idle(|| {
+        let mut scan = ring::raw::Scan::new(&mut queue);
+        scan.front().expect("fourth").keep();
+        scan.front().expect("fifth").discard();
+        let mut sixth = scan.front().expect("sixth");
+        sixth.get_mut().1 = 9;
+        sixth.keep();
+        scan.front().expect("seventh").discard();
+    });
+    assert_eq!(order.get(), Some(12357));
+    assert!((&queue).into_iter().map(|entry| entry.1).eq([8, 4, 9]));
+    drop(queue);
+    assert_eq!(order.get(), Some(12357849));
+}
+
+#[test]
 fn handles_zst_capacity() {
     let mut queue = (ring::Fifo::<()>::try_new(Count::MAX))
         .expect("the maximum-capacity ZST ring must be allocation-free");
@@ -131,12 +124,15 @@ fn matches_ring_model() {
             }
             1 => {
                 let value = state as u32;
-                let actual = fixed.vacant().map(|vacant| vacant.push_front(value));
+                let actual = fixed
+                    .try_vacant()
+                    .map(|vacant| vacant.push_front(value))
+                    .map_err(|full| full.capacity());
                 let want = if model.len() == 17 {
-                    None
+                    Err(17)
                 } else {
                     model.push_front(value);
-                    Some(())
+                    Ok(())
                 };
                 assert_eq!(actual, want);
             }
@@ -148,6 +144,15 @@ fn matches_ring_model() {
         assert_eq!(fixed.is_empty(), model.is_empty());
         assert_eq!(fixed.is_full(), model.len() == 17);
     }
+    for expected in model {
+        assert_eq!(fixed.pop_front(), Some(expected));
+    }
+    assert_eq!(fixed.pop_front(), None);
+    fixed
+        .try_vacant()
+        .expect("drained queue has a vacancy")
+        .push_back(6);
+    assert_eq!(fixed.pop_front(), Some(6));
 }
 
 #[test]
@@ -191,7 +196,7 @@ fn rejects_reservation() {
     let pool = pool.expect("empty allocation");
     let error = pool.try_reserve();
     assert!(
-        error.is_err_and(|error| (error.used(), error.capacity()) == (0, 0)),
+        error.is_err_and(|error| error.capacity() == 0),
         "empty domain"
     );
     assert!(pool.take_front().is_none());
@@ -206,18 +211,18 @@ fn retains_capacity() {
     let second = pool.try_reserve().expect("second reservation");
     let error = pool.try_reserve();
     assert!(
-        error.is_err_and(|error| (error.used(), error.capacity()) == (2, 2)),
+        error.is_err_and(|error| error.capacity() == 2),
         "leased capacity is unavailable"
     );
     assert!(pool.is_empty());
     second.push_back(2);
-    first.push_front(1);
+    first.push_back(1);
     let (value, lease) = pool.take_front().expect("first publication");
-    assert_eq!(value, 1);
+    assert_eq!(value, 2);
     assert_eq!(pool.len(), 1);
     assert!(pool.try_reserve().is_err());
     lease.push_back(value);
-    for expected in [2, 1] {
+    for expected in [1, 2] {
         let (value, lease) = pool.take_front().expect("publication order");
         assert_eq!(value, expected);
         lease.release();
@@ -243,23 +248,17 @@ fn rotates_reservations() {
         let (retained, lease) = pool.take_front().expect("retained front");
         assert_eq!(Some(retained), model.pop_front());
         Tracker::assert_idle(|| {
-            for step in 0..4096 {
+            for _ in 0..4096 {
                 let (value, slot) = pool.take_front().expect("queued front");
                 assert_eq!(Some(value), model.pop_front());
                 assert!(pool.try_reserve().is_err());
-                if step % 3 == 0 {
-                    slot.push_front(value);
-                    model.push_front(value);
-                } else {
-                    slot.push_back(value);
-                    model.push_back(value);
-                }
+                slot.push_back(value);
+                model.push_back(value);
             }
-            lease.push_front(retained);
+            lease.push_back(retained);
+            model.push_back(retained);
             assert_eq!(pool.len(), capacity as usize);
-            let (value, lease) = pool.take_front().expect("retained publication");
-            assert_eq!(value, retained);
-            lease.release();
+            assert!(pool.try_reserve().is_err());
         });
         while let Some((value, lease)) = pool.take_front() {
             assert_eq!(Some(value), model.pop_front());
@@ -305,108 +304,4 @@ fn drops_queued_values_once() {
         Tracker::begin()
     };
     assert_eq!(released.finish().deallocations, 1);
-}
-
-#[test]
-fn transfers_each_slot_once() {
-    let (pool, allocs) = Tracker::count(|| inline::Pool::<_, 3>::new([1, 2, 3]));
-    assert_eq!(allocs, 0);
-    let ((), allocs) = Tracker::count(|| {
-        for expected in 1..=3 {
-            let slot = (pool.try_acquire()).expect("each initial slot must be available");
-            assert_eq!(*slot.get(), expected);
-            slot.push_back(());
-        }
-        let full = pool.try_acquire();
-        assert!(
-            full.is_err_and(|full| full.capacity() == 3),
-            "queued slots cannot be acquired again"
-        );
-        for expected in 1..=3 {
-            let (mut slot, ()) = (pool.pop_front()).expect("pending slots retain FIFO order");
-            assert_eq!(*slot.get(), expected);
-            *slot.get_mut() += 10;
-            slot.release();
-        }
-        assert!(pool.is_empty());
-        assert!(pool.pop_front().is_none());
-        for expected in 11..=13 {
-            let slot = (pool.try_acquire()).expect("every released slot must be available");
-            assert_eq!(*slot.get(), expected);
-            slot.push_back(());
-        }
-        for turn in 0..4096 {
-            let (slot, ()) = (pool.pop_front()).expect("rotation stays nonempty");
-            assert_eq!(*slot.get(), 11 + turn % 3);
-            slot.push_back(());
-        }
-    });
-    assert_eq!(allocs, 0);
-}
-
-#[test]
-fn reserves_detached_slots() {
-    let pool = inline::Pool::<_, 2>::new([1, 2]);
-    let first = (pool.try_acquire()).expect("first slot exists");
-    let second = (pool.try_acquire()).expect("second slot exists");
-    assert!(pool.try_acquire().is_err());
-    assert!(pool.is_empty());
-    second.push_back(());
-    first.push_back(());
-    for expected in [2, 1] {
-        let (slot, ()) = (pool.pop_front()).expect("both detached slots were queued");
-        assert_eq!(*slot.get(), expected);
-        slot.release();
-    }
-}
-
-#[test]
-fn borrows_without_growth() {
-    let value = [1, 2, 3];
-    let pool = inline::Pool::<_, 1>::new([value.as_slice()]);
-    let slot = (pool.try_acquire()).expect("borrowed slot exists");
-    assert_eq!(*slot.get(), value.as_slice());
-    slot.release();
-    assert_eq!(
-        mem::size_of::<inline::Pool<usize, 64>>(),
-        132 * mem::size_of::<usize>()
-    );
-    assert!(!mem::needs_drop::<inline::Pool<usize, 64>>());
-}
-
-#[test]
-fn rejects_empty_pool() {
-    let pool = inline::Pool::<usize, 0>::new([]);
-    let full = pool.try_acquire();
-    assert!(
-        full.is_err_and(|full| full.capacity() == 0),
-        "zero-capacity pool has no slots"
-    );
-    assert!(pool.is_empty());
-    assert!(pool.pop_front().is_none());
-}
-
-#[test]
-fn drops_payloads_once() {
-    let drops = Cell::new(Some(0));
-    {
-        let pool = inline::Pool::<_, 3>::new([Counted(&drops), Counted(&drops), Counted(&drops)]);
-        let slot = (pool.try_acquire()).expect("first slot exists");
-        slot.push_back(());
-        let slot = (pool.try_acquire()).expect("second slot exists");
-        drop(slot);
-        assert_eq!(drops.get(), Some(0));
-    }
-    assert_eq!(drops.get(), Some(3));
-}
-
-#[test]
-fn retains_nonzero_payload() {
-    let pool = inline::Pool::<_, 1, num::NonZero<u32>>::new([17]);
-    let slot = (pool.try_acquire()).expect("initial slot");
-    slot.push_back(num::NonZero::<u32>::MIN);
-    let (slot, length) = (pool.pop_front()).expect("queued payload");
-    assert_eq!(length, num::NonZero::<u32>::MIN);
-    assert_eq!(*slot.get(), 17);
-    slot.release();
 }

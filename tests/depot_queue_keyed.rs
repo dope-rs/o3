@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::depot::queue::keyed::{Error, Slots};
+use common::depot::queue::keyed::Slots;
 use o3::depot::{self, capacity::Count, queue::indexed::keyed, raw::KeySource as _};
 
 #[test]
@@ -10,11 +10,7 @@ fn requeues_and_unlinks() {
     slots
         .try_seed::<false>(0..3)
         .expect("seed cursor must be vacant");
-    assert!(matches!(
-        slots.try_seed::<true>([1]),
-        Err(Error::Linked(key))
-            if key == Slots::initial(1)
-    ));
+    assert_eq!(slots.try_seed::<true>([1]), Err(Slots::initial(1)));
     assert!(slots.queues::<true>().fifo().is_empty());
 
     let cursor =
@@ -97,30 +93,5 @@ fn transfers_between_roots() {
             cursor.remove().release();
         }
         assert!(slots.queues::<false>().fifo().is_empty());
-    }
-}
-
-#[test]
-fn appends_whole_chains() {
-    for left in 0..=4 {
-        for right in 0..=4 {
-            let mut slots =
-                Slots::try_occupied(Count::new((left + right) as u32)).expect("fixture slots");
-            slots
-                .try_seed::<true>(0..left)
-                .expect("seed cursor must be vacant");
-            slots
-                .try_seed::<false>(left..left + right)
-                .expect("seed cursor must be vacant");
-            keyed::Fifo::append(slots.queues::<false>());
-            assert!(slots.queues::<false>().fifo().is_empty());
-            for index in 0..left + right {
-                let cursor = (keyed::Slot::front(slots.queues::<true>()))
-                    .expect("both chains retain all members");
-                assert!((cursor.key()) == (Slots::initial(index as u32)));
-                cursor.remove().release();
-            }
-            assert!(slots.queues::<true>().fifo().is_empty());
-        }
     }
 }

@@ -51,7 +51,7 @@ fn drops_pool_values_once() {
     {
         let plan = pool::Plan::new(2, 1).expect("one two-slot lane");
         let mut arena = pool::Lanes::<_, ()>::try_new(plan).expect("lane allocation");
-        let mut lane = arena.get_mut(0).expect("configured lane");
+        let mut lane = arena.try_bind_mut(0).expect("configured lane");
         for drops in &drops {
             lane.vacant()
                 .expect("available slot")

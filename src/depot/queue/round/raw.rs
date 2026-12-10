@@ -14,7 +14,7 @@ use crate::{
 
 type Value<T> = depot::raw::Node<Cell<Option<T>>>;
 type Track = depot::raw::Node<links::raw::Chain>;
-type Place<'a, T, const G: usize, const N: usize> = values::Snapshot<'a, T, G, values::Place, N>;
+type Place<'a, T, const G: usize, const N: usize> = values::Snapshot<'a, T, G, N>;
 
 /// Borrowed projections of one resident lane. Mutation requires a complete source proof.
 #[derive(Debug)]
@@ -30,42 +30,35 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
     pub fn insert(source: depot::raw::Proof<(Self, links::Index), phase::Vacant>) {
         let (lane, index) = source.into_inner();
         // SAFETY: the source retains the exact exclusively vacant resident hook.
-        let vacant = unsafe { links::Detached::new(lane.hooks.hook_raw(index), index) };
+        let vacant = unsafe { links::raw::Detached::new(lane.hooks.hook_raw(index), index) };
         // SAFETY: the same source retains its detached resident and reciprocal destination.
         unsafe { lane.push(vacant) };
     }
 
     /// # Safety
     /// The detached resident belongs to this store and its destination is reciprocal.
-    pub(in crate::depot::queue) unsafe fn push(self, vacant: links::Detached<'a>) {
+    pub(in crate::depot::queue) unsafe fn push(self, vacant: links::raw::Detached<'a>) {
         if let links::raw::Insertion::First = unsafe { self.entries.push(self.hooks, vacant) } {
             // SAFETY: the empty lane was absent from its active ring.
-            unsafe { self.active.push(self.lanes, self.index) };
+            unsafe {
+                let lane = links::raw::Detached::new(self.lanes.hook_raw(self.index), self.index);
+                self.active.push(self.lanes, lane);
+            }
         }
     }
 
     pub fn remove(
         source: depot::raw::Proof<(Self, links::Index), phase::Linked>,
-    ) -> links::Detached<'a> {
+    ) -> links::raw::Detached<'a> {
         let (lane, index) = source.into_inner();
         // SAFETY: the source retains this resident's exact reciprocal membership.
         let hook = unsafe { lane.hooks.hook_raw(index) };
         unsafe { lane.detach::<false, false, false>(index, hook) }
     }
 
-    pub fn active<const ROTATE: bool>(
-        source: depot::raw::Proof<Self, phase::Active>,
-    ) -> links::Detached<'a> {
-        let lane = source.into_inner();
-        // SAFETY: active-front membership proves this exact lane remains nonempty.
-        let index = unsafe { lane.entries.front_key() };
-        let hook = unsafe { lane.hooks.hook_raw(index) };
-        unsafe { lane.detach::<true, true, ROTATE>(index, hook) }
-    }
-
     pub fn head<const ROTATE: bool>(
         source: depot::raw::Proof<(Self, links::Index), phase::Head>,
-    ) -> links::Detached<'a> {
+    ) -> links::raw::Detached<'a> {
         let (lane, index) = source.into_inner();
         // SAFETY: Head retains the exact FIFO front through this consuming commit.
         let hook = unsafe { lane.hooks.hook_raw(index) };
@@ -83,7 +76,7 @@ impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, 
         self,
         index: links::Index,
         hook: &'a links::Hook,
-    ) -> links::Detached<'a> {
+    ) -> links::raw::Detached<'a> {
         let (vacant, last) = unsafe {
             self.entries
                 .detach_hook::<FRONT, 0, _>(self.hooks, index, hook)
@@ -188,7 +181,7 @@ impl<'p, 'a, T: Copy, const G: usize, const N: usize> Entry<'p, 'a, T, G, N> {
             unsafe { Join::values(owner, source).detach::<false, false, false>(index, hook) }
         } else {
             // SAFETY: this initialized resident is detached from every lane.
-            unsafe { links::Detached::new(hook, index) }
+            unsafe { links::raw::Detached::new(hook, index) }
         };
         // SAFETY: the placement admits its destination in the same owner as the resident.
         unsafe { Join::values(owner, lane).push(vacant) };
@@ -198,27 +191,11 @@ impl<'p, 'a, T: Copy, const G: usize, const N: usize> Entry<'p, 'a, T, G, N> {
 
 /// The initialized front retained by one lane or active group.
 pub struct Head<'a, T: Copy, const G: usize, const N: usize = 0, const ACTIVE: bool = false> {
-    pub(super) owner: &'a values::Values<T, G, N>,
-    pub(super) position: round::Position,
+    owner: &'a values::Values<T, G, N>,
+    position: round::Position,
 }
 
-impl<'a, T: Copy, const G: usize, const N: usize, const ACTIVE: bool> Head<'a, T, G, N, ACTIVE> {
-    pub(super) fn resolve(
-        snapshot: values::Snapshot<'a, T, G, values::Turn<ACTIVE>, N>,
-    ) -> Option<Self> {
-        let owner = snapshot.owner;
-        let position = snapshot.position;
-        // SAFETY: the snapshot retains lane admission even when its selected front changes.
-        let lane = unsafe { resident::raw::View::new(owner.block.tail(), position.lane) };
-        (lane.first() == Some(position.index)
-            && (!ACTIVE || owner.groups[position.lane.get() % G].first() == Some(position.lane)))
-        .then_some(Self { owner, position })
-    }
-
-    pub const fn index(&self) -> usize {
-        self.position.index.get()
-    }
-
+impl<T: Copy, const G: usize, const N: usize, const ACTIVE: bool> Head<'_, T, G, N, ACTIVE> {
     fn node(&self) -> &Value<T> {
         // SAFETY: this head retains its physical resident in the original allocation.
         unsafe { resident::raw::View::new(self.owner.block.as_ref(), self.position.index) }
@@ -253,7 +230,7 @@ impl<'a, T: Copy, const G: usize, const N: usize> Head<'a, T, G, N> {
     }
 
     pub fn rotate(&mut self) {
-        // SAFETY: this retained FIFO front and its lane stay in their original stores.
+        // SAFETY: the retained exclusive owner keeps both the FIFO and its active lane live.
         let lane = unsafe { Join::values(self.owner, self.position.lane) };
         let next = unsafe {
             lane.entries
@@ -265,10 +242,12 @@ impl<'a, T: Copy, const G: usize, const N: usize> Head<'a, T, G, N> {
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> Head<'a, T, G, N, true> {
-    pub(super) fn active(group: &values::Group<'a, T, G, N>) -> Option<Self> {
-        let owner = group.owner;
-        let lane = group.ring.first()?;
-        // SAFETY: the active ring names an admitted nonempty FIFO until this immediate selection.
+    pub(super) fn active<const GROUP: usize>(
+        owner: &'a mut values::Values<T, G, N>,
+    ) -> Option<Self> {
+        const { assert!(GROUP < G, "group") };
+        let lane = owner.groups[GROUP].first()?;
+        // SAFETY: the group contains only nonempty lanes, and the exclusive owner retains this head.
         let index = unsafe { resident::raw::View::new(owner.block.tail(), lane).front_key() };
         Some(Self {
             owner,

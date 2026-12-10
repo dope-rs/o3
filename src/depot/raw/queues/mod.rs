@@ -1,11 +1,9 @@
 pub(in crate::depot) use block::QueueBlock;
 
-use std::{cell, mem};
-
 use crate::{
     alloc::array,
     depot::{
-        arena::{self, linked::fifo},
+        arena::linked::fifo,
         queue::{
             indexed::{fifo::store, lanes},
             links, pool, tagged,
@@ -14,12 +12,6 @@ use crate::{
 };
 
 mod block;
-
-#[repr(C)]
-pub(in crate::depot) struct Fields<K, Q, P> {
-    pub(in crate::depot) key: cell::UnsafeCell<mem::MaybeUninit<K>>,
-    pub(in crate::depot) payload: cell::UnsafeCell<mem::MaybeUninit<arena::raw::Value<Q, P>>>,
-}
 
 pub(in crate::depot) struct QueueSlot<S> {
     pub(in crate::depot) queue: fifo::Fifo,

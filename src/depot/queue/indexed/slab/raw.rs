@@ -186,6 +186,27 @@ fn endpoint<const N: usize>(lane: Index<N>) -> NonZero<u32> {
     unsafe { links::Index::new_usize(lane.index()) }.endpoint()
 }
 
+/// # Safety
+/// The first index and each remaining index own distinct initialized reservations.
+pub(in crate::depot::queue) unsafe fn publish<
+    const FRONT: bool,
+    T,
+    Tag,
+    const MAX: u32,
+    const N: usize,
+    C: depot::raw::Count,
+>(
+    core: &mut Slab<T, Tag, MAX, tagged::raw::Hook, N, C>,
+    lane: Index<N>,
+    first: links::Index,
+    rest: &[links::Index],
+) -> links::Index {
+    let hook = unsafe { depot::raw::TagStore::hook(core, first) };
+    let last = unsafe { hook.link::<FRONT, _>(core, endpoint(lane), first, rest) };
+    unsafe { core.block.state_mut() }.len += 1 + rest.len() as u32;
+    last
+}
+
 impl<'a, T, Tag, const MAX: u32, const N: usize, C: depot::raw::Count>
     Slot<'a, T, Tag, MAX, tagged::raw::Hook, N, C>
 {
@@ -338,11 +359,9 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: depot::raw::Count, P: phase:
         self,
         lane: Index<N>,
     ) -> Slot<'a, T, Tag, MAX, tagged::raw::Hook, N, C> {
-        let hook = unsafe { depot::raw::TagStore::hook(&*self.core, self.index) };
-        unsafe {
-            hook.push::<FRONT, _>(&*self.core, endpoint(lane), self.index);
-            self.published()
-        }
+        let (core, index) = self.into_owner();
+        unsafe { publish::<FRONT, _, _, MAX, N, _>(core, lane, index, &[]) };
+        Slot { core, index }
     }
 }
 

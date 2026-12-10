@@ -23,12 +23,6 @@ pub struct Slots {
     target: Fifo<key::Handle>,
 }
 
-#[derive(Debug)]
-pub enum Error {
-    Bounds { index: usize, capacity: usize },
-    Linked(key::Handle),
-}
-
 impl Slots {
     pub fn initial(index: u32) -> key::Handle {
         key::Handle::from_parts(key::Parts::new(index, key::Generation::MIN))
@@ -50,15 +44,12 @@ impl Slots {
     pub fn try_seed<const REVERSE: bool>(
         &mut self,
         indices: impl IntoIterator<Item = usize>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), key::Handle> {
         let mut queues = self.queues::<REVERSE>();
         for index in indices {
-            let node = queues.slots.get(index).ok_or(Error::Bounds {
-                index,
-                capacity: queues.slots.len(),
-            })?;
+            let node = &queues.slots[index];
             if node.link.is_linked(node.key) {
-                return Err(Error::Linked(node.key));
+                return Err(node.key);
             }
             // SAFETY: the checked node is canonically detached in this exact root.
             let vacant = keyed::Slot::<_, (), false>::from_source(unsafe {
@@ -177,18 +168,5 @@ unsafe impl<const LINKED: bool> depot::raw::KeyFinish<LINKED> for Selected<'_> {
 
     unsafe fn finish(self) -> Self::Output {
         self
-    }
-}
-
-// SAFETY: Queues owns disjoint FIFO loans and their one initialized node set.
-unsafe impl depot::raw::KeyJoin for Queues<'_> {
-    fn target(&self) -> &Fifo<key::Handle> {
-        self.target
-    }
-
-    fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
-        let (owner, index) = live.into_inner();
-        // SAFETY: the join owns this initialized endpoint in its pair of queues.
-        &unsafe { owner.project_node(index) }.link
     }
 }

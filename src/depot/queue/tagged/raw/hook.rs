@@ -69,14 +69,40 @@ impl Hook {
         endpoint: NonZero<u32>,
         index: links::Index,
     ) {
+        unsafe { self.link::<FRONT, _>(store, endpoint, index, &[]) };
+    }
+
+    /// # Safety
+    /// The first hook and the remaining indices are distinct initialized
+    /// vacancies in this exact store. The endpoint retains the destination.
+    pub(in crate::depot::queue) unsafe fn link<const FRONT: bool, S: depot::raw::TagStore>(
+        &self,
+        store: &S,
+        endpoint: NonZero<u32>,
+        first: links::Index,
+        rest: &[links::Index],
+    ) -> links::Index {
+        let (mut last, mut hook) = (first, self);
+        for &index in rest {
+            let next = unsafe { store.hook(index) };
+            hook.next.set(index.raw());
+            next.previous.set(last.raw());
+            (last, hook) = (index, next);
+        }
         let lane = (u32::MAX - endpoint.get()) as usize;
         let head = unsafe { store.heads().as_ref().get_unchecked(lane) };
         let adjacent = tagged::raw::Head::adjacent::<FRONT>(head)
             .map(|index| (index, unsafe { store.hook(index) }.parts()));
         unsafe {
-            self.parts()
-                .push::<FRONT, _>(head, index, endpoint.get(), adjacent);
+            depot::raw::EndpointHook::splice::<FRONT, _>(
+                head,
+                (first, &self.previous),
+                (last, &hook.next),
+                endpoint.get(),
+                adjacent,
+            );
         }
+        last
     }
 
     /// # Safety

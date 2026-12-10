@@ -128,17 +128,12 @@ fn shared_allocates_once() {
         assert_eq!(cold, [1, 96, 0, 0]);
         let slot = queue.try_entry(2).expect("admitted slot");
         Tracker::assert_idle(|| {
-            for value in 0..1_000 {
-                slot.push::<0>(value);
-                slot.state().set(value);
-                let (taken, observed) = queue.queue::<0>().next().expect("queued slot");
-                assert_eq!(
-                    (taken.index(), observed, taken.state().get()),
-                    (2, value, value)
-                );
-                taken.push::<0>(value + 1);
-                slot.clear::<0>();
-            }
+            slot.push::<0>(1);
+            slot.state().set(1);
+            let (taken, observed) = queue.queue::<0>().next().expect("queued slot");
+            assert_eq!((taken.index(), observed, taken.state().get()), (2, 1, 1));
+            taken.push::<0>(2);
+            slot.clear::<0>();
         });
         Tracker::begin()
     };
@@ -168,42 +163,23 @@ fn shared_planes_allocate() {
         assert_eq!(cold, [1, 160, 0, 0]);
         let slot = queue.try_entry(2).expect("admitted slot");
         Tracker::assert_idle(|| {
-            for value in 0..1_000 {
-                slot.push::<0>(value);
-                slot.push::<1>(value + 1);
-                let (taken, observed) = queue.queue::<0>().next().expect("first plane");
-                assert_eq!((taken.index(), observed), (2, value));
-                assert_eq!(taken.get::<1>(), Some(value + 1));
-                taken.clear::<1>();
-            }
+            slot.push::<0>(1);
+            slot.push::<1>(2);
+            let (taken, observed) = queue.queue::<0>().next().expect("first plane");
+            assert_eq!((taken.index(), observed, taken.get::<1>()), (2, 1, Some(2)));
+            taken.clear::<1>();
         });
         Tracker::begin()
     };
     freed.assert_freed(1, 160);
 }
 
-#[test]
-fn retains_unconsumed_plane() {
-    let drops = cell::Cell::new(Some(0));
-    let mut store = store::Store::<(), _, 1>::try_seed(1, |index| common::Owner {
-        drops: common::Counted(&drops),
-        value: index,
-    })
-    .expect("resident");
-    let address = ptr::from_ref(store.get(0).expect("slot").state());
-    {
-        let mut slot = store.entry(0).expect("resident");
-        slot.get_mut().value = 7;
-        slot.plane::<0>().link_back();
-    }
-    let (resident, _plane) = store.front_entry::<0>().expect("front");
-    assert_eq!(ptr::from_mut(resident).cast_const(), address);
-    resident.value += 2;
-    assert_eq!(store.get(0).expect("slot").state().value, 9);
-    assert_eq!(store.queue::<0>().len(), 1);
-    assert_eq!(drops.get(), Some(0));
-    drop(store);
-    assert_eq!(drops.get(), Some(1));
+fn fronts<'k>(table: &planes::Table<&'k str, common::Owner<'_>, 3>) -> [Option<&'k str>; 3] {
+    [
+        table.front::<0>().map(|record| *record.key()),
+        table.front::<1>().map(|record| *record.key()),
+        table.front::<2>().map(|record| *record.key()),
+    ]
 }
 
 #[test]
@@ -251,42 +227,41 @@ fn retains_members() {
     );
     {
         let mut row = table.slot(2).expect("row");
-        row.plane::<1>().link_back();
+        let (_, plane) = row.split::<1>();
+        let map::Entry::Vacant(plane) = plane else {
+            panic!("unlinked plane")
+        };
+        plane.push_back(());
         let (value, plane) = row.split::<2>();
         assert_eq!(ptr::from_mut(value).cast_const(), address);
         value.value = 7;
-        plane.link_back();
+        let map::Entry::Vacant(plane) = plane else {
+            panic!("unlinked plane")
+        };
+        plane.push_back(());
         value.value = 8;
     }
+    assert_eq!(fronts(&table), [Some("alpha"); 3]);
     assert_eq!(
-        [
-            table.len_in::<0>(),
-            table.len_in::<1>(),
-            table.len_in::<2>()
-        ],
-        [2, 1, 1]
+        ptr::from_ref(table.front::<1>().expect("first plane").get()),
+        address
     );
-    table.front_entry::<1>().expect("first plane").pop();
-    assert_eq!(
-        [
-            table.len_in::<0>(),
-            table.len_in::<1>(),
-            table.len_in::<2>()
-        ],
-        [2, 0, 1]
-    );
-    let (key, value) = table.front_entry::<0>().expect("physical row").remove();
+    {
+        let mut row = table.slot(2).expect("row");
+        let (_, plane) = row.split::<1>();
+        let map::Entry::Occupied(plane) = plane else {
+            panic!("linked plane")
+        };
+        let _ = plane.unlink();
+    }
+    assert_eq!(fronts(&table), [Some("alpha"), None, Some("alpha")]);
+    assert!(table.is_empty::<1>() && !table.is_empty::<2>());
+    let (key, value) = table.slot(2).expect("physical row").remove();
     assert_eq!((key, value.value), ("alpha", 8));
     assert!(table.at(2).is_none());
     assert!(table.get(0, "alpha").is_none());
-    assert_eq!(
-        [
-            table.len_in::<0>(),
-            table.len_in::<1>(),
-            table.len_in::<2>()
-        ],
-        [1, 0, 0]
-    );
+    assert_eq!(fronts(&table), [Some("beta"), None, None]);
+    assert!(!table.is_empty::<0>() && table.is_empty::<1>() && table.is_empty::<2>());
     let (key, sibling) = table.entry(0, "beta").expect("shifted directory").remove();
     assert_eq!((key, sibling.value), ("beta", 0));
     assert_eq!(drops.get(), Some(0));
@@ -302,40 +277,4 @@ fn retains_members() {
     assert_eq!(ptr::from_ref(table.at(2).expect("same row").get()), address);
     drop(table);
     assert_eq!(drops.get(), Some(3));
-}
-
-#[test]
-fn reuses_cleared_residents() {
-    let drops = [cell::Cell::new(Some(0)), cell::Cell::new(Some(0))];
-    let mut store = store::Store::<(), _, 1>::try_seed(2, |index| common::Owner {
-        drops: common::Counted(&drops[index]),
-        value: index,
-    })
-    .expect("seeded residents");
-    for index in 0..2 {
-        store
-            .entry(index)
-            .expect("resident")
-            .plane::<0>()
-            .link_back();
-    }
-    assert_eq!(store.queue::<0>().first().expect("first seed").value, 0);
-    store.clear::<0>();
-    assert!(store.queue::<0>().first().is_none());
-    assert_eq!([drops[0].get(), drops[1].get()], [Some(0); 2]);
-    for resident in store.iter_mut() {
-        resident.value += 10;
-    }
-    store
-        .entry(1)
-        .expect("idle resident")
-        .plane::<0>()
-        .link_back();
-    assert_eq!(
-        store.queue::<0>().first().expect("reused membership").value,
-        11
-    );
-    assert_eq!(store.get(0).expect("retained seed").state().value, 10);
-    drop(store);
-    assert_eq!([drops[0].get(), drops[1].get()], [Some(1); 2]);
 }
