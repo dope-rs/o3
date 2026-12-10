@@ -16,7 +16,10 @@ fn retains_owned_key() {
     }
     .expect("vacant");
     vacant.insert(3, 5);
-    assert_eq!(map.get(&Aligned(17)), Some(&5));
+    assert_eq!(
+        map.occupied(&Aligned(17)).map(|entry| *entry.get()),
+        Some(5)
+    );
 
     let (key, cause) = map.try_entry(Aligned(23)).err().expect("full").into_parts();
     assert_eq!(key.0, 23);

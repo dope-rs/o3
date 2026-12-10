@@ -48,17 +48,16 @@ pub unsafe trait Source: Sized {
     /// The caller retains this root's initialized-prefix/reverse-map bijection.
     /// It admits the absent value and one spare position below u32::MAX.
     unsafe fn append(&mut self, value: Self::Value) -> usize {
-        let owner = self;
-        let position = owner.len() as usize;
-        unsafe { *owner.len_mut() = position as u32 + 1 };
+        let position = self.len() as usize;
+        unsafe { *self.len_mut() = position as u32 + 1 };
         let mut hole = heap::raw::Hole {
-            owner,
-            value,
+            owner: self,
+            value: &value,
             position,
         };
-        unsafe { hole.up::<false>(position) };
+        unsafe { hole.up() };
         let position = hole.position;
-        unsafe { hole.commit::<true>() };
+        unsafe { self.write::<true>(position, value) };
         position
     }
 
@@ -70,33 +69,32 @@ pub unsafe trait Source: Sized {
         position: usize,
         value: Self::Value,
     ) -> (usize, Self::Value) {
-        let owner = self;
         let order = if UPDATE {
-            unsafe { owner.direction(position, &value) }
+            unsafe { self.direction(position, &value) }
         } else {
             cmp::Ordering::Equal
         };
-        let old = unsafe { owner.read::<false>(position) };
-        let len = owner.len() as usize;
+        let old = unsafe { self.read::<false>(position) };
+        let len = self.len() as usize;
         let mut hole = heap::raw::Hole {
-            owner,
-            value,
+            owner: self,
+            value: &value,
             position,
         };
         if UPDATE {
             match order {
-                cmp::Ordering::Less => unsafe { hole.up::<false>(len) },
-                cmp::Ordering::Greater => unsafe { hole.down::<false>(len) },
+                cmp::Ordering::Less => unsafe { hole.up() },
+                cmp::Ordering::Greater => unsafe { hole.down(len) },
                 cmp::Ordering::Equal => {}
             }
         } else {
-            unsafe { hole.repair::<false>(len) };
+            unsafe { hole.repair(len) };
         }
         let end = hole.position;
         if !UPDATE || end != position {
-            unsafe { hole.commit::<true>() };
+            unsafe { self.write::<true>(end, value) };
         } else {
-            unsafe { hole.commit::<false>() };
+            unsafe { self.write::<false>(end, value) };
         }
         (end, old)
     }
@@ -105,25 +103,28 @@ pub unsafe trait Source: Sized {
     /// The caller retains this root's initialized-prefix/reverse-map bijection and
     /// this position is its initialized heap member.
     unsafe fn remove(&mut self, position: usize) -> Self::Value {
-        let owner = self;
-        let tail = (owner.len() - 1) as usize;
-        let value = unsafe { owner.read::<true>(position) };
-        if position == tail {
-            unsafe { *owner.len_mut() = tail as u32 };
-            return value;
+        let value = unsafe { self.read::<true>(position) };
+        unsafe { self.close_hole(position) };
+        value
+    }
+
+    /// # Safety
+    /// The caller has just removed the member at `position` with `read::<true>`.
+    unsafe fn close_hole(&mut self, position: usize) {
+        let tail = (self.len() - 1) as usize;
+        if position != tail {
+            let mut hole = heap::raw::Hole {
+                owner: self,
+                value: tail,
+                position,
+            };
+            // SAFETY: the tail remains initialized outside the active tree until its final move.
+            unsafe {
+                hole.repair(tail);
+                hole.shift(tail);
+            }
         }
-        let mut hole = heap::raw::Hole {
-            owner,
-            value,
-            position,
-        };
-        // SAFETY: the tail stays initialized outside the active tree until its final move.
-        unsafe {
-            hole.repair::<true>(tail);
-            hole.shift(tail);
-            *hole.owner.len_mut() = tail as u32;
-        }
-        hole.value
+        unsafe { *self.len_mut() = tail as u32 };
     }
 }
 
@@ -161,12 +162,11 @@ unsafe impl<K: crate::depot::raw::Address, P: Ord, R, C: alloc::raw::Extent, X, 
 
     unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> Self::Value {
         let (_, values, reverse) = self.parts_mut();
-        let value = unsafe { values.get_unchecked_mut(position) };
+        let value = unsafe { values.get_unchecked(position).assume_init_read() };
         if REMOVE {
-            let index = unsafe { value.assume_init_ref() }.0;
-            unsafe { *reverse.get_unchecked_mut(index.index()) = u32::MAX };
+            unsafe { *reverse.get_unchecked_mut(value.0.index()) = u32::MAX };
         }
-        unsafe { value.assume_init_read() }
+        value
     }
 
     unsafe fn shift(&mut self, source: usize, target: usize) {

@@ -150,7 +150,9 @@ impl<K, V, const N: usize> Table<K, V, N> {
         }
         // SAFETY: the same Plan bounds physical rows and live directory members.
         // This vacant row proves nonzero capacity and a spare directory bucket.
-        match unsafe { map::raw::spare(self, hash, |stored| stored.as_ref() == key.as_ref()) } {
+        match unsafe {
+            map::raw::spare::<_, 0>(self, hash, |stored| stored.as_ref() == key.as_ref())
+        } {
             map::Entry::Vacant(place) => Ok(Vacant {
                 place: place.with_phase(hash),
                 index: position,

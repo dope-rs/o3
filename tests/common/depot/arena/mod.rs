@@ -25,12 +25,6 @@ impl Drop for Resident<'_> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Failure {
-    pub code: u32,
-    pub observed: u64,
-}
-
 pub struct Item {
     pub id: u8,
     pub revision: u64,

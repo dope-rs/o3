@@ -1,4 +1,4 @@
-use std::{borrow::Borrow, mem, ptr};
+use std::{mem, ptr};
 
 use crate::{alloc, depot::map};
 
@@ -137,31 +137,6 @@ impl<P> Table<P> {
         let (owner, bucket) = entry.into_parts();
         // SAFETY: the retained owner admitted this occupied bucket in its own table.
         unsafe { owner.table().payload(&bucket) }
-    }
-
-    /// # Safety
-    /// The unchanged directory retains at least one initialized payload.
-    pub(in crate::depot::map) unsafe fn minimum<K: Ord + ?Sized>(&self) -> map::raw::Occupied
-    where
-        P: Borrow<K>,
-    {
-        let mut index = 0;
-        // SAFETY: an occupied bucket exists before the retained directory ends.
-        while !unsafe { self.directory.is_occupied(index) } {
-            index += 1;
-        }
-        let mut selected = unsafe { map::raw::Occupied::new(index) };
-        for index in index + 1..self.directory.controls.len() {
-            if unsafe { self.directory.is_occupied(index) } {
-                let bucket = unsafe { map::raw::Occupied::new(index) };
-                let value = <P as Borrow<K>>::borrow(unsafe { self.payload(&bucket) });
-                let minimum = <P as Borrow<K>>::borrow(unsafe { self.payload(&selected) });
-                if value < minimum {
-                    selected = bucket;
-                }
-            }
-        }
-        selected
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &P> {
