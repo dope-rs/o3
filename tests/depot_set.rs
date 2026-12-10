@@ -40,10 +40,20 @@ fn projects_retained_rows() {
 #[test]
 fn planes_are_independent() {
     let domain = Domain::<claim::Key<'static>, u16>::try_new(257).expect("fixture capacity");
-    let (result, counts) = Tracker::measure(|| State::try_new(domain, [Fill::Empty; 5]));
+    let (result, counts) = Tracker::measure(|| State::try_new(domain, [Fill::Full; 5]));
     let mut sets = result.expect("the five 257-key planes must allocate");
     assert_eq!(counts[0], 1);
-    let row = sets.try_entry(Ordinal::new(3)).expect("in-domain row");
+    let row = sets.try_entry(Ordinal::new(256)).expect("last row");
+    sets.clear();
+    for id in [
+        Id::at::<0>(),
+        Id::at::<1>(),
+        Id::at::<2>(),
+        Id::at::<3>(),
+        Id::at::<4>(),
+    ] {
+        assert!(sets.is_empty(id));
+    }
     row.set(Id::at::<0>());
     row.set(Id::at::<1>());
     assert!(!sets.get::<0>().is_empty());
@@ -51,15 +61,19 @@ fn planes_are_independent() {
     Tracker::assert_idle(|| {
         {
             let claim = Entry::take_front(&mut sets, Id::at::<0>()).expect("first member");
-            assert_eq!(claim.index().raw(), 3);
+            assert_eq!(claim.index().raw(), 256);
             claim.restore();
         }
         assert!(!sets.get::<0>().is_empty());
         let claim = Entry::take_front(&mut sets, Id::at::<0>()).expect("restored member");
-        assert_eq!(claim.index().raw(), 3);
+        assert_eq!(claim.index().raw(), 256);
     });
     assert!(sets.get::<0>().is_empty());
-    assert!(!sets.get::<1>().is_empty());
+    let entry = sets
+        .take_from(Id::at::<1>(), Ordinal::new(0))
+        .expect("independent plane");
+    assert_eq!(entry.index().raw(), 256);
+    assert!(sets.get::<1>().is_empty());
 }
 
 #[test]
@@ -81,14 +95,12 @@ fn restore_progress() {
     let claim = Entry::take_front(&mut sets, Id::at::<0>()).expect("next member");
     assert_eq!(claim.index().raw(), 1);
     assert!(
-        sets.get::<0>()
-            .pop_from(Ordinal::new(2))
+        sets.take_from(Id::at::<0>(), Ordinal::new(2))
             .map(|entry| entry.index().raw())
             == Some(2)
     );
     assert!(
-        sets.get::<0>()
-            .pop_from(Ordinal::new(2))
+        sets.take_from(Id::at::<0>(), Ordinal::new(2))
             .map(|entry| entry.index().raw())
             == Some(0)
     );
@@ -156,8 +168,7 @@ fn retains_rows() {
         entry.clear(Id::at::<2>());
         entry.set(Id::at::<2>());
         let taken = planes
-            .get::<2>()
-            .pop_from(Ordinal::new(64))
+            .take_from(Id::at::<2>(), Ordinal::new(64))
             .expect("retained membership");
         assert_eq!(taken.index().raw(), 64);
         let row = taken.into_entry();
@@ -170,8 +181,7 @@ fn retains_rows() {
     assert!(planes.get::<2>().is_empty());
     assert_eq!(
         planes
-            .get::<1>()
-            .pop_from(Ordinal::new(0))
+            .take_from(Id::at::<1>(), Ordinal::new(0))
             .expect("moved row")
             .index()
             .raw(),

@@ -55,12 +55,6 @@ impl<W: bitmap::Width, S: crate::depot::raw::Words<W>> Row<S, (), (), W> {
 }
 
 impl<W: bitmap::Width, S: crate::depot::raw::Words<W>, P, M> Row<S, P, M, W> {
-    /// # Safety
-    /// Mutation preserves this source's storage, immutable domain, row, and phase membership.
-    pub unsafe fn source_mut(&mut self) -> &mut S {
-        &mut self.source
-    }
-
     pub(in crate::depot) const fn plane(&self) -> P
     where
         P: Copy,
@@ -93,20 +87,6 @@ impl<W: bitmap::Width, S: crate::depot::raw::Words<W>, P, M> Row<S, P, M, W> {
 impl<W: bitmap::Width, S: crate::depot::raw::Words<W>, P> Row<S, P, (), W> {
     pub const fn source(&self) -> &S {
         &self.source
-    }
-}
-
-impl<'a, W: bitmap::Width, S: crate::depot::raw::Bitmap<W>> Row<&'a mut S, (), (), W> {
-    pub fn occupied(
-        self,
-        plane: S::Plane,
-    ) -> Result<Mutable<'a, S, Occupied, W>, Mutable<'a, S, Absent, W>> {
-        let entry = self.with_plane(plane);
-        if entry.contains(plane) {
-            Ok(entry.with_phase())
-        } else {
-            Err(entry.with_phase())
-        }
     }
 }
 
@@ -145,29 +125,12 @@ impl<S, P, M, W> Row<S, P, M, W> {
     }
 }
 
-/// An exclusive row retains its bitmap owner and selected plane across phase changes.
-type Mutable<'a, S, P, W> = Row<&'a mut S, <S as crate::depot::raw::Words<W>>::Plane, P, W>;
-
 type Phase<M, W> = marker::PhantomData<fn(M, W) -> (M, W)>;
 
 const _: () = {
     assert!(size_of::<Row<&()>>() == 2 * size_of::<usize>());
     assert!(size_of::<Option<Row<&()>>>() == size_of::<Row<&()>>());
 };
-
-/// One set bit kept unchanged by an exclusive borrow of its source.
-pub struct Occupied;
-
-impl<'a, W: bitmap::Width, S: crate::depot::raw::Bitmap<W>> Row<&'a mut S, S::Plane, Occupied, W> {
-    pub fn remove(self) -> Row<&'a mut S, S::Plane, Removed, W> {
-        let row: Row<_, _, (), W> = self.with_phase();
-        row.update::<false>(row.plane());
-        row.with_phase()
-    }
-}
-
-/// Failed occupancy admission retaining the exact checked source and index.
-pub struct Absent;
 
 /// A completed removal retaining its original bounded row and source plane.
 pub struct Removed;

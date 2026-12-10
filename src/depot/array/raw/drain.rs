@@ -11,13 +11,13 @@ use crate::{
 /// Exclusive ownership of initialized elements in caller-provided array storage.
 #[derive(Debug)]
 #[must_use = "dropping the iterator releases its unread values"]
-pub struct Drain<'a, T, const REVERSE: bool = false> {
+pub struct Drain<'a, T> {
     first: ptr::NonNull<T>,
     len: usize,
     borrow: marker::PhantomData<&'a mut [mem::MaybeUninit<T>]>,
 }
 
-impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
+impl<'a, T> Drain<'a, T> {
     pub(in crate::depot) fn empty<U, const N: usize>(
         entries: &'a mut [mem::MaybeUninit<U>; N],
     ) -> Self {
@@ -44,7 +44,7 @@ impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
     }
 
     pub(in crate::depot) fn at<'b, U, const N: usize>(
-        guard: &init::Guard<'_, T, N, REVERSE, init::Vacant>,
+        guard: &init::Guard<'_, T, N, init::Vacant>,
         values: &'b [U; N],
     ) -> &'b U {
         // SAFETY: this phase was issued only after checking len < N.
@@ -52,7 +52,7 @@ impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
     }
 
     pub(in crate::depot) fn paired<'b, 'c, U, const N: usize>(
-        guard: &'b init::Guard<'_, T, N, REVERSE, init::Vacant>,
+        guard: &'b init::Guard<'_, T, N, init::Vacant>,
         values: &'c [U; N],
     ) -> iter::Zip<slice::Iter<'b, T>, slice::Iter<'c, U>> {
         let prefix = guard.as_slice();
@@ -68,7 +68,7 @@ impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
     }
 
     pub(in crate::depot) fn fill_vacancy<const N: usize>(
-        slot: init::Guard<'a, T, N, REVERSE, init::Vacant>,
+        slot: init::Guard<'a, T, N, init::Vacant>,
         value: T,
     ) -> Self {
         let mut storage = slot.into_iter();
@@ -77,7 +77,7 @@ impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
     }
 
     pub(in crate::depot) fn fill_row<V, const N: usize>(
-        row: init::Row<'_, 'a, '_, T, V, N, REVERSE>,
+        row: init::Row<'_, 'a, '_, T, V, N>,
         value: T,
     ) {
         // SAFETY: the consumed row exclusively borrows its guard after one source advance.
@@ -85,7 +85,7 @@ impl<'a, T, const REVERSE: bool> Drain<'a, T, REVERSE> {
     }
 
     pub(in crate::depot) fn take_full<const N: usize>(
-        full: init::Guard<'a, T, N, REVERSE, init::Full>,
+        full: init::Guard<'a, T, N, init::Full>,
     ) -> [T; N] {
         let storage = mem::ManuallyDrop::new(full.into_iter());
         // SAFETY: Full transfers all N elements; their former destructor is disarmed.
@@ -139,7 +139,7 @@ impl<'a, T> Drain<'a, T> {
     }
 }
 
-impl<T, const REVERSE: bool> Iterator for Drain<'_, T, REVERSE> {
+impl<T> Iterator for Drain<'_, T> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
@@ -160,8 +160,8 @@ impl<T, const REVERSE: bool> Iterator for Drain<'_, T, REVERSE> {
     }
 }
 
-impl<T, const REVERSE: bool> ExactSizeIterator for Drain<'_, T, REVERSE> {}
-impl<T, const REVERSE: bool> iter::FusedIterator for Drain<'_, T, REVERSE> {}
+impl<T> ExactSizeIterator for Drain<'_, T> {}
+impl<T> iter::FusedIterator for Drain<'_, T> {}
 
 impl<'a, T, const N: usize> From<Occupied<'a, [T; N]>> for Drain<'a, T> {
     fn from(owner: Occupied<'a, [T; N]>) -> Self {
@@ -174,21 +174,12 @@ impl<'a, T, const N: usize> From<Occupied<'a, [T; N]>> for Drain<'a, T> {
     }
 }
 
-impl<T, const REVERSE: bool> Drop for Drain<'_, T, REVERSE> {
+impl<T> Drop for Drain<'_, T> {
     fn drop(&mut self) {
         // SAFETY: this terminal cursor owns exactly these unread values.
         unsafe {
             let entries = ptr::slice_from_raw_parts_mut(self.first.as_ptr(), self.len);
-            if REVERSE {
-                for value in slice::from_raw_parts_mut(self.first.as_ptr(), self.len)
-                    .iter_mut()
-                    .rev()
-                {
-                    ptr::drop_in_place(value);
-                }
-            } else {
-                ptr::drop_in_place(entries);
-            }
+            ptr::drop_in_place(entries);
         }
     }
 }

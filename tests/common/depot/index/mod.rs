@@ -55,9 +55,6 @@ unsafe impl<N: Copy + Into<u32>, W: bitmap::Width> depot::raw::Words<W> for Bitm
     }
 }
 
-// SAFETY: this owner uniquely owns its words and exposes no independent mutation handle.
-unsafe impl<N: Copy + Into<u32>, W: bitmap::Width> depot::raw::Bitmap<W> for Bitmap<N, W> {}
-
 pub struct Borrowed<'a> {
     shape: bitmap::Shape,
     cells: &'a [Cell<usize>],

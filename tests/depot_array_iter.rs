@@ -49,23 +49,6 @@ fn guard_drains_prefix() {
     assert_eq!(order.get(), Some(43));
     drop(first);
     assert_eq!(order.get(), Some(431));
-
-    order.set(Some(0));
-    let mut guard = init::Guard::<_, 4, true>::new(&mut backing);
-    for value in 1..=3 {
-        guard = guard
-            .next()
-            .continue_value()
-            .expect("remaining position")
-            .insert(Order(&order, value));
-    }
-    let mut values = guard.into_iter();
-    let first = values.next().expect("initialized prefix");
-    assert_eq!((first.1, values.len()), (1, 2));
-    drop(values);
-    assert_eq!(order.get(), Some(32));
-    drop(first);
-    assert_eq!(order.get(), Some(321));
 }
 
 #[test]
