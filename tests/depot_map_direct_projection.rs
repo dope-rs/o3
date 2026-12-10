@@ -26,7 +26,7 @@ fn retains_key_and_plane() {
             unsafe { depot::raw::Proof::new((&mut table, key)) };
         // SAFETY: this shared projection keeps the original table, initialized slot, and plane.
         let read: depot::raw::Proof<_, Initialized<Sent>> = unsafe {
-            let (table, key) = live.as_ref().into_inner();
+            let (table, key) = (live.source(), *live.key());
             depot::raw::Proof::new((
                 &**table,
                 <links::Index as depot::raw::Word>::from_offset(key.index()),

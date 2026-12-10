@@ -106,11 +106,6 @@ impl<K: Eq, P: Ord, V, H: map::Hasher<K>> Min<K, P, V, H> {
         })
     }
 
-    pub fn get(&self, key: &K) -> Option<&V> {
-        let index = self.core.find(self.hasher.hash(key), key)?;
-        Some(&unsafe { self.core.node(index) }.value)
-    }
-
     pub fn contains_key(&self, key: &K) -> bool {
         self.core.find(self.hasher.hash(key), key).is_some()
     }

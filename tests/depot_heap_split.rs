@@ -1,8 +1,11 @@
 use std::ptr;
 
 use o3::depot::{
+    self,
+    arena::slab::key::{Generation, Handle, Parts},
     capacity::Count,
-    heap::{self, raw},
+    heap::{self, keyed, raw},
+    map::Entry,
     queue::links::Index,
     raw::Word,
 };
@@ -33,5 +36,36 @@ fn preserves_split_storage() -> Result<(), heap::Error> {
     assert!(heap.tail().iter().all(|position| *position == u32::MAX));
     let lane = unsafe { heap.resident(index) };
     assert_eq!((ptr::from_ref(lane), *lane), (resident, 99));
+    Ok(())
+}
+
+#[test]
+fn retires_before_reuse() -> Result<(), heap::Error> {
+    let epoch = Generation::MIN;
+    let old = Handle::<()>::from_parts(Parts::new(0, epoch));
+    let other = Handle::from_parts(Parts::new(1, epoch));
+    let next = Handle::from_parts(Parts::new(0, epoch.checked_add(1).expect("generation")));
+    let mut heap = keyed::raw::Table::repeat(Count::new(2), 0)?;
+    for (key, rank) in [(old, 1), (other, 2), (next, 3)] {
+        if key == next {
+            heap.first_mut().expect("old minimum").row.remove();
+        }
+        // SAFETY: both indices are in range and the old member was removed before reuse.
+        let slot = unsafe { depot::raw::Proof::new((&mut heap, key)) };
+        let Entry::Vacant(row) = (unsafe { keyed::raw::Table::entry(slot) }) else {
+            unreachable!("vacant")
+        };
+        *row.insert(rank).into_inner() = rank;
+    }
+    assert!(matches!(
+        heap.try_entry(old),
+        Err(keyed::Error::Conflict { .. })
+    ));
+    assert_eq!(heap.first_mut().expect("other").row.remove(), 0);
+    let mut head = heap.first_mut().expect("new member");
+    assert_eq!(
+        (head.row.key(), head.priority, *head.row.resident()),
+        (next, 3, 3)
+    );
     Ok(())
 }

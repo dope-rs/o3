@@ -90,21 +90,27 @@ pub(in crate::depot::map) unsafe fn member<D: Directory>(
 
 /// # Safety
 /// The hole belongs to this nonempty directory, which retains a spare bucket.
-pub(in crate::depot::map) unsafe fn close<D: Shift>(owner: &mut D, mut hole: map::raw::Vacant) {
+pub(in crate::depot::map) unsafe fn close<D: Shift>(
+    owner: &mut D,
+    mut hole: map::raw::Vacant,
+) -> map::raw::Vacant {
     let mask = owner.directory().buckets() - 1;
     let mut next = hole.index();
     loop {
         next = (next + 1) & mask;
         let Some(hash) = (unsafe { owner.directory().hash(next) }) else {
-            return;
+            return hole;
         };
-        let home = hash as usize & mask;
-        if next.wrapping_sub(home) & mask > hole.index().wrapping_sub(home) & mask {
+        if distance(next, hash, mask) > distance(hole.index(), hash, mask) {
             let occupied = unsafe { Occupied::new(next) };
             unsafe { owner.shift(&hole, &occupied, hash) };
             hole = unsafe { Vacant::new(next) };
         }
     }
+}
+
+fn distance(index: usize, hash: u64, mask: usize) -> usize {
+    index.wrapping_sub(hash as usize) & mask
 }
 
 /// # Safety
@@ -264,16 +270,21 @@ pub(in crate::depot::map) unsafe trait Shift {
 }
 
 /// # Safety
-/// The retained owner has a nonempty directory with a vacant bucket until consumption.
+/// The owner retains a nonempty directory with a vacant bucket; a nonzero `CAPACITY` matches its plan.
 /// A vacant result establishes physical position only.
-pub(crate) unsafe fn spare<Q: map::raw::Query>(
+pub(crate) unsafe fn spare<Q: map::raw::Query, const CAPACITY: usize>(
     owner: Q,
     hash: u64,
     matches: impl Fn(&Q::Value) -> bool,
 ) -> map::Entry<Q::Occupied, map::Vacancy<Q>> {
     let buckets = &owner.table().directory;
+    let mask = if CAPACITY == 0 {
+        buckets.buckets() - 1
+    } else {
+        const { map::Plan::fixed::<CAPACITY>().buckets().saturating_sub(1) }
+    };
     let Ok(entry) = unsafe {
-        scan_spare(buckets, hash, buckets.buckets() - 1, |bucket| {
+        scan_spare(buckets, hash, mask, |bucket| {
             let value = Q::value(map::Found {
                 owner: &owner,
                 bucket,
@@ -382,17 +393,17 @@ impl<Q: Mutation> Hole<Q> {
         value
     }
 
-    pub(crate) unsafe fn retire(owner: Q, bucket: map::raw::Occupied)
+    pub(crate) unsafe fn retire(owner: Q, bucket: map::raw::Occupied) -> Vacant
     where
         Q::Payload: Copy,
     {
-        Self::close(owner, bucket);
+        Self::close(owner, bucket)
     }
 
-    fn close(mut owner: Q, bucket: map::raw::Occupied) {
+    fn close(mut owner: Q, bucket: map::raw::Occupied) -> Vacant {
         let vacant = unsafe { owner.table_mut().directory.vacate(bucket) };
         // SAFETY: the original owner retains this exact directory after vacating its live bucket.
-        unsafe { close(&mut Self { owner }, vacant) };
+        unsafe { close(&mut Self { owner }, vacant) }
     }
 }
 

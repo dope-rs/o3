@@ -21,6 +21,11 @@ pub struct Table<T, H, const MAX: u32> {
     bound: PhantomData<ThreadBound>,
 }
 
+type Entry<'a, T, H, const MAX: u32, O> =
+    map::Entry<(Occupied<'a, T, H, MAX>, O), Option<Vacant<'a, T, H, MAX>>>;
+
+type Scan<O> = map::Entry<(map::raw::Occupied, links::Index, O), map::raw::Vacant>;
+
 impl<T, H: map::Hasher<resident::Id>, const MAX: u32> Table<T, H, MAX> {
     pub fn try_new(plan: Plan, hash: H) -> Result<Self, alloc::Error> {
         let records = Vec::try_new(plan.records as usize)?;
@@ -56,13 +61,7 @@ impl<T, H: map::Hasher<resident::Id>, const MAX: u32> Table<T, H, MAX> {
     }
 
     pub fn find(&self, id: resident::Id) -> Option<(Key<MAX>, &T)> {
-        let Ok(found) =
-            map::raw::scan::<_, Infallible, _, true>(self, self.hash.hash(&id), |cell| {
-                // SAFETY: the directory supplies a live index from this table.
-                let row = unsafe { resident::raw::published(self, cell.1) };
-                Ok(row.has_id(id).then_some((cell.1, row)))
-            });
-        let map::Entry::Occupied((index, row)) = found? else {
+        let map::Entry::Occupied((_, index, row)) = self.seek(id, |row| row)? else {
             return None;
         };
         Some((Key::new(index, row.generation), &row.value))
@@ -76,18 +75,34 @@ impl<T, H: map::Hasher<resident::Id>, const MAX: u32> Table<T, H, MAX> {
         &mut self,
         id: resident::Id,
     ) -> map::Entry<Occupied<'_, T, H, MAX>, Option<Vacant<'_, T, H, MAX>>> {
-        let Ok(found) =
-            map::raw::scan::<_, Infallible, _, true>(self, self.hash.hash(&id), |cell| {
-                // SAFETY: the directory supplies a live index from this table.
-                let row = unsafe { resident::raw::published(self, cell.1) };
-                Ok(row.has_id(id).then_some(cell))
-            });
-        match found {
-            Some(map::Entry::Occupied((bucket, index))) => map::Entry::Occupied(Occupied {
-                table: self,
-                bucket: Some(bucket),
-                index,
-            }),
+        match self.entry_map(id, |_value| ()) {
+            map::Entry::Occupied((entry, ())) => map::Entry::Occupied(entry),
+            map::Entry::Vacant(entry) => map::Entry::Vacant(entry),
+        }
+    }
+
+    /// Reads one value from the matched record and retains its exclusive entry.
+    pub fn entry_with<O: Copy + for<'a> From<&'a T>>(
+        &mut self,
+        id: resident::Id,
+    ) -> Entry<'_, T, H, MAX, O> {
+        self.entry_map(id, |value| O::from(value))
+    }
+
+    fn entry_map<O: Copy>(
+        &mut self,
+        id: resident::Id,
+        read: impl Fn(&T) -> O,
+    ) -> Entry<'_, T, H, MAX, O> {
+        match self.seek(id, |row| read(&row.value)) {
+            Some(map::Entry::Occupied((bucket, index, value))) => map::Entry::Occupied((
+                Occupied {
+                    table: self,
+                    bucket: Some(bucket),
+                    index,
+                },
+                value,
+            )),
             Some(map::Entry::Vacant(bucket)) if self.available != 0 => {
                 map::Entry::Vacant(Some(Vacant {
                     table: self,
@@ -97,6 +112,23 @@ impl<T, H: map::Hasher<resident::Id>, const MAX: u32> Table<T, H, MAX> {
             }
             Some(map::Entry::Vacant(_)) | None => map::Entry::Vacant(None),
         }
+    }
+
+    fn seek<'a, O: Copy>(
+        &'a self,
+        id: resident::Id,
+        read: impl Fn(&'a resident::raw::Record<T, MAX>) -> O,
+    ) -> Option<Scan<O>> {
+        let Ok(found) = map::raw::scan::<_, Infallible, _, true>(
+            self,
+            self.hash.hash(&id),
+            |(bucket, index)| {
+                // SAFETY: the directory supplies a live index from this table.
+                let row = unsafe { resident::raw::published(self, index) };
+                Ok(row.has_id(id).then(|| (bucket, index, read(row))))
+            },
+        );
+        found
     }
 
     pub fn exact(

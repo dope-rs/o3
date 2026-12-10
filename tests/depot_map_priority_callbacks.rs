@@ -43,6 +43,6 @@ fn retains_physical_entry() -> Result<(), &'static str> {
     assert_eq!(map.pop(), Some((5, 2, 50)));
     assert_eq!(map.pop(), Some((2, 2, 20)));
     assert_eq!(map.pop(), Some((4, 2, 40)));
-    assert!(map.is_empty());
+    assert_eq!(map.len(), 0);
     Ok(())
 }
