@@ -7,10 +7,6 @@ pub struct Full {
 }
 
 impl Full {
-    pub const fn used(self) -> usize {
-        self.capacity.get()
-    }
-
     pub const fn capacity(self) -> usize {
         self.capacity.get()
     }

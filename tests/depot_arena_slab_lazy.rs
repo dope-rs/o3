@@ -1,4 +1,8 @@
+pub mod common;
+
 use std::{pin::pin, ptr};
+
+use common::depot::arena::slab::external::Occupy as _;
 
 use o3::depot::{self, arena::slab, capacity::Count, index::Initialized};
 

@@ -21,7 +21,7 @@ pub unsafe trait Hooks<const PLANE: usize = 0> {
         &'a self,
         chain: &'a links::raw::Chain<C>,
         index: links::Index,
-    ) -> links::Detached<'a> {
+    ) -> links::raw::Detached<'a> {
         unsafe { chain.detach_hook::<false, PLANE, _>(self, index, self.hook_raw(index)) }.0
     }
     /// # Safety
@@ -31,24 +31,16 @@ pub unsafe trait Hooks<const PLANE: usize = 0> {
         &'a self,
         chain: &'a links::raw::Chain<C>,
         index: links::Index,
-    ) -> links::Detached<'a> {
+    ) -> links::raw::Detached<'a> {
         // SAFETY: the caller retains this exact front, chain, and hook store.
         unsafe { chain.detach_hook::<true, PLANE, _>(self, index, self.hook_raw(index)) }.0
-    }
-
-    /// # Safety
-    /// The index is detached and absent from every list of this owner.
-    /// Implementations return this exact hook to the owner's free list once.
-    unsafe fn recycle(&self, free: &links::Free, index: links::Index) {
-        // SAFETY: the caller retains this exact hook exclusively outside every list.
-        free.recycle(unsafe { links::Detached::new(self.hook_raw(index), index) });
     }
 
     /// # Safety
     /// This detached hook and the chain's reciprocal endpoints belong to this exact store.
     unsafe fn push<C: crate::depot::raw::ChainCount>(
         &self,
-        detached: links::Detached<'_>,
+        detached: links::raw::Detached<'_>,
         chain: &links::raw::Chain<C>,
     ) {
         unsafe { chain.push::<PLANE, _>(self, detached) };
@@ -88,12 +80,5 @@ pub unsafe trait Hooks<const PLANE: usize = 0> {
 unsafe impl<T> Hooks for [depot::raw::Node<T>] {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
         unsafe { self.get_unchecked(index.get()) }.hook()
-    }
-}
-
-// SAFETY: the original slice gives each represented index one stable, distinct hook.
-unsafe impl<K, Q, P> Hooks for [depot::raw::StagedNode<K, Q, P>] {
-    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        &unsafe { self.get_unchecked(index.get()) }.hook
     }
 }

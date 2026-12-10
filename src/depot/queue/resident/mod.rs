@@ -178,7 +178,7 @@ pub struct Lease<'a, W, L = num::NonZero<usize>, G = Infallible, P: Grant = Infa
     active: Option<raw::Binding<'a, Lanes<W, L, G, P>>>,
 }
 
-impl<'a, W, L, G, P: Grant> Lease<'a, W, L, G, P> {
+impl<W, L, G, P: Grant> Lease<'_, W, L, G, P> {
     pub const fn new() -> Self {
         Self { active: None }
     }

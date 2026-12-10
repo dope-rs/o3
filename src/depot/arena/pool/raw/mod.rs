@@ -2,29 +2,25 @@ use std::{cell, marker, mem, ops, pin, ptr};
 
 use crate::{
     depot::arena::pool::{
-        self,
-        recycle::{self, release},
+        self, recycle,
         shared::{Initialized, Resident},
     },
     mem::rc,
 };
 
-pub(in crate::depot::arena::pool) use mutable::Mutable;
 pub(in crate::depot::arena::pool) use policy::Policy;
 
-mod mutable;
 mod policy;
 
-pub struct Vacant<'a, T, C = (), P: Policy<T, C> = ()> {
-    entry: ptr::NonNull<Entry<T, C>>,
-    owner: &'a recycle::Header<T, C>,
-    policy: marker::PhantomData<P>,
+pub struct Vacant<'a, T> {
+    entry: ptr::NonNull<Entry<T>>,
+    owner: &'a recycle::Header<T>,
 }
 
 #[repr(transparent)]
-pub struct Unique<'a, T, C = (), P: Policy<T, C> = (), M = ()> {
-    entry: ptr::NonNull<Entry<T, C>>,
-    owner: pool::Domain<'a, T, C, P, M>,
+pub struct Unique<'a, T, P: Policy<T> = ()> {
+    entry: ptr::NonNull<Entry<T>>,
+    owner: pool::Domain<'a, T, P>,
 }
 
 #[derive(Debug)]
@@ -34,25 +30,39 @@ pub struct Shared<'a, T> {
     owner: marker::PhantomData<fn(&'a T) -> &'a T>,
 }
 
-impl<'a, T, C, P: Policy<T, C>> Vacant<'a, T, C, P> {
-    pub(crate) fn new(owner: &'a recycle::Header<T, C>) -> Option<Self> {
-        let free = &owner.free;
-        let entry = ptr::NonNull::new(free.get())?;
-        free.set(unsafe { entry.as_ref().state.get().cast() });
-        Some(Self {
-            entry,
-            owner,
-            policy: marker::PhantomData,
-        })
+impl<'a, T> Vacant<'a, T> {
+    pub(crate) fn new(owner: &'a recycle::Header<T>) -> Option<Self> {
+        if let Some(slot) = Self::recycled(owner) {
+            return Some(slot);
+        }
+        let end = owner.unissued_end.get();
+        // SAFETY: a distinct end bounds a nonempty prefix of this allocation.
+        (end != owner.first).then(|| unsafe { Self::unissued(owner, end) })
     }
 
-    pub fn reserve(self) -> Unique<'a, T, C, P> {
+    fn recycled(owner: &'a recycle::Header<T>) -> Option<Self> {
+        let entry = ptr::NonNull::new(owner.free.get())?;
+        // SAFETY: recycle stores the old free head in this entry before it can be taken.
+        owner
+            .free
+            .set(unsafe { entry.as_ref().state.get().assume_init() }.cast());
+        Some(Self { entry, owner })
+    }
+
+    unsafe fn unissued(owner: &'a recycle::Header<T>, end: *mut Entry<T>) -> Self {
+        // SAFETY: end bounds the nonempty unissued prefix of this live pool.
+        let entry = unsafe { ptr::NonNull::new_unchecked(end.sub(1)) };
+        owner.unissued_end.set(entry.as_ptr());
+        Self { entry, owner }
+    }
+
+    pub fn reserve(self) -> Unique<'a, T> {
         let this = mem::ManuallyDrop::new(self);
         unsafe {
             this.entry
                 .as_ref()
                 .state
-                .set(ptr::from_ref(this.owner).cast_mut())
+                .set(mem::MaybeUninit::new(ptr::from_ref(this.owner).cast_mut()))
         };
         Unique {
             entry: this.entry,
@@ -61,27 +71,36 @@ impl<'a, T, C, P: Policy<T, C>> Vacant<'a, T, C, P> {
     }
 }
 
-impl<T, C, P: Policy<T, C>> Drop for Vacant<'_, T, C, P> {
+impl<T> Drop for Vacant<'_, T> {
     fn drop(&mut self) {
         unsafe { Entry::recycle(self.entry, &self.owner.free) };
     }
 }
 
-impl<'a, T, C, P: Policy<T, C>, M> Unique<'a, T, C, P, M> {
+impl<T, P: Policy<T>> Unique<'_, T, P> {
     pub fn get(&self) -> pin::Pin<&T> {
         // SAFETY: the owned entry is structurally pinned for the retained borrow.
         unsafe { pin::Pin::new_unchecked(&self.entry.as_ref().value) }
     }
 }
 
-impl<T, C, P: Mutable<T, C>> Unique<'_, T, C, P> {
+impl<'a, T> Unique<'a, T> {
     pub fn get_mut(&mut self) -> pin::Pin<&mut T> {
         // SAFETY: the owned entry is structurally pinned for the retained mutable borrow.
         unsafe { pin::Pin::new_unchecked(&mut self.entry.as_mut().value) }
     }
-}
 
-impl<'a, T> Unique<'a, T> {
+    /// # Safety
+    /// This pool has at least one recycled or unissued entry at this call.
+    pub unsafe fn take(owner: &'a recycle::Header<T>) -> Self {
+        let slot = match Vacant::recycled(owner) {
+            Some(slot) => slot,
+            // SAFETY: the reserved entry is unissued when the free list is empty.
+            None => unsafe { Vacant::unissued(owner, owner.unissued_end.get()) },
+        };
+        slot.reserve()
+    }
+
     /// Transfers this reservation without recycling its slot.
     pub fn into_raw(self) -> ptr::NonNull<Entry<T>> {
         mem::ManuallyDrop::new(self).entry
@@ -98,7 +117,7 @@ impl<'a, T> Unique<'a, T> {
     }
 }
 
-impl<'a, T> Unique<'a, Resident<T>, (), Initialized> {
+impl<'a, T> Unique<'a, Resident<T>, Initialized> {
     pub fn freeze(self) -> Shared<'a, T> {
         // SAFETY: begin/into_unique retain an initialized value with an empty reference domain.
         unsafe { crate::mem::raw::Edge::activate(self.get().get_ref()) };
@@ -129,7 +148,7 @@ impl<'a, T> Unique<'a, Resident<T>, (), Initialized> {
     }
 }
 
-impl<T, C, P: Policy<T, C>, M> Drop for Unique<'_, T, C, P, M> {
+impl<T, P: Policy<T>> Drop for Unique<'_, T, P> {
     fn drop(&mut self) {
         P::retire(Terminal {
             entry: self.entry,
@@ -166,8 +185,8 @@ impl<'a, T> Shared<'a, T> {
         }
     }
 
-    pub fn is_same(&self, other: &Self) -> bool {
-        self.entry.as_ptr() == other.entry.as_ptr()
+    pub fn is_unique(&self) -> bool {
+        crate::mem::raw::Edge::is_unique(self.entry.get())
     }
 
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
@@ -178,7 +197,7 @@ impl<'a, T> Shared<'a, T> {
     }
 
     /// Consumes this edge and returns the initialized slot only on the last release.
-    pub fn into_unique(self) -> Option<Unique<'a, Resident<T>, (), Initialized>> {
+    pub fn into_unique(self) -> Option<Unique<'a, Resident<T>, Initialized>> {
         let entry = self.entry.into_raw();
         // SAFETY: the consumed Shared retains one live edge in this exact allocation.
         match unsafe { crate::mem::raw::Edge::release(entry.as_ref()) } {
@@ -189,24 +208,10 @@ impl<'a, T> Shared<'a, T> {
             }),
         }
     }
-
-    /// Returns the same counted edge when the initialized slot is shared.
-    pub fn try_unique(self) -> Result<Unique<'a, Resident<T>, (), Initialized>, Self> {
-        if !crate::mem::raw::Edge::is_unique(self.entry.get()) {
-            return Err(self);
-        }
-        let entry = self.entry.into_raw();
-        // SAFETY: this consumed edge is unique and no user code runs before retirement.
-        unsafe { crate::mem::raw::Edge::retire(entry.as_ref()) };
-        Ok(Unique {
-            entry: entry.cast(),
-            owner: marker::PhantomData,
-        })
-    }
 }
 
 impl<'owner, T> Unique<'owner, Resident<T>> {
-    pub fn begin(mut self, value: T) -> Unique<'owner, Resident<T>, (), Initialized> {
+    pub fn begin(mut self, value: T) -> Unique<'owner, Resident<T>, Initialized> {
         // SAFETY: this unique reservation owns the vacant value field until publication.
         unsafe { self.entry.as_mut() }.value.value.write(value);
         let this = mem::ManuallyDrop::new(self);
@@ -221,7 +226,7 @@ impl<'owner, T> Unique<'owner, Resident<T>> {
     }
 }
 
-impl<T> ops::Deref for Unique<'_, Resident<T>, (), Initialized> {
+impl<T> ops::Deref for Unique<'_, Resident<T>, Initialized> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -229,7 +234,7 @@ impl<T> ops::Deref for Unique<'_, Resident<T>, (), Initialized> {
     }
 }
 
-impl<T> ops::DerefMut for Unique<'_, Resident<T>, (), Initialized> {
+impl<T> ops::DerefMut for Unique<'_, Resident<T>, Initialized> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         unsafe { self.entry.as_mut().value.value.assume_init_mut() }
     }
@@ -243,26 +248,12 @@ impl<T> ops::Deref for Shared<'_, T> {
     }
 }
 
-impl<'owner, T, C> Unique<'owner, T, C, release::Notify<'owner>>
-where
-    T: recycle::Recycle + 'owner,
-    C: release::Context<'owner, T>,
-{
-    pub fn commit(self) -> Unique<'owner, T, C, release::Notify<'owner>, release::Frozen> {
-        let this = mem::ManuallyDrop::new(self);
-        Unique {
-            entry: this.entry,
-            owner: marker::PhantomData,
-        }
-    }
-}
-
 /// Physical pool slot; its value is the first field for native pointer round trips.
 #[derive(Debug)]
 #[repr(C)]
-pub struct Entry<T, C = ()> {
+pub struct Entry<T> {
     pub(in crate::depot::arena::pool) value: T,
-    pub(in crate::depot::arena::pool) state: cell::Cell<*mut recycle::Header<T, C>>,
+    pub(in crate::depot::arena::pool) state: cell::Cell<mem::MaybeUninit<*mut recycle::Header<T>>>,
 }
 
 /// Counted view of the same initialized shared-value slot.
@@ -276,33 +267,27 @@ pub struct Counted<T> {
 // until the final counted edge transfers the slot to its retirement policy.
 unsafe impl<T> crate::mem::raw::Target for Counted<T> {
     unsafe fn destroy(pointer: ptr::NonNull<Self>) {
-        <Initialized as Policy<Resident<T>, ()>>::retire(Terminal {
+        <Initialized as Policy<Resident<T>>>::retire(Terminal {
             entry: pointer.cast(),
             owner: marker::PhantomData,
         });
     }
 }
 
-pub struct Terminal<'a, T, C = ()> {
-    pub(in crate::depot::arena::pool) entry: ptr::NonNull<Entry<T, C>>,
-    pub(in crate::depot::arena::pool) owner: marker::PhantomData<&'a recycle::Header<T, C>>,
+pub struct Terminal<'a, T> {
+    pub(in crate::depot::arena::pool) entry: ptr::NonNull<Entry<T>>,
+    pub(in crate::depot::arena::pool) owner: marker::PhantomData<&'a recycle::Header<T>>,
 }
 
-impl<'a, T, C> Terminal<'a, T, C> {
-    pub fn get_mut(&mut self) -> pin::Pin<&mut T> {
-        // SAFETY: the terminal entry is structurally pinned for the retained mutable borrow.
-        unsafe { pin::Pin::new_unchecked(&mut self.entry.as_mut().value) }
-    }
-
-    pub(crate) fn recycle(self) -> &'a recycle::Header<T, C> {
+impl<T> Terminal<'_, T> {
+    pub(crate) fn recycle(self) {
         // SAFETY: this terminal entry retains its initialized owner's original loan.
-        let owner = unsafe { &*self.entry.as_ref().state.get() };
+        let owner = unsafe { &*self.entry.as_ref().state.get().assume_init() };
         unsafe { Entry::recycle(self.entry, &owner.free) };
-        owner
     }
 }
 
-impl<T, C> Entry<T, C> {
+impl<T> Entry<T> {
     pub(in crate::depot::arena::pool) unsafe fn recycle(
         entry: ptr::NonNull<Self>,
         free: &cell::Cell<*mut Self>,
@@ -311,7 +296,7 @@ impl<T, C> Entry<T, C> {
             entry
                 .as_ref()
                 .state
-                .set(free.replace(entry.as_ptr()).cast())
+                .set(mem::MaybeUninit::new(free.replace(entry.as_ptr()).cast()))
         };
     }
 }

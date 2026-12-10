@@ -188,7 +188,7 @@ impl<const LANES: usize> Tree<LANES> {
     }
 }
 
-impl<'a, const LANES: usize> Root<'a, LANES> {
+impl<const LANES: usize> Root<'_, LANES> {
     pub(in crate::depot::queue::group) fn intern(
         &mut self,
         key: u64,

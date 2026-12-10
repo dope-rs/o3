@@ -1,5 +1,5 @@
 use crate::depot::{arena::linked, capacity, queue::pool::Fifo};
-use std::mem;
+use std::{mem, ptr};
 
 #[must_use]
 #[repr(transparent)]
@@ -53,18 +53,6 @@ impl<T, H: linked::Source<T>, Tag> Vacant<T, H, Tag> {
         unsafe { linked::raw::Live::claim::<BRANCH>(owner, value) }
     }
 
-    /// # Safety
-    /// This exact owner has one available slot, disjoint from `value`'s byte extent.
-    pub(crate) unsafe fn copy_one(owner: H, value: &T) -> linked::raw::Live<T, H, Tag>
-    where
-        T: Copy,
-    {
-        Self::debit(&owner);
-        let (index, slot) = unsafe { owner.store().claim(Some(linked::raw::Index::NONE)) };
-        unsafe { slot.cast::<T>().copy_from_nonoverlapping(value, 1) };
-        unsafe { linked::raw::Live::detached(owner, index) }
-    }
-
     pub fn get_mut(&mut self) -> &mut mem::MaybeUninit<T> {
         let node = unsafe { self.0.owner.store().slot(self.0.index.raw()) };
         // SAFETY: this vacancy solely owns the exact uninitialized field.
@@ -89,6 +77,18 @@ impl<T, H: linked::Source<T>, Tag> Vacant<T, H, Tag> {
     }
 }
 
+impl<T, M, H: linked::Source<(T, M)>, Tag> Vacant<(T, M), H, Tag> {
+    /// # Safety
+    /// The first field is initialized, the second vacant, with no outstanding loans.
+    pub unsafe fn init_tail(self, metadata: M) -> linked::raw::Live<(T, M), H, Tag> {
+        let (owner, index) = unsafe { self.0.into_parts() };
+        let node = unsafe { owner.store().slot(index.raw()) };
+        unsafe { ptr::addr_of_mut!((*node.value_ptr()).1).write(metadata) };
+        node.next.set(linked::raw::Store::<(T, M)>::END);
+        unsafe { linked::raw::Live::detached(owner, index) }
+    }
+}
+
 impl<T, Tag, const TRACK: bool> crate::mem::Return
     for Vacant<T, linked::raw::Bound<'_, T, Tag, TRACK>, Tag>
 {
@@ -105,13 +105,13 @@ impl<'a, T, Tag> Vacant<T, &'a linked::raw::Store<T>, Tag> {
     }
 }
 
-impl<'a, T, Tag, const TRACK: bool> Vacant<T, linked::raw::Bound<'a, T, Tag, TRACK>, Tag> {
+impl<T, Tag, const TRACK: bool> Vacant<T, linked::raw::Bound<'_, T, Tag, TRACK>, Tag> {
     pub fn append(self, value: T) {
         self.insert(value).publish::<false>();
     }
 }
 
-impl<'fifo, 'pool, T> Vacant<T, &'fifo mut Fifo<'pool, T>> {
+impl<T> Vacant<T, &mut Fifo<'_, T>> {
     /// Initializes and publishes this reserved node into its original FIFO.
     pub fn push_back(self, value: T) {
         let (fifo, index) = unsafe { self.insert(value).0.into_parts() };

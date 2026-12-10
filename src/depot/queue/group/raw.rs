@@ -1,13 +1,10 @@
-use std::{
-    mem, ops,
-    ptr::{self, NonNull},
-};
+use std::{array, mem, ops, ptr};
 
 use crate::depot::{
     array::{Index, init},
     queue::{
         group::{self, sealed::trees},
-        indexed::slab::phase,
+        indexed::slab::{self, phase},
         links,
     },
 };
@@ -15,34 +12,37 @@ use crate::depot::{
 use crate::mem::slot;
 
 /// Holds the exact slots and owner bindings until publication or cancellation.
-pub struct Entry<'a, V, const LANES: usize, const N: usize = 1> {
+pub struct Entry<'a, V, const LANES: usize, const N: usize = 1, const K: usize = N> {
     ledger: &'a mut group::Ledger<V, LANES>,
     indices: [links::Index; N],
-    lanes: [Index<LANES>; N],
-    bindings: [trees::Binding; N],
+    lanes: [Index<LANES>; K],
+    bindings: [trees::Binding; K],
 }
 
-impl<V, const LANES: usize, const N: usize> Drop for Entry<'_, V, LANES, N> {
+impl<V, const LANES: usize, const N: usize, const K: usize> Drop for Entry<'_, V, LANES, N, K> {
     fn drop(&mut self) {
-        for (&index, &lane) in self.indices.iter().zip(&self.lanes) {
+        for (position, &index) in self.indices.iter().enumerate() {
             drop(group::Vacant {
                 core: &mut self.ledger.entries,
                 index,
-                phase: phase::Target(lane),
+                phase: phase::Target(self.lanes[if K == 1 { 0 } else { position }]),
             });
         }
         self.ledger.map.cancel(&self.bindings);
     }
 }
 
-impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
-    pub(super) fn new(
-        batch: group::Batch<'a, V, LANES, N>,
-        owners: [(Index<LANES>, u64); N],
-    ) -> Result<Self, group::Error<LANES>> {
-        let ledger = batch.ledger;
-        let mut storage = mem::MaybeUninit::uninit();
-        let bound = match init::Guard::<trees::Binding, N>::new(&mut storage).next() {
+impl<'a, V, const LANES: usize, const N: usize, const K: usize> Entry<'a, V, LANES, N, K> {
+    pub(super) fn bind<'s>(
+        mut out: slot::raw::Vacant<'s, Self>,
+        ledger: &'a mut group::Ledger<V, LANES>,
+        owners: [(Index<LANES>, u64); K],
+    ) -> Result<slot::Occupied<'s, Self>, group::Error<LANES>> {
+        const { assert!(K == N || K == 1 && N != 0) };
+        let place = out.get_mut().as_mut_ptr();
+        // SAFETY: the bindings plane is disjoint vacant storage for exactly K values.
+        let storage = unsafe { &mut *ptr::addr_of_mut!((*place).bindings).cast() };
+        let bound = match init::Guard::<trees::Binding, K>::new(storage).next() {
             ops::ControlFlow::Break(full) => full,
             ops::ControlFlow::Continue(slot) => {
                 let &(lane, key) = slot.get(&owners);
@@ -74,21 +74,20 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
                 }
             }
         };
-        let bindings = bound.into_array();
-        // SAFETY: Batch retained this exclusive ledger after admitting N vacancies.
-        let indices = unsafe { ledger.entries.block.claim() };
-        Ok(Self {
-            ledger,
-            indices,
-            lanes: owners.map(|owner| owner.0),
-            bindings,
-        })
+        mem::forget(bound);
+        // SAFETY: Batch admitted N vacancies and every binding is now initialized.
+        unsafe {
+            ptr::addr_of_mut!((*place).indices).write(ledger.entries.block.claim());
+            ptr::addr_of_mut!((*place).lanes).write(owners.map(|owner| owner.0));
+            ptr::addr_of_mut!((*place).ledger).write(ledger);
+            Ok(out.assume_init())
+        }
     }
 
     /// # Safety
     /// index is below N. The pointer is used only while this reservation is retained;
     /// each written value remains the caller's responsibility until assume_init.
-    pub unsafe fn value_ptr(&mut self, index: usize) -> NonNull<V> {
+    pub unsafe fn value_ptr(&mut self, index: usize) -> ptr::NonNull<V> {
         let index = unsafe { self.indices.get_unchecked(index) };
         // SAFETY: the retained exact index denotes this reservation's allocated slot.
         unsafe {
@@ -103,67 +102,85 @@ impl<'a, V, const LANES: usize, const N: usize> Entry<'a, V, LANES, N> {
         }
     }
 
-    pub fn insert(self, values: [V; N]) {
-        self.insert_with(values, |_lane, _value| {});
+    pub fn insert(mut self, values: [V; N]) {
+        for (index, value) in values.into_iter().enumerate() {
+            // SAFETY: each reserved slot is visited once.
+            unsafe { self.value_ptr(index).write(value) };
+        }
+        // SAFETY: every value was initialized and all loans ended.
+        unsafe { self.assume_init() };
     }
 
-    /// Visits each initialized destination in input order before publishing the batch.
-    pub fn insert_with<T: Into<V>>(
-        mut self,
-        values: [T; N],
-        mut stored: impl FnMut(Index<LANES>, &V),
-    ) {
-        let mut index = 0;
-        let _: [(); N] = values.map(|value| {
-            let lane = self.lanes[index];
-            // SAFETY: the array visits each of these N exclusive vacancies exactly once.
-            let slot = unsafe { self.value_ptr(index).cast::<mem::MaybeUninit<V>>().as_mut() };
-            stored(lane, slot.write(value.into()));
-            index += 1;
-        });
-        // SAFETY: every reserved value was initialized exactly once above.
-        unsafe { self.assume_init() };
+    /// # Safety
+    /// Every reserved value is initialized once and all value loans have ended.
+    pub unsafe fn publish_in(owner: slot::Occupied<'_, Self>) {
+        unsafe { owner.detach().publish() };
     }
 
     /// # Safety
     /// Every reserved V was initialized exactly once and all value loans have ended.
     pub unsafe fn assume_init(self) {
-        let mut this = mem::ManuallyDrop::new(self);
+        unsafe { mem::ManuallyDrop::new(self).publish() };
+    }
+
+    /// # Safety
+    /// Every value is initialized and the reservation destructor is disarmed.
+    unsafe fn publish(&mut self) {
         let Self {
             ledger,
             indices,
             lanes,
             bindings,
-        } = &mut *this;
-        for ((&index, &lane), binding) in indices.iter().zip(lanes.iter()).zip(bindings.iter()) {
-            let slot = group::Vacant {
-                core: &mut ledger.entries,
-                index,
-                phase: phase::Target(lane),
-            };
-            let value = slot.value().cast::<group::Entry<V>>();
-            // SAFETY: V is initialized; these disjoint fields complete its exact record.
+        } = self;
+        for (at, (&lane, binding)) in lanes.iter().zip(bindings.iter()).enumerate() {
+            // SAFETY: a binding names this nonempty run and all its live values.
             unsafe {
-                ptr::addr_of_mut!((*value).owner).write(trees::Node::new(binding.owner.index()));
-                ptr::addr_of_mut!((*value).owner_next).write(None);
-            }
-            // SAFETY: this complete record retains its exact unpublished slot.
-            let slot = unsafe { slot.assume_init() };
-            let key = slot.key();
-            let (core, _) = slot.into_owner();
-            let entry = ledger.map.get_mut(&binding.owner);
-            match lane
-                .get_mut(&mut entry.tails)
-                .replace(trees::Node::inserted(key))
-            {
-                Some(previous) => {
-                    previous.bind(core).as_mut().owner_next = Some(trees::Node::inserted(key));
+                if K == 1 {
+                    publish_run(ledger, indices, lane, &binding.owner);
+                } else {
+                    publish_run(ledger, array::from_ref(&indices[at]), lane, &binding.owner);
                 }
-                None => *lane.get_mut(&mut entry.heads) = Some(trees::Node::inserted(key)),
             }
-            *lane.get_mut(&mut ledger.lane_lengths) += 1;
         }
     }
+}
+
+/// # Safety
+/// The run is nonempty and owns initialized values in this ledger's reserved slots.
+unsafe fn publish_run<V, const LANES: usize, const N: usize>(
+    ledger: &mut group::Ledger<V, LANES>,
+    run: &[links::Index; N],
+    lane: Index<LANES>,
+    owner: &trees::Node<trees::Tag>,
+) {
+    for (at, &index) in run.iter().enumerate() {
+        // SAFETY: V is initialized; these disjoint fields complete its exact record.
+        unsafe {
+            let value = ledger.entries.block.value(index).cast::<group::Entry<V>>();
+            ptr::addr_of_mut!((*value).owner).write(trees::Node::new(owner.index()));
+            ptr::addr_of_mut!((*value).owner_next)
+                .write(run.get(at + 1).copied().map(trees::Node::new));
+        }
+    }
+    let Some((&first, rest)) = run.split_first() else {
+        unreachable!("empty");
+    };
+    // SAFETY: every exact reservation in this run is now fully initialized.
+    let last = unsafe {
+        slab::raw::publish::<false, _, _, _, _, _>(&mut ledger.entries, lane, first, rest)
+    };
+    let entry = ledger.map.get_mut(owner);
+    let head = Some(trees::Node::new(first));
+    match lane
+        .get_mut(&mut entry.tails)
+        .replace(trees::Node::new(last))
+    {
+        Some(previous) => {
+            previous.bind(&mut ledger.entries).as_mut().owner_next = head;
+        }
+        None => *lane.get_mut(&mut entry.heads) = head,
+    }
+    *lane.get_mut(&mut ledger.lane_lengths) += N as u32;
 }
 
 pub(super) fn take<V, const LANES: usize>(

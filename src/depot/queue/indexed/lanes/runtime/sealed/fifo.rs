@@ -30,11 +30,6 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Unpin
 }
 
 impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Fifo<T, C, L, H> {
-    pub fn try_from(capacity: C, lanes: L) -> Result<Self, tagged::Error<C, L>> {
-        let shape = tagged::Domain::<[H], C, L>::try_from(capacity, lanes)?;
-        Self::try_new(shape).map_err(Into::into)
-    }
-
     pub fn try_new(shape: tagged::Domain<[H], C, L>) -> Result<Self, alloc::Error> {
         let extent = Capacity::try_new(shape)?;
         Ok(Self {
@@ -64,10 +59,6 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Fifo<T
     pub(in crate::depot::queue::indexed::lanes::runtime) const fn lanes(&self) -> L {
         self.block.extent().shape().lanes()
     }
-
-    pub fn capacity(&self) -> C {
-        self.block.extent().shape().capacity()
-    }
 }
 
 impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Drop
@@ -77,9 +68,9 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Drop
         if !mem::needs_drop::<T>() {
             return;
         }
-        for (lane, head) in self.block.tail().iter().enumerate() {
-            // SAFETY: this admitted lane is below the u32 sentinel.
-            let endpoint = unsafe { links::Index::new_usize(lane) }.endpoint();
+        let heads = self.block.tail();
+        for (lane, head) in links::Index::positions(0..heads.len() as u32).zip(heads) {
+            let endpoint = lane.endpoint();
             while let Some(index) = head.first() {
                 // SAFETY: this original head retains the initialized payload until its unlink.
                 let node = unsafe { self.nodes().get_unchecked(index.get()) };

@@ -123,7 +123,7 @@ impl<'a, 'd, T, S> Binding<'a, 'd, T, S> {
     }
 }
 
-impl<'loan, 'source: 'loan, 'd, T, S> Front<'loan, 'source, 'd, T, S> {
+impl<'source, 'd, T, S> Front<'_, 'source, 'd, T, S> {
     pub fn get(&self) -> &T {
         // SAFETY: the original exclusive queue retains this initialized head.
         unsafe { self.binding.owner.inner.store.value(self.index) }
@@ -184,7 +184,7 @@ pub struct Permit<'a, 'd, T, S = ()> {
     binding: Binding<'a, 'd, T, S>,
 }
 
-impl<'a, 'd, T, S> Permit<'a, 'd, T, S> {
+impl<'d, T, S> Permit<'_, 'd, T, S> {
     pub fn state_mut<'b>(
         &'b self,
         token: &'b mut region::Token<region::Identity<'d>>,

@@ -1,4 +1,4 @@
 mod sealed;
-pub use sealed::{list::List, sweep::Sweep};
+pub use sealed::list::List;
 
 pub mod store;

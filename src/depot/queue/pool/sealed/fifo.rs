@@ -21,15 +21,11 @@ impl<'pool, T> Fifo<'pool, T> {
     }
 
     pub fn pop_front(&mut self) -> Option<T> {
-        let index = self.links.head()?;
-        let node = crate::depot::raw::Arena::fifo_detach(unsafe {
-            crate::depot::raw::Proof::new(((self.arena, &mut self.links), index))
-        });
-        Some(node.into_inner())
+        // SAFETY: these exclusive links stay in their original arena.
+        unsafe { self.arena.fifo_front(&mut self.links) }.map(|front| front.detach().into_inner())
     }
 
     pub fn iter(&self) -> linked::Iter<'_, T> {
-        // SAFETY: this FIFO borrow retains its exact arena partition unchanged.
         unsafe { self.arena.fifo_iter(&self.links) }
     }
 

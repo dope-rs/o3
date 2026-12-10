@@ -129,11 +129,12 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
         (live.generation() == epoch).then_some(live)
     }
 
-    pub(in crate::depot) fn try_key<Tag>(
+    pub(in crate::depot) fn try_key<Tag, I: depot::raw::Compact>(
         core: &'a slab::raw::Core<T, MAX, M, N, S>,
-        key: key::Handle<Tag, MAX>,
-    ) -> slab::Lookup<Self, Tag, MAX, M> {
-        if key.index() >= core.slots.built() {
+        key: key::Handle<Tag, MAX, I>,
+    ) -> slab::Lookup<Self, Tag, MAX, M, I> {
+        let index = key.index().into_raw();
+        if index >= core.slots.built() {
             return Err(Rejected::new(
                 key,
                 key::Observation::Index {
@@ -142,23 +143,20 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
             ));
         }
         // SAFETY: this lookup retained the exact key's initialized physical header.
-        unsafe { Self::try_bound(core, key) }.map_err(|(key, seen)| Rejected::new(key, seen))
+        unsafe { Self::try_bound(core, index, key.generation()) }
+            .map_err(|seen| Rejected::new(key, seen))
     }
 
     /// # Safety
-    /// The key's physical position belongs to this core's initialized backing.
-    pub(in crate::depot) unsafe fn try_bound<Tag, C>(
+    /// The index belongs to this core's initialized backing.
+    pub(in crate::depot) unsafe fn try_bound<C>(
         core: &'a slab::raw::Core<T, MAX, M, N, S>,
-        key: key::Handle<Tag, MAX>,
-    ) -> Result<Self, BoundError<Tag, MAX, M, C>> {
-        let index = key.index();
+        index: u32,
+        epoch: key::Generation<MAX>,
+    ) -> Result<Self, Observed<MAX, M, C>> {
         let slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
         let actual = <M::Cycle as Policy>::generation(slot.metadata.generation.get());
-        slot.metadata
-            .state
-            .get()
-            .classify(actual, key.generation())
-            .map_err(|seen| (key, seen))?;
+        slot.metadata.state.get().classify(actual, epoch)?;
         Ok(unsafe { Self::new(core, links::Index::new_raw(index)) })
     }
 }
@@ -191,10 +189,8 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, M: entries::Mode, P>
         live: depot::raw::Proof<(&'a slab::Store<T, Tag, MAX, N, M>, links::Index), Initialized<P>>,
     ) -> Self {
         let (owner, index) = live.into_inner();
-        Self {
-            core: &owner.core,
-            index,
-        }
+        // SAFETY: the proof selects an initialized position in this owner.
+        unsafe { Self::new(&owner.core, index) }
     }
 }
 
@@ -205,11 +201,7 @@ unsafe impl<T, Tag, const MAX: u32, const N: usize, M: entries::Mode, P>
     type Output = *mut T;
 
     unsafe fn project(self, index: links::Index) -> Self::Output {
-        Position {
-            core: &self.core,
-            index,
-        }
-        .into()
+        unsafe { Position::new(&self.core, index) }.into()
     }
 }
 
@@ -217,14 +209,18 @@ impl<'a, T, Tag, const MAX: u32>
     TryFrom<depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>>
     for Position<'a, T, MAX, entries::Exclusive, 1>
 {
-    type Error = BoundError<Tag, MAX, entries::Exclusive, Infallible>;
+    type Error = (
+        key::Handle<Tag, MAX>,
+        Observed<MAX, entries::Exclusive, Infallible>,
+    );
 
     fn try_from(
         proof: depot::raw::Proof<(&'a slab::Store<T, Tag, MAX>, key::Handle<Tag, MAX>), Physical>,
     ) -> Result<Self, Self::Error> {
         let (owner, key) = proof.into_inner();
         // SAFETY: this eager store owns the retained key's physical header.
-        unsafe { Self::try_bound(&owner.core, key) }
+        unsafe { Self::try_bound(&owner.core, key.index(), key.generation()) }
+            .map_err(|seen| (key, seen))
     }
 }
 
@@ -250,8 +246,8 @@ impl<'a, T, const MAX: u32, const N: usize> Position<'a, T, MAX, entries::Exclus
     }
 }
 
-impl<'a, T, G: Step, M: entries::Mode<Cycle = cycle::Mode<true>>, const N: usize, S: slab::Storage>
-    Position<'a, external::Stamped<T, G>, 1, M, N, S>
+impl<T, G: Step, M: entries::Mode<Cycle = cycle::Mode<true>>, const N: usize, S: slab::Storage>
+    Position<'_, external::Stamped<T, G>, 1, M, N, S>
 {
     pub(in crate::depot::arena::slab) fn stamped<Tag>(
         key: external::Key<G, Tag>,
@@ -274,4 +270,3 @@ type Observed<const MAX: u32, M, C> = key::Observation<
     <<M as entries::Mode>::Cycle as Policy>::Retired,
     C,
 >;
-type BoundError<Tag, const MAX: u32, M, C> = (key::Handle<Tag, MAX>, Observed<MAX, M, C>);

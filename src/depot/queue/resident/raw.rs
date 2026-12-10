@@ -80,8 +80,8 @@ impl<'a, T> View<'a, T> {
 
     /// # Safety
     /// This view owns its exact detached hook outside every list.
-    pub(super) unsafe fn detached(&self) -> links::Detached<'a> {
-        unsafe { links::Detached::new(self.item.hook(), self.key) }
+    pub(super) unsafe fn detached(&self) -> links::raw::Detached<'a> {
+        unsafe { links::raw::Detached::new(self.item.hook(), self.key) }
     }
 }
 
@@ -239,7 +239,7 @@ impl<'a, W, L, G, P: Grant> Binding<'a, Lanes<W, L, G, P>> {
 
     /// # Safety
     /// The selected hook belongs to this binding and is linked in its recorded lane.
-    unsafe fn unlink(&self, view: &View<'a, Entry<W, G>>) -> links::Detached<'a> {
+    unsafe fn unlink(&self, view: &View<'a, Entry<W, G>>) -> links::raw::Detached<'a> {
         unsafe {
             View::join(self.lane()).detach::<false, false, false>(self.index, view.item.hook())
         }

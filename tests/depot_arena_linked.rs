@@ -17,43 +17,9 @@ use common::{
         model::Random,
     },
 };
-use o3::depot::{
-    self,
-    arena::linked::{fifo::ends, head},
-    raw::Link as _,
-};
+use o3::depot::{self, arena::linked::fifo::ends, raw::Link as _};
 
 type Pool<T> = depot::raw::Arena<Node<T>, Tag>;
-
-#[test]
-fn raw_head_keeps_links() {
-    let links = [Cell::new(1), Cell::new(NONE), Cell::new(NONE)];
-    let head = head::Cell::new(0);
-
-    let first = head.front();
-    let first = first.expect("assertion failed: first.is_some()");
-    let first = unsafe { depot::raw::HeadPop::apply(Slots(&links), first, "first") };
-    assert_eq!(first, (0, "first"));
-    assert_eq!(head.front().map(|front| front.item()), Some(1));
-
-    unsafe { depot::raw::HeadPush::apply(Slots(&links), &head, 2) };
-    assert_eq!(head.front().map(|front| front.item()), Some(2));
-
-    let second = head.front();
-    let second = second.expect("assertion failed: second.is_some()");
-    assert_eq!(
-        unsafe { depot::raw::HeadPop::apply(Slots(&links), second, 7) },
-        (2, 7)
-    );
-
-    let third = head.front();
-    let third = third.expect("assertion failed: third.is_some()");
-    assert_eq!(
-        unsafe { depot::raw::HeadPop::apply(Slots(&links), third, 8) },
-        (1, 8)
-    );
-    assert!(head.front().is_none());
-}
 
 #[test]
 fn keeps_affine_chains() {

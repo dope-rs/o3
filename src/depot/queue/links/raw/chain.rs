@@ -52,7 +52,7 @@ impl<C: depot::raw::ChainCount> Chain<C> {
         hook: &links::Hook,
     ) {
         // SAFETY: the caller retains this exact hook, index and reciprocal chain.
-        let vacant = unsafe { links::Detached::new(hook, index) };
+        let vacant = unsafe { links::raw::Detached::new(hook, index) };
         unsafe { self.push::<PLANE, _>(hooks, vacant) };
     }
 
@@ -65,7 +65,7 @@ impl<C: depot::raw::ChainCount> Chain<C> {
     >(
         &self,
         hooks: &H,
-        vacant: links::Detached<'_>,
+        vacant: links::raw::Detached<'_>,
     ) -> links::raw::Insertion {
         let last = self.last();
         let edge = unsafe { self.next_edge::<PLANE, _>(hooks, last) };
@@ -95,8 +95,12 @@ impl<C: depot::raw::ChainCount> Chain<C> {
 
     /// # Safety
     /// The detached hook belongs to this store and the retained edge is this chain's tail or empty head.
-    unsafe fn attach(&self, vacant: links::Detached<'_>, (last, edge): (u32, &cell::Cell<u32>)) {
-        let (hook, index) = vacant.into_parts();
+    unsafe fn attach(
+        &self,
+        vacant: links::raw::Detached<'_>,
+        (last, edge): (u32, &cell::Cell<u32>),
+    ) {
+        let links::raw::Detached { hook, index } = vacant;
         edge.set(index.raw());
         hook.previous.set(last);
         hook.next.set(links::Index::END);
@@ -115,7 +119,7 @@ impl<C: depot::raw::ChainCount> Chain<C> {
         hooks: &'a H,
         index: links::Index,
         hook: &'a links::Hook,
-    ) -> (links::Detached<'a>, bool) {
+    ) -> (links::raw::Detached<'a>, bool) {
         let after = hook.next_index();
         let vacant = unsafe { self.bypass::<PLANE, _>(hooks, index, hook, FRONT, after) };
         if let Some(count) = C::storage(&self.count) {
@@ -133,7 +137,7 @@ impl<C: depot::raw::ChainCount> Chain<C> {
         hook: &'a links::Hook,
         front: bool,
         after: Option<links::Index>,
-    ) -> links::Detached<'a> {
+    ) -> links::raw::Detached<'a> {
         let before = if front { None } else { hook.prev_index() };
         let left = unsafe { self.next_edge::<PLANE, _>(hooks, before) };
         let right = match after {
@@ -142,7 +146,7 @@ impl<C: depot::raw::ChainCount> Chain<C> {
         };
         left.set(links::Index::encode(after));
         right.set(links::Index::encode(before));
-        unsafe { links::Detached::new(hook, index) }
+        unsafe { links::raw::Detached::new(hook, index) }
     }
 
     /// Returns the former successor, or the same index if already last.

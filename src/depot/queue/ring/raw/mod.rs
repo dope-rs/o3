@@ -10,9 +10,7 @@ use crate::{
     mem::slot,
 };
 
-mod slots;
 mod state;
-pub(super) use slots::{Index, Slots};
 pub(crate) use state::State;
 
 pub(crate) fn runs(start: usize, capacity: usize, len: usize) -> (usize, [usize; 2]) {
@@ -27,6 +25,66 @@ pub struct Front<'a, T>(pub(super) &'a mut ring::Fifo<T>);
 /// One vacant slot of its exclusively borrowed FIFO.
 #[must_use]
 pub struct Vacant<'a, T>(pub(super) &'a mut ring::Fifo<T>);
+
+pub struct Scan<'a, T> {
+    queue: &'a mut ring::Fifo<T>,
+    unread: State<u32>,
+    kept: State<u32>,
+}
+
+pub struct Entry<'a, 'q, T>(&'a mut Scan<'q, T>);
+
+impl<'a, T> Scan<'a, T> {
+    /// Visits the original FIFO once. Stopping early leaves unvisited entries before kept entries.
+    pub fn new(queue: &'a mut ring::Fifo<T>) -> Self {
+        Self {
+            unread: mem::replace(&mut queue.state, State::EMPTY),
+            queue,
+            kept: State::EMPTY,
+        }
+    }
+
+    pub fn front(&mut self) -> Option<Entry<'_, 'a, T>> {
+        if self.unread.is_empty() {
+            return None;
+        }
+        Some(Entry(self))
+    }
+}
+
+impl<T> Entry<'_, '_, T> {
+    pub fn get_mut(&mut self) -> &mut T {
+        // SAFETY: this entry holds the scan's exclusive initialized front.
+        unsafe { &mut *self.0.queue.storage.at(self.0.unread.head()) }
+    }
+
+    pub fn keep(self) {
+        let scan = self.0;
+        // SAFETY: the unread front follows the compacted prefix and all holes belong to this scan.
+        unsafe { scan.unread.transfer(&mut scan.kept, &scan.queue.storage) }
+    }
+
+    pub fn discard(self) {
+        let scan = self.0;
+        // SAFETY: unlink transfers this entry's initialized slot for its one destruction.
+        unsafe { (*scan.queue.storage.unlink(&mut scan.unread)).assume_init_drop() }
+    }
+}
+
+impl<T> Drop for Scan<'_, T> {
+    fn drop(&mut self) {
+        if self.unread.is_empty() && !self.kept.is_empty() {
+            self.queue.state = self.kept;
+            return;
+        }
+        while !self.kept.is_empty() {
+            // SAFETY: the suffix ends at the original tail. Appending advances into
+            // spare slots or slots already surrendered by the retained prefix.
+            unsafe { self.kept.transfer(&mut self.unread, &self.queue.storage) }
+        }
+        self.queue.state = self.unread;
+    }
+}
 
 impl<'a, T> Front<'a, T> {
     /// # Safety
@@ -157,14 +215,6 @@ impl<T> Storage<T> {
         Some(unsafe { &*queue.storage.at(state.head()) })
     }
 
-    pub(super) fn get(queue: &ring::Fifo<T>, index: usize) -> Option<&T> {
-        if index >= queue.len() {
-            return None;
-        }
-        // SAFETY: this logical offset belongs to the shared initialized range.
-        Some(unsafe { get(queue, index) })
-    }
-
     pub(super) fn slices(queue: &ring::Fifo<T>) -> (&[T], &[T]) {
         let [front, back] = queue.storage.spans(queue.state);
         // SAFETY: the FIFO retains both initialized runs for the shared loan.
@@ -194,7 +244,6 @@ impl<T> Storage<T, Cell<u32>> {
         if state.is_empty() {
             return None;
         }
-        // SAFETY: nonempty occupancy owns this value and reservations lend no payload.
         let value = unsafe { (*pool.storage.unlink(&mut state)).assume_init_read() };
         pool.state.set(state);
         Some(value)

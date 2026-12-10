@@ -41,13 +41,13 @@ impl Cycle {
     }
 
     /// # Safety
-    /// The ring belongs to `hooks` and the hook at `index` is exclusively detached.
+    /// The detached hook and the reciprocal ring belong to the same hook plane.
     pub unsafe fn push<const PLANE: usize>(
         &self,
         hooks: &(impl depot::raw::Hooks<PLANE> + ?Sized),
-        index: links::Index,
+        vacant: links::raw::Detached<'_>,
     ) {
-        let hook = unsafe { hooks.hook_raw(index) };
+        let links::raw::Detached { hook, index } = vacant;
         let Some(head) = self.first() else {
             hook.previous.set(links::Index::END);
             hook.next.set(links::Index::END);
@@ -98,7 +98,7 @@ impl Cycle {
         } else {
             self.0.set(links::Index::END);
         }
-        unsafe { links::Detached::new(hook, index) }.idle();
+        unsafe { links::raw::Detached::new(hook, index) }.idle();
     }
 
     /// # Safety

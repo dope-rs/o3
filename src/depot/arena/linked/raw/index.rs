@@ -1,9 +1,6 @@
 use std::{marker, mem};
 
-use crate::depot::{
-    self,
-    arena::linked::{self, fifo, fifo::ends},
-};
+use crate::depot::arena::linked::{self, fifo, fifo::ends};
 
 #[repr(transparent)]
 #[derive(Debug)]
@@ -85,7 +82,7 @@ impl<Tag> Index<Tag> {
         queue: &mut fifo::Fifo<Tag>,
         store: &linked::raw::Store<T>,
     ) {
-        unsafe { queue.links.unlink(store, self) };
+        unsafe { queue.links.advance(store.next(self)) };
         queue.len = queue.len.wrapping_sub(1);
     }
 
@@ -128,12 +125,6 @@ impl<Tag> ends::Exclusive<Index<Tag>> {
     pub(crate) unsafe fn append_chain<T>(&mut self, store: &linked::raw::Store<T>, source: Self) {
         unsafe { store.set_next(self.tail_raw(), source.head_raw()) };
         self.0[1] = source.tail_raw();
-    }
-
-    /// # Safety
-    /// The index remains this partition's exact front in the original store.
-    pub(crate) unsafe fn unlink<T>(&mut self, store: &linked::raw::Store<T>, index: Index<Tag>) {
-        unsafe { depot::raw::EndsPop::advance(self, store.next(index)) };
     }
 }
 

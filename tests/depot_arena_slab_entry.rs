@@ -82,9 +82,9 @@ fn drops_forgotten() {
         let table =
             slab::Store::<_, (), { u32::MAX }, 1, Interior>::try_new(capacity::Count::new(3))
                 .expect("slab allocation");
-        let vacancy = (table.vacancy()).expect("vacancy");
+        let vacancy = slab::raw::Vacant::try_from(&table).expect("vacancy");
         mem::forget(vacancy.stage(Counted(&count)));
-        let vacancy = (table.vacancy()).expect("second insertion");
+        let vacancy = slab::raw::Vacant::try_from(&table).expect("second insertion");
         let key = vacancy.insert(Counted(&count));
         let entry = (table.entry(key.parts())).expect("the published generation is removable");
         entry.discard();
@@ -134,47 +134,6 @@ fn drops_abandoned_stage() {
     }
     assert_eq!(drops.get(), Some(1));
     assert_eq!(slab.len(), o3::depot::capacity::Count::EMPTY);
-}
-
-#[test]
-fn retains_occupancy() {
-    use external::{errors, shared};
-    use o3::depot::arena::slab::lookup;
-
-    let storage =
-        shared::Storage::<usize, Generation<{ u8::MAX as u32 }>>::try_new(capacity::Count::new(1))
-            .expect("shared storage allocation");
-    let vacant = (storage.vacancy()).expect("initial vacancy");
-    let key = vacant.insert(11);
-    let held = storage.try_entry(key);
-    let mut held = held.expect("external key must retain its original logical generation");
-    assert!(matches!(
-        storage.try_entry(key),
-        Err(errors::Lookup::Physical {
-            key: seen,
-            cause: lookup::Error::Busy { index: 0, borrow: () },
-        }) if seen == key
-    ));
-    *held.get_mut() += 2;
-    assert_eq!(*held.get_mut(), 13);
-    *held.get_mut() += 5;
-    assert_eq!(*held.get_mut(), 18);
-    let value = held.remove();
-    assert_eq!(value, 18);
-    let vacant = storage
-        .vacancy()
-        .expect("released capacity retains its logical cursor");
-    let next = vacant.insert(23);
-    assert_eq!(next.index(), key.index());
-    assert!(matches!(
-        storage.try_entry(key),
-        Err(errors::Lookup::Generation { key: seen, actual })
-            if seen == key && actual == next.generation()
-    ));
-    let held = storage.try_entry(next);
-    let held = held.expect("external key must retain its original logical generation");
-    assert_eq!(held.remove(), 23);
-    assert!(storage.is_empty());
 }
 
 #[test]

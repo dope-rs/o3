@@ -1,7 +1,4 @@
-use o3::depot::{
-    self,
-    arena::slab::{self, key},
-};
+use o3::depot::arena::slab;
 
 pub mod external;
 
@@ -16,22 +13,11 @@ pub enum Sent {}
 
 pub struct Slot<'a> {
     table: &'a mut slab::Store<u64>,
-    key: key::Handle,
-}
-
-unsafe impl depot::raw::Source<Sent> for Slot<'_> {
-    type Key = key::Handle;
-
-    fn key(&self) -> Self::Key {
-        self.key
-    }
 }
 
 impl<'a> Slot<'a> {
-    /// # Safety
-    /// `key` must name a live initialized slot in the retained exact owner.
-    pub unsafe fn new(table: &'a mut slab::Store<u64>, key: key::Handle) -> Self {
-        Self { table, key }
+    pub fn new(table: &'a mut slab::Store<u64>) -> Self {
+        Self { table }
     }
 
     pub fn into_owner(self) -> &'a mut slab::Store<u64> {

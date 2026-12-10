@@ -18,6 +18,13 @@ pub struct Entry<'a, T, P = (), const N: usize = 1, C: crate::depot::raw::ChainC
 }
 
 impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P, N, C> {
+    pub(in crate::depot::queue::indexed::fifo::store) fn iter(
+        store: &'a Store<T, P, N, C>,
+        indices: impl Iterator<Item = links::Index>,
+    ) -> impl Iterator<Item = Self> {
+        indices.map(move |index| Self { store, index })
+    }
+
     fn row(&self) -> *const Node<T, P, N> {
         self.store.block.as_ptr().wrapping_add(self.index.get())
     }
@@ -36,7 +43,7 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P,
         unsafe { &(*self.row()).hooks }
     }
 
-    pub(in crate::depot::queue::indexed) fn is_linked<const Q: usize>(&self) -> bool {
+    pub fn is_linked<const Q: usize>(&self) -> bool {
         const { assert!(Q < N) };
         self.position().is_linked(&self.hooks()[Q])
     }
@@ -157,26 +164,6 @@ impl<P, const N: usize> Entry<'_, (), P, N> {
     }
 }
 
-/// One admitted resident under its original exclusive root loan.
-pub struct Resident<'a, P, const N: usize, const Q: usize = 0, const FRONT: bool = false> {
-    pub(in crate::depot::queue::indexed::fifo::store) store: &'a mut Store<(), P, N>,
-    pub(in crate::depot::queue::indexed::fifo::store) index: links::Index,
-}
-
-impl<'a, P, const N: usize, const Q: usize> Resident<'a, P, N, Q, true> {
-    pub(in crate::depot::queue::indexed::fifo::store) fn split_front(
-        self,
-    ) -> (&'a mut P, Plane<'a, (), P, N, Q, true, true>) {
-        let resident = self.store.resident_ptr(self.index);
-        let plane = Entry {
-            store: self.store,
-            index: self.index,
-        };
-        // SAFETY: this exclusive head owns the resident. Its plane can access only the disjoint payload and links.
-        (unsafe { &mut *resident }, Plane(plane))
-    }
-}
-
 /// One plane loan; the resident field cannot be reached through it.
 pub struct Plane<
     'a,
@@ -201,38 +188,6 @@ impl<'a, P, const N: usize, const Q: usize, const FRONT: bool> Plane<'a, (), P, 
         // SAFETY: this loan retains the exact membership and, when set, its head.
         unsafe { self.0.unlink::<Q, FRONT>() };
         Plane(self.0)
-    }
-
-    pub fn move_to_back(self) {
-        let chain = self.0.store.queue::<Q>().chain();
-        let lane = Selected(self.0.store, Q);
-        // SAFETY: membership cannot change during this exclusive plane loan.
-        unsafe { chain.rotate::<0, _>(&lane, self.0.position(), &self.0.hooks()[Q], FRONT) };
-    }
-}
-
-impl<P, const N: usize, const Q: usize> Plane<'_, (), P, N, Q, false> {
-    pub fn link_back(self) {
-        // SAFETY: this exact plane is vacant; unit publication has no user effect.
-        self.push_back(());
-    }
-}
-
-impl<P, const N: usize> Resident<'_, P, N> {
-    pub fn get_mut(&mut self) -> &mut P {
-        // SAFETY: this shorter exclusive loan excludes all plane and resident borrows.
-        &mut unsafe { self.store.block.get_unchecked_mut(self.index.get()) }.state
-    }
-
-    pub fn plane<const Q: usize>(&mut self) -> Membership<'_, (), P, N, Q> {
-        // SAFETY: the same exclusive root retains this slot; no resident loan escapes here.
-        unsafe {
-            Entry {
-                store: self.store,
-                index: self.index,
-            }
-            .classify::<Q>()
-        }
     }
 }
 

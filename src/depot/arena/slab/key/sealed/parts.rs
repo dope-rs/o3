@@ -41,12 +41,6 @@ impl<const MAX: u32> Parts<MAX> {
         unsafe { NonZero::new_unchecked(raw) }
     }
 
-    /// Widens the generation domain while retaining the packed identity.
-    pub const fn widen<const TO: u32>(self) -> Parts<TO> {
-        const { assert!(MAX <= TO, "bounds") };
-        Parts::new(self.index, Generation(self.epoch.nonzero()))
-    }
-
     pub const fn index(self) -> u32 {
         self.index
     }

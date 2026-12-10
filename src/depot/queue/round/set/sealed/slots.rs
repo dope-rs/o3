@@ -99,13 +99,13 @@ pub struct Idle;
 
 impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Idle, MAX> {
     pub fn insert(self) -> Occupied<'a, T, Tag, Ready, MAX> {
+        let index = self.entry.index();
         // SAFETY: this capability exclusively owns a vacant hook in this exact order.
         unsafe {
-            self.order
-                .storage
-                .state()
-                .push(self.order, self.entry.index())
-        };
+            let vacant =
+                links::raw::Detached::new(depot::raw::Hooks::hook_raw(self.order, index), index);
+            self.order.storage.state().push(self.order, vacant);
+        }
         self.phase(Ready)
     }
 
@@ -146,7 +146,7 @@ impl<'a, T, Tag, const FRONT: bool, const MAX: u32> Occupied<'a, T, Tag, Ready<F
     }
 }
 
-impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Ready, MAX> {
+impl<T, Tag, const MAX: u32> Occupied<'_, T, Tag, Ready, MAX> {
     pub fn requeue(self) -> Self {
         // SAFETY: the exclusive resident retains this member in its original ring.
         unsafe {

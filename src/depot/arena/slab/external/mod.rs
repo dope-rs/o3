@@ -224,10 +224,6 @@ impl<T, G: num::Step, Tag> Pinned<T, G, Tag> {
         })
     }
 
-    pub fn capacity(&self) -> capacity::Count {
-        self.core.slots.count()
-    }
-
     pub fn try_grant(
         self: Pin<&mut Self>,
     ) -> Result<external::raw::Anchor<'_, T, G, Tag>, slab::Vacancy> {

@@ -162,11 +162,8 @@ impl<T, H: linked::Source<T>, Tag, const LIVE: bool> Drop for Slot<T, H, Tag, LI
         let store = self.owner.store();
         let index = self.index.raw();
         let node = unsafe { store.slot(index) };
-        if LIVE {
-            // SAFETY: this slot retains the value and its address throughout destruction.
-            unsafe { (&mut *node.value.get()).assume_init_drop() };
-        }
-        store.recycle(index, node, H::TRACK);
+        // SAFETY: this slot retains the value and its address throughout destruction.
+        unsafe { store.recycle::<LIVE>(index, node, H::TRACK) };
     }
 }
 

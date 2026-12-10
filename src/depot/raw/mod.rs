@@ -2,8 +2,6 @@
 
 use std::{cell, marker, mem, num::NonZero, ops, ptr};
 
-use crate::alloc::array;
-
 pub use proof::Proof;
 pub(in crate::depot) use proof::{ChainCount, Numeric, Sealed};
 
@@ -19,16 +17,13 @@ pub unsafe trait Project<K, P = ()> {
 }
 
 use crate::depot::{
-    arena::{
-        linked::{self, head},
-        pool::shared,
-    },
+    arena::{linked, pool::shared},
     capacity,
     index::{Initialized, Stored, bitmap, set},
     queue::{
         indexed::keyed,
         links::{Hook, Index},
-        pool, tagged,
+        tagged,
     },
 };
 mod proof;
@@ -54,12 +49,6 @@ pub unsafe trait Key: Copy + Eq {
     fn index(self) -> usize;
     fn into_raw(self) -> Self::Raw;
     fn from_raw(raw: Stored<Self>) -> Self;
-    /// # Safety
-    /// The retained identity is live in this exact destination domain with unchanged identity.
-    unsafe fn rebuild<K: Key<Raw = Self::Raw>>(stored: Stored<K>) -> Self {
-        // SAFETY: the caller preserves the emitted identity in this destination domain.
-        Self::from_raw(unsafe { Stored::new(stored.into_raw()) })
-    }
 }
 
 /// Stored representation of one external forward link.
@@ -86,20 +75,6 @@ unsafe impl<Tag> Link for linked::raw::Index<Tag> {
 
     unsafe fn some(item: Self) -> Self {
         item
-    }
-}
-
-/// # Safety
-/// The retained owner initializes this key and satisfies every ownership and state invariant of P.
-/// Shared source loans preserve those obligations without creating exclusive authority.
-pub unsafe trait Source<P = ()>: Sized {
-    type Key: Copy;
-    fn key(&self) -> Self::Key;
-
-    fn into_live(self) -> Proof<(Self, Self::Key), Initialized<P>> {
-        let key = self.key();
-        // SAFETY: Source retains its initialized slot and operation in the consumed owner.
-        unsafe { Proof::new((self, key)) }
     }
 }
 
@@ -177,38 +152,6 @@ pub unsafe trait TagStore {
     unsafe fn hook(&self, index: Index) -> &tagged::raw::Hook;
 }
 
-/// Detaches one exact external head slot.
-/// # Safety
-/// Returns that item's stored successor after detaching the supplied live item.
-pub unsafe trait HeadPop<L: Link, I = ()>: Sized {
-    type Output;
-    /// # Safety
-    /// `item` is the exact live slot owned by this transition.
-    unsafe fn pop(self, item: L::Item, input: I) -> (L, Self::Output);
-    /// # Safety
-    /// This transition owns this exact current front and cannot reenter its head.
-    unsafe fn apply(self, front: head::Front<'_, L>, input: I) -> Self::Output {
-        let (next, output) = unsafe { self.pop(front.item(), input) };
-        front.owner.0.set(next);
-        output
-    }
-}
-
-/// Publishes one exact detached external slot.
-/// # Safety
-/// Stores `head` in that detached slot before returning its exact live identity.
-pub unsafe trait HeadPush<L: Link, I = ()>: Sized {
-    /// # Safety
-    /// This transition and `input` own the exact detached slot returned.
-    unsafe fn push(self, input: I, head: L) -> L::Item;
-    /// # Safety
-    /// This transition owns a detached slot in this exact head's storage and cannot reenter it.
-    unsafe fn apply(self, head: &head::Cell<L>, input: I) {
-        let item = unsafe { self.push(input, head.raw()) };
-        head.0.set(unsafe { L::some(item) });
-    }
-}
-
 /// Consumes one exact keyed slot into its next membership phase.
 /// # Safety
 /// Output preserves or consumes this slot's original owner and root authority.
@@ -251,12 +194,6 @@ pub unsafe trait KeyPlane<P = ()>:
     fn select(slot: Proof<(Self, Index), Initialized<P>>) -> Self::Slot;
 }
 /// # Safety
-/// Both disjoint FIFOs retain their exact initialized storage, plane and membership exclusively.
-pub unsafe trait KeyJoin<P = ()>: KeySource<P> {
-    fn target(&self) -> &keyed::Fifo<Self::Key, P>;
-    fn link(live: Proof<(&Self, Index), Initialized<P>>) -> &keyed::Link<Self::Key, P>;
-}
-/// # Safety
 /// Encodings through `MAX` are complete, injective, and round-trip exactly.
 /// Both conversions are deterministic, non-panicking, and never invoke storage operations using this index domain.
 pub unsafe trait Compact: Copy {
@@ -268,21 +205,6 @@ pub unsafe trait Compact: Copy {
     unsafe fn from_raw(raw: u32) -> Self;
 }
 
-/// # Safety
-/// The exact lane retains one available slot under TRACK until insertion.
-/// The retained source stays initialized, immutable and disjoint from the claimed field.
-pub unsafe trait PoolInsert<'a, const TRACK: bool = true>: Sized {
-    type Item: Copy + 'a;
-    type State: 'a;
-    /// # Safety
-    /// The returned lane and source retain this admission through publication.
-    unsafe fn into_parts(
-        self,
-    ) -> (
-        pool::raw::Lane<'a, Self::Item, Self::State, TRACK>,
-        &'a Self::Item,
-    );
-}
 mod queues;
 pub(in crate::depot) use queues::{QueueBlock, QueueSlot};
 mod slabslot;
@@ -291,6 +213,8 @@ mod indexed;
 pub(in crate::depot) use indexed::{IndexedBlock, IndexedHook, IndexedMeta, IndexedState};
 mod arena;
 pub use arena::Arena;
+mod front;
+pub use front::Front;
 mod links;
 pub use links::Links;
 pub(in crate::depot) use links::{EndpointHook, Neighbor};
@@ -359,107 +283,6 @@ impl<T> ops::Deref for Node<T> {
 
     fn deref(&self) -> &Self::Target {
         &self.value
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum StagedPhase {
-    Vacant,
-    Queued,
-    Parked,
-}
-
-/// Raw fields governed by the original slot's initialization and exclusive loans.
-#[repr(C)]
-pub struct StagedNode<K, Q, P> {
-    fields: queues::Fields<K, Q, P>,
-    pub hook: Hook,
-    pub phase: cell::Cell<StagedPhase>,
-}
-
-impl<K, Q, P> StagedNode<K, Q, P> {
-    pub fn init<S>(
-        mut block: array::raw::Block<mem::MaybeUninit<Self>, capacity::Count, S>,
-    ) -> array::raw::Block<Self, capacity::Count, S> {
-        for (index, node) in block.iter_mut().enumerate() {
-            Self::write(node, index as u32);
-        }
-        // SAFETY: Count bounds every index; the pass initialized the complete extent.
-        unsafe { block.assume_init() }
-    }
-
-    pub fn write(storage: &mut mem::MaybeUninit<Self>, index: u32) -> &mut Self {
-        let node = storage.as_mut_ptr();
-        // SAFETY: both payload fields permit uninitialized bytes; only hook and phase need initialization.
-        unsafe {
-            (&raw mut (*node).hook).write(Hook::vacant(index, Index::END));
-            (&raw mut (*node).phase).write(cell::Cell::new(StagedPhase::Vacant));
-            &mut *node
-        }
-    }
-
-    /// # Safety
-    /// This exclusive queued node retains K/Q; no observer intervenes before destination publication.
-    pub unsafe fn park(&self, value: P) -> Q {
-        let previous = unsafe { self.queued_ptr().read() };
-        unsafe { self.store_parked(value) };
-        previous
-    }
-
-    /// # Safety
-    /// This exclusive queued node retains K/Q through destination publication.
-    pub unsafe fn set_parked(&self, value: P)
-    where
-        Q: Copy,
-    {
-        unsafe { self.store_parked(value) };
-    }
-
-    unsafe fn store_parked(&self, value: P) {
-        unsafe { self.parked_ptr().write(value) };
-        self.phase.set(StagedPhase::Parked);
-    }
-
-    /// # Safety
-    /// This exclusive parked node retains K/P; no observer intervenes before destination publication.
-    pub unsafe fn queue(&self, value: Q) -> P {
-        let previous = unsafe { self.parked_ptr().read() };
-        unsafe { self.queued_ptr().write(value) };
-        self.phase.set(StagedPhase::Queued);
-        previous
-    }
-
-    /// Projects the key under the original slot loan.
-    pub fn key_ptr(&self) -> *mut K {
-        self.fields.key.get().cast()
-    }
-
-    /// Projects Q storage; reads require initialized Q under the original slot loan.
-    pub fn queued_ptr(&self) -> *mut Q {
-        self.fields.payload.get().cast()
-    }
-
-    /// Projects P storage; reads require initialized P under the original slot loan.
-    pub fn parked_ptr(&self) -> *mut P {
-        self.fields.payload.get().cast()
-    }
-
-    /// # Safety
-    /// The caller exclusively owns this initialized key and Q, and consumes them once.
-    pub unsafe fn drop_queued(&self) {
-        unsafe {
-            self.key_ptr().drop_in_place();
-            self.queued_ptr().drop_in_place();
-        }
-    }
-
-    /// # Safety
-    /// The caller exclusively owns this initialized key and P, and consumes them once.
-    pub unsafe fn drop_parked(&self) {
-        unsafe {
-            self.key_ptr().drop_in_place();
-            self.parked_ptr().drop_in_place();
-        }
     }
 }
 

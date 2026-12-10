@@ -95,12 +95,6 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
         self.unlink().remove()
     }
 
-    fn pop(self) -> (u64, V) {
-        let entry = self.entry.bind(&self.ledger.entries);
-        let owner = self.ledger.map.get(&entry.owner).key;
-        (owner, self.remove())
-    }
-
     pub fn take(self) -> (V, Vacancy<'a, V, LANES>) {
         let ledger = self.ledger;
         let (entry, slot) = self.entry.bind(&mut ledger.entries).take(self.lane);
@@ -220,12 +214,6 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
         Some(&self.entries.front_pair(lane)?.1.value)
     }
 
-    pub fn get(&self, owner: u64, lane: Index<LANES>) -> Option<&V> {
-        let owner = self.map.find(owner)?;
-        let key = lane.get(&owner.heads).as_ref()?;
-        Some(&key.bind(&self.entries).value)
-    }
-
     pub fn iter_owner(&self, owner: u64, lane: Index<LANES>) -> Iter<'_, V, LANES> {
         Iter {
             entries: &self.entries,
@@ -280,14 +268,6 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
         self.select([(lane, ())]).map(|((), front)| front)
     }
 
-    /// Takes the first occupied lane while preserving its caller's policy value.
-    pub fn take_first<I, const N: usize>(
-        &mut self,
-        order: [(Index<LANES>, I); N],
-    ) -> Option<(I, (V, Vacancy<'_, V, LANES>))> {
-        self.select(order).map(|(item, front)| (item, front.take()))
-    }
-
     pub fn select<I, const N: usize>(
         &mut self,
         order: [(Index<LANES>, I); N],
@@ -303,31 +283,6 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
                 lane,
             },
         ))
-    }
-
-    pub fn push_back(
-        &mut self,
-        lane: Index<LANES>,
-        owner: u64,
-        value: V,
-    ) -> Result<(), Rejected<V, LANES>> {
-        let slot = match Batch::new(self).and_then(|slot| slot.bind([(lane, owner)])) {
-            Ok(slot) => slot,
-            Err(error) => {
-                return Err(Rejected {
-                    error,
-                    lane,
-                    owner,
-                    value,
-                });
-            }
-        };
-        slot.insert([value]);
-        Ok(())
-    }
-
-    pub fn pop_front(&mut self, lane: Index<LANES>) -> Option<(u64, V)> {
-        self.bind_front(lane).map(Front::pop)
     }
 }
 

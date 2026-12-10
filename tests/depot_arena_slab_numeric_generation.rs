@@ -1,10 +1,11 @@
 pub mod common;
 
+use common::depot::arena::slab::external::Slots;
 use o3::{
     base::num,
     depot::{
         arena::slab::{
-            external::{Exclusive, errors::Lookup, shared::Storage},
+            external::{Exclusive, errors::Lookup},
             key::Generation,
         },
         capacity::Count,
@@ -13,7 +14,7 @@ use o3::{
 
 #[test]
 fn wraps_physical_epoch() {
-    let slab = Storage::<u32, Generation<3>>::try_new(Count::new(1))
+    let slab = Slots::<u32, Generation<3>>::try_new(Count::new(1))
         .expect("one physical generation remains recyclable");
     let mut key = slab.vacancy().expect("initial vacancy").insert(1);
     for epoch in 2..=3 {

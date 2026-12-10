@@ -23,11 +23,6 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
         Self { lane, index }
     }
 
-    /// Retains the admitted lane and its compact current head identity.
-    pub fn into_parts(self) -> (pool::raw::Lane<'a, T, S, TRACK>, linked::raw::Index) {
-        (self.lane, self.index)
-    }
-
     pub fn get(&self) -> &T {
         // SAFETY: Front retains this initialized slot through its exact lane.
         unsafe { self.lane.store.value(self.index) }

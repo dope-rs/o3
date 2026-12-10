@@ -147,30 +147,51 @@ impl EndpointHook<'_> {
         endpoint: u32,
         adjacent: Option<(links::Index, EndpointHook<'_>)>,
     ) {
+        unsafe {
+            Self::splice::<FRONT, _>(
+                head,
+                (index, self.previous),
+                (index, self.next),
+                endpoint,
+                adjacent,
+            )
+        }
+    }
+
+    /// # Safety
+    /// The first and last cells bound an initialized, disjoint run. The head
+    /// and adjacent node retain this run's exclusive destination lane.
+    pub(in crate::depot) unsafe fn splice<const FRONT: bool, H: tagged::raw::Head>(
+        head: &H,
+        first: (links::Index, &Cell<u32>),
+        last: (links::Index, &Cell<u32>),
+        endpoint: u32,
+        adjacent: Option<(links::Index, EndpointHook<'_>)>,
+    ) {
         const { assert!(FRONT || H::TAIL) };
         let adjacent = adjacent.map(|(adjacent, hook)| {
             let neighbor = if FRONT { hook.previous } else { hook.next };
-            neighbor.set(index.raw());
+            neighbor.set(if FRONT { last.0 } else { first.0 }.raw());
             adjacent.raw()
         });
         let word = adjacent.unwrap_or(endpoint);
-        self.previous.set(if FRONT { endpoint } else { word });
-        self.next.set(if FRONT { word } else { endpoint });
+        first.1.set(if FRONT { endpoint } else { word });
+        last.1.set(if FRONT { word } else { endpoint });
         if adjacent.is_none() {
             // SAFETY: the empty lane receives this exact first and last node.
             if FRONT {
                 if let Some(tail) = head.tail() {
-                    tail.set_last(Some(index));
+                    tail.set_last(Some(last.0));
                 }
             } else {
-                unsafe { head.set_first(Some(index)) };
+                unsafe { head.set_first(Some(first.0)) };
             }
         }
         // SAFETY: the retained lane's adjacent edge was repaired above.
         if FRONT {
-            unsafe { head.set_first(Some(index)) };
+            unsafe { head.set_first(Some(first.0)) };
         } else if let Some(tail) = head.tail() {
-            tail.set_last(Some(index));
+            tail.set_last(Some(last.0));
         }
     }
 

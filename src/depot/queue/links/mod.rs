@@ -5,11 +5,6 @@ pub mod raw;
 mod sealed;
 pub use sealed::indices::{Free, Index};
 
-/// The retained hook and index are exclusively detached from every topology with no other capability.
-/// This authority holds until consumption; its borrowed outputs retain the same hook lifetime.
-#[derive(Debug)]
-pub enum Vacant {}
-
 /// One independently linkable stable indexed hook.
 #[repr(C)]
 #[derive(Debug)]
@@ -51,13 +46,13 @@ impl Hook {
     }
 
     /// Returns the detached proof for a parked hook and clears its marker.
-    pub fn try_unpark(&self, index: Index) -> Option<Detached<'_>> {
+    pub fn try_unpark(&self, index: Index) -> Option<raw::Detached<'_>> {
         let raw = index.raw();
         if self.previous.get() != raw || self.next.get() != raw {
             return None;
         }
         self.next.set(Index::END);
-        Some(Detached { hook: self, index })
+        Some(raw::Detached { hook: self, index })
     }
 }
 
@@ -66,42 +61,3 @@ const _: () = {
     assert!(std::mem::align_of::<Hook>() == std::mem::align_of::<u32>());
     assert!(std::mem::size_of::<&'static Hook>() == std::mem::size_of::<usize>());
 };
-
-/// Proof that one exact hook is detached from every topology.
-pub struct Detached<'a> {
-    hook: &'a Hook,
-    index: Index,
-}
-
-impl Detached<'_> {
-    /// The compact identity of this retained detached hook.
-    pub const fn index(&self) -> Index {
-        self.index
-    }
-
-    pub fn idle(self) {
-        self.hook.previous.set(self.index.raw());
-        self.hook.next.set(Index::END);
-    }
-
-    pub fn park(self) {
-        self.hook.previous.set(self.index.raw());
-        self.hook.next.set(self.index.raw());
-    }
-}
-impl<'a> Detached<'a> {
-    pub fn from_source(proof: crate::depot::raw::Proof<(&'a Hook, Index), Vacant>) -> Self {
-        let (hook, index) = proof.into_inner();
-        Self { hook, index }
-    }
-
-    /// # Safety
-    /// The exact hook is exclusively detached at this index with no other live capability.
-    pub(in crate::depot) unsafe fn new(hook: &'a Hook, index: Index) -> Self {
-        Self { hook, index }
-    }
-
-    pub(in crate::depot) fn into_parts(self) -> (&'a Hook, Index) {
-        (self.hook, self.index)
-    }
-}

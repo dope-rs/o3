@@ -2,7 +2,7 @@ use std::{cell, mem};
 
 mod sealed;
 pub use sealed::{
-    entries::{Entry, Plane, Resident},
+    entries::{Entry, Plane},
     lane::Lane,
 };
 
@@ -59,7 +59,7 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Store<T, P, N, C> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Entry<'_, T, P, N, C>> {
-        links::Index::positions(self.block.extent().raw()).map(|index| Entry { store: self, index })
+        Entry::iter(self, links::Index::positions(0..self.block.extent().raw()))
     }
 
     /// # Safety
@@ -86,44 +86,6 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Drop for Store<T, P
             return;
         }
         Node::drop_values(&mut self.block);
-    }
-}
-
-impl<P, const N: usize> Store<(), P, N> {
-    pub fn try_seed(
-        capacity: usize,
-        seed: impl FnMut(usize) -> P,
-    ) -> Result<Self, crate::alloc::Error> {
-        Self::try_count(
-            capacity::Count::try_count(capacity, crate::alloc::Error::Overflow)?,
-            seed,
-        )
-    }
-
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut P> {
-        Some(&mut self.block.get_mut(index)?.state)
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut P> {
-        self.block.iter_mut().map(|node| &mut node.state)
-    }
-
-    pub fn entry(&mut self, index: usize) -> Option<Resident<'_, P, N>> {
-        let index = self.get(index)?.position();
-        Some(Resident { store: self, index })
-    }
-
-    pub fn front_entry<const Q: usize>(
-        &mut self,
-    ) -> Option<(&mut P, Plane<'_, (), P, N, Q, true, true>)> {
-        let index = self.queue::<Q>().chain().first()?;
-        Some(Resident::<_, N, Q, true> { store: self, index }.split_front())
-    }
-
-    pub fn clear<const Q: usize>(&mut self) {
-        while let Some(head) = Plane::<_, _, N, Q, true, true>::first(self) {
-            head.unlink();
-        }
     }
 }
 

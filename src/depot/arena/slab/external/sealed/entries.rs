@@ -1,4 +1,4 @@
-use std::{convert::Infallible, marker};
+use std::{convert::Infallible, marker, mem::MaybeUninit};
 
 use crate::{
     base::num,
@@ -28,7 +28,8 @@ pub struct Vacant<
     M: entries::Mode = entries::Exclusive<true>,
     const N: usize = 1,
 > {
-    entry: external::Entry<'a, T, G, M, N, false, false>,
+    pub(in crate::depot::arena::slab::external) entry:
+        external::Entry<'a, T, G, M, N, false, false>,
     generation: G,
     tag: marker::PhantomData<fn() -> Tag>,
 }
@@ -57,13 +58,36 @@ impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Vacant<'a, T, G
     }
 }
 
-impl<'a, T, G: num::Step, Tag, const N: usize> Vacant<'a, T, G, Tag, entries::Exclusive<true>, N> {
+impl<T, G: num::Step, Tag, const N: usize> Vacant<'_, T, G, Tag, entries::Exclusive<true>, N> {
+    pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
+        external::raw::fields(self.entry.uninit()).0
+    }
+
     pub fn commit(self, value: T) {
         self.stage(value).publish();
     }
 
     pub fn index(&self) -> links::Index {
         self.entry.index()
+    }
+}
+
+impl<'a, T, G: num::Step, Tag, const N: usize>
+    From<depot::raw::Proof<Vacant<'a, T, G, Tag, entries::Exclusive<true>, N>, Initialized<T>>>
+    for Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>
+{
+    fn from(
+        proof: depot::raw::Proof<
+            Vacant<'a, T, G, Tag, entries::Exclusive<true>, N>,
+            Initialized<T>,
+        >,
+    ) -> Self {
+        let mut slot = proof.into_inner();
+        external::raw::fields(slot.entry.uninit())
+            .1
+            .write(slot.generation);
+        // SAFETY: the proof transfers the full original value and the stamp has its issued generation.
+        Self::new(unsafe { slot.entry.publish() })
     }
 }
 

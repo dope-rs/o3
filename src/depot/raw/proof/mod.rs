@@ -80,18 +80,6 @@ impl<S, K, P> Proof<(S, K), index::Initialized<P>> {
     }
 
     /// # Safety
-    /// Sharing the retained source preserves every P obligation and grants no new exclusive authority.
-    pub unsafe fn as_ref(&self) -> Proof<(&S, K), index::Initialized<P>>
-    where
-        K: Copy,
-    {
-        Proof {
-            value: (&self.value.0, self.value.1),
-            invariant: marker::PhantomData,
-        }
-    }
-
-    /// # Safety
     /// The borrowed operation preserves initialization and every ownership and state condition of P.
     pub unsafe fn as_mut(&mut self) -> Proof<(&mut S, K), index::Initialized<P>>
     where

@@ -1,4 +1,4 @@
-use std::{cell, mem, num::NonZero};
+use std::{cell, mem, num::NonZero, ops::Range};
 
 use crate::{base::num::bounded, depot::queue::links};
 /// One live compact topology index, excluding the `Index::END` sentinel.
@@ -21,9 +21,9 @@ impl Index {
         Some(unsafe { Self::new_usize(index) })
     }
 
-    pub(in crate::depot) fn positions(count: u32) -> impl Iterator<Item = Self> {
+    pub fn positions(range: Range<u32>) -> impl Iterator<Item = Self> {
         // SAFETY: the exclusive upper bound excludes the sentinel.
-        (0..count).map(|position| unsafe { Self::new_raw(position) })
+        range.map(|position| unsafe { Self::new_raw(position) })
     }
 
     pub(crate) const fn decode(raw: u32) -> Option<Self> {
@@ -113,8 +113,8 @@ impl Free {
         self.0.set(hook.next_index());
     }
 
-    pub fn recycle(&self, vacant: links::Detached<'_>) {
-        let (hook, index) = vacant.into_parts();
+    pub fn recycle(&self, vacant: links::raw::Detached<'_>) {
+        let links::raw::Detached { hook, index } = vacant;
         hook.previous.set(index.raw());
         hook.next.set(Index::encode(self.0.get()));
         self.0.set(Some(index));

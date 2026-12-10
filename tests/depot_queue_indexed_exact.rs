@@ -4,29 +4,13 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker;
 
 use common::{alloc::system::Tracker, depot::model::Lcg};
-use o3::depot::{
-    capacity::Count,
-    queue::{indexed::fifo, links},
-};
+use o3::depot::{map, queue::indexed::fifo};
 
-#[test]
-fn coalesces_each_index() {
-    let mut queue = (fifo::List::<u64, u32>::try_count(Count::new(2)))
-        .expect("the two-slot exact FIFO must allocate");
-    assert_eq!(queue.len(), 0);
-    let mut entry = queue.try_entry(1).expect("represented identity");
-    entry.schedule::<true>(7);
-    entry.schedule::<true>(7);
-    entry.schedule::<true>(9);
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.front(), Some(9));
-    queue.try_entry(1).expect("represented identity").unlink(7);
-    assert_eq!(queue.front(), Some(9));
-    let mut entry = queue.try_entry(1).expect("represented identity");
-    entry.unlink(9);
-    entry.unlink(9);
-    assert_eq!(queue.len(), 0);
-    assert!(queue.is_empty());
+fn queued<T: Copy + Eq>(queue: &mut fifo::List<T, u32>, index: u32) -> Option<T> {
+    match queue.entry(index)? {
+        map::Entry::Occupied(plane) => Some(*plane.get()),
+        map::Entry::Vacant(_) => None,
+    }
 }
 
 #[test]
@@ -46,45 +30,6 @@ fn rejects_bounds() {
 }
 
 #[test]
-fn sweeps_original_heads() {
-    let mut queue = fifo::List::<u32, links::Index>::try_count(Count::new(3))
-        .expect("three physical identities");
-    for raw in 0..3 {
-        let index = links::Index::try_new(raw).expect("compact identity");
-        queue
-            .try_entry(index)
-            .expect("admission")
-            .schedule::<true>(raw as u32);
-    }
-    {
-        let pass = queue.sweep(2);
-        assert_eq!(pass.len(), 2);
-    }
-    assert_eq!(queue.len(), 3);
-    {
-        let mut pass = queue.sweep(2);
-        for step in 0..2 {
-            let (mut entry, value) = pass.pop_front().expect("initial cardinality");
-            assert_eq!((entry.index().raw(), value), (step, step));
-            if step == 0 {
-                entry.schedule::<false>(10);
-            }
-        }
-        assert!(pass.pop_front().is_none());
-    }
-    {
-        let mut pass = queue.sweep(usize::MAX);
-        assert_eq!(pass.len(), 2);
-        let (mut entry, value) = pass.pop_front().expect("partial pass");
-        assert_eq!((entry.index().raw(), value), (2, 2));
-        entry.schedule::<false>(22);
-    }
-    assert_eq!(queue.pop_front(), Some(10));
-    assert_eq!(queue.pop_front(), Some(22));
-    assert!(queue.sweep(1).pop_front().is_none());
-}
-
-#[test]
 fn preserves_order() {
     let mut queue = fifo::List::<_, u32>::try_new(3).expect("three physical identities");
     for index in 0..3 {
@@ -96,14 +41,17 @@ fn preserves_order() {
     let mut entry = queue.try_entry(0).expect("admission");
     entry.schedule::<true>((0, 1));
     entry.unlink((0, 2));
-    assert_eq!(queue.front(), Some((0, 1)));
+    assert_eq!((queue.len(), queued(&mut queue, 0)), (3, Some((0, 1))));
     queue
         .try_entry(0)
         .expect("admission")
         .schedule::<true>((0, 2));
     assert_eq!(queue.pop_front(), Some((1, 1)));
     assert_eq!(queue.pop_front(), Some((2, 1)));
-    assert_eq!(queue.pop_front(), Some((0, 2)));
+    assert_eq!((queue.len(), queued(&mut queue, 0)), (1, Some((0, 2))));
+    let mut entry = queue.try_entry(0).expect("admission");
+    entry.unlink((0, 2));
+    entry.unlink((0, 2));
     assert!(queue.is_empty());
 }
 
@@ -117,7 +65,6 @@ fn requeues_admitted_head() {
             .schedule::<true>(index + 10);
     }
     queue.try_entry(0).expect("admission").schedule::<false>(10);
-    assert_eq!(queue.front(), Some(11));
     let (source, value) = queue.pop().expect("queued head keeps its admission");
     assert_eq!(*source.key(), 1);
     assert_eq!(value, 11);
@@ -161,9 +108,15 @@ fn matches_model() {
             }
             _ => assert_eq!(queue.pop_front(), model.pop_front()),
         }
-        assert_eq!(queue.front(), model.front().copied());
+        if let Some(&(head, value)) = model.front() {
+            assert_eq!(queued(&mut queue, head), Some((head, value)));
+        }
         assert_eq!(queue.len(), model.len());
     }
+    while let Some(value) = queue.pop_front() {
+        assert_eq!(Some(value), model.pop_front());
+    }
+    assert!(model.is_empty());
 }
 
 #[test]
