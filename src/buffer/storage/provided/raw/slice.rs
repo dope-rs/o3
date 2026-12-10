@@ -136,20 +136,6 @@ impl<'d, L: provided::raw::Layout> Slice<&'d mut [u8], provided::raw::Owner<'d, 
         bytes::ChunksMut::new(take(&mut self.bytes), size).map(move |bytes| Slice { bytes, owner })
     }
 
-    pub fn try_account(
-        self,
-        budget: &resident::Budget<'d>,
-    ) -> Result<Accounted<'d, L>, mem::Rejected<Self, account::Cause>> {
-        let view = Slice {
-            bytes: self.as_slice(),
-            owner: &self.owner,
-        };
-        match view.try_account(budget) {
-            Ok(charge) => Ok(charge),
-            Err(error) => Err(mem::Rejected::new(self, error)),
-        }
-    }
-
     pub fn into_shared(self) -> storage::Shared<provided::raw::Owner<'d, L>> {
         // SAFETY: this slice transfers the initialized slice with the external edge that retains it.
         unsafe { storage::raw::Extent::from_bytes(self.bytes).bind(self.owner) }
@@ -233,9 +219,8 @@ impl<'a, 'd, L: provided::raw::Layout> Mutable<'d>
     for Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>
 {
     type Account = Accounted<'d, L>;
-    type Frozen = Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>;
     type Prefix<'b>
-        = Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>
+        = Self
     where
         Self: 'b;
 

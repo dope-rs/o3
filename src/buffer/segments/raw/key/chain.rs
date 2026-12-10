@@ -90,15 +90,11 @@ where
     let result = if ptr::eq(left.root.get(), right.root.get()) {
         unsafe { left.absorb::<0, false>(&mut right, [], total) }
     } else if prior.nodes < added.nodes {
-        if unsafe { right.absorb::<1, true>(&mut left, room_r, total) }.is_ok() {
-            return Ok(());
-        }
-        unsafe { left.absorb::<1, false>(&mut right, room_l, total) }
-    } else {
-        if unsafe { left.absorb::<1, false>(&mut right, room_l, total) }.is_ok() {
-            return Ok(());
-        }
         unsafe { right.absorb::<1, true>(&mut left, room_r, total) }
+            .or_else(|_error| unsafe { left.absorb::<1, false>(&mut right, room_l, total) })
+    } else {
+        unsafe { left.absorb::<1, false>(&mut right, room_l, total) }
+            .or_else(|_error| unsafe { right.absorb::<1, true>(&mut left, room_r, total) })
     };
     let Err(rejected) = result else { return Ok(()) };
     unsafe {
@@ -172,18 +168,11 @@ where
     }
     .map_err(assembly::Error::Total)?;
     let before = prior.nodes;
-    let row = old.row();
-    let rejected = match super::admit::<_, _, 1>(input, [capacity::Count::new(1)], row, total.nodes)
-    {
-        Ok(()) => {
-            let added = unsafe { super::insert_one(input, value) };
-            unsafe {
-                super::append_links::<_, _, FRONT>(input, key, Some(&old), added, total, row)
-            };
-            return Ok(());
-        }
-        Err(error) => error,
-    };
+    let rejected =
+        match unsafe { super::append_one::<_, _, _, FRONT>(input, key, &old, value, total) } {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
     let current = if FRONT { 1 } else { before.get() };
     let fresh = rejected.reserve::<T, L>(current, total.nodes)?;
     let output = unsafe { &*ptr::from_ref(fresh.get()) };

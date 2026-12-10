@@ -1,9 +1,9 @@
-use std::{hint::black_box, mem::MaybeUninit, num::NonZero};
+use std::{mem::MaybeUninit, num::NonZero};
 
 use o3::buffer::{
     pool,
     storage::{Owned, inline},
-    write::{self, Sink, SpareExt as _, consume},
+    write::{self, Fill, Sink, SpareExt as _, consume},
 };
 
 #[test]
@@ -186,19 +186,7 @@ fn lent_progress() {
 }
 
 #[test]
-fn repeats_initialized_tail() {
-    let mut bytes = [b'?'; 10];
-    let mut writer = write::raw::Slice::new(&mut bytes);
-    writer.write_slice(b"xab").expect("prefix");
-    let (width, len) = black_box((NonZero::new(2).expect("width"), 4));
-    // SAFETY: the last two bytes are initialized and four bytes fit the suffix.
-    unsafe { writer.reborrow().repeat(width, len) };
-    assert_eq!(writer.into_mut(), b"xababab");
-    assert_eq!(&bytes[7..], b"???");
-}
-
-#[test]
-fn completes_head() {
+fn rejects_incomplete_head() {
     let mut bytes = [MaybeUninit::uninit(); 10];
     let mut parent = write::raw::Slice::uninit(&mut bytes);
     parent.write_byte(b'p').expect("existing prefix");
@@ -207,16 +195,14 @@ fn completes_head() {
     let mut split = parent.try_split(3, 4).expect("partition");
     split.body().write_slice(b"bc").expect("body first");
     assert_eq!(split.body().into_mut(), b"bc");
-    split.head().write_slice(b"ab").expect("partial head");
     assert!(matches!(split.try_commit(), Err(error)
-        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (3, 2) }));
+        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (3, 0) }));
     assert_eq!(parent.len(), 1);
 
-    let mut split = parent.try_split(3, 4).expect("retry partition");
-    split.body().write_slice(b"de").expect("body first");
-    split.head().write_slice(b"abc").expect("complete head");
+    let mut split = parent.try_split(0, 4).expect("retry partition");
+    split.body().write_slice(b"de").expect("body only");
     split.try_commit().expect("contiguous prefix");
-    assert_eq!(parent.into_mut(), b"pabcde");
+    assert_eq!(parent.into_mut(), b"pde");
 }
 
 #[test]
@@ -266,18 +252,21 @@ fn writes_fitting_prefix() {
 fn drains_original_tail() {
     let mut owner = (Owned::try_with(5)).expect("the staged destination must allocate");
     let bytes = b"abcdef";
-    let mut source = bytes.as_slice();
+    let (mut first, mut source) = bytes.split_at(1);
     let mut writer = owner.spare();
     assert_eq!(writer.write(b"p"), 1);
-    writer.drain(&mut source);
+    assert_eq!(writer.drain(&mut first), Fill::Partial);
+    assert!(first.is_empty());
+    assert_eq!(owner.as_ref(), b"pa");
+    assert_eq!(owner.spare().drain(&mut source), Fill::Full);
     assert_eq!(owner.as_ref(), b"pabcd");
     assert_eq!(source, b"ef");
     assert_eq!(source.as_ptr(), bytes[4..].as_ptr());
-    owner.spare().drain(&mut source);
+    assert_eq!(owner.spare().drain(&mut source), Fill::Full);
     assert_eq!(source, b"ef");
     assert_eq!(owner.as_ref(), b"pabcd");
     let mut empty = Owned::<()>::default();
-    empty.spare().drain(&mut source);
+    assert_eq!(empty.spare().drain(&mut source), Fill::Full);
     assert_eq!(source, b"ef");
     assert!(empty.is_empty());
 }

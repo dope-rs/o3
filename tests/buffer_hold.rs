@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 pub mod common;
 
 #[global_allocator]
@@ -29,19 +31,17 @@ fn validates_at_source() {
     assert_eq!(source.reads.get(), Some(2));
     assert_eq!(plan.as_slice(), b"abc");
     assert_eq!(plan.as_slice().as_ptr(), source.bytes.as_ptr());
-    let split = Tracker::assert_idle(|| plan.try_split::<2>());
+    let split = Tracker::assert_idle(|| plan.get(0..2).zip(plan.get(2..3)));
     let (head, tail) = split.expect("the two-byte header fits");
+    let head = head.as_slice();
     assert_eq!(head, b"ab");
     assert_eq!(head.as_ptr(), source.bytes.as_ptr());
     assert_eq!(tail.as_slice(), b"c");
     let cause = tail
-        .try_split::<2>()
+        .try_get(0..2)
         .err()
         .expect("the one-byte remainder cannot contain two bytes");
-    assert_eq!(
-        cause.into_parts(),
-        (NonZero::<usize>::MIN.saturating_add(1), 1)
-    );
+    assert_eq!((cause.start(), cause.end(), cause.len()), (0, 2, 1));
     assert_eq!(head, b"ab");
     assert_eq!(source.reads.get(), Some(2));
     let count = NonZero::<usize>::MIN.saturating_add(2);
@@ -179,7 +179,10 @@ fn projects_retained() -> Result<(), &'static str> {
     )
     .map_err(|_| "retained part")?;
     assert_eq!(
-        chain.as_ref().ok_or("chain")?.charge(),
+        *chain
+            .as_ref()
+            .ok_or("chain")?
+            .write_charge(&mut MaybeUninit::uninit()),
         Charge::from_commit(10, resident * 2, 2)
     );
     for (bytes, left) in [
@@ -191,7 +194,7 @@ fn projects_retained() -> Result<(), &'static str> {
         // SAFETY: the unchanged front above has exactly this length; no sum is retained.
         unsafe { segments::raw::Data::pop_front::<0>(&mut chain, bytes.len(), []) };
         match chain.as_ref() {
-            Some(owner) => assert_eq!(owner.charge(), left),
+            Some(owner) => assert_eq!(*owner.write_charge(&mut MaybeUninit::uninit()), left),
             None => assert_eq!(left, Charge::default()),
         }
     }

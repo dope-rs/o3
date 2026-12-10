@@ -1,4 +1,4 @@
-use std::num;
+use std::{num, ops};
 
 use crate::{
     buffer,
@@ -25,10 +25,6 @@ impl<const MAX_CAPACITY: usize> Snapshot<MAX_CAPACITY> {
         }
     }
 
-    pub fn try_with(capacity: num::NonZero<usize>) -> Result<Self, storage::AllocError> {
-        Self::try_copy(&[], capacity)
-    }
-
     /// Copies the input into one allocation within the bounded window.
     pub fn try_copy(
         src: &[u8],
@@ -37,28 +33,22 @@ impl<const MAX_CAPACITY: usize> Snapshot<MAX_CAPACITY> {
         buffer::raw::Window::try_copy(src, capacity)
     }
 
-    pub fn spare(&mut self) -> write::raw::Spare<'_> {
-        buffer::raw::Window::spare(self)
-    }
-
     pub fn freeze(self) -> storage::Shared {
         buffer::raw::Window::freeze(self)
     }
 
-    /// Transfers the visible suffix without retaining another reference.
-    pub fn into_shared(self) -> Option<storage::Shared> {
-        if self.is_empty() {
-            return None;
-        }
-        Some(self.freeze())
-    }
-
-    pub fn try_snapshot(&self) -> Result<Option<storage::Shared>, rc::Error> {
-        buffer::raw::Window::retain(buffer::View::new(self))
-    }
-
     pub fn is_empty(&self) -> bool {
         self.remaining() == 0
+    }
+
+    /// Consumes a prefix admitted against this snapshot's visible bytes.
+    pub fn consume(prefix: buffer::raw::Input<&mut Self, ops::RangeTo<usize>>) {
+        let (snapshot, prefix) = prefix.into_parts();
+        snapshot.skip(prefix.end);
+    }
+
+    fn skip(&mut self, amount: usize) {
+        self.tail += amount as u32;
     }
 
     /// Consumes the visible bytes while retaining any acquired allocation.
@@ -83,13 +73,13 @@ impl<const MAX_CAPACITY: usize> Consume for Snapshot<MAX_CAPACITY> {
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
         consume::Error::check(amount, self.remaining())?;
-        self.tail += amount as u32;
+        self.skip(amount);
         Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
         let amount = max.min(self.remaining());
-        self.tail += amount as u32;
+        self.skip(amount);
         amount
     }
 }

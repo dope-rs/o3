@@ -34,10 +34,6 @@ where
     pub fn as_slice(&self) -> &[u8] {
         self.target.as_slice()
     }
-
-    pub fn input(&self) -> &I {
-        self.input.input()
-    }
 }
 
 impl<'a, 'source, L, M, const P: usize, const N: usize>

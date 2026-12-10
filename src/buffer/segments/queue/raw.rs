@@ -2,7 +2,7 @@ use std::{mem::MaybeUninit, num::NonZero};
 
 use crate::{
     buffer::{
-        self, segments,
+        self,
         segments::queue::{Array, Bounds, Cursor, Drain, Iter},
         storage,
     },
@@ -25,21 +25,6 @@ pub(super) fn commit<T: buffer::raw::Segment>(drain: Drain<'_, T>) {
         left = NonZero::new(amount.get() - owner.len().get());
         front.discard();
     }
-}
-
-pub(super) fn seek<T: buffer::raw::Segment>(
-    cursor: &mut Cursor<'_, T>,
-    offset: usize,
-) -> Result<(), Bounds> {
-    let offset = cursor.end(offset, 0)?;
-    if offset as usize == cursor.len() {
-        cursor.segment = cursor.queue.segments() as u32;
-        cursor.start = offset;
-    } else if offset != cursor.start {
-        // SAFETY: admission put this offset inside the retained queue.
-        let _ = unsafe { locate(cursor, offset) };
-    }
-    Ok(())
 }
 
 /// # Safety
@@ -68,22 +53,49 @@ pub(super) fn read<'a: 'out, 'out, T: buffer::raw::Segment, const N: usize>(
     mut array: Array<'a, T, N>,
     target: &'out mut MaybeUninit<[u8; N]>,
 ) -> &'out [u8; N] {
+    // SAFETY: constructing the array admitted exactly N bytes.
+    unsafe { read_exact(&mut array.source, target) }
+}
+
+pub(super) fn try_read<'a: 'out, 'out, T: buffer::raw::Segment, const N: usize>(
+    source: &mut Iter<'a, T>,
+    target: &'out mut MaybeUninit<[u8; N]>,
+) -> Result<&'out [u8; N], Bounds> {
+    if N > source.remaining() {
+        return Err(Bounds {
+            offset: source.start as usize,
+            amount: N,
+            floor: source.location.start as usize,
+            ceiling: source.end as usize,
+        });
+    }
+    // SAFETY: the exclusive cursor retains the admitted N-byte prefix.
+    Ok(unsafe { read_exact(source, target) })
+}
+
+/// # Safety
+/// The cursor has at least N bytes remaining.
+unsafe fn read_exact<'a: 'out, 'out, T: buffer::raw::Segment, const N: usize>(
+    source: &mut Iter<'a, T>,
+    target: &'out mut MaybeUninit<[u8; N]>,
+) -> &'out [u8; N] {
     let Some(cap) = NonZero::new(N) else {
         return &[0; N];
     };
-    // SAFETY: the array owns exactly N bytes.
-    let first = unsafe { take_view(&mut array.source, cap) }
-        .into_storage()
-        .as_slice();
+    // SAFETY: the N-byte prefix was admitted.
+    let first = unsafe { take_view(source, cap) }.into_storage().as_slice();
     if let Some(bytes) = first.first_chunk() {
         return bytes;
     }
+    let end = source.end;
+    source.end = source.start + (N - first.len()) as u32;
     let ptr = target.as_mut_ptr().cast::<u8>();
-    // SAFETY: first and the remaining cursor partition exactly N initialized
-    // source bytes, disjoint from the exclusive uninitialized target.
+    // SAFETY: first and the bounded suffix partition exactly N initialized
+    // bytes, disjoint from the exclusive target.
     unsafe {
         buffer::raw::Transfer::copy_to(first, ptr);
-        buffer::raw::IteratorExt::copy_to(array.source, ptr.add(first.len()));
+        buffer::raw::IteratorExt::copy_to(&mut *source, ptr.add(first.len()));
+        source.end = end;
         target.assume_init_ref()
     }
 }
@@ -103,9 +115,10 @@ pub(in crate::buffer) unsafe fn take_view<'a, T: buffer::raw::Segment>(
     cap: NonZero<usize>,
 ) -> storage::NonEmpty<buffer::View<'a, T>> {
     let mut view = unsafe { locate(&mut parts.location, parts.start) };
-    let len = view.len().min(cap.get());
+    let span = view.len();
+    let len = span.min(cap.get());
     parts.start += len as u32;
-    if len == view.len() {
+    if len == span {
         parts.location.segment += 1;
         parts.location.start = parts.start;
     } else {
@@ -115,25 +128,27 @@ pub(in crate::buffer) unsafe fn take_view<'a, T: buffer::raw::Segment>(
     unsafe { buffer::raw::Source::nonempty(view) }
 }
 
-pub(in crate::buffer::segments) fn owner_count<T: buffer::raw::Segment>(
-    parts: &mut Iter<'_, T>,
-) -> segments::Count {
+/// # Safety
+/// The cursor has exactly `len` bytes remaining.
+pub(in crate::buffer::segments) unsafe fn first_and_count<'a, T: buffer::raw::Segment>(
+    parts: &mut Iter<'a, T>,
+    len: NonZero<usize>,
+) -> (storage::NonEmpty<buffer::View<'a, T>>, NonZero<u32>) {
+    let first = unsafe { take_view(parts, len) };
     if parts.start == parts.end {
-        return segments::Count::EMPTY;
-    }
-    if parts.start != parts.location.start {
-        // SAFETY: the range is nonempty, so its start is inside a live owner.
-        let _ = unsafe { locate(&mut parts.location, parts.start) };
+        return (first, NonZero::<u32>::MIN);
     }
     let past = if parts.end as usize == parts.location.len() {
         parts.location.queue.segments() as u32
     } else {
         let mut last = Cursor { ..parts.location };
-        // SAFETY: the final included byte is at or beyond the first owner's floor.
+        // SAFETY: the first view reached its owner's end; the final byte lies after it.
         let _ = unsafe { locate(&mut last, parts.end - 1) };
         last.segment + 1
     };
-    segments::Count::new(past - parts.location.segment)
+    // SAFETY: including the first owner gives a positive count within the ring length.
+    let count = unsafe { NonZero::new_unchecked(past - parts.location.segment + 1) };
+    (first, count)
 }
 
 pub(in crate::buffer::segments) fn next_view<'a, T: buffer::raw::Segment>(

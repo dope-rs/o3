@@ -91,8 +91,7 @@ fn retains_prefix_sources() {
     assert_eq!(lease.len(), 0);
     let append = (pool::Append::try_prefixed(&mut lease, *b"<>", [first, second]))
         .expect("admit prefix and both immutable sources");
-    assert_eq!(append.input().1[0].as_ptr(), first.as_ptr());
-    assert_eq!(append.input().1[1].as_ptr(), second.as_ptr());
+    assert!(append.as_slice().is_empty());
     Tracker::assert_idle(|| append.commit());
     assert_eq!(lease.as_slice(), b"<>abcdef");
 }

@@ -9,7 +9,12 @@ use crate::{
     },
     mem::{self, Rejected, slot},
 };
-use std::{convert::Infallible, mem::ManuallyDrop, num::NonZero, ptr};
+use std::{
+    convert::Infallible,
+    mem::{ManuallyDrop, MaybeUninit},
+    num::NonZero,
+    ptr,
+};
 
 mod retire;
 
@@ -94,7 +99,8 @@ impl<'d, R: Copy> Data<'d, (), R> {
                 resident
             }
             super::State::Ranges { owner, .. } => {
-                if owner.pop_front().is_continue() {
+                // SAFETY: the caller admitted this nonempty first span.
+                if unsafe { owner.pop_front(NonZero::new_unchecked(len)) }.is_continue() {
                     if N != 0 && owner.resident() != 0 {
                         for target in targets {
                             super::add_charge(target, len, 0, 0);
@@ -167,9 +173,7 @@ impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
     /// # Safety
     /// Every component sum fits the original outstanding admission.
     pub unsafe fn release(source: slot::Occupied<'_, Self>, total: &mut Charge) {
-        let mut place = source.into_uninit();
-        let source = unsafe { place.get_mut().assume_init_mut() };
-        match &mut source.state {
+        match &mut source.detach().state {
             super::State::Contiguous { owner, .. } => {
                 super::Group::<()>::Contiguous(owner).charge(total);
                 unsafe { ptr::drop_in_place(owner) };
@@ -213,40 +217,20 @@ impl<'d> From<ranges::raw::Owned<'d>> for Data<'d> {
 
 impl<I: Copy, R: Copy> Data<'_, I, R> {
     pub fn len(&self) -> NonZero<usize> {
-        match &self.state {
-            super::State::Contiguous { owner, .. } => owner.len(),
-            super::State::Ranges { owner, .. } => owner.len,
-            super::State::Plain { root, key } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.len(),
-                super::Occupied::Multi(index) => unsafe { root.get().rows.value(index) }.totals.len,
-            },
-            super::State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.len(),
-                super::Occupied::Multi(index) => unsafe { root.get().rows.value(index) }.totals.len,
-            },
-        }
+        self.state.totals()
     }
 
     pub fn count(&self) -> NonZero<u32> {
-        match &self.state {
-            super::State::Contiguous { .. } => NonZero::<u32>::MIN,
-            super::State::Ranges { owner, .. } => owner.count(),
-            super::State::Plain { root, key } => unsafe { root.get().node_count(key) },
-            super::State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => unsafe { root.get().nodes.value(index) }.count(),
-                super::Occupied::Multi(index) => {
-                    unsafe { root.get().rows.value(index) }.totals.logical
-                }
-            },
-        }
+        self.state.totals()
     }
 
-    pub fn part_count(&self) -> NonZero<u32> {
-        match &self.state {
-            super::State::Contiguous { .. } | super::State::Ranges { .. } => NonZero::<u32>::MIN,
-            super::State::Plain { root, key } => unsafe { root.get().node_count(key) },
-            super::State::Ranged { root, key, .. } => unsafe { root.get().node_count(key) },
+    /// Resident bytes (zero when elided), logical segments, and backing parts.
+    pub fn measure<const RESIDENT: bool>(&self) -> (usize, NonZero<u32>, NonZero<u32>) {
+        if RESIDENT {
+            return self.state.totals();
         }
+        let (count, parts) = self.state.totals();
+        (0, count, parts)
     }
 
     pub fn front(&self) -> storage::NonEmpty<&[u8]> {
@@ -254,12 +238,14 @@ impl<I: Copy, R: Copy> Data<'_, I, R> {
             super::State::Contiguous { owner, .. } => owner.as_ref(),
             super::State::Ranges { owner, .. } => owner.first(),
             super::State::Plain { root, key } => {
-                let index = unsafe { key.occupied().head(root.get()) };
-                unsafe { root.get().nodes.value(index) }.as_ref()
+                let root = root.get();
+                let index = unsafe { key.occupied().head(root) };
+                unsafe { root.nodes.value(index) }.as_ref()
             }
             super::State::Ranged { root, key, .. } => {
-                let index = unsafe { key.occupied().head(root.get()) };
-                unsafe { root.get().nodes.value(index) }.first()
+                let root = root.get();
+                let index = unsafe { key.occupied().head(root) };
+                unsafe { root.nodes.value(index) }.first()
             }
         };
         // SAFETY: every stored node and range was issued with positive length.
@@ -286,48 +272,30 @@ impl<I: Copy, R: Copy> Data<'_, I, R> {
         }
     }
 
-    pub fn charge(&self) -> Charge {
-        let mut total = Charge::default();
-        match &self.state {
+    pub fn write_charge<'out>(&self, out: &'out mut MaybeUninit<Charge>) -> &'out mut Charge {
+        let (logical, resident) = match &self.state {
             super::State::Contiguous { owner, .. } => {
-                super::Group::<()>::Contiguous(owner).charge(&mut total)
+                super::Group::<()>::Contiguous(owner).extent()
             }
-            super::State::Ranges { owner, ranges } => {
-                super::Group::Ranges(owner, *ranges).charge(&mut total)
+            super::State::Ranges { owner, ranges } => super::Group::Ranges(owner, *ranges).extent(),
+            super::State::Plain { root, key } => {
+                let total = out.write(Charge::default());
+                unsafe { super::charge_key(root.get(), key, total) };
+                return total;
             }
-            super::State::Plain { root, key } => unsafe {
-                super::charge_key(root.get(), key, &mut total)
-            },
-            super::State::Ranged { root, key, .. } => unsafe {
-                super::charge_key(root.get(), key, &mut total)
-            },
-        }
-        total
+            super::State::Ranged { root, key, .. } => {
+                let total = out.write(Charge::default());
+                unsafe { super::charge_key(root.get(), key, total) };
+                return total;
+            }
+        };
+        out.write(Charge::from_owner(logical, resident))
     }
 }
 
 impl<I: Copy, R: Copy> buffer::Residency for Data<'_, I, R> {
     fn resident(&self) -> usize {
-        match &self.state {
-            super::State::Contiguous { owner, .. } => buffer::Residency::resident(owner),
-            super::State::Ranges { owner, .. } => owner.resident(),
-            super::State::Plain { root, key } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => {
-                    buffer::Residency::resident(unsafe { root.get().nodes.value(index) })
-                }
-                super::Occupied::Multi(index) => {
-                    unsafe { root.get().rows.value(index) }.totals.resident
-                }
-            },
-            super::State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => {
-                    unsafe { root.get().nodes.value(index) }.resident()
-                }
-                super::Occupied::Multi(index) => {
-                    unsafe { root.get().rows.value(index) }.totals.resident
-                }
-            },
-        }
+        self.state.totals()
     }
 }
 
@@ -345,21 +313,16 @@ impl<'d> Data<'d, (), Infallible> {
     pub unsafe fn pop_prefix<const N: usize>(
         source: &mut Self,
         offset: &mut usize,
-        mut targets: [&mut Charge; N],
+        targets: [&mut Charge; N],
     ) -> (usize, usize) {
-        let mut released = (0, 0);
-        loop {
-            let Some((len, resident)) = (unsafe { retire::pop_before(&mut source.state, offset) })
-            else {
-                return released;
-            };
-            if N != 0 && resident != 0 {
-                for target in &mut targets {
-                    super::add_charge(target, len, resident, 1);
-                }
-            }
-            released.0 += resident;
-            released.1 += 1;
+        let output = ptr::from_mut(&mut source.state);
+        if *offset != 0
+            && let super::State::Plain { root, key } = &mut source.state
+            && let super::Occupied::Multi(index) = unsafe { key.occupied() }
+        {
+            unsafe { retire::pop_plain::<_, false, N>(root, output, index, offset, targets) }
+        } else {
+            (0, 0)
         }
     }
 }
@@ -446,18 +409,7 @@ impl<'d> Data<'d> {
                 // SAFETY: only the final page contributes to these admitted totals.
                 return Ok(unsafe { buffer::raw::Input::from_parts((None, last), proof) });
             }
-            Some(source) => match &source.state {
-                super::State::Contiguous { owner, .. } => {
-                    super::Totals::<NonZero<u32>>::from(owner)
-                }
-                super::State::Ranges { owner, .. } => super::Totals::from(owner),
-                super::State::Plain { root, key } => {
-                    unsafe { root.get().totals(&key.occupied()) }.into()
-                }
-                super::State::Ranged { root, key, .. } => unsafe {
-                    root.get().totals(&key.occupied())
-                },
-            },
+            Some(source) => source.state.totals(),
         };
         let resident = match &last {
             base::Either::Left(owner) => buffer::Residency::resident(owner),

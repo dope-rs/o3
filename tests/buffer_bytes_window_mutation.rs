@@ -5,6 +5,7 @@ static ALLOCATOR: Tracker = Tracker;
 
 use common::alloc::system::Tracker;
 use o3::buffer::{
+    self,
     bytes::window::Snapshot,
     storage,
     write::{Sink as _, consume::Consume as _},
@@ -28,29 +29,20 @@ fn mutation_isolates() {
     let mut window = Snapshot::<8>::new();
     window.write_slice(b"abcdef").expect("initial prefix");
     window.try_consume(2).expect("prefix");
-    let retained = window.try_snapshot().expect("retain").expect("suffix");
+    let retained = buffer::View::new(&window).try_retain().expect("retain");
+    assert!(matches!(
+        Tracker::fail_after(0, || window.try_as_mut().map(|_| ())),
+        Err(storage::AllocError::Exhausted(o3::alloc::Exhausted))
+    ));
+    assert_eq!(window.as_ref().as_ptr(), retained.as_ref().as_ptr());
+    assert_eq!(window.as_ref(), b"cdef");
+
     window.try_as_mut().expect("copy on write")[0] = b'C';
     assert_eq!(retained.as_ref(), b"cdef");
     assert_eq!(window.as_ref(), b"Cdef");
-    let retained = window.try_snapshot().expect("retain").expect("suffix");
+    let retained = buffer::View::new(&window).try_retain().expect("retain");
     window.clear();
     window.write_slice(b"new").expect("append after clear");
     assert_eq!(retained.as_ref(), b"Cdef");
     assert_eq!(window.as_ref(), b"new");
-}
-
-#[test]
-fn mutation_failure_inert() {
-    let mut window = Snapshot::<8>::new();
-    window.write_slice(b"abcdef").expect("initial prefix");
-    window.try_consume(2).expect("prefix");
-    let retained = window.try_snapshot().expect("retain").expect("suffix");
-    Tracker::fail_after(0, || {
-        assert!(matches!(
-            window.try_as_mut(),
-            Err(storage::AllocError::Exhausted(o3::alloc::Exhausted))
-        ));
-    });
-    assert_eq!(window.as_ref().as_ptr(), retained.as_ref().as_ptr());
-    assert_eq!(window.as_ref(), b"cdef");
 }

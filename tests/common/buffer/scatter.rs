@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, mem::MaybeUninit};
 
-use o3::buffer;
+use o3::buffer::{self, write};
 
 pub struct Source<'a>(pub &'a [u8], pub &'a Cell<Option<usize>>);
 
@@ -22,5 +22,18 @@ unsafe impl buffer::raw::Initializer for &Source<'_> {
                 .cast::<u8>()
                 .copy_from_nonoverlapping(self.0.as_ptr(), self.0.len())
         };
+    }
+}
+
+pub struct Pair;
+
+// SAFETY: the two immutable fragments write at most four bytes.
+unsafe impl write::raw::Bounded for Pair {
+    fn limit(&self) -> usize {
+        5
+    }
+
+    fn write<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+        out.write_pair(b"ab", b"cd")
     }
 }

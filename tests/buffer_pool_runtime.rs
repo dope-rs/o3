@@ -85,16 +85,17 @@ fn prefix_keeps_spare() {
 #[test]
 fn copies_with_ownership() {
     let pool = (pool::Pool::try_new(1, 4)).expect("the single-slot copy pool must allocate");
-    Capacity(4).rejects(pool.try_copy(b"large"), 5);
+    Capacity(4).rejects(pool.try_copy_mut(b"large"), 5);
     assert_eq!(pool.available(), 1);
 
     {
-        let (frozen,) = (((pool.try_copy(b"body"))
+        let (frozen,) = (((pool.try_copy_mut(b"body"))
             .expect("the available four-byte slot must accept the body"))
-        .expect("the available four-byte slot must accept the body"),);
+        .expect("the available four-byte slot must accept the body")
+        .freeze(),);
         assert_eq!(frozen.as_ref(), b"body");
         assert_eq!(pool.available(), 0);
-        let next = (pool.try_copy(b"next"))
+        let next = (pool.try_copy_mut(b"next"))
             .expect("pool exhaustion must not become an allocation failure");
         assert!(next.is_none());
     }
@@ -142,11 +143,11 @@ fn outlives_pool() {
 #[test]
 fn transfers_cursor_owner() {
     let pool = (pool::Pool::try_new(1, 16)).expect("the cursor-transfer pool must allocate");
-    let mut cursor = pool.view().expect("borrowed slot");
-    assert_eq!(cursor.write(b"shared-body"), b"shared-body".len());
-    let source = cursor.as_ref().as_ptr();
+    let mut span = pool.borrow().expect("borrowed slot");
+    span.try_append(b"shared-body").expect("body fits").commit();
+    let source = span.as_ref().as_ptr();
     let peer = {
-        let shared = cursor.freeze();
+        let shared = span.freeze();
         let peer = shared.try_clone().expect("asserted retained edge");
         assert_eq!(shared.as_ref(), b"shared-body");
         assert_eq!(shared.as_ref().as_ptr(), source);
@@ -245,7 +246,7 @@ fn reject_keeps_payload() {
     slot.as_mut_slice().fill(0x42);
     let base = slot.as_slice().as_ptr();
     let ((), counts) = Tracker::usage(|| {
-        let error = slot.try_frame(&[0x41; 9], 8).err().expect("prefix");
+        let error = slot.framing().try_reserve(9, 8).err().expect("prefix");
         assert_eq!(
             error,
             borrowed::Error::Prefix {
@@ -253,7 +254,7 @@ fn reject_keeps_payload() {
                 available: 8
             }
         );
-        let error = slot.try_frame(&[0x41; 8], 9).err().expect("suffix");
+        let error = slot.framing().try_reserve(8, 9).err().expect("suffix");
         assert_eq!(
             error,
             borrowed::Error::Suffix {
@@ -262,7 +263,8 @@ fn reject_keeps_payload() {
             }
         );
         {
-            let frame = slot.try_frame(&[0x41; 8], 8).expect("frame");
+            let framing = slot.framing();
+            let frame = framing.try_reserve(8, 8).expect("frame");
             assert_eq!(frame.len(), 32);
             assert_eq!(frame.payload_end(), 24);
         }
@@ -270,10 +272,15 @@ fn reject_keeps_payload() {
         assert_eq!(slot.as_slice().as_ptr(), base);
         assert_eq!(slot.as_slice(), [0x42; 16]);
         assert_eq!(pool.available(), 0);
-        let frame = slot.try_frame(&[0x41; 4], 8).expect("frame");
-        frame.join();
-        assert_eq!(slot.len(), 28);
-        assert_eq!(&slot.as_slice()[..4], [0x41; 4]);
+        slot.truncate(8);
+        slot.truncate(usize::MAX);
+        let mut framing = slot.framing();
+        let front = framing.headroom_mut();
+        assert_eq!(front.len(), 8);
+        front[4..].fill(0x41);
+        let wire = framing.try_reserve(4, 16).expect("frame").join();
+        assert_eq!(wire.len(), 28);
+        assert_eq!(&wire[..4], [0x41; 4]);
         assert_eq!(slot.as_slice().as_ptr().wrapping_add(4), base);
         drop(slot);
         assert_eq!(pool.available(), 1);

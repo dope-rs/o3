@@ -189,7 +189,7 @@ unsafe impl crate::mem::raw::Edge for Account<'_> {
 }
 
 // SAFETY: the last edge owns the debit and retains its slot through table recycling.
-unsafe impl<'d> crate::mem::raw::Target for Account<'d> {
+unsafe impl crate::mem::raw::Target for Account<'_> {
     unsafe fn destroy(entry: ptr::NonNull<Self>) {
         // SAFETY: the last edge ends every borrow before repurposing the account storage.
         // Its published slot link supplies the exact index in this table.

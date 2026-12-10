@@ -87,8 +87,8 @@ impl<'a, R: buffer::raw::Source> Input<&'a mut R> {
         if !buffer::is_within(&bounds, len) {
             return Err(Error::Range(range::Error::new(bounds, len)));
         }
-        // SAFETY: the maximum and range checks admitted this unchanged source prefix.
-        Ok(unsafe { self.prefix(start, count) })
+        // SAFETY: the checks admit this source range and bound the positive count by MAX.
+        Ok(unsafe { self.prefix(start, NonZero::new_unchecked(count.get() as u32)) })
     }
 }
 
@@ -221,41 +221,15 @@ impl<'a, S: buffer::raw::Source> Input<&'a mut S> {
     pub unsafe fn prefix<const MAX: u32>(
         self,
         start: usize,
-        count: NonZero<usize>,
+        count: NonZero<u32>,
     ) -> Input<&'a mut S, Prefix<MAX>> {
         Input {
             source: self.source,
             proof: Prefix {
                 start: start as u32,
-                end: NonZero::<u32>::MIN.saturating_add(count.get() as u32 - 1),
+                end: count,
             },
         }
-    }
-}
-
-impl<'a, S, const MAX: u32> From<Input<&'a mut S, Prefix<MAX>>> for Input<&'a mut S, usize> {
-    fn from(prefix: Input<&'a mut S, Prefix<MAX>>) -> Self {
-        let (source, end) = prefix.into_parts();
-        Self {
-            source,
-            proof: end.count().get() as usize,
-        }
-    }
-}
-
-impl<'a, S: buffer::raw::Source> Input<&'a mut S, usize> {
-    /// Admits one prefix length and retains its exact exclusive source.
-    pub(in crate::buffer) fn try_new(
-        source: &'a mut S,
-        len: usize,
-    ) -> Result<Self, consume::Error> {
-        consume::Error::check(len, source.as_ref().len())?;
-        Ok(Self { source, proof: len })
-    }
-
-    pub(in crate::buffer) fn new(source: &'a mut S, max: usize) -> Self {
-        let len = max.min(source.as_ref().len());
-        Self { source, proof: len }
     }
 }
 

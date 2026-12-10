@@ -10,7 +10,7 @@ use std::{
 };
 
 mod prefix;
-pub(super) use prefix::{Boundary, Prefix, Selection, Split};
+pub(super) use prefix::{Boundary, Selection, Split};
 
 pub struct Cut<'a, 'd, const N: usize> {
     source: &'a mut super::Data<'d, (), Infallible>,
@@ -129,7 +129,7 @@ impl<'d, const N: usize> Cut<'_, 'd, N> {
                     return Ok(());
                 }
                 if selected.prefix.rest.get() == 1 {
-                    let row = unsafe { key.index() };
+                    let row = selected.prefix.row;
                     let split = cut.map(prefix::Split::take);
                     let (rest, vacancy) =
                         unsafe { linked::raw::Live::detached(&input.nodes, selected.prefix.next) }
@@ -163,27 +163,11 @@ impl<'d, const N: usize> Cut<'_, 'd, N> {
                     };
                     return Ok(());
                 }
-                let retained = input.try_hold().map_err(segments::Error::Retain)?;
-                input
-                    .nodes
-                    .check(capacity::Count::new(u32::from(cut.is_some())))
-                    .map_err(segments::Error::SegmentCapacity)?;
-                input
-                    .rows
-                    .check(capacity::Count::new(1))
-                    .map_err(segments::Error::ChainCapacity)?;
+                let root = input.try_hold().map_err(segments::Error::Retain)?;
+                input.admit(capacity::Count::new(u32::from(cut.is_some())), true)?;
                 let split = unsafe { prefix::Split::insert(cut, input) };
-                unsafe { selected.prefix.suffix(input, key, None) };
-                let key = unsafe { selected.prefix.publish(input, split, None) };
-                unsafe {
-                    ptr::write(
-                        output,
-                        super::State::Plain {
-                            root: retained,
-                            key,
-                        },
-                    )
-                };
+                let key = unsafe { selected.prefix.partition(input, key, split, None) };
+                unsafe { ptr::write(output, super::State::Plain { root, key }) };
                 Ok(())
             }
             super::State::Ranges { ranges, .. } | super::State::Ranged { ranges, .. } => {
@@ -212,29 +196,16 @@ impl<const N: usize> Cut<'_, '_, N> {
                 }
                 let input = unsafe { &*ptr::from_ref(root.get()) };
                 unsafe { selected.prefix.suffix(input, key, None) };
-                if selected.prefix.rest.get() == 1 {
+                let original = if selected.prefix.rest.get() == 1 {
                     let owner = unsafe { input.nodes.take::<_, true>(selected.prefix.next) };
                     let original = unsafe { ptr::read(root) };
                     unsafe { ptr::write(output, super::State::Contiguous { owner, inline: () }) };
-                    unsafe {
-                        Prefix::retire(
-                            &input.nodes,
-                            selected.prefix.first,
-                            selected.prefix.last,
-                            selected.prefix.taken,
-                        )
-                    };
-                    drop(original);
+                    Some(original)
                 } else {
-                    unsafe {
-                        Prefix::retire(
-                            &input.nodes,
-                            selected.prefix.first,
-                            selected.prefix.last,
-                            selected.prefix.taken,
-                        )
-                    };
-                }
+                    None
+                };
+                unsafe { selected.prefix.retire(input) };
+                drop(original);
             }
             super::State::Ranges { ranges, .. } | super::State::Ranged { ranges, .. } => {
                 match *ranges {}
@@ -260,7 +231,8 @@ impl<'a, 'd, const N: usize> Cut<'a, 'd, N> {
                 Detail { contiguous: amount }
             }
             super::State::Plain { root, key } => {
-                let (selected, value) = unsafe { Selection::new::<N>(root.get(), key, amount) };
+                let (selected, value) =
+                    unsafe { Selection::new::<N>(root.get(), key.occupied(), amount) };
                 charge = value;
                 Detail {
                     plain: ManuallyDrop::new(selected),

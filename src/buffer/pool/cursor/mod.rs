@@ -1,11 +1,12 @@
 use crate::{buffer, buffer::pool::owners};
+use std::{borrow::Borrow, mem::MaybeUninit};
 pub(in crate::buffer::pool) mod fill;
 pub(in crate::buffer::pool) mod limit;
 
 use pool::state;
 
 use crate::buffer::{
-    pool, storage, write,
+    pool, write,
     write::{SpareExt as _, consume},
 };
 
@@ -30,9 +31,9 @@ where
         self.lease.capacity().get() as usize - self.len()
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.head = 0;
-        self.lease.truncate(0);
+        self.lease.len = 0;
     }
 
     pub fn spare(&mut self) -> write::raw::Spare<'_> {
@@ -52,20 +53,18 @@ const _: () = {
     assert!(size_of::<Cursor<pool::Layout, pool::Borrowed<'static>>>() == 3 * size_of::<usize>());
 };
 
+impl<const CAPACITY: usize, M> Cursor<pool::Width<CAPACITY>, M> {
+    /// Discards the previous prefix and lends the entire fixed-width slot.
+    pub fn replace(&mut self) -> write::raw::Spare<'_, 0, MaybeUninit<u32>, impl Borrow<u32>> {
+        self.head = 0;
+        write::raw::Capacity::overwrite(&mut self.lease)
+    }
+}
+
 impl<L, M> Cursor<L, M>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    fn advance(prefix: buffer::raw::Input<&mut Self, usize>) {
-        let (target, amount) = prefix.into_parts();
-        let head = target.head + amount as u32;
-        if head as usize == target.lease.len() {
-            target.clear();
-        } else {
-            target.head = head;
-        }
-    }
-
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -105,28 +104,6 @@ where
     }
 }
 
-impl<L> Cursor<L>
-where
-    owners::Plain<L>: crate::buffer::raw::Backing,
-{
-    #[must_use]
-    pub fn freeze(self) -> storage::Shared {
-        pool::raw::into_shared(self.lease, self.head as usize).into()
-    }
-}
-
-impl<'pool, L> Cursor<L, pool::Borrowed<'pool>>
-where
-    owners::Plain<L>: crate::buffer::raw::Backing,
-{
-    #[must_use]
-    pub fn freeze(
-        self,
-    ) -> storage::Shared<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>>> {
-        pool::raw::into_shared(self.lease, self.head as usize)
-    }
-}
-
 impl<L, M> AsRef<[u8]> for Cursor<L, M>
 where
     owners::Plain<L>: buffer::raw::Backing,
@@ -154,14 +131,25 @@ where
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::raw::Input::try_new(self, amount).map(Self::advance)
+        let len = self.len();
+        consume::Error::check(amount, len)?;
+        if amount == len {
+            self.clear();
+        } else {
+            self.head += amount as u32;
+        }
+        Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
-        let selected = buffer::raw::Input::new(self, max);
-        let amount = *selected.as_parts().1;
-        Self::advance(selected);
-        amount
+        let len = self.len();
+        if max < len {
+            self.head += max as u32;
+            max
+        } else {
+            self.clear();
+            len
+        }
     }
 }
 

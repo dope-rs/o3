@@ -22,7 +22,7 @@ impl<'d> From<super::Run<'d>> for Part<'d> {
     }
 }
 
-impl<'d, R: Copy> Part<'d, R> {
+impl<R: Copy> Part<'_, R> {
     pub(super) fn count(&self) -> NonZero<u32> {
         match self {
             Self::Contiguous(_) => NonZero::<u32>::MIN,
@@ -79,11 +79,15 @@ impl<'a, 'd> From<&'a super::Run<'d>> for Group<'a, 'd> {
 }
 
 impl<R: Copy> Group<'_, '_, R> {
-    pub(super) fn charge(self, total: &mut Charge) {
-        let (logical, resident) = match self {
+    pub(super) fn extent(self) -> (usize, usize) {
+        match self {
             Self::Contiguous(owner) => (owner.len().get(), buffer::Residency::resident(owner)),
             Self::Ranges(owner, _) => (owner.len.get(), owner.resident()),
-        };
+        }
+    }
+
+    pub(super) fn charge(self, total: &mut Charge) {
+        let (logical, resident) = self.extent();
         if resident != 0 {
             add_charge(total, logical, resident, 1);
         }

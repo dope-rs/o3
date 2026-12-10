@@ -12,12 +12,11 @@ use crate::{
         resident,
         write::consume::{self, scope},
     },
-    mem::rc,
+    mem::{Rejected, rc},
 };
 use provided::{Frozen as _, account};
 
 pub mod alloc;
-pub mod backing;
 pub mod inline;
 mod owned;
 pub mod provided;
@@ -40,12 +39,6 @@ pub struct Shared<O = Option<raw::Tag>> {
 impl<O> AsRef<[u8]> for Shared<O> {
     fn as_ref(&self) -> &[u8] {
         raw::Extent::bytes(self)
-    }
-}
-
-impl<O: range::End> Shared<O> {
-    pub fn try_split<const N: usize>(self) -> Result<([u8; N], Self), consume::Error> {
-        raw::Extent::split(self)
     }
 }
 
@@ -213,7 +206,7 @@ impl<'d, L: provided::raw::Layout> Shared<provided::raw::Owner<'d, L>> {
     }
 }
 
-impl<'d> Shared<resident::State<'d>> {
+impl Shared<resident::State<'_>> {
     /// Transfers independent backing or a uniquely owned resident allocation.
     /// Resident transfers refund their domain charge without changing the range.
     /// A backing that cannot become independent is returned unchanged.
@@ -266,10 +259,20 @@ impl<'d> Shared<resident::State<'d>> {
     }
 }
 
-impl<'d> Shared<hold::Owner<'d>> {
+impl Shared<hold::Owner<'_>> {
     pub const EMPTY: Self = Shared::empty(hold::Owner(hold::Backing::Shared(resident::State(
         resident::Kind::Slice,
     ))));
+}
+
+impl<'d> TryFrom<Shared<resident::State<'d>>> for Shared {
+    type Error = Rejected<Shared<resident::State<'d>>, AllocError>;
+
+    fn try_from(source: Shared<resident::State<'d>>) -> Result<Self, Self::Error> {
+        source.try_owned().or_else(|source| {
+            Self::try_copy(source.as_ref()).map_err(|cause| Rejected::new(source, cause))
+        })
+    }
 }
 
 impl<O: range::Empty> Default for Shared<O> {

@@ -56,18 +56,6 @@ unsafe impl buffer::raw::Retain for State<'_> {
     }
 }
 
-impl<'d> State<'d> {
-    pub(in crate::buffer) fn registration(&self) -> Option<ptr::NonNull<()>> {
-        Some(match &self.0 {
-            Kind::Slice | Kind::Static => return None,
-            Kind::Owned(owner) => owner.untag(),
-            Kind::Resident(owner) => owner.as_ptr().cast(),
-            Kind::Accounted(owner) => owner.as_ptr().cast(),
-            Kind::Provided(owner) => owner.as_ptr().cast(),
-            Kind::Fixed(owner) => owner.as_ptr().cast(),
-        })
-    }
-}
 const _: () = assert!(size_of::<State<'static>>() == 2 * size_of::<usize>());
 
 impl<'d> From<crate::mem::raw::Owner<provided::raw::Registration<'d>>> for Kind<'d> {

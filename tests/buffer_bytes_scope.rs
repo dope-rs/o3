@@ -5,8 +5,10 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{num::NonZero, ops};
 
-use common::buffer::domain::Capacity;
-use common::{alloc::system::Tracker, buffer::Selected};
+use common::{
+    alloc::system::Tracker,
+    buffer::{Selected, domain::Capacity},
+};
 use o3::{
     alloc,
     buffer::{
@@ -21,18 +23,34 @@ use o3::{
     },
 };
 
+fn rsplit<'a, 'id, const N: usize>(
+    view: scope::View<'a, 'id>,
+) -> Result<(&'a [u8; N], scope::Range<'id>), consume::Error> {
+    let bytes = view.as_slice();
+    let Some((prefix, tail)) = bytes.split_last_chunk::<N>() else {
+        return Err(consume::Error::new(
+            NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1)),
+            bytes.len(),
+        ));
+    };
+    let range = view.try_get(0..prefix.len()).expect("prefix range");
+    Ok((tail, range))
+}
+
 #[test]
 fn transfers_frozen() {
     let pool = (pool::Pool::try_new(1, 32)).expect("the head pool must allocate");
-    let copied = pool.try_copy(b"abcdefgh").expect("head fits");
-    scope::Owner::with((), |identity| {
-        let owner = identity.bind(copied.expect("pool slot"));
+    let copied = pool.try_copy_mut(b"abcdefgh").expect("head fits");
+    let frozen = copied.expect("pool slot").freeze();
+    let (shared, allocs) = Tracker::count(|| frozen.into_shared());
+    assert_eq!(allocs, 0);
+    scope::Owner::with(shared, |owner| {
         let selected = &owner.as_ref()[2..5];
         let pointer = selected.as_ptr();
         let range =
             (owner.view().select(selected)).expect("a head subslice must belong to the head");
         {
-            let (body, allocs) = Tracker::count(|| owner.into_shared().project(range));
+            let (body, allocs) = Tracker::count(|| owner.project(range));
             assert_eq!(allocs, 0);
             assert_eq!(body.as_ref(), b"cde");
             assert_eq!(body.as_ref().as_ptr(), pointer);
@@ -45,11 +63,14 @@ fn transfers_frozen() {
 #[test]
 fn releases_empty_selection() {
     let pool = (pool::Pool::try_new(1, 32)).expect("the head pool must allocate");
-    let copied = pool.try_copy(b"abcdefgh").expect("head fits");
-    scope::Owner::with(copied.expect("pool slot"), |owner| {
+    let copied = pool.try_copy_mut(b"abcdefgh").expect("head fits");
+    let frozen = copied.expect("pool slot").freeze();
+    let (shared, allocs) = Tracker::count(|| frozen.into_shared());
+    assert_eq!(allocs, 0);
+    scope::Owner::with(shared, |owner| {
         let range = (owner.view().select(&owner.as_ref()[2..2]))
             .expect("an empty head subslice must belong to the head");
-        let (body, allocs) = Tracker::count(|| owner.into_shared().project(range));
+        let (body, allocs) = Tracker::count(|| owner.project(range));
         assert_eq!(allocs, 0);
         assert!(body.is_empty());
         assert!(pool.acquire().is_some());
@@ -223,7 +244,7 @@ fn trailer_keeps_borrow() {
     let source = [1, 2, 3, 4, 5, 6];
     let owner = storage::Shared::<resident::State<'_>>::from(source.as_slice());
     let result = scope::Owner::with(owner, |owner| {
-        let (tail, range) = owner.view().try_rsplit::<4>()?;
+        let (tail, range) = rsplit::<4>(owner.view())?;
         assert_eq!(tail.as_ptr(), source[2..].as_ptr());
         let header = u32::from_le_bytes(*tail);
         Ok::<_, consume::Error>((header, owner.project(range)))
@@ -240,7 +261,7 @@ fn vec_keeps_allocation() {
     let pointer = source.as_ptr();
     let capacity = source.capacity();
     let result = scope::Owner::with(source, |owner| {
-        let (tail, range) = owner.view().try_rsplit::<4>()?;
+        let (tail, range) = rsplit::<4>(owner.view())?;
         let header = u32::from_le_bytes(*tail);
         Ok::<_, consume::Error>((header, owner.project(range)))
     });
@@ -257,7 +278,7 @@ fn shared_keeps_owner() {
         (storage::Shared::try_copy(&[1, 2, 3, 4, 5, 6])).expect("source allocation succeeds");
     let pointer = source.as_ref().as_ptr();
     let result = scope::Owner::with(source, |owner| {
-        let (tail, range) = owner.view().try_rsplit::<4>()?;
+        let (tail, range) = rsplit::<4>(owner.view())?;
         let header = tail[0];
         Ok::<_, consume::Error>((header, owner.project(range)))
     });
@@ -322,7 +343,7 @@ fn allocates_one_buffer() {
     assert_eq!(activity.allocations, 1);
     assert_eq!(activity.allocated_bytes, 49);
     assert_eq!(activity.deallocations, 0);
-    let ((), activity) = Tracker::activity(move || assert!(ring.is_empty()));
+    let ((), activity) = Tracker::activity(move || assert_eq!(ring.len(), 0));
     assert_eq!(activity.allocations, 0);
     assert_eq!(activity.deallocations, 1);
     assert_eq!(activity.deallocated_bytes, 49);

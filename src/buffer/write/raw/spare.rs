@@ -1,19 +1,37 @@
 use crate::buffer::{
     self,
     bytes::bounded,
+    pool::{Span, Width, owners},
     write,
-    write::{consume, spans},
+    write::{Fill, consume, spans},
 };
-use std::{mem, ptr};
+use std::{borrow::Borrow, mem, ptr, slice};
 
 /// Exclusive staged writer over one owner's uninitialized suffix.
 #[must_use = "call commit to publish initialized bytes"]
 #[repr(C)]
-pub struct Spare<'a, const N: usize = 0, T = u32> {
+pub struct Spare<'a, const N: usize = 0, T = u32, C = u32> {
     pub(in crate::buffer) pointer: ptr::NonNull<mem::MaybeUninit<u8>>,
     pub(in crate::buffer) target: &'a mut T,
-    pub(in crate::buffer) capacity: u32,
+    pub(in crate::buffer) capacity: C,
     pub(in crate::buffer) len: u32,
+}
+
+pub(in crate::buffer) struct Capacity<const CAPACITY: usize>;
+
+impl<const CAPACITY: usize> Capacity<CAPACITY> {
+    pub(in crate::buffer) fn overwrite<M>(
+        out: &mut Span<owners::Plain<Width<CAPACITY>>, M>,
+    ) -> Spare<'_, 0, mem::MaybeUninit<u32>, Self> {
+        // SAFETY: the width admission fixes the size of every slot in this backing.
+        unsafe { replacement(out, Self) }
+    }
+}
+
+impl<const CAPACITY: usize> Borrow<u32> for Capacity<CAPACITY> {
+    fn borrow(&self) -> &u32 {
+        &(CAPACITY as u32)
+    }
 }
 
 impl<'a> Spare<'a> {
@@ -29,11 +47,18 @@ impl<'a> Spare<'a> {
         }
     }
 
-    /// Publishes the largest fitting prefix and leaves the original source's tail.
-    pub fn drain(mut self, source: &mut &[u8]) {
-        let tail = copy_prefix(buffer::raw::Exclusive::spare_parts(&mut self), source);
-        write::Commit::commit(self);
-        *source = tail;
+    /// Publishes the largest fitting prefix and reports whether the suffix is full.
+    pub fn drain(mut self, source: &mut &[u8]) -> Fill {
+        let mut written = *self.target + self.len;
+        let (_, out) = buffer::raw::Exclusive::spare_parts(&mut self);
+        let fill = if source.len() >= out.len() {
+            Fill::Full
+        } else {
+            Fill::Partial
+        };
+        *source = copy_prefix((&mut written, out), source);
+        *self.target = written;
+        fill
     }
 
     /// Publishes only when the entire original suffix has been initialized.
@@ -41,6 +66,38 @@ impl<'a> Spare<'a> {
         spans::Gap::check(self.capacity, self.len)?;
         write::Commit::commit(self);
         Ok(())
+    }
+}
+
+impl<'a, C: Borrow<u32>> Spare<'a, 0, mem::MaybeUninit<u32>, C> {
+    pub fn commit_slice(self) -> &'a [u8] {
+        self.target.write(self.len);
+        // SAFETY: the exclusive owner retains this newly published prefix for 'a.
+        unsafe { slice::from_raw_parts(self.pointer.cast().as_ptr(), self.len as usize) }
+    }
+}
+
+/// # Safety
+/// `capacity` is the total capacity of this exact exclusive owner.
+unsafe fn replacement<C: Borrow<u32>>(
+    out: &mut impl buffer::raw::Exclusive,
+    capacity: C,
+) -> Spare<'_, 0, mem::MaybeUninit<u32>, C> {
+    let pointer = out.as_mut_ptr();
+    let len = out.len_mut();
+    *len = 0;
+    // SAFETY: the exclusive owner lends its stable allocation and disjoint count.
+    let (pointer, target) = unsafe {
+        (
+            ptr::NonNull::new_unchecked(pointer),
+            &mut *ptr::from_mut(len).cast(),
+        )
+    };
+    Spare {
+        capacity,
+        pointer,
+        target,
+        len: 0,
     }
 }
 
@@ -72,7 +129,7 @@ impl<'a, T> Spare<'a, 0, T> {
     }
 }
 
-impl<'a, const N: usize, T> Spare<'a, N, T> {
+impl<const N: usize, T, C: Borrow<u32>> Spare<'_, N, T, C> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -115,7 +172,9 @@ impl<'a, const N: usize, T> Spare<'a, N, T> {
         // SAFETY: narrowing the original suffix preserves its count and length bound.
         unsafe { write::raw::try_append((len, &mut out[..limit]), slices) }
     }
+}
 
+impl<'a, const N: usize, T> Spare<'a, N, T> {
     pub fn tail(self, bytes: &[u8; N]) -> Spare<'a, 0, T> {
         // SAFETY: admission retained N exclusive bytes beyond this prefix capacity.
         unsafe {
@@ -134,14 +193,14 @@ impl<'a, const N: usize, T> Spare<'a, N, T> {
     }
 }
 
-impl<const N: usize, T> AsRef<[u8]> for Spare<'_, N, T> {
+impl<const N: usize, T, C> AsRef<[u8]> for Spare<'_, N, T, C> {
     fn as_ref(&self) -> &[u8] {
         buffer::raw::Prefix::as_slice(self)
     }
 }
 
 // SAFETY: Spare retains the disjoint staged word and its unpublished allocation.
-unsafe impl<const N: usize, T> write::raw::Writer for Spare<'_, N, T> {
+unsafe impl<const N: usize, T, C: Borrow<u32>> write::raw::Writer for Spare<'_, N, T, C> {
     type Len = u32;
 
     fn parts(&mut self) -> (&mut u32, &mut [mem::MaybeUninit<u8>]) {
@@ -154,7 +213,7 @@ const _: () = assert!(size_of::<Option<Spare<'static>>>() == size_of::<Spare<'st
 const _: () = assert!(size_of::<Spare<'static, 16>>() == size_of::<Spare<'static>>());
 
 // SAFETY: Spare retains its original suffix and counts only initialized bytes.
-unsafe impl<const N: usize, T> buffer::raw::Prefix for Spare<'_, N, T> {
+unsafe impl<const N: usize, T, C> buffer::raw::Prefix for Spare<'_, N, T, C> {
     fn prefix(&self) -> (*mut mem::MaybeUninit<u8>, u32) {
         (self.pointer.as_ptr(), self.len)
     }
@@ -162,7 +221,7 @@ unsafe impl<const N: usize, T> buffer::raw::Prefix for Spare<'_, N, T> {
 
 // SAFETY: the staged length word is disjoint from the exclusive suffix;
 // the original owner's length remains a separate publication target.
-unsafe impl<const N: usize, T> buffer::raw::Exclusive for Spare<'_, N, T> {
+unsafe impl<const N: usize, T, C: Borrow<u32>> buffer::raw::Exclusive for Spare<'_, N, T, C> {
     fn as_mut_ptr(&mut self) -> *mut mem::MaybeUninit<u8> {
         self.pointer.as_ptr()
     }
@@ -172,7 +231,7 @@ unsafe impl<const N: usize, T> buffer::raw::Exclusive for Spare<'_, N, T> {
     }
 
     fn capacity(&self) -> u32 {
-        self.capacity
+        *self.capacity.borrow()
     }
 }
 
