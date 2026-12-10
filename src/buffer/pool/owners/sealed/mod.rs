@@ -37,7 +37,7 @@ impl Key {
         Self(index)
     }
 
-    pub(super) const fn get(self) -> u32 {
+    pub(in crate::buffer::pool) const fn get(self) -> u32 {
         self.0
     }
 

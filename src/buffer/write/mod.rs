@@ -6,6 +6,12 @@ pub use staged::Staged;
 
 use crate::buffer;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fill {
+    Partial,
+    Full,
+}
+
 /// A destination whose individual writes append completely or not at all.
 pub trait Sink {
     type Error;
@@ -23,6 +29,15 @@ pub trait Sink {
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error>;
+
+    fn write_framed<const P: usize, const S: usize>(
+        &mut self,
+        prefix: &[u8; P],
+        body: &[u8],
+        suffix: &[u8; S],
+    ) -> Result<(), Self::Error> {
+        self.write_slices([prefix, body, suffix])
+    }
 
     /// Copies exactly `source` into an empty owner, returning that owner on either outcome.
     /// Rejects its existing prefix before writing, or propagates the exact write failure.
@@ -44,11 +59,13 @@ pub trait Init: Sink {
     /// Initializes one complete source after capacity admission. A shortfall
     /// leaves the destination unchanged and does not call the initializer.
     fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error>;
-}
 
-impl<W: raw::Writer> Init for W {
-    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
-        raw::initialize(self, source)
+    /// Fixed-capacity writers admit the whole bound before initializing the prefix.
+    fn bounded<B: raw::Bounded>(&mut self, source: B) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
+        source.write(self)
     }
 }
 

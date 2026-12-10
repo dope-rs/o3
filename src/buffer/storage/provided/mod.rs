@@ -11,9 +11,10 @@ pub mod view;
 type Loan<'d, L = Cell<u32>> = raw::Slice<&'d mut [u8], raw::Owner<'d, L>>;
 
 /// Mutable provided storage preserving its owner through splitting and freezing.
-pub trait Mutable<'d>: buffer::raw::Split + buffer::raw::Freeze<Output = Self::Frozen> {
+pub trait Mutable<'d>:
+    buffer::raw::Split + buffer::raw::Freeze<Output: Frozen<'d, Account = Self::Account>>
+{
     type Account: AsRef<[u8]> + buffer::Residency;
-    type Frozen: Frozen<'d, Account = Self::Account>;
     type Prefix<'a>: Mutable<'d, Account = Self::Account>
     where
         Self: 'a;

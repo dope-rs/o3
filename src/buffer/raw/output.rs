@@ -22,7 +22,7 @@ unsafe impl<const CAPACITY: usize> buffer::raw::Backing for owners::Plain<pool::
     const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
 }
 // SAFETY: Resident preserves the lifetime-bound form of an accounted pool.
-unsafe impl<'d> buffer::raw::Backing for owners::Resident<'d> {
+unsafe impl buffer::raw::Backing for owners::Resident<'_> {
     const COUNTED: bool = true;
 
     unsafe fn release<S>(core: owners::raw::Ptr<Self, S>) {
@@ -147,7 +147,7 @@ where
     }
 }
 
-impl<'a, L> Output<'a, L>
+impl<L> Output<'_, L>
 where
     owners::Plain<L>: buffer::raw::Backing,
 {

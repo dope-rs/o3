@@ -1,7 +1,6 @@
-use std::{cell::Cell, convert, num, ops};
+use std::{cell::Cell, convert, ops};
 
 use storage::{inline, provided, range};
-use write::consume;
 
 use crate::{
     buffer::pool::owners,
@@ -108,19 +107,6 @@ const _: () = assert!(size_of::<View<'static, storage::Shared>>() == 3 * size_of
 impl<S: ?Sized> AsRef<[u8]> for View<'_, S> {
     fn as_ref(&self) -> &[u8] {
         self.proof
-    }
-}
-
-impl<'input, S: ?Sized> View<'input, S> {
-    pub fn try_split<const N: usize>(mut self) -> Result<(&'input [u8; N], Self), consume::Error> {
-        let (head, tail) = self.proof.split_first_chunk::<N>().ok_or_else(|| {
-            consume::Error::new(
-                num::NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1)),
-                self.proof.len(),
-            )
-        })?;
-        self.proof = tail;
-        Ok((head, self))
     }
 }
 

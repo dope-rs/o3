@@ -34,17 +34,8 @@ impl<'a, const N: usize> Edit<'a, N> {
         Self { prefix, spare }
     }
 
-    /// Stages another suffix while retaining this edit's disjoint fixed prefix.
-    pub fn spare(&mut self) -> write::raw::Spare<'_> {
-        write::SpareExt::spare(&mut self.spare)
-    }
-
     pub fn prefix(&mut self) -> &mut [u8; N] {
         self.prefix
-    }
-
-    pub fn parts(&mut self) -> (&mut [u8; N], write::raw::Spare<'_>) {
-        (&mut *self.prefix, write::SpareExt::spare(&mut self.spare))
     }
 
     pub fn is_empty(&self) -> bool {

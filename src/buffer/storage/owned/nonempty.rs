@@ -77,10 +77,6 @@ impl NonEmpty<Vec<u8>> {
         value.truncate(len.get());
         Ok(Self(value))
     }
-
-    pub fn truncate(&mut self, len: NonZero<usize>) {
-        self.0.truncate(len.get());
-    }
 }
 
 impl<'a> From<&'a mut NonEmpty<Vec<u8>>> for Append<'a> {
@@ -160,10 +156,6 @@ impl<'d, const N: usize> From<&'d [u8; N]> for NonEmpty<storage::Shared<resident
 }
 
 impl<T: buffer::raw::Segment> NonEmpty<T> {
-    pub fn try_clone(&self) -> Result<Self, rc::Error> {
-        NonEmpty(buffer::View::new(&self.0)).try_retain()
-    }
-
     pub(in crate::buffer) fn tail(
         &mut self,
         amount: usize,
@@ -172,7 +164,7 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
     }
 }
 
-impl<'d> From<NonEmpty<storage::Shared>> for NonEmpty<storage::Shared<resident::State<'d>>> {
+impl From<NonEmpty<storage::Shared>> for NonEmpty<storage::Shared<resident::State<'_>>> {
     fn from(owner: NonEmpty<storage::Shared>) -> Self {
         Self(storage::Shared::<resident::State<'_>>::from(owner.0))
     }
@@ -186,7 +178,7 @@ impl<'d> From<NonEmpty<&mut storage::Shared<resident::State<'d>>>>
     }
 }
 
-impl<'a, T: buffer::raw::Segment> NonEmpty<buffer::View<'a, T>> {
+impl<T: buffer::raw::Segment> NonEmpty<buffer::View<'_, T>> {
     pub(in crate::buffer) fn try_retain(&self) -> Result<NonEmpty<T>, rc::Error> {
         T::try_share(self).map(NonEmpty)
     }

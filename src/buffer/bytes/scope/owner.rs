@@ -16,15 +16,6 @@ pub struct Owner<'id, S> {
     pub(in crate::buffer::bytes::scope) brand: marker::PhantomData<*mut &'id ()>,
 }
 
-impl<'id> Owner<'id, ()> {
-    pub fn bind<S>(self, storage: S) -> Owner<'id, S> {
-        Owner {
-            storage,
-            brand: self.brand,
-        }
-    }
-}
-
 impl<'id, S: buffer::raw::Source> Owner<'id, S> {
     pub fn view(&self) -> scope::View<'_, 'id> {
         scope::View {
@@ -44,16 +35,7 @@ impl<'a, 'id, S: buffer::raw::Source + ?Sized> Owner<'id, &'a S> {
     }
 }
 
-impl<'id, S: buffer::raw::Store> Owner<'id, &mut S> {
-    pub fn borrow(&self) -> scope::View<'_, 'id> {
-        scope::View {
-            bytes: self.storage.as_ref(),
-            brand: self.brand,
-        }
-    }
-}
-
-impl<'id, 'd> Owner<'id, storage::Shared<resident::State<'d>>> {
+impl Owner<'_, storage::Shared<resident::State<'_>>> {
     /// Retains this same immutable extent and identity through the exact clone.
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
@@ -73,18 +55,6 @@ impl<S> Owner<'_, S> {
 
     pub fn into_inner(self) -> S {
         self.storage
-    }
-}
-
-impl<'id, L> Owner<'id, pool::Span<owners::Plain<L>, pool::Owned, pool::Frozen>>
-where
-    owners::Plain<L>: crate::buffer::raw::Backing,
-{
-    pub fn into_shared(self) -> Owner<'id, storage::Shared> {
-        Owner {
-            storage: self.storage.into_shared(),
-            brand: self.brand,
-        }
     }
 }
 

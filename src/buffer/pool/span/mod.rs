@@ -110,14 +110,6 @@ where
 }
 
 impl pool::Span<owners::Plain<pool::Layout>, pool::Owned, state::Uninit> {
-    pub fn try_copy<const N: usize>(
-        mut self,
-        source: buffer::raw::Slices<'_, N>,
-    ) -> Result<pool::Span<owners::Plain, pool::Owned, pool::Frozen>, Error> {
-        pool::Append::try_lease(&mut self, owners::Measured::slices(&source))?.commit();
-        Ok(self.freeze())
-    }
-
     /// Allocates one independently owned writable slot.
     pub fn try_new(cap: usize) -> Result<Self, pool::CreateError> {
         let layout = pool::NonEmpty::one(cap).map_err(pool::CreateError::Layout)?;
@@ -129,6 +121,11 @@ impl pool::Span<owners::Plain<pool::Layout>, pool::Owned, state::Uninit> {
 }
 
 impl<K: crate::buffer::raw::Backing, M, S> Span<K, M, S> {
+    /// Index in the originating pool. The slot stays occupied while this span lives.
+    pub const fn index(&self) -> usize {
+        self.key.get() as usize
+    }
+
     pub const fn len(&self) -> usize {
         self.len as usize
     }

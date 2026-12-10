@@ -13,10 +13,10 @@ use std::{
 
 /// # Safety
 /// `resident()` and each admitted BID's address stay fixed while entered.
-/// Each disjoint region remains writable for `resident()` bytes through its final returned edge.
+/// Each region stays writable through return. The caller passes this context's resident stride.
 pub unsafe trait Context {
     fn resident(&self) -> NonZero<u32>;
-    fn buffer_ptr(&self, bid: u16) -> *mut u8;
+    fn buffer_ptr(&self, bid: u16, resident: NonZero<u32>) -> *mut u8;
 }
 
 #[repr(C)]
@@ -64,14 +64,6 @@ impl<C> Arena<C> {
 
     pub fn context(&self) -> &C {
         &tail::raw::View::new(&self.entries).header().context
-    }
-
-    pub fn capacity(&self) -> NonZero<u32> {
-        self.entries.extent().into()
-    }
-
-    pub fn into_context(self) -> C {
-        self.entries.into_header().context
     }
 
     /// # Safety
@@ -172,16 +164,11 @@ impl<'d, C> Root<'d, C> {
     }
 
     pub fn pop_returned(&self) -> Option<u16> {
-        let entry = self.view.header().domain.returned.pop()?;
-        let pending: Pending<'d, C> = Pending {
-            entry,
-            context: marker::PhantomData,
-        };
-        self.view
-            .header()
-            .issued
-            .set(self.view.header().issued.get() - 1);
-        Some(pending.into_index())
+        let header = self.view.header();
+        let entry = header.domain.returned.pop()?;
+        header.issued.set(header.issued.get() - 1);
+        // SAFETY: this domain returns only entries in its original u16-sized tail.
+        Some(unsafe { entry.as_ptr().offset_from(self.view.as_slice().as_ptr()) } as u16)
     }
 }
 
@@ -189,29 +176,6 @@ impl<C> Copy for Root<'_, C> {}
 impl<C> Clone for Root<'_, C> {
     fn clone(&self) -> Self {
         *self
-    }
-}
-
-impl<'d, C> Pending<'d, C> {
-    fn root(&self) -> Root<'d, C> {
-        // SAFETY: select binds this entry to its original complete header-and-tail allocation.
-        let view = unsafe { tail::raw::View::from_raw(self.entry.as_ref().domain.cast()) };
-        Root {
-            view,
-            scope: marker::PhantomData,
-        }
-    }
-
-    pub fn into_index(self) -> u16 {
-        let root = self.root();
-        // SAFETY: both pointers belong to the same initialized entry tail.
-        let index = unsafe {
-            self.entry
-                .as_ptr()
-                .offset_from(root.view.as_slice().as_ptr())
-        };
-        // SAFETY: allocation accepted a NonZero<u16> extent and select admitted this tail member.
-        index as u16
     }
 }
 
@@ -225,20 +189,26 @@ impl<'d, C: Context> Pending<'d, C> {
         len: usize,
         output: slot::raw::Vacant<'event, provided::Loan<'d, ()>>,
     ) -> Result<slot::Occupied<'event, provided::Loan<'d, ()>>, (Self, view::LengthError)> {
-        let root = self.root();
-        let capacity = root.view.header().domain.resident.get();
-        if len > capacity as usize {
-            return Err((self, view::LengthError::new(len, capacity)));
+        // SAFETY: this pending token retains its live entry. The domain is
+        // the first field of the original active header.
+        let entry = unsafe { self.entry.as_ref() };
+        let header = unsafe {
+            entry
+                .domain
+                .cast::<Header<C, provided::raw::Domain<()>>>()
+                .as_ref()
+        };
+        let resident = header.domain.resident;
+        if len > resident.get() as usize {
+            return Err((self, view::LengthError::new(len, resident.get())));
         }
         // SAFETY: this pending BID owns the initialized prefix in the same live
         // mapping, and len is bounded by that mapping's resident capacity.
-        let bytes = unsafe { slice::from_raw_parts_mut(root.context().buffer_ptr(bid), len) };
+        let bytes =
+            unsafe { slice::from_raw_parts_mut(header.context.buffer_ptr(bid, resident), len) };
         // SAFETY: this affine pending token owns the native slot and its admitted disjoint bytes.
-        let loan = unsafe { provided::raw::Slice::publish(self.entry.as_ref(), bytes) };
-        root.view
-            .header()
-            .issued
-            .set(root.view.header().issued.get() + 1);
+        let loan = unsafe { provided::raw::Slice::publish(entry, bytes) };
+        header.issued.set(header.issued.get() + 1);
         Ok(output.insert(loan))
     }
 }

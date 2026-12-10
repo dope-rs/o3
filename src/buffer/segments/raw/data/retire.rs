@@ -3,7 +3,7 @@ use crate::{
     depot::arena::linked,
     mem,
 };
-use std::{convert::Infallible, num::NonZero, ptr};
+use std::{num::NonZero, ptr};
 
 unsafe fn write_node<'a, 'd, R: Copy>(
     root: &'a segments::raw::Ranged<'d>,
@@ -28,39 +28,58 @@ unsafe fn write_node<'a, 'd, R: Copy>(
     }
 }
 
-pub(in crate::buffer::segments::raw) unsafe fn pop_plain<'d, R: Copy>(
+pub(super) unsafe fn pop_plain<'d, R: Copy, const FIRST: bool, const N: usize>(
     root: *mut mem::raw::Owner<segments::raw::Plain<'d>>,
     output: *mut segments::raw::State<'d, (), R>,
     index: linked::raw::Index,
-    len: usize,
-) -> usize {
+    offset: &mut usize,
+    mut targets: [&mut Charge; N],
+) -> (usize, usize) {
     let input = unsafe { (*root).get() };
     let row = unsafe { &mut *input.rows.value_ptr(index) };
-    let head = row.links.head_raw();
-    let stored = unsafe { input.nodes.value(head) };
-    let resident = buffer::Residency::resident(stored);
-    let _owner = unsafe { ptr::read(stored.as_inner().owner()) };
-    if row.totals.nodes.get() == 2 {
-        let tail = row.links.tail_raw();
-        drop(unsafe { linked::raw::Live::detached(&input.rows, index) });
-        drop(unsafe { linked::raw::Vacant::detached(&input.nodes, head) });
-        let rest = unsafe { input.nodes.take::<_, true>(tail) };
-        let original = unsafe { ptr::read(root) };
-        unsafe {
-            ptr::write(
-                output,
-                segments::raw::State::Contiguous {
-                    owner: rest,
-                    inline: (),
-                },
-            )
+    let mut head = row.links.head_raw();
+    let mut released = (0, 0);
+    loop {
+        let stored = unsafe { input.nodes.value(head) };
+        let len = if FIRST { *offset } else { stored.len().get() };
+        let Some(left) = offset.checked_sub(len) else {
+            break;
         };
-        drop(original);
-    } else {
-        unsafe { row.remove_front(input.nodes.next(head), len, resident) };
-        drop(unsafe { linked::raw::Vacant::detached(&input.nodes, head) });
+        *offset = left;
+        let resident = buffer::Residency::resident(stored);
+        let owner = unsafe { ptr::read(stored.as_inner().owner()) };
+        if row.totals.nodes.get() == 2 {
+            let tail = row.links.tail_raw();
+            drop(unsafe { linked::raw::Live::detached(&input.rows, index) });
+            drop(unsafe { linked::raw::Vacant::detached(&input.nodes, head) });
+            let rest = unsafe { input.nodes.take::<_, true>(tail) };
+            let original = unsafe { ptr::read(root) };
+            let suffix = segments::raw::State::Contiguous {
+                owner: rest,
+                inline: (),
+            };
+            unsafe { ptr::write(output, suffix) };
+            drop(original);
+            head = linked::raw::Index::NONE;
+        } else {
+            let next = unsafe { input.nodes.next(head) };
+            unsafe { row.remove_front(next, len, resident) };
+            drop(unsafe { linked::raw::Vacant::detached(&input.nodes, head) });
+            head = next;
+        }
+        drop(owner);
+        if resident != 0 {
+            for target in &mut targets {
+                segments::raw::add_charge(target, len, resident, 1);
+            }
+        }
+        released.0 += resident;
+        released.1 += 1;
+        if left == 0 || head == linked::raw::Index::NONE {
+            break;
+        }
     }
-    resident
+    released
 }
 
 unsafe fn retire_ranged<'d, R: Copy>(
@@ -123,7 +142,8 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_ranged<'d, R: Copy, const N: 
             resident
         }
         segments::raw::Part::Ranges(owner, _) => {
-            if owner.pop_front().is_continue() {
+            // SAFETY: the caller admitted this nonempty first span of the chain.
+            if unsafe { owner.pop_front(NonZero::new_unchecked(len)) }.is_continue() {
                 let resident = if N == 0 { 0 } else { owner.resident() };
                 match row {
                     None => {
@@ -159,7 +179,7 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_first<'d, R: Copy>(
     key: &segments::raw::Key,
     state: *mut segments::raw::State<'d, (), R>,
     output: *mut Option<segments::raw::Data<'d, (), R>>,
-    len: usize,
+    mut len: usize,
 ) -> usize {
     match unsafe { key.occupied() } {
         segments::raw::Occupied::Single(index) => {
@@ -173,34 +193,7 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_first<'d, R: Copy>(
             resident
         }
         segments::raw::Occupied::Multi(index) => unsafe {
-            pop_plain(ptr::from_mut(root), state, index, len)
+            pop_plain::<R, true, 0>(ptr::from_mut(root), state, index, &mut len, []).0
         },
-    }
-}
-
-pub(in crate::buffer::segments::raw) unsafe fn pop_before<'d>(
-    source: &mut segments::raw::State<'d, (), Infallible>,
-    offset: &mut usize,
-) -> Option<(usize, usize)> {
-    let output = ptr::from_mut(&mut *source);
-    match source {
-        segments::raw::State::Contiguous { .. } => None,
-        segments::raw::State::Plain { root, key } => match unsafe { key.occupied() } {
-            segments::raw::Occupied::Single(_) => None,
-            segments::raw::Occupied::Multi(index) => {
-                let input = root.get();
-                let row = unsafe { input.rows.value(index) };
-                let head = row.links.head_raw();
-                let len = unsafe { input.nodes.value(head) }.len().get();
-                if len > *offset {
-                    return None;
-                }
-                *offset -= len;
-                let resident = unsafe { pop_plain(ptr::from_mut(root), output, index, len) };
-                Some((len, resident))
-            }
-        },
-        segments::raw::State::Ranges { ranges, .. }
-        | segments::raw::State::Ranged { ranges, .. } => match *ranges {},
     }
 }

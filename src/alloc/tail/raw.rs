@@ -99,18 +99,6 @@ impl<H, T, N: alloc::raw::TailExtent> Block<H, mem::MaybeUninit<T>, N> {
             pointer: mem::ManuallyDrop::new(self).pointer.cast(),
         }
     }
-
-    pub(crate) fn into_header(self) -> H {
-        let owner = mem::ManuallyDrop::new(self);
-        let layout = View::new(&owner).len_proof();
-        // SAFETY: the sole initialized header moves once. The tail has no drop obligations.
-        let header = unsafe { (&raw const (*owner.pointer.as_ptr()).header).read() };
-        drop(Uninit {
-            memory: owner.pointer,
-            layout,
-        });
-        header
-    }
 }
 
 impl<H, T, N: alloc::raw::TailExtent> Block<H, T, N> {

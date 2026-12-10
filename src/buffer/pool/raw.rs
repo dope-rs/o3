@@ -22,32 +22,10 @@ pub(super) fn split_mut<'a, const SUFFIX: usize>(
     }
 }
 
-pub(super) fn try_frame<'a, 'pool>(
-    selected: &'a mut borrowed::Slice<'pool>,
-    prefix: &[u8],
-    suffix: usize,
-) -> Result<borrowed::Frame<'a, 'pool>, borrowed::Error> {
-    let start = (selected.data.addr() - selected.span.slots.data(selected.span.key).addr()) as u32;
-    if prefix.len() > start as usize {
-        return Err(borrowed::Error::Prefix {
-            requested: prefix.len(),
-            available: start,
-        });
-    }
-    let spare = selected.span.capacity().get() - start - selected.span.len;
-    if suffix > spare as usize {
-        return Err(borrowed::Error::Suffix {
-            requested: suffix,
-            available: spare,
-        });
-    }
-    // SAFETY: each end was admitted on the same exclusive slot. Only the header is written here.
-    unsafe { buffer::raw::Transfer::copy_to(prefix, selected.data.sub(prefix.len())) };
-    Ok(borrowed::Frame {
-        payload: selected,
-        prefix: prefix.len() as u32,
-        suffix: suffix as u32,
-    })
+pub(super) fn headroom<'a>(framing: &'a mut borrowed::Framing<'_, '_>) -> &'a mut [u8] {
+    let len = framing.headroom as usize;
+    // SAFETY: these initialized bytes precede the payload in the same exclusively borrowed slot.
+    unsafe { slice::from_raw_parts_mut(framing.payload.data.sub(len), len) }
 }
 
 pub(in crate::buffer::pool) fn into_shared<K: buffer::raw::Backing, M, S>(
@@ -149,6 +127,23 @@ where
         // SAFETY: this plain cursor exclusively owns the initialized span.
         unsafe { move_tail(span.slots.data(span.key), &mut cursor.head, len) };
         span.len = len as u32;
+    }
+}
+
+/// # Safety
+/// This cursor retains exactly `used + left.get()` initialized bytes.
+pub(in crate::buffer) unsafe fn advance_tail<const CAP: usize, const MAX: usize, M>(
+    cursor: &mut pool::Cursor<pool::Width<CAP>, M>,
+    used: usize,
+    left: NonZero<usize>,
+) -> buffer::raw::Chunk<'_, MAX> {
+    const { assert!(CAP <= MAX) }
+    cursor.head += used as u32;
+    let data = cursor.lease.slots.data(cursor.lease.key);
+    // SAFETY: the exact remaining initialized suffix stays in the original slot.
+    unsafe {
+        let bytes = slice::from_raw_parts(data.add(cursor.head as usize), left.get());
+        buffer::raw::Chunk::new(bytes)
     }
 }
 

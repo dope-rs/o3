@@ -134,12 +134,6 @@ impl<T> Cursor<'_, T> {
     }
 }
 
-impl<T: buffer::raw::Segment> Cursor<'_, T> {
-    pub fn seek(&mut self, offset: usize) -> Result<(), Bounds> {
-        raw::seek(self, offset)
-    }
-}
-
 const _: () = assert!(mem::size_of::<Cursor<'static, u64>>() == 2 * mem::size_of::<u64>());
 
 /// An exact array-sized range retaining its immutable queue owner.
@@ -189,6 +183,18 @@ impl<'a, T> Iter<'a, T> {
     pub(in crate::buffer) fn remaining(&self) -> usize {
         (self.end - self.start) as usize
     }
+
+    /// Borrows or assembles the next array, advancing only on success.
+    pub fn try_read<'out, const N: usize>(
+        &mut self,
+        target: &'out mut mem::MaybeUninit<[u8; N]>,
+    ) -> Result<&'out [u8; N], Bounds>
+    where
+        T: buffer::raw::Segment,
+        'a: 'out,
+    {
+        raw::try_read(self, target)
+    }
 }
 
 impl<'a, T: buffer::raw::Segment> Iterator for Iter<'a, T> {
@@ -237,15 +243,6 @@ impl<'a, T> Slice<'a, T> {
             start: self.start + range.start as u32,
             end: self.start + range.end as u32,
         })
-    }
-
-    #[must_use]
-    pub fn contiguous(&self) -> Option<&'a [u8]>
-    where
-        T: buffer::raw::Segment,
-    {
-        let first = self.fragments().next().unwrap_or(&[]);
-        (first.len() == self.len()).then_some(first)
     }
 
     #[must_use]

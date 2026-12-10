@@ -2,7 +2,12 @@ use std::array;
 
 use crate::{
     base::num::bounded,
-    buffer::{storage::inline, write::consume},
+    buffer::{
+        bytes::bounded::{MAX, Value},
+        pool,
+        storage::inline,
+        write::consume,
+    },
 };
 
 /// A borrowed byte prefix whose length is at most `MAX`.
@@ -24,6 +29,12 @@ impl<'a, const MAX: usize> Prefix<'a, MAX> {
     }
 
     #[must_use]
+    pub fn from_cursor<const CAP: usize, M>(cursor: &'a pool::Cursor<pool::Width<CAP>, M>) -> Self {
+        const { assert!(CAP <= MAX) }
+        Self(cursor.as_ref())
+    }
+
+    #[must_use]
     pub fn new(bytes: &'a [u8]) -> Self {
         Self(&bytes[..bytes.len().min(MAX)])
     }
@@ -37,16 +48,11 @@ impl<'a, const MAX: usize> Prefix<'a, MAX> {
         let (head, tail) = self.0.split_first()?;
         Some((head, Self(tail)))
     }
+}
 
-    pub fn split_array<const N: usize>(self) -> Option<(&'a [u8; N], Self)> {
-        let (head, tail) = self.0.split_first_chunk::<N>()?;
-        Some((head, Self(tail)))
-    }
-
-    /// Splits at an admitted offset, returning `None` when it exceeds this prefix.
-    pub fn split_at(self, mid: usize) -> Option<(Self, Self)> {
-        let (head, tail) = self.0.split_at_checked(mid)?;
-        Some((Self(head), Self(tail)))
+impl<'a> From<Value<&'a [u8]>> for Prefix<'a, MAX> {
+    fn from(bytes: Value<&'a [u8]>) -> Self {
+        Self(bytes.into_inner())
     }
 }
 

@@ -51,7 +51,6 @@ impl<'d, L: provided::raw::Layout> provided::Mutable<'d>
     for Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
 {
     type Account = Value<Accounted<'d, L>>;
-    type Frozen = Value<storage::Shared<provided::raw::Owner<'d, L>>>;
     type Prefix<'a>
         = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
     where
@@ -150,7 +149,7 @@ impl<L: provided::raw::Layout> Default for Value<Accounted<'_, L>> {
     }
 }
 
-impl<'d, L: provided::raw::Layout> Value<Accounted<'d, L>> {
+impl<L: provided::raw::Layout> Value<Accounted<'_, L>> {
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Value(self.0.try_clone()?))
     }
@@ -237,9 +236,8 @@ impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
     for Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
 {
     type Account = Value<Accounted<'d, L>>;
-    type Frozen = Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>;
     type Prefix<'b>
-        = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
+        = Self
     where
         Self: 'b;
 

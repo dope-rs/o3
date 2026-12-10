@@ -1,4 +1,4 @@
-use crate::{alloc, alloc::VecExt as _, buffer::write};
+use crate::{alloc, buffer::write};
 use std::mem;
 
 /// Appends to one vector without exposing or removing its existing prefix.
@@ -14,33 +14,8 @@ impl<'a> Append<'a> {
         Self { out, start }
     }
 
-    pub fn append(&mut self) -> Append<'_> {
-        Append::new(self.out)
-    }
-
-    /// Retains the owner and starts a new append at its current end.
-    pub fn into_append(self) -> Self {
-        Self::new(self.out)
-    }
-
     pub fn try_fill(&mut self, len: usize, byte: u8) -> Result<(), alloc::Error> {
         write::raw::fill(self.out, len, byte)
-    }
-
-    pub fn try_grow(&mut self, added: usize) -> Result<(), alloc::Error> {
-        self.out.try_grow(added)
-    }
-
-    pub fn len(&self) -> usize {
-        self.out.len() - self.start
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.out.len() == self.start
-    }
-
-    pub fn start(&self) -> usize {
-        self.start
     }
 
     pub fn into_mut(self) -> &'a mut [u8] {

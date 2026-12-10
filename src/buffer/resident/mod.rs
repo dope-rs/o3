@@ -133,13 +133,6 @@ impl<'d> Budget<'d> {
         }
     }
 
-    pub const fn charge(self) -> Charge<'d> {
-        Charge {
-            budget: self,
-            capacity: 0,
-        }
-    }
-
     pub fn try_charge(self, capacity: usize) -> Result<Charge<'d>, credit::Error> {
         if let Some(amount) = num::NonZero::new(capacity) {
             self.core()
@@ -168,25 +161,9 @@ pub struct Charge<'d> {
     capacity: usize,
 }
 
-impl<'d> Charge<'d> {
+impl Charge<'_> {
     pub const fn capacity(&self) -> usize {
         self.capacity
-    }
-
-    /// Transfers part of this debit without changing the domain's resident total.
-    /// An oversized request leaves this charge unchanged.
-    pub fn try_split(&mut self, capacity: usize) -> Result<Self, credit::Error> {
-        let Some(left) = self.capacity.checked_sub(capacity) else {
-            return Err(credit::Error::new(
-                num::NonZero::<usize>::MIN.saturating_add(capacity - 1),
-                self.capacity,
-            ));
-        };
-        self.capacity = left;
-        Ok(Self {
-            budget: self.budget,
-            capacity,
-        })
     }
 
     pub fn try_resize(&mut self, capacity: usize) -> Result<(), credit::Error> {

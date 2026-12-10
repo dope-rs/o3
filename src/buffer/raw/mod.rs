@@ -10,7 +10,7 @@ use crate::{
     base::num::bounded,
     buffer::{
         self,
-        pool::owners,
+        pool::{self, owners},
         resident::{self, staging},
         segments::scatter::Take,
         storage::{self, provided, range::Error},
@@ -309,12 +309,6 @@ pub unsafe trait Segment:
         tail.commit();
         Ok((prefix, Some(self)))
     }
-
-    /// Removes at most `amount` visible bytes without copying the payload.
-    fn suffix(mut self, amount: usize) -> Option<Self> {
-        strict_prefix(&mut self, amount)?.commit();
-        Some(self)
-    }
 }
 
 /// Projects fixed-residency items admitted by their original native context.
@@ -414,6 +408,14 @@ impl<'data, const MAX: usize> Chunk<'data, MAX> {
         Self { bytes }
     }
 
+    pub fn advance_tail<const CAP: usize, M>(
+        input: Input<&'data mut pool::Cursor<pool::Width<CAP>, M>, (usize, NonZero<usize>)>,
+    ) -> Self {
+        let (cursor, (used, left)) = input.into_parts();
+        // SAFETY: the input proof retains this exact exclusive cursor and extent.
+        unsafe { pool::raw::advance_tail(cursor, used, left) }
+    }
+
     pub const fn bytes(&self) -> &'data [u8] {
         self.bytes
     }
@@ -436,7 +438,6 @@ const _: () = {
     assert!(size_of::<Chunk<'static>>() == size_of::<&[u8]>());
     assert!(size_of::<Option<Chunk<'static>>>() == size_of::<&[u8]>());
 };
-
 /// Exact-progress traversal over one immutable scattered source.
 ///
 /// # Safety

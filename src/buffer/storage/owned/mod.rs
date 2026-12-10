@@ -72,7 +72,7 @@ impl<P: buffer::raw::Policy> Owned<P> {
     };
 }
 
-impl<'d> Owned<resident::Budget<'d>> {
+impl Owned<resident::Budget<'_>> {
     pub fn try_compact(&mut self) -> Result<(), crate::alloc::Exhausted> {
         let Some(heap) = &mut self.allocation else {
             return Ok(());
@@ -116,8 +116,6 @@ impl<'d> Owned<resident::Budget<'d>> {
         Ok(())
     }
 
-    /// Allocates against an existing debit without acquiring resident capacity again.
-    /// Failure releases the consumed charge; a zero charge needs no allocation.
     pub fn try_charge(charge: resident::Charge<'d>) -> Result<Self, storage::AllocError> {
         Ok(Self {
             allocation: buffer::raw::Heap::try_charge(charge)?,

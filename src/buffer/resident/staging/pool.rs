@@ -1,6 +1,10 @@
+use std::num::NonZero;
+
 use crate::{
     buffer::{
-        self, pool,
+        self,
+        bytes::window,
+        pool,
         pool::{owners, state},
         resident,
         resident::{
@@ -67,6 +71,21 @@ impl<'d> Pool<'d> {
 
     pub(in crate::buffer::resident) const fn plan(&self) -> Plan {
         self.inner.get().plan
+    }
+
+    pub(in crate::buffer) fn growth<const GROW: bool>(
+        &self,
+        target: NonZero<u32>,
+        current: u32,
+    ) -> NonZero<u32> {
+        if !GROW {
+            return target;
+        }
+        let plan = self.plan();
+        let current = NonZero::new(current.max(plan.warm().get())).unwrap_or(plan.warm());
+        window::Capacity::from(current)
+            .grow_to(target.into(), plan.ceiling().into())
+            .nonzero()
     }
 
     pub(in crate::buffer::resident) const fn mode(&self) -> Mode {

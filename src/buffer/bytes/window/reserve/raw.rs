@@ -91,15 +91,18 @@ impl<const N: usize> Ring<N> {
         unsafe { self.state.consume(self.buf.len(), len) };
     }
 
-    /// Borrows the contiguous vacant suffix available to an ordinary write.
-    pub fn tail(&mut self, room: usize) -> &mut [mem::MaybeUninit<u8>] {
+    /// Borrows exactly `len` vacant tail bytes if they are contiguous.
+    ///
+    /// # Safety
+    /// `len` fits the vacant bytes of this ring, excluding its terminal reservation.
+    pub unsafe fn tail(&mut self, len: usize) -> Option<&mut [mem::MaybeUninit<u8>]> {
         let capacity = self.buf.len();
-        let used = self.len();
-        let free = capacity - used - if self.closed { 0 } else { N };
-        let start = self.state.position(capacity, used);
-        let len = room.min(free).min(capacity - start);
-        // SAFETY: the suffix ends before occupied bytes, wrap, or terminal reserve.
-        unsafe { slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(start), len) }
+        let start = self.state.position(capacity, self.len());
+        if len > capacity - start {
+            return None;
+        }
+        // SAFETY: admission excludes live bytes and the reserve, and this range does not wrap.
+        Some(unsafe { slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(start), len) })
     }
 
     /// # Safety

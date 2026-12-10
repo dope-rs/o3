@@ -27,7 +27,7 @@ impl<'a, L: buffer::raw::Length> Reserved<'a, L> {
     }
 
     /// Transfers the same exclusive suffix without repeating capacity admission.
-    pub fn into_staged(self) -> write::Staged<&'a mut Vec<u8>, L> {
+    pub fn into_staged(self) -> write::Staged<'a, L> {
         write::Staged {
             out: self.out,
             len: L::ZERO,

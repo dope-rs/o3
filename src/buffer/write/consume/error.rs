@@ -35,18 +35,27 @@ impl Error {
         (self.required, self.available)
     }
 
+    pub fn shortfall<const N: usize>(self, groups: [usize; N]) -> Self {
+        Self::remaining(self.available, groups)
+            .err()
+            .unwrap_or(self)
+    }
+
     pub(in crate::buffer) fn checked_end<const N: usize>(
         start: usize,
         capacity: usize,
         slices: &[&[u8]; N],
     ) -> Result<usize, Self> {
         Self::check(start, capacity)?;
-        let mut room = capacity - start;
-        for slice in slices {
-            Self::check(slice.len(), room)?;
-            room -= slice.len();
+        Ok(capacity - Self::remaining(capacity - start, slices.iter().map(|slice| slice.len()))?)
+    }
+
+    fn remaining(mut room: usize, groups: impl IntoIterator<Item = usize>) -> Result<usize, Self> {
+        for len in groups {
+            Self::check(len, room)?;
+            room -= len;
         }
-        Ok(capacity - room)
+        Ok(room)
     }
 }
 

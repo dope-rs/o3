@@ -21,43 +21,40 @@ use o3::{
 
 #[test]
 fn slices_use_one_alloc() {
-    Capacity(6)
-        .try_scope(|budget| {
-            let (exact, allocs) = Tracker::measure(|| {
-                resident::Exact::try_slices(&budget, [&b"pre"[..], &[], b"tag"])
-            });
-            let exact = exact.expect("six-byte resident owner");
-            assert_eq!((allocs[0], allocs[2]), (1, 0));
-            assert_eq!(exact.as_ref(), b"pretag");
-            assert_eq!(exact.bytes(), 6);
-            let exact = {
-                let clone = exact.try_clone().expect("second exact edge");
-                drop(exact);
-                clone
-            };
-            let clone = {
-                let shared = exact.into_shared();
-                shared.try_clone().expect("second edge")
-            };
-            assert_eq!(budget.resident(), 6);
-            let ((), freed) = Tracker::measure(move || assert_eq!(clone.as_ref(), b"pretag"));
-            assert_eq!(freed, [0, 0, 1, allocs[1]]);
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident domain");
+    Capacity(6).scope(|budget| {
+        let (exact, allocs) =
+            Tracker::measure(|| resident::Exact::try_slices(&budget, [&b"pre"[..], &[], b"tag"]));
+        let exact = exact.expect("six-byte resident owner");
+        assert_eq!((allocs[0], allocs[2]), (1, 0));
+        assert_eq!(exact.as_ref(), b"pretag");
+        assert_eq!(exact.bytes(), 6);
+        let exact = {
+            let clone = exact.try_clone().expect("second exact edge");
+            drop(exact);
+            clone
+        };
+        let clone = {
+            let shared = exact.into_shared();
+            shared.try_clone().expect("second edge")
+        };
+        assert_eq!(budget.resident(), 6);
+        let ((), freed) = Tracker::measure(move || assert_eq!(clone.as_ref(), b"pretag"));
+        assert_eq!(freed, [0, 0, 1, allocs[1]]);
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn detaches_borrowed_pool() {
     let pool = (pool::Pool::<state::Uninit>::try_new(1, 16)).expect("fixture pool must allocate");
-    let mut cursor = (pool.view()).expect("the only pool slot is vacant");
+    let mut span = (pool.borrow()).expect("the only pool slot is vacant");
     {
-        let mut spare = cursor.spare();
+        let mut spare = span.spare();
         assert_eq!(spare.write(b"borrowed"), b"borrowed".len());
         Commit::commit(spare);
     }
-    let pointer = cursor.as_ref().as_ptr();
-    let scoped = storage::Shared::<resident::State<'_>>::from(cursor.freeze());
+    let pointer = span.as_ref().as_ptr();
+    let scoped = storage::Shared::<resident::State<'_>>::from(span.freeze());
 
     let (detached, count) = Tracker::count(|| scoped.try_detach());
     match detached {
@@ -123,13 +120,13 @@ fn transfers_unique() {
 #[test]
 fn retains_independent_view() {
     let pool = pool::Pool::<state::Uninit>::try_new(1, 16).expect("pool");
-    let mut cursor = pool.view().expect("slot");
+    let mut span = pool.borrow().expect("slot");
     {
-        let mut spare = cursor.spare();
+        let mut spare = span.spare();
         spare.write(b"borrowed");
         Commit::commit(spare);
     }
-    let source = storage::Shared::<resident::State<'_>>::from(cursor.freeze());
+    let source = storage::Shared::<resident::State<'_>>::from(span.freeze());
     let view = View::new(&source).get(1..4).expect("range");
     let pointer = view.as_slice().as_ptr();
     let (retained, allocs) = Tracker::count(|| view.try_own());
@@ -165,39 +162,36 @@ fn retains_independent_view() {
 
 #[test]
 fn rejects_resident_pool() {
-    Capacity(24)
-        .try_scope(|budget| {
-            let planned =
-                staging::Plan::new(8, 8).and_then(|plan| staging::Layout::new(1, plan, 1, 0));
-            let layout = (planned).expect("valid staging capacity");
+    Capacity(24).scope(|budget| {
+        let planned = staging::Plan::new(8, 8).and_then(|plan| staging::Layout::new(1, plan, 1, 0));
+        let layout = (planned).expect("valid staging capacity");
 
-            let pool = (staging::Pool::try_new(&budget, layout))
-                .expect("the ownership staging pool must allocate");
-            let mut window =
-                (staging::Buf::try_from(&pool)).expect("the receive owner must be retained");
-            window
-                .write_slice(b"resident")
-                .as_ref()
-                .expect("fixture payload must fit");
-            let pointer = window.as_ref().as_ptr();
-            let mut shared = mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            staging::Buf::try_retain(View::new(&window), &budget, &mut shared)
-                .expect("the received bytes must retain their accounted owner");
-            let shared = unsafe { shared.assume_init() };
+        let pool = (staging::Pool::try_new(&budget, layout))
+            .expect("the ownership staging pool must allocate");
+        let mut window =
+            (staging::Buf::try_from(&pool)).expect("the receive owner must be retained");
+        window
+            .write_slice(b"resident")
+            .as_ref()
+            .expect("fixture payload must fit");
+        let pointer = window.as_ref().as_ptr();
+        let mut shared = mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+        staging::Buf::try_retain(View::new(&window), &budget, &mut shared)
+            .expect("the received bytes must retain their accounted owner");
+        let shared = unsafe { shared.assume_init() };
 
-            let (detached, count) = Tracker::count(|| shared.try_detach());
-            assert_eq!(count, 0);
-            let Err(shared) = detached else {
-                panic!("resident owner was detached");
-            };
-            let (result, count) = Tracker::count(|| storage::Shared::try_copy(shared.as_ref()));
-            let escaped = result.expect("resident bytes must copy into plain storage");
+        let (detached, count) = Tracker::count(|| shared.try_detach());
+        assert_eq!(count, 0);
+        let Err(shared) = detached else {
+            panic!("resident owner was detached");
+        };
+        let (result, count) = Tracker::count(|| storage::Shared::try_copy(shared.as_ref()));
+        let escaped = result.expect("resident bytes must copy into plain storage");
 
-            assert_eq!(count, 1);
-            assert_ne!(escaped.as_ref().as_ptr(), pointer);
-            assert_eq!(escaped.as_ref(), b"resident");
-        })
-        .expect("resident test domain must admit its budget");
+        assert_eq!(count, 1);
+        assert_ne!(escaped.as_ref().as_ptr(), pointer);
+        assert_eq!(escaped.as_ref(), b"resident");
+    });
 }
 
 #[test]
@@ -261,7 +255,6 @@ fn admits_full_width() {
         let domain = domain.get_mut();
         let budget = (domain.try_budget(usize::MAX, token.proof()))
             .expect("a fresh domain must accept the full usize limit");
-        assert_eq!(budget.charge().capacity(), 0);
         assert_eq!(budget.resident(), 0);
         {
             let mut charge = (budget.try_charge(usize::MAX))
@@ -322,45 +315,43 @@ fn tracks_resident_owner() {
 fn response_retains_source() {
     for account in [false, true] {
         for capacity in [4, 8] {
-            Capacity(64)
-                .try_scope(|budget| {
-                    {
-                        let (retained, pointer) = {
-                            let plan = (staging::Plan::new(4, 8)).expect("valid staging capacity");
+            Capacity(64).scope(|budget| {
+                {
+                    let (retained, pointer) = {
+                        let plan = (staging::Plan::new(4, 8)).expect("valid staging capacity");
 
-                            let layout = (staging::Layout::new(1, plan, 1, 8))
-                                .expect("valid staging capacity");
+                        let layout =
+                            (staging::Layout::new(1, plan, 1, 8)).expect("valid staging capacity");
 
-                            let pool = if account {
-                                staging::Pool::try_account(&budget, layout)
-                            } else {
-                                staging::Pool::try_new(&budget, layout)
-                            }
-                            .expect("response staging pool");
-                            let mut source =
-                                staging::Buf::try_from(&pool).expect("response staging buffer");
-                            source.try_reserve(capacity).expect("warm or grown backing");
-                            source.write_slice(b"body").expect("complete response");
-                            let pointer = source.as_ref().as_ptr();
-                            let mut retained =
-                                mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-                            let (result, activity) = Tracker::activity(|| {
-                                staging::Buf::try_retain(View::new(&source), &budget, &mut retained)
-                            });
-                            result.expect("retain exact response source");
-                            let retained = unsafe { retained.assume_init() };
-                            activity.assert_idle();
-                            assert_eq!(retained.as_ref().as_ptr(), pointer);
-                            source.clear();
-                            (retained, pointer)
-                        };
-                        assert_eq!(retained.as_ref(), b"body");
+                        let pool = if account {
+                            staging::Pool::try_account(&budget, layout)
+                        } else {
+                            staging::Pool::try_new(&budget, layout)
+                        }
+                        .expect("response staging pool");
+                        let mut source =
+                            staging::Buf::try_from(&pool).expect("response staging buffer");
+                        source.try_reserve(capacity).expect("warm or grown backing");
+                        source.write_slice(b"body").expect("complete response");
+                        let pointer = source.as_ref().as_ptr();
+                        let mut retained =
+                            mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+                        let (result, activity) = Tracker::activity(|| {
+                            staging::Buf::try_retain(View::new(&source), &budget, &mut retained)
+                        });
+                        result.expect("retain exact response source");
+                        let retained = unsafe { retained.assume_init() };
+                        activity.assert_idle();
                         assert_eq!(retained.as_ref().as_ptr(), pointer);
-                        assert_eq!(retained.resident(), capacity);
-                    }
-                    assert_eq!(budget.resident(), 0);
-                })
-                .expect("resident test domain must admit its budget");
+                        source.clear();
+                        (retained, pointer)
+                    };
+                    assert_eq!(retained.as_ref(), b"body");
+                    assert_eq!(retained.as_ref().as_ptr(), pointer);
+                    assert_eq!(retained.resident(), capacity);
+                }
+                assert_eq!(budget.resident(), 0);
+            });
         }
     }
 }

@@ -3,11 +3,12 @@ pub mod common;
 use std::{cell::Cell, ops::Bound};
 
 use common::buffer::{Bounds, Redirect, domain::Capacity};
-use o3::buffer::{
-    self, Residency as _, pool, resident,
-    storage::{self, backing},
-    write::consume::Consume,
-};
+use o3::buffer::{self, Residency as _, pool, resident, storage, write::consume::Consume};
+
+fn is_within(outer: &[u8], inner: &[u8]) -> bool {
+    let (outer, inner) = (outer.as_ptr_range(), inner.as_ptr_range());
+    outer.start <= inner.start && inner.end <= outer.end
+}
 
 #[test]
 fn rejects_oversize() {
@@ -103,15 +104,15 @@ fn keeps_backing_layout() {
         .try_get(2..8)
         .expect("the shared range retains")
         .expect("the range is contained");
-    let root = backing::View::from_plain(&shared).expect("the root owner is nonempty");
-    let view = backing::View::from_plain(&part).expect("the projected owner is nonempty");
     let overlap = shared.try_get(3..9).expect("retain").expect("range");
 
-    assert!(root.contains(&view));
-    assert!(!view.contains(&root));
-    assert!(!view.contains(&backing::View::from_plain(&overlap).expect("nonempty overlap")));
-    assert_eq!(view.len(), 6);
+    assert!(is_within(shared.as_ref(), part.as_ref()));
+    assert!(!is_within(part.as_ref(), shared.as_ref()));
+    assert!(!is_within(part.as_ref(), overlap.as_ref()));
+    assert!(is_within(shared.as_ref(), overlap.as_ref()));
+    assert_eq!(part.len(), 6);
     assert_eq!(part.resident(), shared.resident());
+    assert_eq!(overlap.resident(), shared.resident());
 }
 
 #[test]
@@ -121,11 +122,9 @@ fn copies_distinct_backing() {
     let copied = (storage::Shared::try_copy(source.as_ref()))
         .expect("the copied backing must allocate independently");
 
-    assert!(
-        backing::View::from_plain(&source)
-            .zip(backing::View::from_plain(&copied))
-            .is_some_and(|(source, copied)| !source.contains(&copied))
-    );
+    assert_eq!(copied.as_ref(), source.as_ref());
+    assert!(!is_within(source.as_ref(), copied.as_ref()));
+    assert!(!is_within(copied.as_ref(), source.as_ref()));
 }
 
 #[test]
@@ -157,9 +156,10 @@ fn bounds_follow_window() {
 fn releases_empty_ranges() {
     let pool = (pool::Pool::try_new(1, 16)).expect("one byte slot must allocate");
     let frozen = pool
-        .try_copy(b"abc")
+        .try_copy_mut(b"abc")
         .expect("three bytes fit the slot")
-        .expect("the slot is vacant");
+        .expect("the slot is vacant")
+        .freeze();
     let shared = frozen.into_shared();
     let first = shared
         .try_get(1..1)

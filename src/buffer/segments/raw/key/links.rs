@@ -1,50 +1,30 @@
 use crate::{
-    buffer::{
-        self,
-        segments::{
-            self,
-            assembly::{self, total},
-        },
-    },
+    buffer::segments,
     depot::{
         arena::linked::{self, fifo::ends},
         capacity,
     },
     mem,
 };
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ptr};
-
-pub(in crate::buffer::segments::raw) fn admit<T, L, const N: usize>(
-    root: &segments::raw::Header<T, L>,
-    nodes: [capacity::Count; N],
-    row: Option<linked::raw::Index>,
-    total: NonZero<u32>,
-) -> Result<(), segments::raw::Space> {
-    if const { N != 0 } {
-        root.nodes
-            .check(nodes[0])
-            .map_err(segments::raw::Space::Nodes)?;
-    }
-    if total.get() > 1 && row.is_none() {
-        root.rows
-            .check(capacity::Count::new(1))
-            .map_err(segments::raw::Space::Descriptors)?;
-    }
-    Ok(())
-}
+use std::{
+    convert::Infallible,
+    mem::{MaybeUninit, replace},
+    num::NonZero,
+    ptr,
+};
 
 unsafe fn transfer<S, T: From<S>, L, K, const N: usize>(
     output: &segments::raw::Header<T, K>,
     input: &segments::raw::Header<S, L>,
     original: &segments::raw::Occupied,
-    count: [capacity::Count; N],
+    count: capacity::Count,
     row: Option<linked::raw::Index>,
 ) -> ends::Exclusive<linked::raw::Index> {
     let links = unsafe { original.links(input) };
     let links = if const { N == 0 } {
         links
     } else {
-        unsafe { linked::raw::Reserve::new(&output.nodes, count[0]).move_from(&input.nodes, links) }
+        unsafe { linked::raw::Reserve::new(&output.nodes, count).move_from(&input.nodes, links) }
     };
     if let Some(index) = original.row()
         && (N != 0 || row != Some(index))
@@ -63,9 +43,13 @@ pub(in crate::buffer::segments::raw) unsafe fn append_links<T, L, const FRONT: b
     row: Option<linked::raw::Index>,
 ) {
     let links = match old {
+        None if total.nodes.get() == 1 => {
+            *target = segments::raw::Key::single(incoming.head_raw());
+            return;
+        }
         None => incoming,
-        Some(old) => {
-            let prior = unsafe { old.links(root) };
+        Some(segments::raw::Occupied::Single(index)) => {
+            let prior = unsafe { ends::Exclusive::from_ends(*index, *index) };
             let (mut first, last) = if FRONT {
                 (incoming, prior)
             } else {
@@ -73,6 +57,18 @@ pub(in crate::buffer::segments::raw) unsafe fn append_links<T, L, const FRONT: b
             };
             unsafe { first.append_chain(&root.nodes, last) };
             first
+        }
+        Some(segments::raw::Occupied::Multi(index)) => {
+            // SAFETY: this target retains its original descriptor exclusively.
+            let entry = unsafe { &mut *root.rows.value_ptr(*index) };
+            let last = if FRONT {
+                replace(&mut entry.links, incoming)
+            } else {
+                incoming
+            };
+            unsafe { entry.links.append_chain(&root.nodes, last) };
+            entry.totals = total;
+            return;
         }
     };
     *target = unsafe { root.publish(links, total, row) };
@@ -99,19 +95,15 @@ pub(in crate::buffer::segments::raw) unsafe fn append<
         None if N == 0 => right.row(),
         row => row,
     };
-    if const { N == 0 } {
-        admit::<_, _, 0>(output, [], row, total.nodes)?;
-    } else {
-        admit::<_, _, 1>(output, [origin[0].1], row, total.nodes)?;
-    }
+    let (input, nodes) = origin
+        .first()
+        .copied()
+        .unwrap_or((output, capacity::Count::EMPTY));
+    output.admit(nodes, row.is_none() && total.nodes.get() > 1)?;
     if const { EDGE != 0 } {
         slot[0].write(output.try_hold().map_err(segments::Error::Retain)?);
     }
-    let incoming = if const { N == 0 } {
-        unsafe { transfer::<_, _, _, _, 0>(output, output, &right, [], row) }
-    } else {
-        unsafe { transfer::<_, _, _, _, 1>(output, origin[0].0, &right, [origin[0].1], row) }
-    };
+    let incoming = unsafe { transfer::<_, _, _, _, N>(output, input, &right, nodes, row) };
     unsafe { append_links::<_, _, false>(output, target, left.as_ref(), incoming, total, row) };
     Ok(())
 }
@@ -136,8 +128,9 @@ pub(in crate::buffer::segments::raw) unsafe fn try_existing<
         None if N == 0 => right.row(),
         row => row,
     };
-    admit(output, nodes, row, total.nodes)?;
-    let incoming = unsafe { transfer::<_, _, _, _, N>(output, origin.get(), right, nodes, row) };
+    let extra = nodes.first().copied().unwrap_or(capacity::Count::EMPTY);
+    output.admit(extra, row.is_none())?;
+    let incoming = unsafe { transfer::<_, _, _, _, N>(output, origin.get(), right, extra, row) };
     drop(unsafe { ptr::read(origin) });
     unsafe { append_links::<_, _, FRONT>(output, target, Some(left), incoming, total, row) };
     Ok(())
@@ -149,14 +142,9 @@ pub(in crate::buffer::segments::raw) unsafe fn initial_pair<A, B, T: From<A> + F
     right: *mut B,
     total: segments::raw::Totals<L>,
 ) -> segments::raw::Key {
-    let first = unsafe {
-        linked::raw::Vacant::insert_one(&root.nodes, T::from(ptr::read(left))).into_index()
-    };
-    let last = unsafe {
-        linked::raw::Vacant::insert_one(&root.nodes, T::from(ptr::read(right))).into_index()
-    };
-    unsafe { root.nodes.set_next(first, last) };
-    let links = unsafe { ends::Exclusive::from_ends(first, last) };
+    let mut links = unsafe { insert_one(root, left) };
+    let last = unsafe { insert_one(root, right) };
+    unsafe { links.append_chain(&root.nodes, last) };
     unsafe { root.publish(links, total, None) }
 }
 
@@ -186,32 +174,26 @@ pub(in crate::buffer::segments::raw) unsafe fn append_input<'d, const N: usize, 
             unsafe { insert_node(pool, target, owner) }?
         }
         segments::raw::State::Plain { root, key } => {
-            let right = unsafe { key.occupied() };
             match target.state() {
                 None if N == 0 => *target = unsafe { ptr::read(key) },
                 left => {
+                    let right = unsafe { key.occupied() };
                     let input = if const { N == 0 } { pool } else { root.get() };
                     let added = unsafe { input.totals(&right) };
                     let total = match &left {
                         None => added,
                         Some(left) => unsafe { pool.totals(left) }.try_join(added)?,
                     };
-                    if const { N == 0 } {
-                        unsafe {
-                            append::<_, _, 0, 0>(pool, target, left, right, [], [], total)?;
-                        }
-                    } else {
-                        unsafe {
-                            append::<_, _, 1, 0>(
-                                pool,
-                                target,
-                                left,
-                                right,
-                                [(input, capacity::Count::new(added.nodes.get()))],
-                                [],
-                                total,
-                            )?;
-                        }
+                    unsafe {
+                        append::<_, _, N, 0>(
+                            pool,
+                            target,
+                            left,
+                            right,
+                            [(input, capacity::Count::new(added.nodes.get())); N],
+                            [],
+                            total,
+                        )?;
                     }
                 }
             }
@@ -237,55 +219,25 @@ pub(in crate::buffer::segments::raw) unsafe fn insert_node<'d>(
         *key = segments::raw::Key::single(unsafe { node.insert(ptr::read(owner)).into_index() });
         return Ok(());
     };
-    let prior = unsafe { pool.totals(&state) };
-    let Some(nodes) = prior.nodes.checked_add(1) else {
-        let error = total::Error::Count(assembly::Overflow {
-            current: segments::Count::new(prior.nodes.get()),
-            added: segments::Count::ONE,
-        });
-        return Err(error.into());
-    };
-    let Some(len) = prior.len.checked_add(owner.len().get()) else {
-        let error = total::Error::Logical(assembly::Overflow {
-            current: prior.len.get(),
-            added: owner.len().get(),
-        });
-        return Err(error.into());
-    };
-    let resident = total::Error::resident(prior.resident, buffer::Residency::resident(owner))?;
-    let totals = segments::raw::Totals {
-        nodes,
-        logical: (),
-        len,
-        resident,
-    };
-    if let Err(error) = pool.nodes.check(capacity::Count::new(1)) {
-        return Err(segments::Error::SegmentCapacity(error));
-    }
-    match state {
-        segments::raw::Occupied::Single(first) => {
-            let Some(row) = linked::raw::Vacant::try_new(&pool.rows) else {
-                return Err(segments::Error::ChainCapacity(capacity::Shortage::ONE));
-            };
-            let index = unsafe {
-                linked::raw::Vacant::insert_one(&pool.nodes, ptr::read(owner)).into_index()
-            };
-            unsafe { pool.nodes.set_next(first, index) };
-            let links = unsafe { ends::Exclusive::from_ends(first, index) };
-            *key = segments::raw::Key::multi(unsafe {
-                row.insert(segments::raw::Descriptor { links, totals })
-                    .into_index()
-            });
-        }
-        segments::raw::Occupied::Multi(row) => {
-            let index = unsafe {
-                linked::raw::Vacant::insert_one(&pool.nodes, ptr::read(owner)).into_index()
-            };
-            let row = unsafe { &mut *pool.rows.value_ptr(row) };
-            unsafe { row.links.append_end(&pool.nodes, index) };
-            row.totals = totals;
-        }
-    }
+    let total = unsafe { pool.totals(&state) }.try_join(segments::raw::Totals::from(&*owner))?;
+    unsafe { append_one::<_, _, _, false>(pool, key, &state, owner, total) }?;
+    Ok(())
+}
+
+/// # Safety
+/// The key exclusively owns the occupied partition and the value supplies
+/// one disjoint node. Total is the checked sum in the resulting order.
+pub(super) unsafe fn append_one<S, T: From<S>, L, const FRONT: bool>(
+    root: &segments::raw::Header<T, L>,
+    key: &mut segments::raw::Key,
+    old: &segments::raw::Occupied,
+    value: *mut S,
+    total: segments::raw::Totals<L>,
+) -> Result<(), segments::raw::Space> {
+    let row = old.row();
+    root.admit(capacity::Count::new(1), row.is_none())?;
+    let incoming = unsafe { insert_one(root, value) };
+    unsafe { append_links::<_, _, FRONT>(root, key, Some(old), incoming, total, row) };
     Ok(())
 }
 
@@ -306,11 +258,11 @@ pub(in crate::buffer::segments::raw) unsafe fn move_owner<S, T: From<S>, L, K>(
     count: NonZero<u32>,
 ) -> ends::Exclusive<linked::raw::Index> {
     let links = unsafe {
-        transfer(
+        transfer::<_, _, _, _, 1>(
             target,
             root.get(),
             key,
-            [capacity::Count::new(count.get())],
+            capacity::Count::new(count.get()),
             None,
         )
     };
