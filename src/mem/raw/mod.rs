@@ -207,6 +207,11 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
 
     fn get(self) -> [W; N];
 
+    /// The portion of an axis request that exceeds the lane's unused reserve.
+    fn shared_need(held: W, reserve: W, amount: W) -> W {
+        amount.sub_or_zero(reserve.sub_or_zero(held))
+    }
+
     fn try_acquire<const COMMIT: bool>(
         self,
         held: &cell::Cell<[W; N]>,
@@ -228,7 +233,7 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
                     requested: request,
                 });
             };
-            let required = required(current, reserve[index], request);
+            let required = Self::shared_need(current, reserve[index], request);
             let spare = shared[index].get();
             if required > spare {
                 return Err(fair::Cause::Exhausted {
@@ -265,7 +270,7 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
         let shared = shared.as_array_of_cells();
         for axis in Self::AXES {
             let current = held[axis].get();
-            let required = required(current, reserve[axis], amount[axis]);
+            let required = Self::shared_need(current, reserve[axis], amount[axis]);
             held[axis].set(current + amount[axis]);
             shared[axis].set(shared[axis].get() - required);
         }
@@ -274,7 +279,7 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
     fn demand(self, held: &cell::Cell<[W; N]>, reserve: &[W; N]) -> [W; N] {
         let amount = self.get();
         let held = held.as_array_of_cells();
-        array::from_fn(|axis| required(held[axis].get(), reserve[axis], amount[axis]))
+        array::from_fn(|axis| Self::shared_need(held[axis].get(), reserve[axis], amount[axis]))
     }
 
     /// # Safety
@@ -289,16 +294,25 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
         let held = held.as_array_of_cells();
         let shared = shared.as_array_of_cells();
         for axis in Self::AXES {
-            let current = held[axis].get();
-            let returned = current.sub_or_zero(reserve[axis]).min(amount[axis]);
-            held[axis].set(current - amount[axis]);
-            shared[axis].set(shared[axis].get() + returned);
+            unsafe { Self::refund_axis(amount[axis], &held[axis], &shared[axis], reserve[axis]) };
         }
     }
-}
 
-fn required<W: Word>(held: W, reserve: W, amount: W) -> W {
-    amount.sub_or_zero(reserve.sub_or_zero(held))
+    /// Returns the held balance after refunding one axis.
+    /// # Safety
+    /// These exact accounts hold the acquisition, and conserved capacity bounds its refund.
+    unsafe fn refund_axis(
+        amount: W,
+        held: &cell::Cell<W>,
+        shared: &cell::Cell<W>,
+        reserve: W,
+    ) -> W {
+        let current = held.get();
+        let left = current - amount;
+        held.set(left);
+        shared.set(shared.get() + current.sub_or_zero(reserve).min(amount));
+        left
+    }
 }
 
 // SAFETY: the array is its own immutable component vector.
@@ -306,23 +320,6 @@ unsafe impl<const N: usize, W: crate::mem::raw::Word> Amount<N, W> for [W; N] {
     fn get(self) -> [W; N] {
         self
     }
-}
-
-// SAFETY: admission proves every component sum fits W.
-unsafe impl<const N: usize, W: Word> Sum<N, W> for [W; N] {
-    unsafe fn add_raw(self, other: Self) -> Self {
-        array::from_fn(|axis| self[axis] + other[axis])
-    }
-}
-
-/// Caller-proved sum for compact fair credit.
-/// # Safety
-/// `add_raw` returns the exact componentwise sum when every component fits.
-pub unsafe trait Sum<const N: usize, W: Word>: Amount<N, W> {
-    /// Adds two values after the caller proves that every component fits.
-    /// # Safety
-    /// The componentwise sum must be representable by `W`.
-    unsafe fn add_raw(self, other: Self) -> Self;
 }
 
 /// # Safety

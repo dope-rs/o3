@@ -127,11 +127,6 @@ pub(super) fn spare<T>(block: Block<mem::MaybeUninit<T>, usize>) -> Vec<T> {
     unsafe { Vec::from_raw_parts(slice.cast(), 0, slice.len()) }
 }
 
-pub(super) fn empty(block: Block<mem::MaybeUninit<u8>, usize>) -> String {
-    // SAFETY: the reserved vector publishes no bytes, which is valid UTF-8.
-    unsafe { String::from_utf8_unchecked(spare(block)) }
-}
-
 pub(in crate::alloc) fn try_uninit<T>() -> Result<Box<mem::MaybeUninit<T>>, alloc::Exhausted> {
     let data = alloc::raw::LayoutExt::try_allocate(Layout::new::<T>())?;
     // SAFETY: the allocation has T's exact layout, including an aligned dangling pointer for a ZST.

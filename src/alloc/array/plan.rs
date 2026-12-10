@@ -67,13 +67,6 @@ impl<T> Plan<T, usize> {
     }
 }
 
-impl Plan<u8, usize> {
-    /// Allocates an empty UTF-8 string with the already checked byte capacity.
-    pub fn try_string(self) -> Result<String, alloc::Exhausted> {
-        self.try_allocate(()).map(array::raw::empty)
-    }
-}
-
 impl<T, E: alloc::raw::Extent> Clone for Plan<T, E> {
     fn clone(&self) -> Self {
         *self

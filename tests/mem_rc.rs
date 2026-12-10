@@ -12,18 +12,17 @@ use o3::mem::{self, rc};
 #[test]
 fn transfers_raw_edge() {
     let finished = Cell::new(Some(0));
-    let owner = Target::<u32>::try_owner(&finished).expect("owner allocation");
+    let owner = Target::<usize>::try_owner(&finished).expect("owner allocation");
     let pointer = owner.into_raw();
     assert_eq!(finished.get(), Some(0));
     // SAFETY: into_raw transferred this exact live edge without releasing it.
     let owner = unsafe { mem::raw::Owner::from_raw(pointer) };
     assert_eq!(owner.get().value, 17);
     let other = owner.try_clone().expect("second edge");
-    // SAFETY: the clone transfers its exact live edge; owner retains the target.
-    drop(other);
-    assert_eq!(finished.get(), Some(0));
-    // SAFETY: owner transfers the last edge with no outstanding target borrow.
     drop(owner);
+    assert_eq!(finished.get(), Some(0));
+    assert_eq!(other.get().value, 17);
+    drop(other);
     assert_eq!(finished.get(), Some(1));
 }
 
@@ -52,18 +51,22 @@ fn forgotten_edge_retains() {
 fn keeps_exhausted_owner() {
     let finished = Cell::new(Some(0));
     // SAFETY: Count is transparent over u32; the remaining edges model forgotten owners.
-    let refs = unsafe { transmute::<u32, mem::raw::Count>(u32::MAX) };
+    let refs = unsafe { transmute::<u32, mem::raw::Count>(u32::MAX - 1) };
     let target = Box::new(Target {
         refs,
         value: 23,
         finished: &finished,
     });
     let pointer = ptr::NonNull::from(Box::leak(target));
-    // SAFETY: this is one live edge in the modelled saturated domain.
+    // SAFETY: this is one live edge in the modelled domain.
     let owner = unsafe { mem::raw::Owner::from_raw(pointer) };
-    assert!(matches!(owner.try_clone(), Err(rc::Error::Exhausted)));
-    assert_eq!(owner.get().value, 23);
-    assert_eq!(finished.get(), Some(0));
+    for _ in 0..2 {
+        let last = owner.try_clone().expect("last available edge");
+        assert!(matches!(owner.try_clone(), Err(rc::Error::Exhausted)));
+        assert_eq!(owner.get().value, 23);
+        drop(last);
+        assert_eq!(finished.get(), Some(0));
+    }
     let pointer = owner.into_raw();
     // SAFETY: the test retires its complete synthetic domain after disarming the owner.
     let target = unsafe { Box::from_raw(pointer.as_ptr()) };
@@ -96,42 +99,6 @@ fn tracks_ref_transitions() {
 
     let one = Edge::<u32>(mem::raw::Count::one());
     assert!(mem::raw::Edge::is_unique(&one));
-}
-
-#[test]
-fn preserves_saturated() {
-    // SAFETY: Count is transparent over u32 and admits every bit pattern.
-    // This models one live edge plus forgotten edges without billions of clones.
-    let count = unsafe { transmute::<u32, mem::raw::Count>(u32::MAX - 1) };
-    let domain = Edge(count);
-    // SAFETY: the local domain owns one live edge for every attempted retain.
-    assert_eq!(unsafe { mem::raw::Edge::try_retain(&domain) }, Ok(()));
-    // SAFETY: saturation leaves the existing owner edge live.
-    assert_eq!(
-        unsafe { mem::raw::Edge::try_retain(&domain) },
-        Err(rc::Error::Exhausted)
-    );
-    // SAFETY: this consumes the successful retain above, leaving the original edge.
-    assert!((unsafe { mem::raw::Edge::release(&domain) }) == (rc::Release::Shared));
-    // SAFETY: the original live owner can retain the released capacity again.
-    assert_eq!(unsafe { mem::raw::Edge::try_retain(&domain) }, Ok(()));
-    // SAFETY: both tracked edges remain live when saturation is checked again.
-    assert_eq!(
-        unsafe { mem::raw::Edge::try_retain(&domain) },
-        Err(rc::Error::Exhausted)
-    );
-}
-
-#[test]
-fn finalizes_usize_owner() {
-    let finished = Cell::new(Some(0));
-    let owner = Target::<usize>::try_owner(&finished).expect("owner allocation");
-    let retained = owner.try_clone().expect("second edge");
-    drop(owner);
-    assert_eq!(finished.get(), Some(0));
-    assert_eq!(retained.get().value, 17);
-    drop(retained);
-    assert_eq!(finished.get(), Some(1));
 }
 
 #[test]

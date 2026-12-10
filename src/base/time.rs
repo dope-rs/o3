@@ -43,11 +43,6 @@ impl Positive {
         Self(time::Duration::from_millis(N))
     }
 
-    pub const fn from_nanos<const N: u64>() -> Self {
-        const { assert!(N != 0) };
-        Self(time::Duration::from_nanos(N))
-    }
-
     pub const fn try_new(duration: time::Duration) -> Result<Self, Zero> {
         if duration.is_zero() {
             Err(Zero)
@@ -128,10 +123,6 @@ impl Unix<Nanos> {
         };
         let at = self.0.checked_sub(ticks).ok_or(Sub::Range(offset))?;
         Ok(Self::new(at))
-    }
-
-    pub const fn floor_millis(self) -> Unix<Millis> {
-        Unix::new(self.0 / 1_000_000)
     }
 
     pub const fn floor_secs(self) -> Unix<Seconds> {
