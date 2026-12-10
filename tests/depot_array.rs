@@ -13,9 +13,9 @@ fn copy_shape() {
     let original = copy::Vec::from([3_u64, 5, 11, 13]);
     let copied = original;
     assert_eq!(&*copied, [3, 5, 11, 13]);
-    assert!(original.extent().is_full());
+    assert!(original.extent().vacancy().is_none());
     assert!(copy::Vec::<u64, 0>::new().is_empty());
-    assert!(copy::Vec::from([(), ()]).extent().is_full());
+    assert!(copy::Vec::from([(), ()]).extent().vacancy().is_none());
     assert!(!mem::needs_drop::<copy::Vec<u64, 4>>());
     assert!(!mem::needs_drop::<copy::IntoIter<u64, 4>>());
     assert_eq!(
@@ -47,11 +47,22 @@ fn length_overflow() {
 fn copy_mutation_bounds() {
     let mut values = copy::Vec::<_, 4>::new();
     values.vacancy().expect("first position").insert(3);
-    values.vacancy().expect("second position").insert(5);
+    assert_eq!(
+        values
+            .try_concat(Some(&copy::Vec::from([5, 7, 9, 11])))
+            .err(),
+        Some(array::Error {
+            actual: 5,
+            capacity: 4
+        })
+    );
+    values = values
+        .try_concat(Some(&copy::Vec::from_one(5)))
+        .expect("two positions");
     values.vacancy().expect("third position").insert(7);
     assert_eq!(&*values, [3, 5, 7]);
     values.vacancy().expect("last position").insert(9);
-    assert!(values.extent().is_full());
+    assert!(values.extent().vacancy().is_none());
     assert!(values.vacancy().is_none());
     assert_eq!(&*values, [3, 5, 7, 9]);
 
@@ -143,7 +154,8 @@ fn mapping_releases_values() {
     let counts = [const { Cell::new(Some(0)) }; 2];
     let source = copy::Vec::from([0, 1]);
     {
-        let mut mapped = array::Vec::from_fn(Len::MAX, |slot| Counted(&counts[slot.index()]));
+        let mut mapped = array::Vec::from(counts.each_ref().map(Counted));
+        assert_eq!(mapped.len(), 2);
         mapped.map_from(&source, |index| Counted(&counts[*index]));
         assert_eq!(counts.each_ref().map(Cell::get), [Some(1); 2]);
     }
@@ -156,16 +168,6 @@ fn mapping_releases_values() {
     });
     assert_eq!(calls, 0);
     assert!(empty.is_empty());
-}
-
-#[test]
-fn vec_drops_values() {
-    let counts = [const { Cell::new(Some(0)) }; 2];
-    {
-        let values = array::Vec::from(counts.each_ref().map(Counted));
-        assert_eq!(values.len(), 2);
-    }
-    assert_eq!(counts.each_ref().map(Cell::get), [Some(1); 2]);
 }
 
 #[test]
@@ -240,19 +242,13 @@ fn guard_release_order() {
     let order = Cell::new(Some(0));
     let mut backing = mem::MaybeUninit::uninit();
     assert!(matches!(
-        Order::fill(init::Guard::<_, 3, false>::new(&mut backing), &order, true),
+        Order::fill(init::Guard::<_, 3>::new(&mut backing), &order, true),
         Err(3)
     ));
     assert_eq!(order.get(), Some(12));
     order.set(Some(0));
-    assert!(matches!(
-        Order::fill(init::Guard::<_, 3, true>::new(&mut backing), &order, true),
-        Err(3)
-    ));
-    assert_eq!(order.get(), Some(21));
-    order.set(Some(0));
     {
-        let values = Order::fill(init::Guard::<_, 3, true>::new(&mut backing), &order, false)
+        let values = Order::fill(init::Guard::<_, 3>::new(&mut backing), &order, false)
             .expect("complete array");
         assert_eq!(values.each_ref().map(|value| value.1), [1, 2, 3]);
         assert_eq!(order.get(), Some(0));
@@ -264,7 +260,7 @@ fn guard_release_order() {
 fn guard_large_zst() {
     const N: usize = u32::MAX as usize + 1;
     let mut backing = mem::MaybeUninit::<[(); N]>::uninit();
-    let vacant = init::Guard::<_, N, true>::new(&mut backing)
+    let vacant = init::Guard::<_, N>::new(&mut backing)
         .next()
         .continue_value()
         .expect("nonempty backing array");

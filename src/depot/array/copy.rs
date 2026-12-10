@@ -13,15 +13,6 @@ pub struct Vec<T, const N: usize> {
 }
 
 impl<T, const N: usize> Vec<T, N> {
-    pub(super) const EMPTY: Self = Self {
-        len: Len::ZERO,
-        entries: [const { mem::MaybeUninit::uninit() }; N],
-    };
-
-    pub(super) fn init_array<const M: usize>(&mut self, values: [T; M]) {
-        self.fill(Len::exact::<M>(), values.into_iter());
-    }
-
     pub(super) fn take_entries(&mut self) -> &mut [mem::MaybeUninit<T>] {
         mem::replace(&mut self.len, Len::ZERO).prefix_mut(&mut self.entries)
     }
@@ -43,7 +34,7 @@ impl<T, const N: usize> Vec<T, N> {
     }
 
     pub(super) fn init(len: Len<N>, make: impl FnMut(Vacancy<N>) -> T) -> Self {
-        let mut prefix = Self::EMPTY;
+        let mut prefix = array::raw::from_prefix([]);
         prefix.fill(len, len.positions().map(make));
         prefix
     }
@@ -81,6 +72,11 @@ const _: () = {
 };
 
 impl<T: Copy, const N: usize> Vec<T, N> {
+    /// Joins this initialized prefix and an optional suffix, copying only live entries.
+    pub fn try_concat(&self, tail: Option<&Self>) -> Result<Self, array::Error> {
+        array::raw::try_concat(self, tail)
+    }
+
     /// Maps a source prefix and its bounded positions into this copy-only array.
     pub fn map_from<'a, U: Copy>(
         &mut self,
@@ -96,13 +92,11 @@ impl<T: Copy, const N: usize> Vec<T, N> {
     }
 
     pub const fn new() -> Self {
-        Self::EMPTY
+        array::raw::from_prefix([])
     }
 
     pub fn from_one(value: T) -> Self {
-        let mut prefix = Self::new();
-        prefix.init_array([value]);
-        prefix
+        array::raw::from_prefix([value])
     }
 
     pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
@@ -122,9 +116,7 @@ impl<T: Copy, const N: usize> Default for Vec<T, N> {
 
 impl<T: Copy, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
-        let mut prefix = Self::new();
-        prefix.init_array(values);
-        prefix
+        array::raw::from_prefix(values)
     }
 }
 

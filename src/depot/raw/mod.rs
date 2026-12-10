@@ -162,11 +162,6 @@ pub unsafe trait SetSource<Tag, Raw, const N: usize> {
     fn planes(&self) -> &set::State<Tag, Raw, N, Self::Mode>;
 }
 
-/// A storage owner whose exclusive borrow excludes every other plane access.
-/// # Safety
-/// No independent handle may access these words while this owner is exclusively borrowed.
-pub unsafe trait Bitmap<W: bitmap::Width = usize>: Words<W> {}
-
 /// # Safety
 /// Words select initialized nodes or retained `u32::MAX - lane` heads in fixed disjoint domains.
 /// `is_node`/projections are pure and non-reentrant; tagged operations own mutation exclusively.

@@ -22,12 +22,13 @@ fn retains_native_domain() {
                 index.index()
             );
             assert!(set.contains(index));
-            set.remove(index);
+            assert_eq!(set.pop_first().expect("first bit").index(), index.index());
             assert!(!set.contains(index));
             left &= left - 1;
             assert_eq!(set.len().get(), left.count_ones() as usize);
         }
         assert_eq!(left, 0);
+        assert!(set.pop_first().is_none());
     }
 }
 

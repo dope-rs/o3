@@ -20,17 +20,6 @@ use std::marker;
 
 /// Safe traversal of a retained, proven bitmap hierarchy.
 pub trait Access<W: Width = usize>: crate::depot::raw::Words<W> {
-    fn first(
-        &mut self,
-        plane: Self::Plane,
-    ) -> Option<raw::Row<&mut Self, Self::Plane, raw::Occupied, W>>
-    where
-        Self: Sized + crate::depot::raw::Bitmap<W>,
-    {
-        let row = Access::find(self, plane, 0)?;
-        Some(row.with_plane(plane).with_phase())
-    }
-
     fn is_empty(&self, plane: Self::Plane) -> bool {
         self.words(plane)
             .last()

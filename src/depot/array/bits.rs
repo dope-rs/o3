@@ -66,4 +66,10 @@ impl<I: array::raw::BitIndex<N>, const N: usize> Set<I, N> {
         let slot = array::Vacancy::<N>(NonZero::<u32>::MIN.saturating_add(first));
         Some(array::raw::bit_at(slot))
     }
+
+    pub fn pop_first(&mut self) -> Option<I> {
+        let first = self.first()?;
+        self.bits &= self.bits - 1;
+        Some(first)
+    }
 }
