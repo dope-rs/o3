@@ -16,10 +16,13 @@ fn borrows_branded_regions() {
         *count += *bytes;
         assert_eq!((*io.borrow(&buffer), *state.borrow(&counter)), (3, 5));
         *local::Access::new(&mut io).into_inner().borrow_mut(&buffer) += 2;
-        let mut access = local::Access::new(&mut state);
-        *access.reborrow().into_inner().borrow_mut(&counter) += 3;
-        assert_eq!(*access.read().into_inner().borrow(&counter), 8);
-        *access.into_inner().borrow_mut(&counter) += 1;
+        *local::Access::new(&mut state)
+            .into_inner()
+            .borrow_mut(&counter) += 3;
+        assert_eq!(*state.borrow(&counter), 8);
+        *local::Access::new(&mut state)
+            .into_inner()
+            .borrow_mut(&counter) += 1;
         assert_eq!(buffer.into_inner(), 5);
         assert_eq!(*counter.get_mut(), 9);
     });

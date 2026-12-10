@@ -1,13 +1,11 @@
 use std::mem;
 
 pub use error::Error;
-pub use gap::Gap;
 
 use crate::alloc;
 
 pub mod array;
 mod error;
-mod gap;
 pub mod raw;
 pub mod tail;
 

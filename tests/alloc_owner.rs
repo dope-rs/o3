@@ -6,7 +6,7 @@ use common::{
     Order,
     alloc::{
         AlignedZst,
-        owner::{self, Aligned},
+        owner::{self, Aligned, AlignedOrder},
         system::Tracker,
     },
 };
@@ -86,12 +86,12 @@ fn zsts_allocate_nothing() {
 
 #[test]
 fn array_uninit_keeps_rows() {
+    let build = <Box<[u32; 3]> as alloc::BoxArrayExt<_, 3>>::try_uninit;
+    let failed = Tracker::assert_idle(|| Tracker::fail_after(0, build));
+    assert!(matches!(failed, Err(alloc::Exhausted)));
+
     let bytes = 3 * mem::size_of::<u32>();
-    let (rows, cold) = Tracker::measure(|| {
-        let rows: Result<Box<[mem::MaybeUninit<u32>; 3]>, alloc::Exhausted> =
-            <Box<[u32; 3]> as alloc::BoxArrayExt<_, 3>>::try_uninit();
-        rows
-    });
+    let (rows, cold) = Tracker::measure(build);
     assert_eq!(cold, [1, bytes, 0, 0]);
     let mut rows = rows.expect("three uninitialized rows must allocate");
     rows[0].write(7);
@@ -110,17 +110,6 @@ fn array_uninit_keeps_rows() {
 fn fills_fixed_array() {
     let rows: Box<[u16; 3]> = alloc::BoxArrayExt::try_repeat(0x1234).expect("three fixed rows");
     assert_eq!(*rows, [0x1234; 3]);
-}
-
-#[test]
-fn array_uninit_failure() {
-    let (failed, activity) = Tracker::activity(|| {
-        let rows: Result<Box<[mem::MaybeUninit<u8>; 4]>, alloc::Exhausted> =
-            Tracker::fail_after(0, <Box<[u8; 4]> as alloc::BoxArrayExt<_, 4>>::try_uninit);
-        rows
-    });
-    assert!(matches!(failed, Err(alloc::Exhausted)));
-    activity.assert_idle();
 }
 
 #[test]
@@ -279,34 +268,23 @@ fn block_vec_owners() {
     let drops = cell::Cell::new(Some(0));
     let block = array::raw::Block::try_new(3_usize, ())
         .expect("owner allocation")
-        .init(|index| Order(&drops, index as u64 + 1));
+        .init(|index| AlignedOrder(Order(&drops, index as u64 + 1)));
     let pointer = block.as_ptr();
     let values = Tracker::assert_idle(|| block.into_vec());
     assert_eq!(values.as_ptr(), pointer);
+    assert!(values.as_ptr().is_aligned());
     assert_eq!((values.len(), values.capacity()), (3, 3));
+    let order = values.iter().map(|AlignedOrder(Order(_, value))| *value);
+    assert!(order.eq(1..=3));
     assert_eq!(drops.get(), Some(0));
 
     let ((), released) = Tracker::measure(|| drop(values));
     assert_eq!(drops.get(), Some(123));
-    assert_eq!(released, [0, 0, 1, 3 * mem::size_of::<Order<'_>>()]);
+    assert_eq!(released, [0, 0, 1, 3 * mem::size_of::<AlignedOrder<'_>>()]);
 }
 
 #[test]
-fn block_vec_layouts() {
-    let block = array::raw::Block::try_new(3_usize, ())
-        .expect("aligned allocation")
-        .init(|index| Aligned(index as u8));
-    let pointer = block.as_ptr();
-    let values = Tracker::assert_idle(|| block.into_vec());
-    assert_eq!(values.as_ptr(), pointer);
-    assert_eq!(values.as_ptr().addr() % mem::align_of::<Aligned>(), 0);
-    assert_eq!((values.len(), values.capacity()), (3, 3));
-    for (index, value) in values.iter().enumerate() {
-        assert_eq!(value.0, index as u8);
-    }
-    let ((), released) = Tracker::measure(|| drop(values));
-    assert_eq!(released, [0, 0, 1, 3 * mem::size_of::<Aligned>()]);
-
+fn block_vec_zero_size() {
     Tracker::assert_idle(|| {
         let empty = array::raw::Block::try_new(0_usize, ())
             .expect("empty backing")

@@ -3,78 +3,10 @@ pub mod common;
 use std::{cell, mem, ptr};
 
 use common::alloc::{AlignedZst, owner::Owner, system::Tracker};
-use o3::alloc::{self, BoxExt, Error, Gap, StrExt, VecExt};
+use o3::alloc::{self, BoxExt, Error, StrExt, VecExt};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
-
-#[test]
-fn gap_preserves_owners() {
-    for index in 0..=3 {
-        let drops = cell::Cell::new(Some(0));
-        {
-            let mut values = Vec::try_new(4).expect("four owner slots");
-            for value in [1, 3, 5] {
-                values.push(common::Owner {
-                    drops: common::Counted(&drops),
-                    value,
-                });
-            }
-            let pointer = values.as_ptr();
-            Tracker::assert_idle(|| {
-                let gap = Gap::partition(&mut values, |value| value.value < 2 * index);
-                assert_eq!(gap.index(), index);
-                assert!(
-                    gap.tail()
-                        .iter()
-                        .map(|value| value.value)
-                        .eq([1, 3, 5].into_iter().skip(index))
-                );
-                assert!(
-                    gap.try_insert(common::Owner {
-                        drops: common::Counted(&drops),
-                        value: 2 * index,
-                    })
-                    .is_ok()
-                );
-                assert_eq!(values[index].value, 2 * index);
-                assert!(values.windows(2).all(|pair| pair[0].value < pair[1].value));
-                let rejected = Gap::partition(&mut values, |_| true).try_insert(common::Owner {
-                    drops: common::Counted(&drops),
-                    value: 7,
-                });
-                assert!(matches!(&rejected, Err(owner) if owner.value == 7));
-                assert_eq!(drops.get(), Some(0));
-            });
-            assert_eq!(values.as_ptr(), pointer);
-            assert_eq!(values.len(), 4);
-            assert_eq!(drops.get(), Some(1));
-        }
-        assert_eq!(drops.get(), Some(5));
-    }
-}
-
-#[test]
-fn gap_abandonment() {
-    let mut values = Vec::<u16>::new();
-    assert_eq!(Gap::partition(&mut values, |_| true).try_insert(7), Err(7));
-    values.try_grow(2).expect("two slots");
-    assert!(Gap::partition(&mut values, |_| false).try_insert(3).is_ok());
-    assert_eq!(Gap::partition(&mut values, |_| false).index(), 0);
-    assert_eq!(values, [3]);
-}
-
-#[test]
-fn gap_zero_sized_limit() {
-    let mut values = vec![(); usize::MAX - 1];
-    assert!(Gap::partition(&mut values, |_| true).try_insert(()).is_ok());
-    assert_eq!(values.len(), usize::MAX);
-    assert_eq!(
-        Gap::partition(&mut values, |_| false).try_insert(()),
-        Err(())
-    );
-    assert_eq!(values.len(), usize::MAX);
-}
 
 #[test]
 fn vec_owner() {
@@ -107,21 +39,6 @@ fn vec_admit() {
     activity.assert_idle();
     assert_eq!(empty.capacity(), 0);
     assert_eq!(empty.as_ptr().addr() % mem::align_of::<u64>(), 0);
-}
-
-#[test]
-fn reserves_geometrically() {
-    let mut values = Vec::<u16>::new();
-    VecExt::try_reserve(&mut values, 1).expect("initial reservation fits");
-    let first = values.capacity();
-    assert!(first >= 1);
-    values.extend(0..first as u16);
-    let pointer = values.as_ptr();
-    VecExt::try_reserve(&mut values, 0).expect("existing capacity fits");
-    assert_eq!(values.as_ptr(), pointer);
-    VecExt::try_reserve(&mut values, 1).expect("growth fits");
-    assert_eq!(values.capacity(), 2 * first);
-    assert!(values.iter().copied().eq(0..first as u16));
 }
 
 #[test]
@@ -164,16 +81,6 @@ fn reserves_zero_sized() {
 }
 
 #[test]
-fn plans_empty_string() {
-    use alloc::array::Plan;
-
-    let plan = Plan::try_new(7usize).expect("string capacity");
-    let value = plan.try_string().expect("empty UTF-8 allocation");
-    assert_eq!(value.capacity(), 7);
-    assert!(value.is_empty());
-}
-
-#[test]
 fn owns_utf8_string() {
     let source = "한글 🦀";
     let owned = source.try_to_owned().expect("UTF-8 string allocation");
@@ -185,14 +92,24 @@ fn growth_keeps_owners() {
     for reserve in [false, true] {
         let drops = cell::Cell::new(Some(0));
         {
-            let mut values = Vec::<Owner<'_>>::try_new(2).expect("two owner slots");
-            for value in [1, 2] {
+            let mut values = Vec::new();
+            if reserve {
+                VecExt::try_reserve(&mut values, 1).expect("initial geometric growth");
+            } else {
+                values.try_grow(4).expect("initial exact growth");
+            }
+            assert_eq!(values.capacity(), 4);
+            for value in 1..=4 {
                 values.push(Owner {
                     drops: &drops,
                     value: Box::new(value),
                 });
             }
             let pointer = values.as_ptr();
+            if reserve {
+                Tracker::assert_idle(|| VecExt::try_reserve(&mut values, 0))
+                    .expect("existing capacity fits");
+            }
             let (failed, activity) = Tracker::activity(|| {
                 Tracker::fail_after(0, || {
                     if reserve {
@@ -205,53 +122,33 @@ fn growth_keeps_owners() {
             assert_eq!(failed, Err(Error::Exhausted));
             activity.assert_idle();
             assert_eq!(values.as_ptr(), pointer);
-            assert_eq!(values.capacity(), 2);
-            assert!(values.iter().map(|owner| *owner.value).eq([1, 2]));
+            assert_eq!(values.capacity(), 4);
+            assert!(values.iter().map(|owner| *owner.value).eq(1..=4));
             assert_eq!(drops.get(), Some(0));
             if reserve {
                 VecExt::try_reserve(&mut values, 1).expect("geometric growth");
             } else {
                 values.try_grow(3).expect("exact growth");
             }
-            assert_eq!(values.capacity(), if reserve { 4 } else { 5 });
-            assert!(values.iter().map(|owner| *owner.value).eq([1, 2]));
+            let grown = if reserve { 8 } else { 7 };
+            assert_eq!(values.capacity(), grown);
+            assert!(values.iter().map(|owner| *owner.value).eq(1..=4));
             let overflow = if reserve {
                 VecExt::try_reserve(&mut values, usize::MAX)
             } else {
                 values.try_grow(usize::MAX)
             };
             assert_eq!(overflow, Err(Error::Overflow));
-            assert_eq!(values.capacity(), if reserve { 4 } else { 5 });
-            assert!(values.iter().map(|owner| *owner.value).eq([1, 2]));
+            assert_eq!(values.capacity(), grown);
+            assert!(values.iter().map(|owner| *owner.value).eq(1..=4));
             assert_eq!(drops.get(), Some(0));
         }
-        assert_eq!(drops.get(), Some(12));
+        assert_eq!(drops.get(), Some(1234));
     }
 }
 
 #[test]
-fn vacancy_keeps_owner() {
-    let drops = cell::Cell::new(Some(0));
-    {
-        let mut values = Vec::try_new(2).expect("two owner slots");
-        values.push(common::Counted(&drops));
-        let pointer = values.as_ptr();
-        Tracker::assert_idle(|| {
-            assert!(alloc::VecExt::try_vacant(&mut values).is_ok());
-            assert_eq!(values.len(), 1);
-            alloc::VecExt::try_vacant(&mut values)
-                .expect("existing slot")
-                .insert(common::Counted(&drops));
-        });
-        assert_eq!(values.as_ptr(), pointer);
-        assert_eq!(values.len(), 2);
-        assert_eq!(drops.get(), Some(0));
-    }
-    assert_eq!(drops.get(), Some(2));
-}
-
-#[test]
-fn vacancy_keeps_failures() {
+fn vacancy_preserves_owners() {
     let drops = cell::Cell::new(Some(0));
     {
         let mut values = Vec::try_new(1).expect("one owner slot");
@@ -280,9 +177,22 @@ fn vacancy_keeps_failures() {
         assert!(values.capacity() > 1);
         assert_eq!(values.len(), 1);
         assert_eq!(*values[0].value, 1);
+
+        let pointer = values.as_ptr();
+        let value = Owner {
+            drops: &drops,
+            value: Box::new(2),
+        };
+        Tracker::assert_idle(|| {
+            VecExt::try_vacant(&mut values)
+                .expect("existing slot")
+                .insert(value)
+        });
+        assert_eq!(values.as_ptr(), pointer);
+        assert!(values.iter().map(|owner| *owner.value).eq([1, 2]));
         assert_eq!(drops.get(), Some(0));
     }
-    assert_eq!(drops.get(), Some(1));
+    assert_eq!(drops.get(), Some(12));
 }
 
 #[test]

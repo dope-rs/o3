@@ -1,6 +1,6 @@
 use std::{cell, marker, pin};
 
-use crate::base::cell::{brand, region::Sealed};
+use crate::base::cell::{Pair, brand, region::Sealed};
 
 /// One sealed generative state identity.
 pub trait Brand: Sealed {}
@@ -28,13 +28,9 @@ impl<const ID: u8> Sealed for Identity<'_, ID> {}
 
 impl<const ID: u8> Brand for Identity<'_, ID> {}
 
-impl<'id, const ID: u8> Identity<'id, ID> {
+impl<const ID: u8> Identity<'_, ID> {
     pub const fn bind<T>(self, value: T) -> Value<Self, T> {
         Value::new(value)
-    }
-
-    pub const fn reborrow(&self) -> Identity<'_, ID> {
-        Identity(marker::PhantomData)
     }
 }
 
@@ -138,7 +134,7 @@ const _: () = {
     assert!(size_of::<Token<Identity<'static>>>() == 0);
     assert!(size_of::<Value<Identity<'static>, u64>>() == size_of::<u64>());
     assert!(align_of::<Value<Identity<'static>, u64>>() == align_of::<u64>());
-    assert!(size_of::<(Token<Identity<'static>>, Token<Identity<'static, 1>>)>() == 0);
+    assert!(size_of::<Pair<'static>>() == 0);
     assert!(size_of::<Value<Identity<'static, 1>, u64>>() == size_of::<u64>());
     assert!(align_of::<Value<Identity<'static, 1>, u64>>() == align_of::<u64>());
     assert!(size_of::<Token<brand::Identity<'static>>>() == 0);

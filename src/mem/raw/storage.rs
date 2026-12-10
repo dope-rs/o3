@@ -1,4 +1,5 @@
 use crate::{base::marker::ThreadBound, mem};
+use std::ops::ControlFlow;
 
 /// Owns an optional value and its lifecycle metadata.
 #[derive(Debug)]
@@ -79,14 +80,18 @@ impl<T, M> Storage<T, M> {
     }
 
     pub fn occupied(&mut self) -> Option<mem::raw::Occupied<'_, T>> {
-        self.value.as_ref()?;
-        Some(unsafe { self.occupy() })
+        self.entry().break_value()
     }
 
     pub fn vacant(&mut self) -> Option<mem::raw::Vacant<'_, T>> {
+        self.entry().continue_value()
+    }
+
+    pub fn entry(&mut self) -> ControlFlow<mem::raw::Occupied<'_, T>, mem::raw::Vacant<'_, T>> {
         if self.value.is_some() {
-            return None;
+            ControlFlow::Break(unsafe { self.occupy() })
+        } else {
+            ControlFlow::Continue(unsafe { self.vacancy() })
         }
-        Some(unsafe { self.vacancy() })
     }
 }

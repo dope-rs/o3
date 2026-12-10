@@ -55,6 +55,11 @@ impl<const MIN: u64, const MAX: u64> U64<MIN, MAX> {
     pub const fn get(self) -> u64 {
         self.0
     }
+
+    pub const fn widen<const LOW: u64, const HIGH: u64>(self) -> U64<LOW, HIGH> {
+        const { assert!(LOW <= MIN && MAX <= HIGH, "widen") };
+        U64(self.0)
+    }
 }
 
 impl<const MAX: u64> U64<0, MAX> {
@@ -104,23 +109,6 @@ impl<const MIN: usize, const MAX: usize> NonZeroUsize<MIN, MAX> {
     pub const fn into_count(self) -> Usize<MAX> {
         Usize(self.get())
     }
-
-    /// Returns the predecessor proved by this nonzero count.
-    pub const fn prior(self) -> Usize<MAX> {
-        Usize(self.get() - 1)
-    }
-}
-
-impl<const MAX: usize> NonZeroUsize<1, MAX> {
-    /// Admits one successor against this retained capacity.
-    pub const fn after(self, value: Usize<MAX>) -> Option<Self> {
-        let value = value.get();
-        if value < self.get() {
-            Some(Self(NonZero::<usize>::MIN.saturating_add(value)))
-        } else {
-            None
-        }
-    }
 }
 
 /// The exact addition that exceeded its remaining bounded range.
@@ -136,14 +124,6 @@ impl<const MAX: usize> Usize<MAX> {
 
     pub const fn get(self) -> usize {
         self.0
-    }
-
-    /// Classifies zero while retaining the admitted upper bound.
-    pub const fn nonzero(self) -> Option<NonZeroUsize<1, MAX>> {
-        match NonZero::new(self.0) {
-            Some(value) => Some(NonZeroUsize(value)),
-            None => None,
-        }
     }
 
     pub const fn try_add(self, incoming: usize) -> Result<Self, Error> {

@@ -1,18 +1,20 @@
 use std::{
     mem::{ManuallyDrop, MaybeUninit},
-    pin, ptr,
+    ptr,
 };
 
 use crate::{base::marker::ThreadBound, mem::slot::Occupied};
 
+// SAFETY: consuming this exclusive slot transfers its initialized owner once.
+unsafe impl<T> crate::mem::raw::Convert<T> for Occupied<'_, T> {
+    fn into(self) -> T {
+        self.into_inner()
+    }
+}
+
 pub(super) fn detach<T>(owner: Occupied<'_, T>) -> &mut T {
     // SAFETY: the sole destructor is disarmed before its exclusive borrow moves out.
     unsafe { ptr::read(&ManuallyDrop::new(owner).value) }
-}
-
-pub(super) fn pinned<'p, T>(owner: &'p mut Occupied<'_, T>) -> pin::Pin<&'p mut T> {
-    // SAFETY: with_pin borrows its consumed owner here and drops it in place on return.
-    unsafe { pin::Pin::new_unchecked(&mut *owner.value) }
 }
 
 pub(super) fn clear<T>(owner: &mut Occupied<'_, T>) {
@@ -37,7 +39,7 @@ impl<'a, T> Vacant<'a, T> {
     }
 
     pub(super) fn release(owner: Occupied<'a, T>) -> Self {
-        let place = ptr::from_mut(detach(owner)).cast::<MaybeUninit<T>>();
+        let place = ptr::from_mut(owner.detach()).cast::<MaybeUninit<T>>();
         Self::new(unsafe { &mut *place })
     }
 
