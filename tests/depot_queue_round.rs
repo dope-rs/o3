@@ -1,17 +1,29 @@
 pub mod common;
 
-use std::{cell, collections::VecDeque, mem::forget, num::NonZero};
+use std::{cell, collections::VecDeque, mem::forget};
 
 use common::{
     Counted,
     depot::model::{CAPACITY, Random, STEPS},
 };
-use o3::depot::{
-    arena::slab::{self, key},
-    capacity,
-    queue::round::{set, values},
-    raw::Proof,
+use o3::{
+    base::num::bounded,
+    depot::{
+        arena::slab::key,
+        capacity,
+        queue::round::{set, values},
+        raw::Proof,
+    },
 };
+
+fn vacant<T, const MAX: u32>(
+    owner: &mut set::Set<T, (), MAX>,
+) -> Option<set::Vacant<'_, T, (), MAX>> {
+    owner.entries().find_map(|entry| match entry {
+        set::Entry::Vacant(entry) => Some(entry),
+        set::Entry::Occupied(_) => None,
+    })
+}
 
 #[test]
 fn consumes_membership() {
@@ -118,13 +130,13 @@ fn reuse_keeps_membership() {
     let new_drop = cell::Cell::new(Some(0));
     let mut owner = set::Set::<_, (), 2>::try_new(count).expect("one resident");
     // SAFETY: generation changes never change this owner's one physical slot.
-    let old = owner
-        .try_vacant()
+    let old = vacant(&mut owner)
         .expect("first slot")
         .insert(Counted(&old_drop))
         .insert()
         .key();
-    assert!(matches!(owner.try_vacant(), Err(slab::Vacancy::Full)));
+    assert!(vacant(&mut owner).is_none());
+    assert_eq!(owner.entries().count(), 1);
 
     let entry =
         set::Set::try_entry(unsafe { Proof::new((&mut owner, old)) }).expect("first generation");
@@ -159,10 +171,8 @@ fn reuse_keeps_membership() {
     let head = owner.turn().expect("replacement stays scheduled");
     assert_eq!(head.key(), key);
     head.remove().discard();
-    assert!(matches!(
-        owner.try_vacant(),
-        Err(slab::Vacancy::IdentityExhausted)
-    ));
+    assert!(vacant(&mut owner).is_none());
+    assert_eq!(owner.entries().count(), 0);
     assert!(
         matches!(set::Set::try_entry(unsafe { Proof::new((&mut owner, key)) }), Err((rejected, key::Observation::Retired { actual, retired: () }))
         if rejected == key && actual == key.generation())
@@ -191,7 +201,7 @@ fn keeps_disjoint_members() {
         second.requeue();
         *third.remove().insert().into_mut() = 30;
     }
-    owner.try_vacant().expect("released first slot").insert(1);
+    vacant(&mut owner).expect("released first slot").insert(1);
     assert!(owner.values().copied().eq([1, 2, 30]));
     assert_eq!(owner.turn().map(|head| *head.advance()), Some(2));
     assert_eq!(owner.turn().map(|head| *head.advance()), Some(30));
@@ -201,14 +211,11 @@ fn keeps_disjoint_members() {
 fn matches_striped_lanes() {
     const LANES: usize = 11;
     const GROUPS: usize = 3;
+    type Lane = bounded::raw::U32<0, 10>;
 
-    let queue = values::Values::<usize, GROUPS>::try_new(
-        CAPACITY,
-        NonZero::<usize>::MIN.saturating_add(LANES - 1),
-    )
-    .expect("the striped lane model must allocate");
+    let queue = values::Values::<usize, GROUPS, LANES>::try_fixed(CAPACITY)
+        .expect("the striped lane model must allocate");
     let mut model = vec![VecDeque::new(); LANES];
-    let mut active = vec![VecDeque::new(); GROUPS];
     let mut used = [None; CAPACITY];
     let mut random = Random::<u64, 7, 9, 8>::try_new(0x94d0_49bb_1331_11eb).expect("shifts");
 
@@ -216,23 +223,17 @@ fn matches_striped_lanes() {
         let bits = random.advance();
         let index = bits as usize % CAPACITY;
         let track = (bits >> 8) as usize % LANES;
-        let stripe = track % GROUPS;
-        let lane = queue.try_lane(track).expect("lane");
-        let groups = [queue.group::<0>(), queue.group::<1>(), queue.group::<2>()];
-        let group = &groups[stripe];
+        let admitted = Lane::from_usize(track).expect("lane");
+        let lane = queue.lane(admitted);
 
         match (bits >> 16) % 6 {
             0 | 1 if used[index].is_none() => {
-                let wake = model[track].is_empty();
                 let slot = queue.try_slot(index).expect("resident");
                 slot.write(index);
-                let place = slot.try_lane(track).expect("destination");
+                let place = slot.lane(admitted);
                 // SAFETY: this same slot was initialized above and no effect intervenes.
                 values::Snapshot::insert(unsafe { Proof::new(&place) });
                 model[track].push_back(index);
-                if wake {
-                    active[stripe].push_back(track);
-                }
                 used[index] = Some(track);
             }
             2 => {
@@ -241,64 +242,23 @@ fn matches_striped_lanes() {
                 assert_eq!(actual, want);
                 if let Some(index) = want {
                     used[index] = None;
-                    if model[track].is_empty() {
-                        let pos = (active[stripe].iter().position(|item| *item == track))
-                            .expect("an active striped lane is in its group model");
-                        active[stripe].remove(pos);
-                    }
                 }
             }
             3 => {
                 if let Some(owner) = used[index] {
-                    let member = owner % GROUPS;
                     let gone = queue.try_slot(index).expect("resident").take();
                     let pos = (model[owner].iter().position(|item| *item == index))
                         .expect("an occupied striped entry is in its lane model");
                     assert_eq!(model[owner].remove(pos), gone);
                     used[index] = None;
-                    if model[owner].is_empty() {
-                        let pos = (active[member].iter().position(|item| *item == owner))
-                            .expect("an active occupied lane is in its group model");
-                        active[member].remove(pos);
-                    }
-                }
-            }
-            5 if !active[stripe].is_empty() => {
-                let next = (active[stripe].pop_front())
-                    .expect("a nonempty striped group model has an active lane");
-                let want =
-                    (model[next].pop_front()).expect("an active striped lane model has a front");
-                let actual = group.next().map(|value| {
-                    (
-                        used[value].expect("a queued value belongs to its model lane"),
-                        value,
-                    )
-                });
-                assert_eq!(actual, Some((next, want)));
-                used[want] = None;
-                if !model[next].is_empty() {
-                    active[stripe].push_back(next);
                 }
             }
             _ => {}
         }
 
         for (lane, values) in model.iter().enumerate() {
-            let lane = queue.try_lane(lane).expect("lane");
-            assert_eq!(
-                lane.front().map(|(_, value)| value),
-                values.front().copied()
-            );
-        }
-        for (group, lanes) in active.iter().enumerate() {
-            let groups = [queue.group::<0>(), queue.group::<1>(), queue.group::<2>()];
-            let group = &groups[group];
-            assert_eq!(
-                group.active().map(|(_, value)| {
-                    used[value].expect("an active value belongs to its model lane")
-                }),
-                lanes.front().copied()
-            );
+            let lane = queue.lane(Lane::from_usize(lane).expect("lane"));
+            assert_eq!(lane.front(), values.front().copied());
         }
         for (index, lane) in used.iter().enumerate() {
             assert_eq!(
@@ -306,5 +266,12 @@ fn matches_striped_lanes() {
                 lane.map(|_| index)
             );
         }
+    }
+    for (track, mut values) in model.into_iter().enumerate() {
+        let lane = queue.lane(Lane::from_usize(track).expect("lane"));
+        while let Some(want) = values.pop_front() {
+            assert_eq!(lane.pop_front(), Some(want));
+        }
+        assert_eq!(lane.pop_front(), None);
     }
 }

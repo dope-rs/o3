@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::alloc::system::Tracker;
+use common::{alloc::system::Tracker, depot::queue::ring::PushBack as _};
 use o3::{
     alloc,
     depot::{capacity::Count, queue::ring},

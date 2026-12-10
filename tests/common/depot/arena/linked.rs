@@ -115,22 +115,6 @@ impl Slots<'_> {
     }
 }
 
-unsafe impl<T> depot::raw::HeadPop<u32, T> for Slots<'_> {
-    type Output = (u32, T);
-
-    unsafe fn pop(self, index: u32, input: T) -> (u32, Self::Output) {
-        let next = self.0[index as usize].replace(NONE);
-        (next, (index, input))
-    }
-}
-
-unsafe impl depot::raw::HeadPush<u32, u32> for Slots<'_> {
-    unsafe fn push(self, index: u32, head: u32) -> u32 {
-        self.0[index as usize].set(head);
-        index
-    }
-}
-
 pub struct Route<const ID: u8>;
 
 type Brand<'d, const ID: u8> = (Cell<&'d Route<ID>>, *mut Route<ID>);
@@ -142,7 +126,7 @@ pub struct Branded<'d, const ID: u8> {
     brand: PhantomData<Brand<'d, ID>>,
 }
 
-impl<'d, const ID: u8> Branded<'d, ID> {
+impl<const ID: u8> Branded<'_, ID> {
     pub const fn get(self) -> u32 {
         self.raw
     }

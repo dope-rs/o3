@@ -37,11 +37,11 @@ const _: () = {
     );
     assert!(mem::size_of::<pool::raw::Unique<'static, Resident<()>>>() == mem::size_of::<usize>());
     assert!(
-        mem::size_of::<pool::raw::Unique<'static, Resident<()>, (), Initialized>>()
+        mem::size_of::<pool::raw::Unique<'static, Resident<()>, Initialized>>()
             == mem::size_of::<usize>()
     );
     assert!(
-        mem::size_of::<Option<pool::raw::Unique<'static, Resident<()>, (), Initialized>>>()
+        mem::size_of::<Option<pool::raw::Unique<'static, Resident<()>, Initialized>>>()
             == mem::size_of::<usize>()
     );
     assert!(mem::size_of::<pool::raw::Shared<'static, ()>>() == mem::size_of::<usize>());

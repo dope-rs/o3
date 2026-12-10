@@ -18,20 +18,6 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
         Self { store, slot }
     }
 
-    /// Consumes the exact lane and its original unary insertion entitlement.
-    pub fn insert<I>(source: I) -> &'a mut S
-    where
-        T: Copy,
-        I: crate::depot::raw::PoolInsert<'a, TRACK, Item = T, State = S>,
-    {
-        // SAFETY: the admitted source retains this lane's unused slot entitlement.
-        let (lane, item) = unsafe { source.into_parts() };
-        let owner =
-            unsafe { linked::raw::Bound::<_, _, TRACK>::new(&mut lane.slot.queue, lane.store) };
-        unsafe { linked::raw::Vacant::copy_one(owner, item) }.publish::<false>();
-        &mut lane.slot.state
-    }
-
     /// # Safety
     /// This exact lane owns an available slot under its TRACK policy.
     pub(super) unsafe fn insert_at<const FRONT: bool, const BRANCH: u8>(
@@ -50,14 +36,6 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
 
     pub const fn is_empty(&self) -> bool {
         self.slot.queue.is_empty()
-    }
-
-    pub const fn state(&self) -> &S {
-        &self.slot.state
-    }
-
-    pub const fn state_mut(&mut self) -> &mut S {
-        &mut self.slot.state
     }
 
     pub fn into_state(self) -> &'a mut S {
@@ -93,7 +71,7 @@ impl<'a, T, S, const TRACK: bool> Lane<'a, T, S, TRACK> {
     }
 }
 
-impl<'a, T, S> Lane<'a, T, S> {
+impl<T, S> Lane<'_, T, S> {
     /// Reserves one exact slot until insertion or cancellation.
     pub fn vacant(&mut self) -> Option<linked::raw::Vacant<T, linked::raw::Bound<'_, T>>> {
         // SAFETY: this lane owns its tracked queue in the exact store.

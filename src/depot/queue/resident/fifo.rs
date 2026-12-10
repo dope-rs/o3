@@ -32,28 +32,6 @@ impl<'scope> Compact<'scope> {
     pub const fn get(self) -> num::NonZero<u16> {
         self.value
     }
-
-    pub const fn into_index(self) -> Index<'scope> {
-        Index {
-            position: num::NonZero::<u32>::MIN.saturating_add(self.value.get() as u32),
-            brand: self.brand,
-        }
-    }
-
-    /// Advances within the positive prefix admitted by this upper lane.
-    pub const fn after(self, previous: Option<Self>) -> Option<Self> {
-        let previous = match previous {
-            Some(index) => index.value.get(),
-            None => 0,
-        };
-        if previous >= self.value.get() {
-            return None;
-        }
-        Some(Self {
-            value: num::NonZero::<u16>::MIN.saturating_add(previous),
-            brand: self.brand,
-        })
-    }
 }
 
 impl<'scope> TryFrom<Index<'scope>> for Compact<'scope> {

@@ -16,9 +16,3 @@ type Domain<K, P> = PhantomData<fn(K, P) -> (K, P)>;
 pub struct Membership<const LINKED: bool>;
 
 impl<const LINKED: bool> crate::depot::raw::Sealed for Membership<LINKED> {}
-
-/// A mutable owner projection preserves the retained slot's exact identity, root,
-/// key, link, FIFO, plane and membership throughout every resulting borrow.
-pub struct Exclusive;
-
-impl crate::depot::raw::Sealed for Exclusive {}

@@ -83,8 +83,8 @@ impl<
     }
 }
 
-impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const ISSUED: bool>
-    Entry<'a, T, MAX, M, N, S, true, ISSUED>
+impl<T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const ISSUED: bool>
+    Entry<'_, T, MAX, M, N, S, true, ISSUED>
 {
     pub(in crate::depot) fn value(&self) -> &T {
         // SAFETY: the live phase retains the initialized value.
@@ -221,24 +221,17 @@ impl<
 > Drop for Entry<'_, T, MAX, M, N, S, LIVE, ISSUED>
 {
     fn drop(&mut self) {
-        if !ISSUED && LIVE {
-            if M::REENTRANT {
-                self.slot().metadata.state.set(slab::State::Occupied);
-            }
-            return;
+        if ISSUED || !LIVE {
+            // SAFETY: this terminal phase owns the slot and any initialized value.
+            unsafe { slab::raw::Retirement::new(&self.position).finish::<ISSUED>() };
+        } else if M::REENTRANT {
+            self.slot().metadata.state.set(slab::State::Occupied);
         }
-        let member = slab::raw::Retirement::new(&self.position);
-        if ISSUED && LIVE {
-            // SAFETY: this terminal phase owns the initialized value's sole destruction.
-            unsafe { member.slot.drop_value() };
-        }
-        // SAFETY: the reservation is empty or its initialized value just ended.
-        unsafe { member.recycle::<ISSUED>() };
     }
 }
 
-impl<'a, T, const MAX: u32, const N: usize, S: slab::Storage>
-    Entry<'a, T, MAX, entries::Exclusive, N, S, true, false>
+impl<T, const MAX: u32, const N: usize, S: slab::Storage>
+    Entry<'_, T, MAX, entries::Exclusive, N, S, true, false>
 {
     pub(in crate::depot) fn replace(&mut self, next: key::Generation<MAX>, value: T) -> T {
         let prior = mem::replace(self.value_mut(), value);

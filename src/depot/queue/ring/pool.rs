@@ -48,10 +48,6 @@ impl<T> Pool<T> {
     pub fn is_empty(&self) -> bool {
         self.state.get().is_empty()
     }
-
-    pub const fn capacity(&self) -> usize {
-        self.storage.extent().get()
-    }
 }
 
 impl<T> Drop for Pool<T> {

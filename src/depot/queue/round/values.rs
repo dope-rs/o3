@@ -1,13 +1,13 @@
 //! Copy payloads whose initialization and lane membership have one owner.
 
-use std::{cell::Cell, marker::PhantomData, mem, num::NonZero};
+use std::{cell::Cell, mem, num::NonZero};
 
 use crate::{
     alloc,
     base::num::bounded,
     depot::{
         self, capacity, index,
-        queue::{indexed::shared, links, resident, round, round::phase},
+        queue::{indexed::shared, links, resident, round},
     },
 };
 
@@ -33,24 +33,11 @@ pub struct Lane<'a, T: Copy, const G: usize, const N: usize = 0> {
     pub(super) index: links::Index,
 }
 
-/// One fair group belonging to its original owner.
-pub struct Group<'a, T: Copy, const G: usize, const N: usize = 0> {
-    pub(super) owner: &'a Values<T, G, N>,
-    pub(super) ring: &'a links::raw::Cycle,
-}
-
 /// An admitted resident and lane whose membership may change before use.
-pub struct Snapshot<'a, T: Copy, const G: usize, P, const N: usize = 0> {
+pub struct Snapshot<'a, T: Copy, const G: usize, const N: usize = 0> {
     pub(super) owner: &'a Values<T, G, N>,
     pub(super) position: round::Position,
-    phase: PhantomData<P>,
 }
-
-#[derive(Debug)]
-pub struct Place;
-
-#[derive(Debug)]
-pub struct Turn<const FAIR: bool = true>;
 
 impl<T: Copy, const G: usize> Values<T, G> {
     pub fn try_new(capacity: usize, lanes: NonZero<usize>) -> Result<Self, alloc::Error> {
@@ -111,12 +98,22 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
     }
 
     pub fn try_lane(&self, index: usize) -> Result<Lane<'_, T, G, N>, round::Bounds> {
-        Ok(Lane {
-            owner: self,
-            index: round::raw::Entry::try_index::<true>(self, index).map_err(
-                |shared::Bounds { index, capacity }| round::Bounds::Lane { index, capacity },
-            )?,
-        })
+        let index = round::raw::Entry::try_index::<true>(self, index).map_err(
+            |shared::Bounds { index, capacity }| round::Bounds::Lane { index, capacity },
+        )?;
+        Ok(Lane { owner: self, index })
+    }
+
+    pub fn try_head(
+        &mut self,
+        lane: usize,
+    ) -> Result<Option<round::raw::Head<'_, T, G, N>>, round::Bounds> {
+        Ok(round::raw::Head::front(&self.try_lane(lane)?))
+    }
+
+    /// Retains the group's current turn. Popping it advances to the next active lane.
+    pub fn active<const GROUP: usize>(&mut self) -> Option<round::raw::Head<'_, T, G, N, true>> {
+        round::raw::Head::active::<GROUP>(self)
     }
 
     pub fn lane<const MAX: u32>(&self, index: bounded::raw::U32<0, MAX>) -> Lane<'_, T, G, N> {
@@ -125,18 +122,6 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
             owner: self,
             index: index.into(),
         }
-    }
-
-    pub fn group<const I: usize>(&self) -> Group<'_, T, G, N> {
-        const { assert!(I < G, "round group index exceeds the group count") };
-        Group {
-            owner: self,
-            ring: &self.groups[I],
-        }
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.groups.iter().any(|ring| !ring.is_empty())
     }
 }
 
@@ -157,39 +142,26 @@ impl<'a, T: Copy, const G: usize, const N: usize> Slot<'a, T, G, N> {
         round::raw::Entry::cell::<true>(self).take()
     }
 
-    pub fn try_lane(&self, index: usize) -> Result<Snapshot<'a, T, G, Place, N>, round::Bounds> {
-        Ok(self.place(self.owner.try_lane(index)?))
+    pub fn try_lane(&self, index: usize) -> Result<Snapshot<'a, T, G, N>, round::Bounds> {
+        Ok(self.place(self.owner.try_lane(index)?.index))
     }
 
-    pub fn lane<const MAX: u32>(
-        &self,
-        index: bounded::raw::U32<0, MAX>,
-    ) -> Snapshot<'a, T, G, Place, N> {
-        self.place(self.owner.lane(index))
+    pub fn lane<const MAX: u32>(&self, index: bounded::raw::U32<0, MAX>) -> Snapshot<'a, T, G, N> {
+        self.place(self.owner.lane(index).index)
     }
 
-    fn place(&self, lane: Lane<'a, T, G, N>) -> Snapshot<'a, T, G, Place, N> {
-        Snapshot::new(
-            self.owner,
-            round::Position {
-                lane: lane.index,
+    fn place(&self, lane: links::Index) -> Snapshot<'a, T, G, N> {
+        Snapshot {
+            owner: self.owner,
+            position: round::Position {
+                lane,
                 index: self.index,
             },
-        )
-    }
-}
-
-impl<'a, T: Copy, const G: usize, P, const N: usize> Snapshot<'a, T, G, P, N> {
-    fn new(owner: &'a Values<T, G, N>, position: round::Position) -> Self {
-        Self {
-            owner,
-            position,
-            phase: PhantomData,
         }
     }
 }
 
-impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, Place, N> {
+impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, N> {
     pub fn slot(&self) -> Slot<'a, T, G, N> {
         Slot {
             owner: self.owner,
@@ -207,9 +179,8 @@ impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, Place, N> {
 }
 
 impl<'a, T: Copy, const G: usize, const N: usize> Lane<'a, T, G, N> {
-    pub fn front(&self) -> Option<(Snapshot<'a, T, G, Turn<false>, N>, T)> {
-        let head = round::raw::Head::front(self)?;
-        Some((Snapshot::new(head.owner, head.position), head.get()))
+    pub fn front(&self) -> Option<T> {
+        Some(round::raw::Head::front(self)?.get())
     }
 
     pub fn pop_front(&self) -> Option<T> {
@@ -217,43 +188,12 @@ impl<'a, T: Copy, const G: usize, const N: usize> Lane<'a, T, G, N> {
     }
 }
 
-impl<'a, T: Copy, const G: usize, const N: usize> Group<'a, T, G, N> {
-    pub fn active(&self) -> Option<(Snapshot<'a, T, G, Turn, N>, T)> {
-        let head = round::raw::Head::active(self)?;
-        Some((Snapshot::new(head.owner, head.position), head.get()))
-    }
-
-    pub fn next(&self) -> Option<T> {
-        Some(round::raw::Head::active(self)?.pop())
-    }
-}
-
-impl<'a, T: Copy, const G: usize, const N: usize> depot::raw::Admit
-    for depot::raw::Proof<Lane<'a, T, G, N>, phase::Ready>
-{
-    type Output = Option<round::raw::Head<'a, T, G, N>>;
-
-    fn admit(self) -> Self::Output {
-        round::raw::Head::front(&self.into_inner())
-    }
-}
-
-impl<'a, T: Copy, const G: usize, const N: usize, const FAIR: bool> depot::raw::Admit
-    for depot::raw::Proof<Snapshot<'a, T, G, Turn<FAIR>, N>, phase::Ready>
-{
-    type Output = Option<round::raw::Head<'a, T, G, N, FAIR>>;
-
-    fn admit(self) -> Self::Output {
-        round::raw::Head::resolve(self.into_inner())
-    }
-}
-
 const _: () = {
     assert!(mem::size_of::<depot::raw::Node<links::raw::Chain>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Cell<links::Index>>() == mem::size_of::<u32>());
     assert!(mem::size_of::<Slot<'_, (), 1>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Snapshot<'_, (), 1, Place>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<Snapshot<'_, (), 1, Place>>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Snapshot<'_, (), 1>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Snapshot<'_, (), 1>>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Lane<'_, (), 1>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Option<Lane<'_, (), 1>>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<round::raw::Head<'_, (), 1>>() == 2 * mem::size_of::<usize>());

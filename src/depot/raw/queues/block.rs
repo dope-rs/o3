@@ -28,7 +28,7 @@ impl<T, S, C: crate::depot::raw::Count> QueueBlock<T, S, C> {
             .bundle()
             .try_tail::<crate::depot::raw::QueueSlot<S>>(counted.get())?;
         let fields = bundle.try_allocate()?;
-        for index in links::Index::positions(counted.raw()) {
+        for index in links::Index::positions(0..counted.raw()) {
             let state = init(index);
             // SAFETY: every lane is initialized once before this owner is published.
             unsafe {

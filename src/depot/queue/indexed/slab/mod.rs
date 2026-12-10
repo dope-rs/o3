@@ -77,13 +77,6 @@ impl<
         self.available() == 0
     }
 
-    pub fn try_get(
-        &self,
-        handle: key::Handle<Tag, MAX, links::Index>,
-    ) -> Result<&T, slab::Error<Tag, MAX, C>> {
-        Ok(raw::resolve(self, handle)?.into())
-    }
-
     pub fn try_entry(
         &mut self,
         key: key::Handle<Tag, MAX, links::Index>,

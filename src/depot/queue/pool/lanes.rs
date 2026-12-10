@@ -47,32 +47,16 @@ impl<T, S, const TRACK: bool> Lanes<T, S, TRACK> {
         Some(pool::View::new(&self.block.store, slot))
     }
 
-    pub fn try_bind(&self, index: usize) -> Result<pool::View<'_, T, S, TRACK>, Missing> {
-        self.get(index).ok_or(Missing {
-            index,
-            lanes: self.len(),
-        })
-    }
-
-    pub fn get_mut(&mut self, index: usize) -> Option<pool::raw::Lane<'_, T, S, TRACK>> {
-        let (store, slots) = self.block.split();
-        Some(pool::raw::Lane::new(store, slots.get_mut(index)?))
-    }
-
-    /// Borrows every initialized lane from this exact owner once.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = pool::raw::Lane<'_, T, S, TRACK>> {
-        let (store, slots) = self.block.split();
-        slots
-            .iter_mut()
-            .map(move |slot| pool::raw::Lane::new(store, slot))
-    }
-
     pub fn try_bind_mut(
         &mut self,
         index: usize,
     ) -> Result<pool::raw::Lane<'_, T, S, TRACK>, Missing> {
         let lanes = self.len();
-        self.get_mut(index).ok_or(Missing { index, lanes })
+        let (store, slots) = self.block.split();
+        match slots.get_mut(index) {
+            Some(slot) => Ok(pool::raw::Lane::new(store, slot)),
+            None => Err(Missing { index, lanes }),
+        }
     }
 }
 

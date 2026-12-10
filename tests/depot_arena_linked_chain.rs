@@ -47,33 +47,46 @@ fn reuses_one_admission() {
 }
 
 #[test]
-fn recycles_full_store() {
+fn recycles_detached_slot() {
     let nodes = depot::raw::Arena::<i32>::try_new(1).expect("one node");
     let mut head = head::List::new();
     let slot = (nodes.vacant()).expect("initial vacancy");
+    // SAFETY: the slot and cursor belong to this arena and list.
     unsafe {
         let mut cursor = nodes.cursor(&mut head);
         linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
     }
+    // SAFETY: the preceding insertion owns this exact list's only node.
+    let (value, slot) = unsafe { nodes.front_entry(&mut head) }
+        .expect("initial node")
+        .take();
+    assert_eq!(value, 17);
+    assert!(unsafe { nodes.front_entry(&mut head) }.is_none());
     assert_eq!(nodes.available(), 0);
+    // SAFETY: take retains the detached slot and its original arena.
+    unsafe {
+        let mut cursor = nodes.cursor(&mut head);
+        linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(23))));
+    }
     {
         let mut reserve = nodes
             .try_reserve(capacity::Count::EMPTY)
             .expect("no additional slot");
-        // SAFETY: the initial insertion owns this exact list's only node.
-        let (_, slot) = unsafe { nodes.front_entry(&mut head) }
-            .expect("initial node")
+        // SAFETY: reinsertion put the detached slot back on the same list.
+        let (value, slot) = unsafe { nodes.front_entry(&mut head) }
+            .expect("reinserted node")
             .take();
+        assert_eq!(value, 23);
         // SAFETY: both the reservation and detached slot belong to this arena.
         unsafe {
             linked::raw::Reserve::recycle(depot::raw::Proof::new((&mut reserve, slot)));
-            let claim = linked::raw::Reserve::claim(depot::raw::Proof::new(&mut reserve), 23);
+            let claim = linked::raw::Reserve::claim(depot::raw::Proof::new(&mut reserve), 29);
             let mut cursor = nodes.cursor(&mut head);
             linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, claim)));
         }
     }
     assert_eq!(nodes.available(), 0);
-    assert_eq!(unsafe { nodes.pop_front(&mut head) }, Some(23));
+    assert_eq!(unsafe { nodes.pop_front(&mut head) }, Some(29));
     assert_eq!(nodes.available(), 1);
 }
 
@@ -91,28 +104,6 @@ fn shortage_keeps_capacity() {
             available: 1,
         }
     );
-    assert_eq!(nodes.available(), 1);
-}
-
-#[test]
-fn retains_detached_slot() {
-    let nodes = (depot::raw::Arena::<i32>::try_new(1)).expect("one node");
-    let mut head = head::List::new();
-    let slot = (nodes.vacant()).expect("initial vacancy");
-    unsafe {
-        let mut cursor = nodes.cursor(&mut head);
-        linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(17))));
-    }
-    let entry = (unsafe { nodes.front_entry(&mut head) }).expect("one live node");
-    let (value, slot) = entry.take();
-    assert_eq!(value, 17);
-    assert!(unsafe { nodes.front_entry(&mut head) }.is_none());
-    assert_eq!(nodes.available(), 0);
-    unsafe {
-        let mut cursor = nodes.cursor(&mut head);
-        linked::raw::Cursor::insert(depot::raw::Proof::new((&mut cursor, slot.insert(23))));
-    }
-    assert_eq!(unsafe { nodes.pop_front(&mut head) }, Some(23));
     assert_eq!(nodes.available(), 1);
 }
 

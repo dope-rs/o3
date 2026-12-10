@@ -40,7 +40,6 @@ fn destinations_are_exact() {
         let value = front.get_mut();
         assert_eq!(value.value, 7);
         value.value = 9;
-        assert!(table.front(ready).map(|front| front.key()) == Some(first));
         let stale = Id::try_new(0, 2).expect("identity components fit");
         assert!(table.try_vacant(stale).is_err());
         assert_eq!(drops.get(), Some(0));
@@ -48,6 +47,7 @@ fn destinations_are_exact() {
         let mut front = table
             .front(ready)
             .expect("ready lane retains its first entry");
+        assert!(front.key() == first);
         front.move_to_back(waiting);
         assert!(table.front(ready).map(|front| front.key()) == Some(second));
         assert!(table.front(waiting).map(|front| front.key()) == Some(first));
@@ -76,4 +76,5 @@ fn destinations_are_exact() {
     });
     assert_eq!(seen, 11);
     assert_eq!(drops.get(), Some(2));
+    assert_eq!(table.len(), 0);
 }

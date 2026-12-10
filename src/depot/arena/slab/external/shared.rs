@@ -1,9 +1,8 @@
 use crate::base::num;
-use crate::depot::arena::slab::external::errors;
-use std::{cell, convert, marker};
+use std::{cell, marker};
 
 use crate::depot::{
-    arena::slab::{self, entries, external, lookup},
+    arena::slab::{self, entries, external},
     capacity,
 };
 
@@ -30,16 +29,6 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         self.core.live.get() == capacity::Count::EMPTY
     }
 
-    pub fn vacancy_at(
-        &self,
-        index: u32,
-    ) -> Result<external::Vacant<'_, T, G, Tag, entries::Interior<true>>, slab::Vacancy> {
-        let epoch = self.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
-        let entry = self.core.at(index).ok_or(slab::Vacancy::Full)?;
-        self.next.set(epoch.next());
-        Ok(external::Vacant::new(entry, epoch))
-    }
-
     pub fn vacancy(
         &self,
     ) -> Result<external::Vacant<'_, T, G, Tag, entries::Interior<true>>, slab::Vacancy> {
@@ -47,28 +36,6 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
         let entry = self.core.free().ok_or(slab::Vacancy::Full)?;
         self.next.set(epoch.next());
         Ok(external::Vacant::new(entry, epoch))
-    }
-
-    pub fn try_entry(
-        &self,
-        key: external::Key<G, Tag>,
-    ) -> Result<Entry<'_, T, G, Tag>, errors::Lookup<G, Tag, ()>> {
-        Ok(external::Occupied::new(
-            slab::raw::Position::stamped(
-                key,
-                slab::raw::Position::try_at(&self.core, key.index()),
-            )?
-            .take(),
-        ))
-    }
-
-    pub fn try_entry_at(
-        &self,
-        index: u32,
-    ) -> Result<Entry<'_, T, G, Tag>, lookup::Error<(), convert::Infallible>> {
-        Ok(external::Occupied::new(
-            slab::raw::Position::try_at(&self.core, index)?.take(),
-        ))
     }
 }
 

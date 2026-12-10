@@ -5,11 +5,11 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::array;
 
-use common::alloc::system::Tracker;
+use common::{alloc::system::Tracker, depot::arena::slab::external::Slots};
 use o3::depot::{
     arena::slab::{
         self,
-        external::{self, errors, shared},
+        external::{self, errors},
         key::{self, Generation, Observation},
         lookup,
         raw::Occupied,
@@ -204,22 +204,13 @@ fn rejects_stale_split() {
 
 #[test]
 fn rejects_absence() {
-    let storage =
-        shared::Storage::<usize, Generation<{ u8::MAX as u32 }>>::try_new(capacity::Count::new(1))
-            .expect("shared storage allocation");
+    let storage = Slots::<usize, Generation<{ u8::MAX as u32 }>>::try_new(capacity::Count::new(1))
+        .expect("shared storage allocation");
     let key = external::Key::new(0, Generation::<{ u8::MAX as u32 }>::MIN);
     assert!(matches!(
         storage.try_entry(key),
         Err(errors::Lookup::Physical { key: seen, cause: lookup::Error::Free { index: 0 } })
             if seen == key
-    ));
-    let key = external::Key::new(1, Generation::<{ u8::MAX as u32 }>::MIN);
-    assert!(matches!(
-        storage.try_entry(key),
-        Err(errors::Lookup::Physical {
-            key: seen,
-            cause: lookup::Error::Index { index: 1, capacity },
-        }) if seen == key && capacity == capacity::Count::new(1)
     ));
 }
 

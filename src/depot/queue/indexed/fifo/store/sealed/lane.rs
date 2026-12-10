@@ -23,23 +23,13 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: usize>
     }
 }
 
-impl<'a, T: Copy, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: usize>
-    Lane<'a, T, P, N, C, Q>
+impl<T: Copy, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: usize>
+    Lane<'_, T, P, N, C, Q>
 {
     pub fn front(&self) -> Option<T> {
         let head = self.head()?;
         // SAFETY: the selected plane retains its initialized Copy payload.
         Some(unsafe { (*head.value::<Q>()).assume_init_read() })
-    }
-}
-
-impl<'a, P, const N: usize, const Q: usize> Lane<'a, (), P, N, u32, Q> {
-    pub fn first(&self) -> Option<&'a P> {
-        Some(self.head()?.state())
-    }
-
-    pub fn len(&self) -> usize {
-        self.chain().len()
     }
 }
 

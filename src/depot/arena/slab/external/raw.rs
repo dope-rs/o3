@@ -43,6 +43,19 @@ type Retirement<'a, T, G> = slab::raw::Retirement<
     true,
 >;
 
+pub(super) fn fields<T, G: num::Step>(
+    slot: &mut MaybeUninit<external::Stamped<T, G>>,
+) -> (&mut MaybeUninit<T>, &mut MaybeUninit<G>) {
+    let stamp = slot.as_mut_ptr();
+    // SAFETY: both disjoint fields belong to this exclusive reservation.
+    unsafe {
+        (
+            &mut *ptr::addr_of_mut!((*stamp).value).cast(),
+            &mut *ptr::addr_of_mut!((*stamp).generation).cast(),
+        )
+    }
+}
+
 impl<'a, T, G: num::Step, Tag> Anchor<'a, T, G, Tag> {
     pub(super) fn try_new(
         owner: Pin<&'a mut external::Pinned<T, G, Tag>>,
@@ -64,23 +77,14 @@ impl<'a, T, G: num::Step, Tag> Anchor<'a, T, G, Tag> {
     }
 
     pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
-        let stamp = self.entry.uninit().as_mut_ptr();
-        // SAFETY: this exact reservation owns the inactive stamped payload.
-        unsafe { &mut *ptr::addr_of_mut!((*stamp).value).cast::<MaybeUninit<T>>() }
-    }
-
-    pub fn occupy(mut self, value: T) -> (external::Key<G, Tag>, Anchored<'a, T, G, Tag>) {
-        self.uninit().write(value);
-        // SAFETY: this exact reserved value is initialized without outstanding loans.
-        unsafe { self.publish() }
+        fields(self.entry.uninit()).0
     }
 
     /// # Safety
     /// This reserved value is initialized, unborrowed, and was not previously pinned.
     pub unsafe fn publish(mut self) -> (external::Key<G, Tag>, Anchored<'a, T, G, Tag>) {
         let epoch = self.generation;
-        let stamp = self.entry.uninit().as_mut_ptr();
-        unsafe { ptr::addr_of_mut!((*stamp).generation).write(epoch) };
+        fields(self.entry.uninit()).1.write(epoch);
         let index = self.entry.index();
         let entry = unsafe { self.entry.publish() };
         *self.next = epoch.next();

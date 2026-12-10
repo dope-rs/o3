@@ -19,68 +19,40 @@ use o3::depot::{
 };
 
 #[test]
-fn allocation_is_compact() {
+fn generation_routes_value() {
     let (cell, counts) = Tracker::measure(|| {
         slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 2, _>::try_from(
             Count::<3>::try_new(capacity::Count::new(3)).expect("count fits bound"),
         )
     });
     assert_eq!(counts[0], 1);
-    let mut cell = (cell).expect("the three-entry lane slab must allocate");
+    let mut cell = cell.expect("the three-entry lane slab must allocate");
 
     Tracker::assert_idle(|| {
-        let vacant = cell
-            .vacant()
-            .expect("the empty slab has a vacancy")
-            .select(READY);
-        let key = vacant.insert(1).key();
-        let read = (cell.try_get(key)).expect("queue handle must retain its original generation");
+        let [first, second] = [10, 20].map(|value| {
+            cell.vacant()
+                .expect("vacant slot")
+                .select(READY)
+                .insert(value)
+                .key()
+        });
+        assert_eq!((cell.len(), cell.available()), (2, 1));
+        assert!(!cell.is_empty() && !cell.is_full());
+        assert_eq!(
+            *cell.try_entry(second).expect("live second key").as_ref(),
+            20
+        );
+        assert!(cell.front_pair(READY) == Some((first, &10)));
 
-        assert_eq!(*read, 1);
-        let entry =
-            (cell.try_entry(key)).expect("queue handle must retain its original generation");
-
-        assert_eq!(entry.remove(), 1);
-    });
-}
-
-#[test]
-fn generation_routes_value() {
-    let mut cell = (slab::Slab::<usize, Tag, { u32::MAX }, tagged::raw::Hook, 2, _>::try_from(
-        Count::<3>::try_new(capacity::Count::new(3)).expect("count fits bound"),
-    ))
-    .expect("the three-entry lane slab must allocate");
-    let vacant = cell
-        .vacant()
-        .expect("the first slot is vacant")
-        .select(READY);
-    let first = vacant.insert(10).key();
-    let vacant = cell
-        .vacant()
-        .expect("the second slot is vacant")
-        .select(READY);
-    let second = vacant.insert(20).key();
-
-    assert_eq!(cell.len(), 2);
-    assert_eq!(cell.available(), 1);
-    assert!(!cell.is_empty());
-    assert!(!cell.is_full());
-    let read = (cell.try_get(second)).expect("queue handle must retain its original generation");
-
-    assert_eq!(*read, 20);
-    assert!(cell.front_pair(READY) == Some((first, &10)));
-
-    {
-        let ((), entry) = (cell.select([(READY, ())])).expect("the ready lane has a front entry");
-        assert_eq!(*entry.as_ref(), 10);
+        let ((), entry) = cell.select([(READY, ())]).expect("first ready entry");
         assert!(entry.key() == first);
+        assert_eq!(*entry.as_ref(), 10);
         assert_eq!(entry.remove(), 10);
-    }
-
-    let ((), entry) = (cell.select([(READY, ())])).expect("the second entry remains ready");
-    assert!(entry.key() == second);
-    assert_eq!(entry.remove(), 20);
-    assert!(cell.is_empty());
+        assert!(cell.select([(READY, ())]).map(|((), entry)| entry.key()) == Some(second));
+        let entry = cell.try_entry(second).expect("live second entry");
+        assert_eq!(entry.remove(), 20);
+        assert!(cell.is_empty());
+    });
 }
 
 #[test]
@@ -106,7 +78,7 @@ fn removal_retires_key() {
     assert!(cell.front_pair(READY) == Some((next, &8)));
     assert!(matches!(cell.try_entry(stale), Err(slab::Error::Free { key, .. }) if key == stale));
     assert!(matches!(
-        cell.try_get(stale),
+        cell.try_entry(stale),
         Err(slab::Error::Free { key, actual })
             if key == stale && Some(actual) == stale.generation().checked_add(1)
     ));
@@ -119,7 +91,7 @@ fn removal_retires_key() {
     assert_eq!(current.index(), stale.index());
     assert!(current != stale);
     assert!(matches!(
-        cell.try_get(stale),
+        cell.try_entry(stale),
         Err(slab::Error::Generation { key, actual })
             if key == stale && actual == current.generation()
     ));
@@ -156,7 +128,7 @@ fn classifies_index() {
                     .as_ref(),
                 3
             );
-            assert!(matches!(target.try_get(key),
+            assert!(matches!(target.try_entry(key),
                 Err(slab::Error::Uninitialized { key: actual, initialized: 1 })
                     if actual == key));
         }
@@ -198,9 +170,12 @@ fn edits_owned_slot() {
             address
         };
         assert!(fifo.front_pair() == Some((first, &3)));
-        let read = fifo.try_get(first)?;
-        assert_eq!(read as *const usize, address);
-        assert_eq!(*read, 3);
+        {
+            let entry = fifo.try_entry(first)?;
+            let read = entry.as_ref();
+            assert_eq!(read as *const usize, address);
+            assert_eq!(*read, 3);
+        }
         assert_eq!(fifo.available(), 0);
         assert_eq!(fifo.pop_front(), Some(3));
         assert!(fifo.front_pair() == Some((second, &2)));
@@ -227,7 +202,7 @@ fn recycles_after_remove() {
     drop(occupied);
     assert_eq!(first.index(), canceled.index());
     assert!(
-        matches!(queue.try_get(canceled), Err(slab::Error::Generation { key, actual })
+        matches!(queue.try_entry(canceled), Err(slab::Error::Generation { key, actual })
         if key == canceled && actual == first.generation())
     );
     let second = (queue

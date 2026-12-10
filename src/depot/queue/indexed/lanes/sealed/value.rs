@@ -29,9 +29,8 @@ impl<T> Value<T> {
         >,
     ) -> array::raw::Block<Self, tagged::Domain<[links::raw::Chain; N], C>, [links::raw::Chain; N]>
     {
-        for (offset, node) in block.iter_mut().enumerate() {
-            // SAFETY: the admitted u32 extent excludes Index::END at every allocated offset.
-            let index = unsafe { links::Index::new_usize(offset) };
+        let count = block.len() as u32;
+        for (index, node) in links::Index::positions(0..count).zip(block.iter_mut()) {
             // SAFETY: this unpublished final row owns its hook; its payload is MaybeUninit<T>.
             unsafe { (&raw mut (*node.as_mut_ptr()).hook).write(tagged::raw::Hook::new(index)) };
         }

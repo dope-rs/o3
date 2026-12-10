@@ -6,7 +6,6 @@ use crate::{
         self,
         arena::linked::{self, fifo, fifo::ends, head},
         capacity,
-        index::Initialized,
     },
 };
 
@@ -26,13 +25,6 @@ impl<T, Tag, const TRACK: bool> Arena<T, Tag, TRACK> {
             domain: marker::PhantomData,
         })
     }
-
-    pub fn value<P>(
-        live: depot::raw::Proof<(&Self, linked::raw::Index<Tag>), Initialized<P>>,
-    ) -> &T {
-        let (arena, index) = live.into_inner();
-        unsafe { arena.inner.value(index) }
-    }
 }
 
 impl<T, const TRACK: bool> Arena<T, (), TRACK> {
@@ -46,30 +38,18 @@ impl<T, const TRACK: bool> Arena<T, (), TRACK> {
     }
 
     /// # Safety
-    /// The ends retain one unchanged live partition in this arena for the borrow.
-    pub unsafe fn fifo_front<'a>(
-        &'a self,
-        ends: &'a ends::Exclusive<linked::raw::Index>,
-    ) -> Option<(linked::raw::Index, &'a T)> {
+    /// These exclusive ends delimit a live partition in this exact arena.
+    pub unsafe fn fifo_front<'a, 's>(
+        &'s self,
+        ends: &'a mut ends::Exclusive<linked::raw::Index>,
+    ) -> Option<depot::raw::Front<'a, 's, T, TRACK>> {
         let index = ends.head()?;
-        Some((
+        Some(depot::raw::Front {
+            ends,
+            store: &self.inner,
             index,
-            Self::value(unsafe { depot::raw::Proof::<_, Initialized<()>>::new((self, index)) }),
-        ))
-    }
-
-    pub fn fifo_detach<'a>(
-        proof: depot::raw::Proof<
-            (
-                (&'a Self, &mut ends::Exclusive<linked::raw::Index>),
-                linked::raw::Index,
-            ),
-            fifo::Detach,
-        >,
-    ) -> linked::raw::Live<T, linked::raw::Borrow<'a, T, TRACK>> {
-        let ((arena, ends), index) = proof.into_inner();
-        unsafe { ends.unlink(&arena.inner, index) };
-        unsafe { linked::raw::Live::detached(linked::raw::Borrow(&arena.inner), index) }
+            node: unsafe { self.inner.slot(index.raw()) },
+        })
     }
 
     /// # Safety

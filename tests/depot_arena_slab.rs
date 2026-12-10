@@ -5,13 +5,16 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{array, cell::Cell, hint, mem, num::NonZero, pin::pin, ptr};
 
-use common::{Counted, alloc::system::Tracker};
+use common::{
+    Counted,
+    alloc::system::Tracker,
+    depot::arena::slab::external::{Occupy as _, Slots},
+};
 use o3::depot::arena::slab::entries::Interior;
 use o3::depot::{
     self,
     arena::slab::{
-        self,
-        external::{self, shared},
+        self, external,
         key::{Generation, Parts},
         raw::Occupied,
     },
@@ -24,7 +27,7 @@ fn staging_is_unpublished() {
     let slab = (slab::Store::<u32, (), { u32::MAX }, 1, Interior>::try_new(Count::new(1)))
         .expect("the cell slab must admit one slot");
     assert_eq!(slab.capacity(), 1);
-    let vacancy = (slab.vacancy()).expect("the initial slot is vacant");
+    let vacancy = slab::raw::Vacant::try_from(&slab).expect("the initial slot is vacant");
     let mut staged = vacancy.stage(3);
     let key = staged.key();
     assert!(slab.entry(key.parts()).is_none());
@@ -33,7 +36,7 @@ fn staging_is_unpublished() {
     let entry = (slab.entry(key.parts())).expect("publishing exposes the exact generation");
     assert_eq!(*entry.get(), 5);
     entry.discard();
-    let vacancy = (slab.vacancy()).expect("discard restores the physical slot");
+    let vacancy = slab::raw::Vacant::try_from(&slab).expect("discard restores the physical slot");
     let key = {
         let mut staged = vacancy.stage(11);
         assert_eq!(*staged.get_mut(), 11);
@@ -41,7 +44,7 @@ fn staging_is_unpublished() {
     };
     assert!(slab.entry(key.parts()).is_none());
     assert_eq!(slab.len(), o3::depot::capacity::Count::EMPTY);
-    let vacancy = (slab.vacancy()).expect("cancelled staging restores capacity");
+    let vacancy = slab::raw::Vacant::try_from(&slab).expect("cancelled staging restores capacity");
     assert!((vacancy.insert(13).generation()) != (key.generation()));
 }
 
@@ -71,6 +74,7 @@ fn reuse_and_capacity() {
         *entry.get_mut() = "C";
     }
     assert_eq!(slab.remove(first), Some("a"));
+    assert!(slab.values().copied().eq(["B", "C"]));
     assert_eq!(slab.remove(last), Some("C"));
 }
 
@@ -117,17 +121,9 @@ fn parts_track_generation() {
     assert!(Parts::<MAX>::from_raw(NonZero::<u64>::MIN).is_none());
     let beyond = NonZero::new(8_u64 << 32).expect("nonzero generation");
     assert!(Parts::<MAX>::from_raw(beyond).is_none());
-    const FIRST: Parts = Parts::new(0, Generation::<MAX>::MIN).widen();
+    const FIRST: Parts<MAX> = Parts::new(0, Generation::<MAX>::MIN);
     assert_eq!(FIRST.index(), 0);
     assert_eq!(FIRST.generation().get(), 1);
-    for parts in hint::black_box([Parts::new(0, Generation::<MAX>::MIN), edge]) {
-        assert_eq!(parts.widen::<MAX>(), parts);
-        let next = parts.widen::<{ MAX + 1 }>();
-        let full: Parts = hint::black_box(next.widen());
-        assert_eq!(full.into_raw(), parts.into_raw());
-        assert_eq!(full.index(), parts.index());
-        assert_eq!(full.generation().get(), parts.generation().get());
-    }
 }
 
 #[unsafe(export_name = "external_proof_read")]
@@ -289,12 +285,12 @@ fn drops_before_recycle() {
 
 #[test]
 fn allocated_tracks_state() {
-    use o3::depot::arena::slab::lookup;
+    use o3::depot::arena::slab::{external::errors::Lookup, lookup};
 
-    let stored = shared::Storage::<u32, Generation>::try_new(capacity::Count::new(1))
-        .expect("one physical slot");
+    let stored =
+        Slots::<u32, Generation>::try_new(capacity::Count::new(1)).expect("one physical slot");
     // SAFETY: stored owns the one-element allocation and zero selects its backing slot.
-    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
+    let place = unsafe { depot::raw::Proof::new((&*stored, 0)) };
     let vacant = stored.vacancy().expect("initial reservation");
     assert!(matches!(
         external::Occupied::allocated(place),
@@ -303,8 +299,8 @@ fn allocated_tracks_state() {
     let key = vacant.insert(31);
 
     // SAFETY: the same retained allocation still owns physical position zero.
-    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
-    let current = stored.try_entry(key).expect("live identity");
+    let place = unsafe { depot::raw::Proof::new((&*stored, 0)) };
+    let mut current = stored.try_entry(key).expect("live identity");
     assert!(matches!(
         external::Occupied::allocated(place),
         Err(lookup::Error::Busy {
@@ -312,22 +308,38 @@ fn allocated_tracks_state() {
             borrow: ()
         })
     ));
-    assert_eq!(current.remove(), 31);
+    assert!(matches!(
+        stored.try_entry(key),
+        Err(Lookup::Physical {
+            key: seen,
+            cause: lookup::Error::Busy { index: 0, borrow: () },
+        }) if seen == key
+    ));
+    let value = current.get_mut();
+    assert_eq!(*value, 31);
+    *value += 7;
+    assert_eq!(current.remove(), 38);
 
     // SAFETY: removing the payload preserves stored's immutable backing allocation.
-    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
+    let place = unsafe { depot::raw::Proof::new((&*stored, 0)) };
     let fresh = external::Vacant::allocated(place)
         .expect("recycled physical position")
         .insert(47);
+    assert_eq!(fresh.index(), key.index());
+    assert!(matches!(stored.try_entry(key),
+        Err(Lookup::Generation { key: old, actual })
+            if old == key && actual == fresh.generation()
+    ));
     // SAFETY: stored still owns the exact admitted position after logical replacement.
-    let place = unsafe { depot::raw::Proof::new((&stored, 0)) };
+    let place = unsafe { depot::raw::Proof::new((&*stored, 0)) };
     assert!(
         matches!(external::Occupied::try_bound(place, key.generation()),
-            Err(external::errors::Lookup::Generation { key: old, actual })
+            Err(Lookup::Generation { key: old, actual })
                 if old == key && actual == fresh.generation())
     );
     assert_eq!(
         stored.try_entry(fresh).expect("fresh identity").remove(),
         47
     );
+    assert!(stored.is_empty());
 }

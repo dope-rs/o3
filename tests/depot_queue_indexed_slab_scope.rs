@@ -43,7 +43,7 @@ fn restores_last_generation() {
     }
     assert_eq!(queue.len(), 0);
     assert_eq!(queue.available(), 2);
-    assert!(matches!(queue.try_get(key),
+    assert!(matches!(queue.try_entry(key),
         Err(slab::Error::Retired { key: actual, .. }) if actual == key));
 }
 
@@ -69,7 +69,7 @@ fn retires_extracted_slot() {
     let current = slot.insert(2).key();
     assert_eq!(current.index(), key.index());
     assert!((Some(current.generation())) == (key.generation().checked_add(1)));
-    assert!(matches!(queue.try_get(key),
+    assert!(matches!(queue.try_entry(key),
         Err(slab::Error::Generation { actual, .. }) if actual == current.generation()));
 }
 

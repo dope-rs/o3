@@ -1,6 +1,6 @@
 use crate::depot::{
     arena::slab::{
-        self, Plane, entries,
+        self, entries,
         key::{cycle, cycle::Policy},
     },
     capacity,
@@ -61,10 +61,6 @@ where
     cycle::Mode<RECYCLE>: Policy,
     S: slab::Storage,
 {
-    pub fn capacity(&self) -> usize {
-        self.core.slots.capacity()
-    }
-
     pub fn is_full(&self) -> bool {
         self.core.is_full()
     }

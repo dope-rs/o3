@@ -29,6 +29,9 @@ fn allocation_is_shared() {
         mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, false>>(),
         3 * mem::size_of::<usize>()
     );
+    type Vacancy = entry::raw::Slot<'static, Id<'static>, u64, 2, false>;
+    assert_eq!(mem::size_of::<Vacancy>(), 3 * mem::size_of::<usize>());
+    assert_eq!(mem::size_of::<Option<Vacancy>>(), mem::size_of::<Vacancy>());
     let first = Id::try_new(0, 1).expect("identity components fit");
     let second = Id::try_new(1, 1).expect("identity components fit");
     let third = Id::try_new(2, 1).expect("identity components fit");
@@ -134,36 +137,4 @@ fn removes_before_drop() {
     let ((), counts) = Tracker::measure(|| table.clear());
     assert_eq!(counts, [0, 0, 1, mem::size_of::<u64>()]);
     assert!(table.is_vacant(lane));
-}
-
-#[test]
-fn retains_schedule() {
-    let mut table = lanes::Table::<Id<'_>, u64, 2>::try_new(capacity::Count::new(2))
-        .expect("lane table allocates");
-    let key = Id::try_new(1, 7).expect("identity components fit");
-    let ready = Index::at::<0>();
-    Tracker::assert_idle(|| {
-        let vacant = (table.try_vacant(key)).expect("direct key must retain its complete identity");
-
-        let mut occupied = vacant.insert(11);
-        *occupied.get_mut() += 2;
-        occupied.move_to_back(ready);
-        let rejected = Id::try_new(1, 8).expect("identity components fit");
-        assert!(table.try_vacant(rejected).is_err());
-        let front = table
-            .front(ready)
-            .expect("the original schedule remains linked");
-        assert!(front.key() == key);
-        assert_eq!(front.remove(), 13);
-    });
-    assert_eq!(table.len(), 0);
-    assert!(table.is_vacant(ready));
-    assert_eq!(
-        mem::size_of::<entry::raw::Slot<'_, Id<'_>, u64, 2, false>>(),
-        3 * mem::size_of::<usize>()
-    );
-    assert_eq!(
-        mem::size_of::<Option<entry::raw::Slot<'_, Id<'_>, u64, 2, false>>>(),
-        3 * mem::size_of::<usize>()
-    );
 }

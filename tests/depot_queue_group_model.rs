@@ -2,7 +2,10 @@ pub mod common;
 
 use std::{array, ptr};
 
-use common::{alloc::system::Tracker, depot::model::Random};
+use common::{
+    alloc::system::Tracker,
+    depot::{model::Random, queue::group::Owned as _},
+};
 use o3::depot::{
     array::Index,
     queue::group::{self, Ledger, capacity, drain},
@@ -31,7 +34,7 @@ fn cancels_reservation() {
         );
     });
     assert_eq!(ledger.available(), 2);
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((7, 70)));
+    assert!(ledger.pop_front(Index::at::<0>(), 7) == Some(70));
 }
 
 #[test]
@@ -71,19 +74,23 @@ fn models_root_changes() {
                 model[index].push_back((owner, step));
             }
             2 => {
-                let (taken, counts) = Tracker::activity(|| ledger.pop_front(lane));
-                assert_eq!(taken, model[index].pop_front());
+                let expected = model[index].pop_front();
+                let (taken, counts) = Tracker::activity(|| match expected {
+                    Some((owner, _)) => ledger.pop_front(lane, owner),
+                    None => ledger.bind_front(lane).map(group::Front::remove),
+                });
+                assert_eq!(taken, expected.map(|entry| entry.1));
                 counts.assert_idle();
             }
             3 => {
-                let expected = model[index].front().copied();
+                let expected = model[index].front().map(|entry| entry.1);
                 let ((), counts) = Tracker::activity(|| {
-                    if let Some(taken) = ledger.bind_front(lane).map(group::Front::take) {
-                        let (value, slot) = taken;
-                        assert_eq!(Some(value), expected.map(|entry| entry.1));
-                        if step & 1 == 0 {
-                            slot.restore(value);
-                        }
+                    let taken = ledger.bind_front(lane).map(group::Front::take);
+                    assert_eq!(taken.as_ref().map(|(value, _)| *value), expected);
+                    if step & 1 == 0
+                        && let Some((value, slot)) = taken
+                    {
+                        slot.restore(value);
                     }
                 });
                 if step & 1 != 0 {
@@ -153,6 +160,11 @@ fn retains_partial_drain() {
         "required fixture outcome"
     );
     Tracker::assert_idle(|| {
+        let (policy, front) = ledger
+            .select([(Index::at::<1>(), 17), (Index::at::<0>(), 29)])
+            .expect("queued front");
+        assert_eq!((policy, *front.get()), (17, 99));
+
         let mut drain = drain::Drain::new(&mut ledger, 7, Index::at::<0>())
             .expect("the existing owner must bind once");
         let item = drain
@@ -176,7 +188,7 @@ fn retains_partial_drain() {
         assert_eq!(drain.next_entry().expect("entry").remove().into_inner(), 11);
         assert!(drain.next_entry().is_none());
     }
-    assert!(ledger.pop_front(Index::at::<0>()) == Some((8, 20)));
-    assert!(ledger.pop_front(Index::at::<1>()) == Some((7, 99)));
+    assert!(ledger.pop_front(Index::at::<0>(), 8) == Some(20));
+    assert!(ledger.pop_front(Index::at::<1>(), 7) == Some(99));
     assert_eq!(ledger.available(), 4);
 }

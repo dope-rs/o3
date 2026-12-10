@@ -105,23 +105,11 @@ impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX> {
 }
 
 impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX, 1, entries::Interior> {
-    pub fn vacancy(&self) -> Option<slab::raw::Vacant<'_, T, Tag, MAX, entries::Interior>> {
-        Some(slab::raw::Vacant::new(self.core.free()?))
-    }
-
     pub fn entry(
         &'a self,
         parts: key::Parts<MAX>,
     ) -> Option<slab::raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
         let entry = slab::raw::Position::key(&self.core, parts.index(), parts.generation())?;
-        Some(slab::raw::Occupied::new(entry.take()))
-    }
-
-    pub fn entry_at(
-        &'a self,
-        index: u32,
-    ) -> Option<slab::raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
-        let entry = slab::raw::Position::at(&self.core, index)?;
         Some(slab::raw::Occupied::new(entry.take()))
     }
 }

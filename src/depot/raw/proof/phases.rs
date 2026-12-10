@@ -1,4 +1,4 @@
-use crate::depot::{capacity, index, queue::links};
+use crate::depot::{capacity, index};
 
 pub trait Sealed {}
 
@@ -13,5 +13,3 @@ impl Numeric for u16 {}
 impl Numeric for u32 {}
 
 impl Sealed for capacity::Domain<'_> {}
-
-impl Sealed for links::Vacant {}

@@ -46,7 +46,7 @@ impl<'a, K: crate::depot::raw::Key, V, const N: usize> Slot<'a, K, V, N, true> {
                 let chain = source.get(&self.root.queues);
                 unsafe { chain.detach_hook::<false, 0, _>(hooks, index, &node.hook) }.0
             }
-            None => unsafe { links::Detached::new(&node.hook, index) },
+            None => unsafe { links::raw::Detached::new(&node.hook, index) },
         };
         unsafe { queue.push(hooks, vacant) };
         node.lane.set(Some(target));

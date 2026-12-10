@@ -17,10 +17,18 @@ use o3::{
     },
 };
 
+fn try_fifo<T, H: tagged::raw::Head>(
+    capacity: capacity::Count,
+    lanes: capacity::Count,
+) -> Result<runtime::Fifo<T, capacity::Count, capacity::Count, H>, tagged::Error> {
+    let shape = tagged::Domain::<[H], capacity::Count, capacity::Count>::try_from(capacity, lanes)?;
+    Ok(runtime::Fifo::try_new(shape)?)
+}
+
 #[test]
 fn rejects_shape() {
     assert!(matches!(
-        runtime::Fifo::<u8>::try_from(capacity::Count::MAX, capacity::Count::new(3)),
+        try_fifo::<u8, links::raw::Chain>(capacity::Count::MAX, capacity::Count::new(3)),
         Err(tagged::Error::Shape(tagged::shape::Error::Overlap {
             capacity: actual,
             lanes,
@@ -32,7 +40,10 @@ fn rejects_shape() {
 fn failure_is_inert() {
     let (failed, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
-            runtime::Fifo::<Aligned<'_>>::try_from(capacity::Count::new(3), capacity::Count::new(2))
+            try_fifo::<Aligned<'_>, links::raw::Chain>(
+                capacity::Count::new(3),
+                capacity::Count::new(2),
+            )
         })
     });
     assert!(matches!(
@@ -46,7 +57,7 @@ fn failure_is_inert() {
 fn retains_lane_payloads() {
     let dropped = Cell::new(Some(0));
     {
-        let queue = runtime::Fifo::<Value<'_>, _, _, links::raw::List>::try_from(
+        let queue = try_fifo::<Value<'_>, links::raw::List>(
             capacity::Count::new(3),
             capacity::Count::new(2),
         )
@@ -72,8 +83,9 @@ fn retains_lane_payloads() {
             middle.push::<true, _>(&queue, target, indices[1]);
         }
         let heads = depot::raw::TagStore::heads(&queue);
-        assert_eq!(heads[0].front(), Some(2));
-        assert_eq!(heads[1].front(), Some(1));
+        assert!(!heads[0].is_empty() && !heads[1].is_empty());
+        assert_eq!(unsafe { heads[0].front_key() }, indices[2]);
+        assert_eq!(unsafe { heads[1].front_key() }, indices[1]);
         // SAFETY: this is the represented source head in this exclusively owned queue.
         let front =
             unsafe { tagged::raw::Head::pop_front(&heads[0], &queue, source) }.expect("front");

@@ -49,13 +49,6 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
         self.values.values()
     }
 
-    pub fn try_vacant(&mut self) -> Result<Vacant<'_, T, Tag, MAX>, slab::Vacancy> {
-        Ok(Vacant {
-            entry: slab::raw::Vacant::try_new(&mut self.values)?.entry,
-            order: &self.order,
-        })
-    }
-
     /// Borrows each usable resident once; other entries cannot change its membership.
     pub fn entries(&mut self) -> impl Iterator<Item = Entry<'_, T, Tag, MAX>> {
         let order = &self.order;

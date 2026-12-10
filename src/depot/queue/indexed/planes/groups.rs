@@ -14,10 +14,6 @@ impl<C: crate::depot::raw::Count, const N: usize> Rows<C, N> {
         }
         Self(count)
     }
-
-    pub const fn root(self) -> C {
-        self.0
-    }
 }
 
 // SAFETY: construction retains the immutable root count and admits its exact product.

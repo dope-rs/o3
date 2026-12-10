@@ -81,10 +81,6 @@ impl<K, V, const N: usize> Table<K, V, N> {
         })
     }
 
-    pub fn len_in<const Q: usize>(&self) -> usize {
-        self.nodes.queue::<Q>().len()
-    }
-
     pub fn is_empty<const Q: usize>(&self) -> bool {
         self.nodes.queue::<Q>().is_empty()
     }
@@ -118,11 +114,6 @@ impl<K, V, const N: usize> Table<K, V, N> {
         let index = self.nodes.queue::<Q>().chain().first()?;
         // SAFETY: every nonzero membership belongs to an initialized plane-zero row.
         Some(unsafe { self.record(index) })
-    }
-
-    pub fn front_entry<const Q: usize>(&mut self) -> Option<Occupied<'_, K, V, N, Q>> {
-        let index = self.nodes.queue::<Q>().chain().first()?;
-        Some(Occupied { owner: self, index })
     }
 
     pub fn try_vacant<Q: Eq + ?Sized>(
@@ -236,16 +227,6 @@ impl<'a, K, V, const N: usize, const Q: usize> Occupied<'a, K, V, N, Q> {
         let record = unsafe { owner.nodes.resident_ptr(index).read().assume_init() };
         (record.key, record.value)
     }
-
-    pub fn pop(self) -> Occupied<'a, K, V, N> {
-        const { assert!(Q > 0 && Q < N) };
-        // SAFETY: Q is this retained front, while plane zero keeps the record initialized.
-        unsafe { self.owner.nodes.at(self.index).unlink::<Q, true>() };
-        Occupied {
-            owner: self.owner,
-            index: self.index,
-        }
-    }
 }
 
 impl<K, V, const N: usize> Occupied<'_, K, V, N> {
@@ -259,12 +240,6 @@ impl<K, V, const N: usize> Occupied<'_, K, V, N> {
             .cast::<Record<K, V>>();
         let plane = unsafe { self.owner.nodes.at(self.index).classify::<Q>() };
         (unsafe { &mut *ptr::addr_of_mut!((*record).value) }, plane)
-    }
-
-    pub fn plane<const Q: usize>(&mut self) -> Membership<'_, K, V, N, Q> {
-        const { assert!(Q > 0 && Q < N) };
-        // SAFETY: this shorter loan retains the same row without reclassifying its occupancy.
-        unsafe { self.owner.nodes.at(self.index).classify::<Q>() }
     }
 }
 

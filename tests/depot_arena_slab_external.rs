@@ -7,7 +7,10 @@ use std::{cell::Cell, hint, mem, pin::pin, ptr};
 
 use common::{
     alloc::system::Tracker,
-    depot::arena::slab::{Short, external::Pinned},
+    depot::arena::slab::{
+        Short,
+        external::{Occupy as _, Pinned, Slots},
+    },
 };
 use o3::base::num;
 use o3::depot::arena::slab::entries::Interior;
@@ -15,7 +18,7 @@ use o3::depot::{
     self,
     arena::slab::{
         self,
-        external::{self, Exclusive, errors::Lookup, shared::Storage},
+        external::{self, Exclusive, errors::Lookup},
         key::Generation,
         lookup,
         raw::Occupied,
@@ -245,7 +248,7 @@ fn exclusive_cancel_epoch() {
 
 #[test]
 fn shared_drop_spends_epoch() {
-    let slab = (Storage::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
+    let slab = (Slots::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
         .expect("one shared slab slot must fit");
     {
         let free = (slab.vacancy()).expect("the shared slot must initially be vacant");
@@ -260,7 +263,7 @@ fn shared_drop_spends_epoch() {
 
 #[test]
 fn shared_physical_key() {
-    let slab = (Storage::<u32, Generation<3>>::try_new(capacity::Count::new(2)))
+    let slab = (Slots::<u32, Generation<3>>::try_new(capacity::Count::new(2)))
         .expect("two shared slab slots must fit");
     let first = (slab.vacancy().map(|vacant| vacant.insert(1)))
         .expect("the first physical slot must be vacant");
@@ -284,7 +287,7 @@ fn shared_physical_key() {
 fn shared_forget() {
     let skipped = Cell::new(Some(0));
     let drops = Cell::new(Some(0));
-    let slab = Storage::<_, Generation<3>>::try_new(Count::new(2)).expect("two slots");
+    let slab = Slots::<_, Generation<3>>::try_new(Count::new(2)).expect("two slots");
     let first = slab
         .vacancy()
         .expect("first slot")
@@ -309,7 +312,7 @@ fn shared_forget() {
 
 #[test]
 fn shared_transactions() {
-    let slab = (Storage::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
+    let slab = (Slots::<u32, Generation<3>>::try_new(capacity::Count::new(1)))
         .expect("one shared slot must allocate");
     let first = (slab.vacancy()).expect("the empty slab must reserve its first value");
     let first = first.insert(1);
@@ -359,7 +362,7 @@ fn shared_transactions() {
 #[test]
 fn shared_reuse() {
     let slab =
-        Storage::<u32, Generation<6>>::try_new(Count::new(2)).expect("two shared slots must fit");
+        Slots::<u32, Generation<6>>::try_new(Count::new(2)).expect("two shared slots must fit");
     let first = (slab.vacancy_at(0).map(|vacant| vacant.insert(1)))
         .expect("the empty shared slab must admit its first value");
     let entry = slab.try_entry(first);
@@ -496,7 +499,9 @@ fn advances_past_retired() {
     let slab =
         slab::Store::<u32, Short, 3, 1, Interior>::try_new(Count::new(2)).expect("two cell slots");
     let [first, second, _] = [1, 2, 3].map(|value| {
-        let key = slab.vacancy().expect("recyclable slot").insert(value);
+        let key = slab::raw::Vacant::try_from(&slab)
+            .expect("recyclable slot")
+            .insert(value);
         assert_eq!(key.generation().get(), value);
         let entry = slab.entry(key.parts()).expect("live slot");
         let observed = *entry.get();
@@ -508,7 +513,7 @@ fn advances_past_retired() {
     assert!(slab.entry(first.parts()).is_none());
     assert!(slab.entry(second.parts()).is_none());
     assert_eq!(
-        slab.vacancy()
+        slab::raw::Vacant::try_from(&slab)
             .expect("retiring cell slot zero leaves slot one available")
             .insert(4)
             .index(),

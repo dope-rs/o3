@@ -14,6 +14,19 @@ impl State<u32> {
     pub(in crate::depot::queue::ring) const fn count(self) -> capacity::Count {
         capacity::Count::new(self.len)
     }
+
+    // SAFETY: self owns an initialized front. The destination tail is that slot or a vacancy.
+    pub(super) unsafe fn transfer<T>(&mut self, to: &mut Self, storage: &super::Storage<T>) {
+        if to.is_empty() {
+            to.head = self.head;
+        }
+        let capacity = storage.extent().get();
+        let src = unsafe { self.pop_front(capacity) };
+        let dst = unsafe { to.push::<false>(capacity) };
+        if src != dst {
+            unsafe { storage.at(src).copy_to_nonoverlapping(storage.at(dst), 1) };
+        }
+    }
 }
 
 impl<W: depot::raw::Word> State<W> {
