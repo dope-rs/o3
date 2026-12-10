@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{num::NonZero, ops::ControlFlow};
+use std::{mem::MaybeUninit, num::NonZero, ops::ControlFlow};
 
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::buffer::{
@@ -10,6 +10,7 @@ use o3::buffer::{
     segments::{self, raw::Data, scatter},
     storage,
 };
+use o3::mem::slot::raw::Vacant;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -32,7 +33,7 @@ fn retains_one_backing() -> Result<(), &'static str> {
     assert_eq!(source.count().get(), 3);
     assert_eq!(source.resident(), page.resident());
     assert_eq!(
-        source.charge(),
+        *source.write_charge(&mut MaybeUninit::uninit()),
         buffer::hold::Charge::from_commit(5, page.resident(), 1)
     );
     assert!(source.into_iter().eq([b"ab".as_slice(), b"cd", b"f"]));
@@ -53,7 +54,7 @@ fn retains_one_backing() -> Result<(), &'static str> {
         let source = retained.as_ref().ok_or("remaining ranges")?;
         assert!(source.into_iter().flatten().eq(expected));
         assert_eq!(
-            source.charge(),
+            *source.write_charge(&mut MaybeUninit::uninit()),
             buffer::hold::Charge::from_commit(expected.len(), 8, 1)
         );
     }
@@ -80,12 +81,21 @@ fn retains_after_rejection() -> Result<(), &'static str> {
     assert!(matches!(error, o3::alloc::Error::Exhausted));
     assert_eq!(owner.as_ref().as_ptr(), address);
     assert_eq!(owner.as_ref(), b"head_ab__cde_tail");
+    let expected = hold::Charge::from_commit(5, owner.resident(), 1);
     let retained = hold::raw::Set::try_new(owner, &spans, 5)
         .map_err(|_| "retry ranges")?
         .try_retain()
         .map_err(|_| "retry owner")?
         .ok_or("nonempty retry")?;
     assert!((&retained).into_iter().flatten().eq(b"abcde"));
+    let mut total = hold::Charge::default();
+    let ((), activity) = Tracker::counts(|| {
+        let mut place = MaybeUninit::uninit();
+        // SAFETY: this sole live owner contributes exactly its admitted charge to an empty total.
+        unsafe { Data::release(Vacant::new(&mut place).insert(retained), &mut total) };
+    });
+    assert_eq!(total, expected);
+    assert_eq!(activity, [0, 2]);
     Ok(())
 }
 
@@ -108,6 +118,11 @@ fn moves_inline() -> Result<(), &'static str> {
             Some(source) => {
                 assert_eq!(source.contiguous(), Some(expected));
                 assert_eq!(source.front().as_ref().as_ptr(), address.wrapping_add(1));
+                // SAFETY: the selected two-byte range is unchanged and offset one is inside it.
+                let cursor = unsafe { source.resume(&mut scatter::raw::Position::new(), 1) };
+                assert_eq!(cursor.remaining(), 1);
+                assert_eq!(cursor.chunk(), b"b");
+                assert_eq!(cursor.chunk().as_ptr(), address.wrapping_add(2));
             }
             None => assert!(expected.is_empty()),
         }
@@ -164,6 +179,79 @@ fn returns_rejected_owner() -> Result<(), &'static str> {
     }
     assert!(source.is_none());
     Ok(())
+}
+
+#[test]
+fn extends_live_descriptor() {
+    use o3::depot::capacity::Shortage;
+    use segments::raw::{Header, Key};
+
+    let pool = Header::try_new(segments::Plan {
+        segments: 6,
+        chains: 1,
+    })
+    .expect("pool");
+    let [mut chain, mut single] = [Key::EMPTY, Key::EMPTY];
+    for (key, bytes) in [(&mut chain, b"abcd".as_slice()), (&mut single, b"e")] {
+        for byte in bytes.chunks(1) {
+            let owner =
+                storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(byte))
+                    .expect("byte owner");
+            // SAFETY: these are separate final keys in this pool and no loan survives.
+            unsafe { key.try_insert(pool.get(), owner) }.expect("append");
+        }
+    }
+    let owner = storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(
+        b"f".as_slice(),
+    ))
+    .expect("byte owner");
+    // SAFETY: single still solely owns its original node.
+    let Err(rejected) = (unsafe { single.try_insert(pool.get(), owner) }) else {
+        unreachable!("capacity")
+    };
+    let (owner, error) = rejected.into_parts();
+    assert_eq!(
+        error,
+        segments::Error::ChainCapacity(Shortage {
+            requested: NonZero::<usize>::MIN,
+            available: 0,
+        })
+    );
+    // SAFETY: both cuts hold the sole partition and no byte loans remain.
+    let mut data = unsafe { chain.try_take(pool.get(), 4) }
+        .expect("take full partition")
+        .expect("nonempty partition");
+    let cut = unsafe { data.cut::<0>(NonZero::<usize>::MIN.saturating_add(1)) };
+    assert_eq!(cut.write(&mut MaybeUninit::uninit()), Err(error));
+    unsafe { chain.try_append::<0, _>(pool.get(), data) }.expect("restore original partition");
+
+    // SAFETY: chain solely owns its restored partition and no byte loans remain.
+    let mut prefix = unsafe { chain.try_take(pool.get(), 3) }
+        .expect("reuse the descriptor for the prefix")
+        .expect("nonempty prefix");
+    let mut head = MaybeUninit::uninit();
+    // SAFETY: the three-byte prefix owns its pooled partition, and two bytes form a proper cut.
+    unsafe { prefix.cut::<0>(NonZero::<usize>::MIN.saturating_add(1)) }
+        .write(&mut head)
+        .expect("reuse the descriptor for the cut");
+    let head = unsafe { head.assume_init() };
+    assert!((&head).into_iter().flatten().eq(b"ab"));
+    assert_eq!(prefix.contiguous(), Some(b"c".as_slice()));
+    assert_eq!(
+        unsafe { pool.get().contiguous(&chain) },
+        Some(b"d".as_slice())
+    );
+    drop(head);
+    unsafe { chain.clear(pool.get()) };
+    // SAFETY: the failed admission preserved single and its separate source owner.
+    unsafe { single.try_insert(pool.get(), owner) }.expect("retry");
+    assert_eq!(unsafe { pool.get().len(&single) }, 2);
+    let data = unsafe { single.try_take(pool.get(), 2) }
+        .expect("take both runs")
+        .expect("nonempty partition");
+    assert!((&data).into_iter().flatten().eq(b"ef"));
+    drop(data);
+    assert!(pool.get().available() == pool.get().capacity());
 }
 
 #[test]

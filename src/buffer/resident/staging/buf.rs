@@ -3,7 +3,6 @@ use std::{mem::MaybeUninit, num, ptr};
 use crate::{
     buffer,
     buffer::{
-        bytes::window,
         pool,
         pool::owners,
         resident,
@@ -76,7 +75,7 @@ impl<'d> Buf<'d> {
         }
         consume::Error::check(1, self.plan().ceiling().get() as usize - len)
             .map_err(reserve::Error::Capacity)?;
-        let target = self.growth(
+        let target = self.pool.growth::<true>(
             num::NonZero::<u32>::MIN.saturating_add(len as u32),
             len as u32,
         );
@@ -98,15 +97,6 @@ impl<'d> Buf<'d> {
             self.clear();
         }
         result
-    }
-
-    fn growth(&self, target: num::NonZero<u32>, current: u32) -> num::NonZero<u32> {
-        let plan = self.pool.plan();
-        let warm = plan.warm();
-        let current = num::NonZero::new(current).map_or(warm, |current| warm.max(current));
-        window::Capacity::from(current)
-            .grow_to(target.into(), plan.ceiling().into())
-            .nonzero()
     }
 }
 
@@ -144,6 +134,7 @@ impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
                 } else {
                     None
                 };
+                let target = buf.pool.growth::<APPEND>(target, cursor.capacity().get());
                 let failure = |error| match source {
                     Some(source) => reserve::Error::Spill { source, error },
                     None => reserve::Error::Resident(error),
@@ -170,11 +161,7 @@ impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
             }
             State::Local(snapshot) => {
                 let result = if APPEND {
-                    buffer::raw::Window::try_staged(Reserve {
-                        buf: (snapshot, &mut buf.head),
-                        target,
-                        source: src,
-                    })
+                    snapshot.try_staged(&mut buf.head, target, src, &buf.pool)
                 } else {
                     buffer::raw::Window::try_reserve(Reserve {
                         buf: (snapshot, &mut buf.head),
@@ -190,7 +177,7 @@ impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
             State::Cold(seed) => {
                 let next = buffer::raw::Window::from_staged(Reserve {
                     buf: *seed,
-                    target,
+                    target: buf.pool.growth::<APPEND>(target, 0),
                     source: (&[][..], src),
                 })
                 .map_err(resident::AllocError::from)
@@ -200,16 +187,13 @@ impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
             }
             State::Empty => {
                 let next = if target <= buf.pool.plan().warm()
-                    && let Some(cursor) = pool::Pool::staged(Reserve {
-                        buf: buf.pool.warm(),
-                        target,
-                        source: &src,
-                    }) {
+                    && let Some(cursor) = buf.pool.warm().staged(&src)
+                {
                     State::Warm(cursor)
                 } else {
                     State::try_fresh(Reserve {
                         buf: &buf.pool,
-                        target,
+                        target: buf.pool.growth::<APPEND>(target, 0),
                         source: (&[][..], src),
                     })
                     .map_err(reserve::Error::Resident)?
@@ -249,13 +233,9 @@ impl Buf<'_> {
         let Some(add) = num::NonZero::new(source.len()) else {
             return Ok(());
         };
-        let target = self.growth(
-            num::NonZero::<u32>::MIN.saturating_add((add.get() + len - 1) as u32),
-            self.backing.capacity() as u32,
-        );
         Reserve {
             buf: self,
-            target,
+            target: num::NonZero::<u32>::MIN.saturating_add((add.get() + len - 1) as u32),
             source,
         }
         .try_commit::<true>()
@@ -291,33 +271,41 @@ impl AsRef<[u8]> for Buf<'_> {
 
 impl Consume for Buf<'_> {
     fn remaining(&self) -> usize {
-        self.backing.len() - self.head as usize
+        (self.backing.len() - self.head) as usize
     }
 
     fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        buffer::raw::Input::try_new(self, amount).map(Self::advance)
+        let len = self.remaining();
+        consume::Error::check(amount, len)?;
+        self.advance::<true>(amount as u32, len as u32);
+        Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
-        let selected = buffer::raw::Input::new(self, max);
-        let amount = *selected.as_parts().1;
-        Self::advance(selected);
+        let len = self.remaining();
+        let amount = max.min(len);
+        self.advance::<true>(amount as u32, len as u32);
         amount
     }
 }
 
 impl Buf<'_> {
-    fn advance(prefix: buffer::raw::Input<&mut Self, usize>) {
-        let (buf, amount) = prefix.into_parts();
+    fn advance<const MEASURED: bool>(&mut self, amount: u32, len: u32) {
         if amount == 0 {
             return;
         }
-        buf.head += amount as u32;
-        if let State::Local(state) = &buf.backing
-            && buf.head == state.len()
+        let head = self.head + amount;
+        if let State::Local(state) = &self.backing
+            && if MEASURED {
+                amount == len
+            } else {
+                head == state.len()
+            }
         {
-            buf.backing = State::Cold(state.buf.get().seed());
-            buf.head = 0;
+            self.backing = State::Cold(state.buf.get().seed());
+            self.head = 0;
+        } else {
+            self.head = head;
         }
     }
 }
@@ -325,7 +313,8 @@ impl Buf<'_> {
 // SAFETY: Buf retains the source and cursor validated by this exclusive branded prefix.
 unsafe impl buffer::raw::Consume for Buf<'_> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, Prefix<MAX>>) {
-        Self::advance(buffer::raw::Input::from(prefix));
+        let (source, prefix) = prefix.into_parts();
+        source.advance::<false>(prefix.count().get(), 0);
     }
 }
 
@@ -372,11 +361,11 @@ impl<'d> State<'d> {
 }
 
 impl State<'_> {
-    fn len(&self) -> usize {
+    fn len(&self) -> u32 {
         match self {
             Self::Empty | Self::Cold(_) => 0,
-            Self::Warm(cursor) | Self::Accounted(cursor) => cursor.len(),
-            Self::Local(state) => state.len() as usize,
+            Self::Warm(cursor) | Self::Accounted(cursor) => cursor.len() as u32,
+            Self::Local(state) => state.len(),
         }
     }
 

@@ -86,7 +86,7 @@ unsafe impl native::raw::Context for Native {
         NonZero::<u32>::MIN.saturating_add(3)
     }
 
-    fn buffer_ptr(&self, bid: u16) -> *mut u8 {
+    fn buffer_ptr(&self, bid: u16, _: NonZero<u32>) -> *mut u8 {
         UnsafeCell::raw_get(self.0.as_ptr().wrapping_add(usize::from(bid))).cast()
     }
 }

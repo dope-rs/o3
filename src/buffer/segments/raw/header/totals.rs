@@ -20,6 +20,36 @@ pub(in crate::buffer::segments::raw) struct Totals<L = ()> {
     pub(in crate::buffer::segments::raw) resident: usize,
 }
 
+impl From<Totals<NonZero<u32>>> for NonZero<usize> {
+    fn from(totals: Totals<NonZero<u32>>) -> Self {
+        totals.len
+    }
+}
+
+impl From<Totals<NonZero<u32>>> for NonZero<u32> {
+    fn from(totals: Totals<NonZero<u32>>) -> Self {
+        totals.logical
+    }
+}
+
+impl From<Totals<NonZero<u32>>> for usize {
+    fn from(totals: Totals<NonZero<u32>>) -> Self {
+        totals.resident
+    }
+}
+
+impl From<Totals<NonZero<u32>>> for (NonZero<u32>, NonZero<u32>) {
+    fn from(totals: Totals<NonZero<u32>>) -> Self {
+        (totals.logical, totals.nodes)
+    }
+}
+
+impl From<Totals<NonZero<u32>>> for (usize, NonZero<u32>, NonZero<u32>) {
+    fn from(totals: Totals<NonZero<u32>>) -> Self {
+        (totals.resident, totals.logical, totals.nodes)
+    }
+}
+
 pub(in crate::buffer::segments::raw) trait Logical: Copy {
     fn counts(
         left: &Totals<Self>,

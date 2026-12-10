@@ -2,22 +2,93 @@ use std::{
     borrow::BorrowMut,
     marker,
     mem::{self, MaybeUninit},
-    num::NonZero,
     ptr, slice,
 };
 
 use crate::buffer::{
-    self, storage, write,
+    self,
+    pool::{Span, owners::Plain},
+    storage, write,
     write::{consume, edit},
 };
 
 mod commit;
+mod cursor;
 mod init;
 mod sink;
 mod spare;
 mod spareext;
 
+pub use cursor::Cursor;
+pub(in crate::buffer) use spare::Capacity;
 pub use spare::Spare;
+
+/// # Safety
+/// The complete sequence of writes fits within `limit()` for this unchanged source.
+/// `write_bound` initializes the returned prefix of the exclusive target within that limit.
+pub unsafe trait Bounded: Sized {
+    fn limit(&self) -> usize;
+
+    fn write<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error>;
+
+    /// # Safety
+    /// The exclusive target has space for this unchanged source's limit. Returns the initialized prefix length.
+    unsafe fn write_bound(&self, target: &mut [MaybeUninit<u8>]) -> usize {
+        let start = target.as_mut_ptr().cast();
+        // SAFETY: the source contract bounds all writes within this admitted target.
+        let mut cursor = unsafe { Cursor::new(target) };
+        let Ok(()) = self.write(&mut cursor);
+        // SAFETY: the bounded source advanced only within the admitted target.
+        unsafe { cursor.0.offset_from_unsigned(start) }
+    }
+}
+
+#[must_use = "commit the initialized header and body together"]
+pub struct Header<'a, const N: usize> {
+    head: &'a mut [MaybeUninit<u8>; N],
+    body: &'a mut [MaybeUninit<u8>],
+    target: &'a mut u32,
+    len: u32,
+}
+
+impl<'a, const N: usize> Header<'a, N> {
+    pub fn try_new(out: &'a mut Spare<'_>) -> Result<Self, consume::Error> {
+        consume::Error::check(N, out.remaining())?;
+        // SAFETY: the preceding admission covers the header in this same spare.
+        Ok(unsafe { Self::new(out) })
+    }
+
+    /// # Safety
+    /// The caller has admitted `N` bytes in this writer's remaining suffix.
+    pub unsafe fn new(out: &'a mut Spare<'_>) -> Self {
+        let (target, bytes) = buffer::raw::Exclusive::spare_parts(out);
+        // SAFETY: admission supplies the fixed initialized-or-uninitialized header width.
+        let (head, body) = unsafe { bytes.split_at_mut_unchecked(N) };
+        // SAFETY: head has exactly N elements and retains their exclusive loan.
+        let head = unsafe { &mut *head.as_mut_ptr().cast() };
+        Self {
+            head,
+            body,
+            target,
+            len: 0,
+        }
+    }
+
+    pub fn spare(&mut self) -> Spare<'_> {
+        // SAFETY: the private count advances only over writes into this same body.
+        unsafe {
+            Spare::from_parts(
+                self.body.get_unchecked_mut(self.len as usize..),
+                &mut self.len,
+            )
+        }
+    }
+
+    pub fn commit(self, bytes: [u8; N]) {
+        self.head.write_copy_of_slice(&bytes);
+        *self.target += N as u32 + self.len;
+    }
+}
 
 /// # Safety
 /// The count and disjoint spare belong to one exclusive owner. Their sum fits Len.
@@ -56,7 +127,7 @@ impl<'a, N: buffer::raw::Length> Slice<'a, &'a mut N, N> {
     }
 }
 
-impl<'a, L, N> Slice<'a, L, N> {
+impl<L, N> Slice<'_, L, N> {
     fn new_parts(base: ptr::NonNull<u8>, len: L, capacity: usize) -> Self {
         Self {
             base,
@@ -86,29 +157,6 @@ impl<'a, L: BorrowMut<N>, N: buffer::raw::Length> Slice<'a, L, N> {
         consume::Error::check(required, room)?;
         self.capacity = used + required;
         Ok(self)
-    }
-
-    /// # Safety
-    /// The last `width` bytes are initialized and `len` fits the unchanged suffix.
-    pub unsafe fn repeat(&mut self, width: NonZero<usize>, len: usize) {
-        let old = self.len();
-        let start = old - width.get();
-        let end = old + len;
-        let mut written = old;
-        while written < end {
-            let copied = (written - start).min(end - written);
-            // SAFETY: the initialized source and its unwritten suffix are disjoint;
-            // both remain inside this writer's admitted exclusive range.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.base.as_ptr().add(start),
-                    self.base.as_ptr().add(written),
-                    copied,
-                );
-            }
-            written += copied;
-        }
-        *self.len.borrow_mut() = N::from_usize(end);
     }
 
     /// # Safety
@@ -145,6 +193,20 @@ impl<'a, L: BorrowMut<N>, N: buffer::raw::Length> Slice<'a, L, N> {
     /// Succeeds only after the complete original output slice was written.
     pub fn try_complete(self) -> Result<(), consume::Error> {
         consume::Error::check(self.capacity, self.len())
+    }
+
+    pub fn try_fill(&mut self, source: impl buffer::raw::Initializer) -> Option<usize> {
+        // SAFETY: only a successful full initialization advances this writer.
+        let (count, suffix) = unsafe { self.spare_parts() };
+        let added = source.len();
+        if added != suffix.len() {
+            return None;
+        }
+        // SAFETY: the stable initializer length equals the exclusive suffix.
+        unsafe { source.initialize(suffix) };
+        let end = N::into_usize(*count) + added;
+        *count = N::from_usize(end);
+        Some(end)
     }
 
     /// Stages adjacent head and body regions without advancing this writer.
@@ -212,12 +274,6 @@ pub struct Split<'writer, 'target, L = usize, N = usize> {
 }
 
 impl<L: BorrowMut<N>, N: buffer::raw::Length> Split<'_, '_, L, N> {
-    pub fn head(&mut self) -> Slice<'_, &mut usize> {
-        // SAFETY: admission retained this parent's entire unpublished suffix.
-        let base = unsafe { self.parent.base.add(self.parent.len()) };
-        Slice::new_parts(base, &mut self.head_len, self.head)
-    }
-
     pub fn body(&mut self) -> Slice<'_, &mut usize> {
         // SAFETY: the admitted head separates this body's exact disjoint region.
         let base = unsafe { self.parent.base.add(self.parent.len() + self.head) };
@@ -250,21 +306,6 @@ pub(in crate::buffer) unsafe fn try_append<L: buffer::raw::Length, const N: usiz
     let added = consume::Error::checked_end(0, out.len(), &slices)?;
     // SAFETY: admission checked every stable fragment before the first copy.
     unsafe { copy((len, out), &slices, added) };
-    Ok(())
-}
-
-pub(super) fn initialize<W: Writer, I: buffer::raw::Initializer>(
-    writer: &mut W,
-    source: I,
-) -> Result<(), consume::Error> {
-    use buffer::raw::Length;
-
-    let (len, out) = writer.parts();
-    let added = source.len();
-    consume::Error::check(added, out.len())?;
-    // SAFETY: this writer owns the admitted, disjoint suffix and its initialized count.
-    unsafe { source.initialize(out.get_unchecked_mut(..added)) };
-    *len = W::Len::from_usize(len.into_usize() + added);
     Ok(())
 }
 
@@ -308,6 +349,19 @@ unsafe impl<P: buffer::raw::Policy> Writer for storage::Owned<P> {
         buffer::raw::Exclusive::spare_parts(self)
     }
 }
+
+// SAFETY: the writable plain slot uniquely retains its length and spare bytes.
+unsafe impl<L, M> Writer for Span<Plain<L>, M>
+where
+    Plain<L>: buffer::raw::Backing,
+{
+    type Len = u32;
+
+    fn parts(&mut self) -> (&mut u32, &mut [MaybeUninit<u8>]) {
+        buffer::raw::Exclusive::spare_parts(self)
+    }
+}
+
 /// # Safety
 /// Exclusively retain `len` initialized bytes beyond the unchanged vector length, within capacity.
 unsafe fn publish_suffix(out: &mut Vec<u8>, len: usize) -> &mut [u8] {
@@ -344,54 +398,29 @@ pub(in crate::buffer::write) fn suffix_mut(append: write::Append<'_>) -> &mut [u
 }
 
 pub(in crate::buffer::write) fn commit<L: buffer::raw::Length>(
-    stage: write::Staged<&mut Vec<u8>, L>,
+    stage: write::Staged<'_, L>,
 ) -> &mut [u8] {
     // SAFETY: the consumed reservation retains the complete initialized stage.
     unsafe { publish_suffix(stage.out, stage.len.into_usize()) }
 }
 
-pub(in crate::buffer::write) fn finish<L: buffer::raw::Length>(
-    mut stage: write::Staged<Vec<u8>, L>,
-) -> Vec<u8> {
-    // SAFETY: the owned stage retains its unpublished initialized prefix.
-    unsafe { publish_suffix(&mut stage.out, stage.len.into_usize()) };
-    stage.out
-}
-
-pub(in crate::buffer::write) fn staged_bytes<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length>(
-    stage: &mut write::Staged<B, L>,
-) -> &mut [u8] {
-    let vec = stage.out.borrow_mut();
-    // SAFETY: the stage alone retains and initializes this suffix.
-    unsafe {
-        vec.spare_capacity_mut()
-            .get_unchecked_mut(..stage.len.into_usize())
-            .assume_init_mut()
-    }
-}
-
 // SAFETY: the vector is exclusively reserved, with unpublished writes counted in L.
-unsafe impl<B: BorrowMut<Vec<u8>>, L: buffer::raw::Length> Writer for write::Staged<B, L> {
+unsafe impl<L: buffer::raw::Length> Writer for write::Staged<'_, L> {
     type Len = L;
 
     fn parts(&mut self) -> (&mut L, &mut [MaybeUninit<u8>]) {
         let used = self.len.into_usize();
         let limit = self.capacity.into_usize();
         // SAFETY: staged progress never exceeds the admitted suffix of this vector.
-        let spare = unsafe {
-            self.out
-                .borrow_mut()
-                .spare_capacity_mut()
-                .get_unchecked_mut(used..limit)
-        };
+        let spare = unsafe { self.out.spare_capacity_mut().get_unchecked_mut(used..limit) };
         (&mut self.len, spare)
     }
 }
 // SAFETY: the vector's unchanged length selects the stage's exclusive suffix;
 // its staged count advances only after these exact bytes are initialized.
-unsafe impl<B: BorrowMut<Vec<u8>>> buffer::raw::Prefix for write::Staged<B, u32> {
+unsafe impl buffer::raw::Prefix for write::Staged<'_, u32> {
     fn prefix(&self) -> (*mut MaybeUninit<u8>, u32) {
-        let out: &Vec<u8> = self.out.borrow();
+        let out: &Vec<u8> = self.out;
         (
             out.as_ptr().wrapping_add(out.len()).cast_mut().cast(),
             self.len,
@@ -401,9 +430,9 @@ unsafe impl<B: BorrowMut<Vec<u8>>> buffer::raw::Prefix for write::Staged<B, u32>
 
 // SAFETY: the retained vector cannot grow or publish during this stage. Its
 // admitted suffix is exclusive, isize-bounded and disjoint from the staged count.
-unsafe impl<B: BorrowMut<Vec<u8>>> buffer::raw::Exclusive for write::Staged<B, u32> {
+unsafe impl buffer::raw::Exclusive for write::Staged<'_, u32> {
     fn as_mut_ptr(&mut self) -> *mut MaybeUninit<u8> {
-        self.out.borrow_mut().spare_capacity_mut().as_mut_ptr()
+        self.out.spare_capacity_mut().as_mut_ptr()
     }
 
     fn len_mut(&mut self) -> &mut u32 {

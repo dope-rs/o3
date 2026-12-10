@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{array, num::NonZero};
+use std::{array, iter, num::NonZero};
 
 use common::buffer::domain::Capacity;
 use common::{alloc::system::Tracker, buffer::pool::Reentrant};
@@ -106,7 +106,6 @@ fn zero_slots_stays_empty() {
     let lease = result.expect("an empty pool acquisition must require no allocation");
     assert!(lease.is_none());
     Tracker::assert_idle(|| {
-        assert_eq!(pool.available(), 0);
         assert!(pool.is_full());
         assert!(pool.try_borrow().expect("empty borrowed pool").is_none());
     });
@@ -166,11 +165,10 @@ fn commits_exact_source() {
             let prefix = target.try_append(b"ab").expect("initial prefix");
             prefix.commit();
             let pointer = target.as_slice().as_ptr();
-            let source = buffer::raw::Slices::try_new([b"cd".as_slice(), b"", b"efgh"])
-                .expect("bounded copy source")
-                .expect("nonempty copy source");
-            assert_eq!(source.len().get(), 6);
-            let owner = target.try_copy(source).expect("complete copy fits");
+            pool::Append::try_prefixed(&mut target, [], [b"cd".as_slice(), b"", b"efgh"])
+                .expect("complete copy fits")
+                .commit();
+            let owner = target.freeze();
             assert_eq!(owner.as_ref(), b"abcdefgh");
             assert_eq!(owner.as_ref().as_ptr(), pointer);
             assert_eq!(pool.available(), 0);
@@ -186,12 +184,13 @@ fn rejects_short_tail() {
     let mut target = pool.acquire().expect("free copy slot");
     let prefix = target.try_append(b"ab").expect("initial prefix");
     prefix.commit();
-    let source = buffer::raw::Slices::try_new([b"1234567".as_slice()])
-        .expect("bounded copy source")
-        .expect("nonempty copy source");
-    let (result, activity) = Tracker::usage(|| target.try_copy(source));
+    let (result, activity) = Tracker::usage(|| {
+        pool::Append::try_prefixed(&mut target, [], [b"1234567".as_slice()]).map(|_| ())
+    });
     Capacity(6).rejects(result, 7);
     assert_eq!(activity, (0, 0));
+    assert_eq!(target.as_slice(), b"ab");
+    drop(target);
     assert_eq!(pool.available(), 1);
 }
 
@@ -287,9 +286,11 @@ fn rechecks_reentry() {
         observed.expect("shared observer");
         let second = second.expect("allocation").expect("reentrant group");
         assert_eq!((activity.allocations, activity.deallocations), (2, 1));
-        assert_eq!(growing.available(), 0);
+        assert!(growing.is_full());
         drop((first, second));
-        assert_eq!(growing.available(), 2);
+        let free =
+            iter::from_fn(|| growing.try_borrow().expect("released slot")).collect::<Vec<_>>();
+        assert_eq!(free.len(), 2);
     });
     REENTRANT.with_borrow_mut(|owner| drop(owner.take()));
 }
@@ -299,7 +300,7 @@ fn borrows_across_growth() {
     let plan = pool::Layout::new(5, 8).expect("five bounded slots");
     let warm = NonZero::new(2).expect("two warm slots");
     let growing = pool::Growing::try_warm(plan, warm).expect("warm pool");
-    assert_eq!(growing.available(), 5);
+    assert!(!growing.is_full());
     let warm = Tracker::begin();
     let mut span = growing
         .try_borrow()
@@ -317,7 +318,6 @@ fn borrows_across_growth() {
     let (failed, activity) = Tracker::activity(|| Tracker::fail_after(0, || growing.try_borrow()));
     assert!(matches!(failed, Err(alloc::Exhausted)));
     activity.assert_idle();
-    assert_eq!(growing.available(), 3);
     assert!(!growing.is_full());
     let third = growing.try_borrow().expect("first growth").expect("slot");
     let fourth = growing.try_borrow().expect("grown slot").expect("slot");
@@ -325,13 +325,12 @@ fn borrows_across_growth() {
         .try_borrow()
         .expect("bounded final growth")
         .expect("slot");
-    assert_eq!(growing.available(), 0);
     assert!(growing.is_full());
     assert!(growing.try_borrow().expect("logical exhaustion").is_none());
     assert_eq!(first.as_ref(), b"body");
     assert_eq!(first.as_ref().as_ptr(), pointer);
     drop(first);
-    assert_eq!(growing.available(), 0);
+    assert!(growing.is_full());
     assert_eq!(clone.as_ref(), b"body");
     drop(clone);
     assert!(!growing.is_full());
@@ -341,10 +340,11 @@ fn borrows_across_growth() {
             .expect("released warm slot")
             .expect("slot");
         assert_eq!(span.as_slice().as_ptr(), pointer);
-        assert_eq!(growing.available(), 0);
+        assert!(growing.is_full());
     });
     drop((second, third, fourth, fifth));
-    assert_eq!(growing.available(), 5);
+    let free = iter::from_fn(|| growing.try_borrow().expect("released slot")).collect::<Vec<_>>();
+    assert_eq!(free.len(), 5);
 }
 
 #[test]

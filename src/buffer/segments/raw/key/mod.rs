@@ -17,8 +17,7 @@ mod chain;
 mod links;
 mod state;
 use chain::{grow_converted, grow_inline, grow_pair, promote_inline};
-use links::{admit, append_input, append_links, initial_pair};
-use links::{insert_one, move_owner, try_existing};
+use links::{append_input, append_one, initial_pair, insert_one, move_owner, try_existing};
 pub(super) use state::State;
 
 /// Portable tagged index for Empty, Single, and Multi states.
@@ -32,6 +31,15 @@ pub(super) enum Occupied {
     Multi(linked::raw::Index),
 }
 impl Occupied {
+    /// # Safety
+    /// This index names a live partition in the original root.
+    pub(super) unsafe fn len(&self, root: &super::Plain<'_>) -> NonZero<usize> {
+        match *self {
+            Self::Single(index) => unsafe { root.nodes.value(index) }.len(),
+            Self::Multi(index) => unsafe { root.rows.value(index) }.totals.len,
+        }
+    }
+
     pub(super) unsafe fn head<T, L>(&self, root: &super::Header<T, L>) -> linked::raw::Index {
         match *self {
             Occupied::Single(index) => index,
@@ -152,13 +160,16 @@ impl Key {
         amount: usize,
     ) -> Result<Option<super::Data<'d, (), Infallible>>, segments::Error> {
         let key = self;
-        let whole = unsafe { pool.len(key) };
-        consume::Error::check(amount, whole).map_err(segments::Error::Boundary)?;
         let Some(amount) = NonZero::new(amount) else {
             return Ok(None);
         };
+        let old = key
+            .state()
+            .ok_or(segments::Error::Boundary(consume::Error::empty(amount)))?;
+        let whole = unsafe { old.len(pool) }.get();
+        consume::Error::check(amount.get(), whole).map_err(segments::Error::Boundary)?;
         if amount.get() == whole {
-            let state = match unsafe { key.occupied() } {
+            let state = match old {
                 Occupied::Single(index) => {
                     let owner = unsafe { pool.nodes.take::<_, true>(index) };
                     *key = Key::EMPTY;
@@ -172,7 +183,7 @@ impl Key {
             };
             return Ok(Some(super::Data { state }));
         }
-        let (selected, []) = unsafe { super::Selection::new::<0>(pool, key, amount) };
+        let (selected, []) = unsafe { super::Selection::new::<0>(pool, old, amount) };
         let cut = selected.boundary.map(super::Boundary::retain).transpose()?;
         if selected.prefix.total.nodes.get() == 1 {
             let owner = match cut {
@@ -185,131 +196,120 @@ impl Key {
             }));
         }
         let root = pool.try_hold().map_err(segments::Error::Retain)?;
-        pool.nodes
-            .check(capacity::Count::new(u32::from(cut.is_some())))
-            .map_err(segments::Error::SegmentCapacity)?;
-        let donor = if selected.prefix.rest.get() == 1 {
-            unsafe { key.occupied() }.row()
-        } else {
-            None
-        };
-        if donor.is_none() {
-            pool.rows
-                .check(capacity::Count::new(1))
-                .map_err(segments::Error::ChainCapacity)?;
-        }
+        let donor = (selected.prefix.rest.get() == 1).then_some(selected.prefix.row);
+        pool.admit(
+            capacity::Count::new(u32::from(cut.is_some())),
+            donor.is_none(),
+        )?;
         let split = unsafe { super::Split::insert(cut, pool) };
-        unsafe {
-            selected.prefix.suffix(pool, key, donor);
-        }
-        let key = unsafe { selected.prefix.publish(pool, split, donor) };
+        let key = unsafe { selected.prefix.partition(pool, key, split, donor) };
         Ok(Some(super::Data {
             state: super::State::Plain { root, key },
         }))
     }
 
     /// # Safety
-    /// key is the sole unchanged partition and whole is its exact length.
-    /// output.len() <= whole; output does not overlap the retained source bytes.
-    pub(super) unsafe fn copy_prefix<'d>(
+    /// This key solely owns its partition in the supplied root, with no outstanding loans.
+    pub unsafe fn try_consume<'d>(
         &mut self,
         pool: &super::Plain<'d>,
-        output: &mut [u8],
-        whole: usize,
-    ) {
-        let key = self;
-        let Some(amount) = NonZero::new(output.len()) else {
-            return;
+        amount: usize,
+    ) -> Result<(), consume::Error> {
+        let Some(amount) = NonZero::new(amount) else {
+            return Ok(());
         };
-        let original = unsafe { key.occupied() };
-        if amount.get() == whole {
-            unsafe { copy_whole(pool, key, original, output.as_mut_ptr()) };
-            return;
-        }
-        match original {
-            Occupied::Single(index) => {
-                let owner = unsafe { &mut *pool.nodes.value_ptr(index) };
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        owner.as_ref().as_ptr(),
-                        output.as_mut_ptr(),
-                        amount.get(),
-                    );
-                }
-                unsafe { storage::raw::consume(owner, amount) };
-            }
-            Occupied::Multi(index) => {
-                let row = unsafe { pool.rows.value(index) };
-                let first = row.links.head_raw();
-                let before = row.totals.nodes;
-                let mut next = first;
-                let mut last = linked::raw::Index::NONE;
-                let mut taken = 0;
-                let mut retained = 0;
-                let mut left = amount;
-                let boundary = loop {
-                    let owner = unsafe { pool.nodes.value(next) };
-                    let len = owner.len().get();
-                    let used = left.get().min(len);
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            owner.as_ref().as_ptr(),
-                            output.as_mut_ptr().add(amount.get() - left.get()),
-                            used,
-                        );
-                    }
-                    if left.get() < len {
-                        break Some(left);
-                    }
-                    taken += 1;
-                    retained += buffer::Residency::resident(owner);
-                    last = next;
-                    next = unsafe { pool.nodes.next(next) };
-                    match NonZero::new(left.get() - len) {
-                        Some(rest) => left = rest,
-                        None => break None,
-                    }
-                };
-                if let Some(boundary) = boundary {
-                    unsafe { storage::raw::consume(&mut *pool.nodes.value_ptr(next), boundary) };
-                }
-                let rest = unsafe { NonZero::new_unchecked(before.get() - taken) };
-                unsafe {
-                    super::Prefix::update(pool, key, next, rest, amount.get(), retained, None)
-                };
-                unsafe { super::Prefix::retire(&pool.nodes, first, last, taken) };
-            }
-        }
+        let key = self.state().ok_or(consume::Error::empty(amount))?;
+        let whole = unsafe { key.len(pool) }.get();
+        consume::Error::check(amount.get(), whole)?;
+        unsafe { self.retire(pool, key, amount, whole, []) };
+        Ok(())
     }
 
     /// # Safety
-    /// key is the sole unchanged partition, whole is its exact length, and amount <= whole.
-    pub unsafe fn consume<'d>(
+    /// The decoded key is the sole unchanged partition with 0 < amount <= its exact length.
+    /// Each destination is disjoint from the partition and writable for amount bytes.
+    pub(super) unsafe fn retire<'d, const N: usize>(
         &mut self,
         pool: &super::Plain<'d>,
+        key: Occupied,
         amount: NonZero<usize>,
         whole: usize,
+        output: [*mut u8; N],
     ) {
-        let key = self;
-        match unsafe { key.occupied() } {
+        let kept = whole - amount.get();
+        let index = match key {
             Occupied::Single(index) => {
-                if amount.get() == whole {
-                    unsafe { links::clear::<false, _, _>(pool, index) };
-                    *key = Key::EMPTY;
+                let owner = unsafe { &mut *pool.nodes.value_ptr(index) };
+                unsafe { copy(output, 0, owner, amount.get()) };
+                if kept == 0 {
+                    *self = Key::EMPTY;
+                    drop(unsafe { linked::raw::Live::detached(&pool.nodes, index) });
                 } else {
-                    unsafe { storage::raw::consume(&mut *pool.nodes.value_ptr(index), amount) };
+                    unsafe { storage::raw::consume(owner, amount) };
                 }
+                return;
             }
-            Occupied::Multi(index) => {
-                if amount.get() == whole {
-                    unsafe { links::clear::<true, _, _>(pool, index) };
-                    *key = Key::EMPTY;
-                } else {
-                    let (selected, []) = unsafe { super::Selection::new::<0>(pool, key, amount) };
-                    unsafe { selected.discard(pool, key) };
-                }
+            Occupied::Multi(index) => index,
+        };
+        let row = unsafe { &mut *pool.rows.value_ptr(index) };
+        let mut head = row.links.head_raw();
+        let Some(kept) = NonZero::new(kept) else {
+            *self = Key::EMPTY;
+            unsafe { drain_before(pool, head, linked::raw::Index::NONE, output) };
+            drop(unsafe { linked::raw::Live::detached(&pool.rows, index) });
+            return;
+        };
+        let mut owner = unsafe { &mut *pool.nodes.value_ptr(head) };
+        let mut len = owner.len().get();
+        if amount.get() < len {
+            unsafe {
+                copy(output, 0, owner, amount.get());
+                storage::raw::consume(owner, amount);
             }
+            row.totals.len = kept;
+            return;
         }
+        let tail = row.links.tail_raw();
+        let last = unsafe { &mut *pool.nodes.value_ptr(tail) };
+        let last_len = last.len().get();
+        if let Some(part) = last_len.checked_sub(kept.get()) {
+            if let Some(part) = NonZero::new(part) {
+                unsafe {
+                    copy(output, whole - last_len, last, part.get());
+                    storage::raw::consume(last, part);
+                }
+            }
+            *self = Key::single(tail);
+            drop(unsafe { linked::raw::Live::detached(&pool.rows, index) });
+            unsafe { drain_before(pool, head, tail, output) };
+            return;
+        }
+        let mut offset = 0;
+        let mut removed = 0;
+        let mut released = 0;
+        loop {
+            let left = amount.get() - offset;
+            unsafe { copy(output, offset, owner, left.min(len)) };
+            if left < len {
+                unsafe { storage::raw::consume(owner, NonZero::new_unchecked(left)) };
+                break;
+            }
+            let next = unsafe { pool.nodes.next(head) };
+            released += buffer::Residency::resident(owner);
+            removed += 1;
+            drop(unsafe { linked::raw::Live::detached(&pool.nodes, replace(&mut head, next)) });
+            if left == len {
+                break;
+            }
+            offset += len;
+            owner = unsafe { &mut *pool.nodes.value_ptr(head) };
+            len = owner.len().get();
+        }
+        // SAFETY: the suffix exceeds the last node's extent, so at least two nodes remain.
+        row.links = unsafe { ends::Exclusive::from_ends(head, tail) };
+        row.totals.nodes = unsafe { NonZero::new_unchecked(row.totals.nodes.get() - removed) };
+        row.totals.len = kept;
+        row.totals.resident -= released;
     }
 
     /// # Safety
@@ -345,21 +345,19 @@ impl Key {
     }
 
     /// # Safety
-    /// Keys are sole and disjoint in distinct roots; 0 < amount <= whole, the exact source length.
+    /// The occupied source and sole keys match distinct roots. A supplied prefix is proper.
     /// EDGE is zero for a retained root or one for an empty target and disjoint uninitialized edge.
     pub(super) unsafe fn try_move<'d, const EDGE: usize>(
         &mut self,
         pool: &super::Plain<'d>,
-        input: &super::Plain<'d>,
-        source: &mut Key,
-        amount: NonZero<usize>,
-        whole: usize,
+        origin: (&super::Plain<'d>, &mut Key, Occupied),
+        prefix: Option<NonZero<usize>>,
         slot: [&mut MaybeUninit<mem::raw::Owner<super::Plain<'d>>>; EDGE],
     ) -> Result<(), segments::Error> {
         let target = self;
         let left = target.state();
-        if amount.get() == whole {
-            let right = unsafe { source.occupied() };
+        let (input, source, right) = origin;
+        let Some(amount) = prefix else {
             let added = unsafe { input.totals(&right) };
             let total = match &left {
                 None => added,
@@ -378,25 +376,21 @@ impl Key {
             }?;
             *source = Key::EMPTY;
             return Ok(());
-        }
-        let (selected, []) = unsafe { super::Selection::new::<0>(input, source, amount) };
+        };
+        let (selected, []) = unsafe { super::Selection::new::<0>(input, right, amount) };
         let cut = selected.boundary.map(super::Boundary::retain).transpose()?;
         let total = match &left {
             None => selected.prefix.total,
             Some(left) => unsafe { pool.totals(left) }.try_join(selected.prefix.total)?,
         };
-        pool.nodes
-            .check(capacity::Count::new(selected.prefix.total.nodes.get()))
-            .map_err(segments::Error::SegmentCapacity)?;
         let donor = match left {
             Some(Occupied::Multi(index)) => Some(index),
             _ => None,
         };
-        if total.nodes.get() > 1 && donor.is_none() {
-            pool.rows
-                .check(capacity::Count::new(1))
-                .map_err(segments::Error::ChainCapacity)?;
-        }
+        pool.admit(
+            capacity::Count::new(selected.prefix.total.nodes.get()),
+            donor.is_none() && total.nodes.get() > 1,
+        )?;
         if const { EDGE != 0 } {
             slot[0].write(pool.try_hold().map_err(segments::Error::Retain)?);
         }
@@ -431,28 +425,30 @@ impl Key {
     }
 }
 
-unsafe fn copy_whole<'d>(
-    root: &super::Plain<'d>,
-    key: &mut super::Key,
-    original: super::Occupied,
-    mut output: *mut u8,
+unsafe fn copy<const N: usize>(
+    output: [*mut u8; N],
+    offset: usize,
+    owner: &super::Run<'_>,
+    amount: usize,
 ) {
-    *key = super::Key::EMPTY;
-    match original {
-        super::Occupied::Single(index) => {
-            let owner = unsafe { linked::raw::Live::detached(&root.nodes, index) };
-            let bytes = owner.get().as_ref();
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-        }
-        super::Occupied::Multi(index) => {
-            let row = unsafe { linked::raw::Live::detached(&root.rows, index) };
-            let nodes = unsafe { linked::raw::Drain::new(&root.nodes, row.get().links.head_raw()) };
-            for owner in nodes {
-                let bytes = owner.get().as_ref();
-                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-                output = unsafe { output.add(bytes.len()) };
-            }
-            drop(row);
-        }
+    for dst in output {
+        unsafe { ptr::copy_nonoverlapping(owner.as_ref().as_ptr(), dst.add(offset), amount) };
+    }
+}
+
+unsafe fn drain_before<const N: usize>(
+    pool: &super::Plain<'_>,
+    mut head: linked::raw::Index,
+    end: linked::raw::Index,
+    output: [*mut u8; N],
+) {
+    let mut offset = 0;
+    while head != end {
+        let node = unsafe { linked::raw::Live::detached(&pool.nodes, head) };
+        head = unsafe { pool.nodes.next(head) };
+        let owner = node.get();
+        let len = owner.len().get();
+        unsafe { copy(output, offset, owner, len) };
+        offset += len;
     }
 }

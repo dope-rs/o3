@@ -1,9 +1,9 @@
-use std::{cell, num::NonZero, ops, ptr, slice, str};
+use std::{cell, mem::MaybeUninit, num::NonZero, ops, ptr, slice, str};
 
 use crate::{
     buffer::{
         self, bytes, resident,
-        storage::{self, inline, range},
+        storage::{self, inline},
         write::consume,
     },
     mem,
@@ -17,6 +17,33 @@ mod tag;
 
 pub(in crate::buffer) use init::{Complete, Init};
 pub use tag::Tag;
+
+// SAFETY: the inline backing is fully initialized; exclusive access preserves its prefix.
+unsafe impl<const CAP: usize, L: buffer::raw::Length> buffer::raw::Target
+    for inline::Bytes<CAP, L>
+{
+    fn capacity(&self) -> usize {
+        CAP
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Self::truncate(self, len);
+    }
+
+    unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>] {
+        let (_, _, spare) = inline_parts(self);
+        // SAFETY: the spare is exclusive and MaybeUninit has the byte layout.
+        unsafe { slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), spare.len()) }
+    }
+
+    unsafe fn complete(&mut self, amount: usize) {
+        self.len = L::from_usize(self.len() + amount);
+    }
+
+    unsafe fn set_len(&mut self, len: usize) {
+        self.len = L::from_usize(len);
+    }
+}
 
 pub(super) fn inline_parts<const CAP: usize, L: buffer::raw::Length>(
     value: &mut inline::Bytes<CAP, L>,
@@ -87,16 +114,6 @@ pub(super) fn replace_inline<const CAP: usize, L: buffer::raw::Length, const N: 
 pub struct Extent(pub(super) ptr::NonNull<[u8]>);
 
 impl Extent {
-    pub(in crate::buffer) fn split<O: range::End, const N: usize>(
-        mut owner: storage::Shared<O>,
-    ) -> Result<([u8; N], storage::Shared<O>), consume::Error> {
-        let (&head, tail) = buffer::View::new(&owner).try_split::<N>()?;
-        let len = N + tail.len();
-        // SAFETY: the fixed split admitted this prefix of the same unchanged owner.
-        buffer::raw::Store::project(unsafe { buffer::raw::Input::from_parts(&mut owner, N..len) });
-        Ok((head, owner))
-    }
-
     pub(in crate::buffer) fn bytes<O>(owner: &storage::Shared<O>) -> &[u8] {
         // SAFETY: the owner's borrow retains these initialized immutable bytes.
         unsafe { owner.bytes.0.as_ref() }

@@ -2,36 +2,25 @@ pub mod common;
 
 use std::mem::MaybeUninit;
 
-use common::{alloc::system::Tracker, buffer::domain::Capacity};
+use common::{
+    alloc::system::Tracker,
+    buffer::{domain::Capacity, scatter::Pair},
+};
 use o3::buffer::{
     self, bytes, pool,
-    write::{self, Commit, Sink, consume::Consume},
+    write::{self, Commit, Init as _, Sink, consume::Consume},
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
-fn freeze_keeps_tail() {
-    let created = pool::Pool::try_new(1, 16);
-    let pool = created.expect("freeze pool must contain one sixteen-byte slot");
-    let mut buffer = (pool.cursor()).expect("one slot is available");
-    Sink::write_slice(&mut buffer, b"discardpayload")
-        .as_ref()
-        .expect("required fixture outcome");
-    let ptr = buffer.as_ref()[7..].as_ptr();
-    let consumed = buffer.try_consume(7);
-    consumed
-        .as_ref()
-        .expect("initialized discard prefix must be consumable");
-
-    {
-        let frozen = buffer.freeze();
-        assert_eq!(frozen.as_ref(), b"payload");
-        assert_eq!(frozen.as_ref().as_ptr(), ptr);
-        assert_eq!(pool.available(), 0);
-    }
-    assert_eq!(pool.available(), 1);
+fn publishes_bounded_write() {
+    let mut span = pool::Span::try_new(6).expect("slot");
+    span.try_init(b"x").expect("prefix");
+    span.bounded(Pair).expect("admitted bound");
+    Capacity(1).rejects(span.bounded(Pair), 5);
+    assert_eq!(span.as_ref(), b"xabcd");
 }
 
 #[test]
@@ -106,12 +95,21 @@ fn publishes_borrowed_input() {
         assert_eq!(spare.write(b"123456"), b"123456".len());
         Commit::commit(spare);
     }
-    {
-        let bytes = cursor.freeze();
-        assert_eq!(bytes.as_ref(), b"gh123456");
-        assert_eq!(pool.available(), 0);
-    }
+    assert_eq!(cursor.as_ref(), b"gh123456");
+    assert_eq!(pool.available(), 0);
+    drop(cursor);
     assert_eq!(pool.available(), 1);
+}
+
+#[test]
+fn replaces_fixed_slot() {
+    let layout = pool::Width::<8>::new(1).expect("layout");
+    let pool = pool::Pool::try_from(layout).expect("pool");
+    let mut cursor = pool.view().expect("free slot");
+    let mut spare = cursor.replace();
+    assert_eq!(spare.write(b"first"), 5);
+    assert_eq!(spare.write(b"next"), 3);
+    assert_eq!(spare.commit_slice(), b"firstnex");
 }
 
 #[test]
@@ -136,10 +134,10 @@ fn bounds_admitted_writes() {
         .map_err(|rejected| (rejected.1, rejected.2))
         .expect("five bytes fit the span's six-byte spare region");
     limit
-        .write_slices([b"g", b"hi"])
+        .write_framed(b"g", b"h", b"i")
         .as_ref()
         .expect("required fixture outcome");
-    Capacity(2).rejects(limit.write_slices([b"j", b"kl"]), 3);
+    Capacity(2).rejects(limit.write_framed(b"j", b"k", b"l"), 3);
     assert_eq!(limit.remaining(), 2);
     drop(pool);
     let (mut span, identity) = limit.into_parts();
@@ -151,37 +149,31 @@ fn bounds_admitted_writes() {
 
 #[test]
 fn admits_before_acquiring() {
-    use buffer::pool::{Error, Limit, Pool};
+    use buffer::pool::{Limit, Pool};
 
     let pool = (Pool::try_new(1, 8)).expect("the acquisition fixture must allocate");
-    let identity = String::from("delivery");
+    let name = String::from("delivery");
+    let identity = name.as_str();
     let origin = identity.as_ptr();
     let identity = {
         let held = (pool.cursor()).expect("the fixture owns a free slot");
         assert!(held.is_empty());
-        let result = Limit::try_acquire(&pool, 9, identity);
-        let error = result
+        let (identity, error) = Limit::try_bind(&pool, 9, identity)
             .err()
             .expect("capacity rejection must precede slot exhaustion");
-        let (identity, error) = match error {
-            (identity, Error::Capacity(error)) => Some((identity, error)),
-            _ => None,
-        }
-        .expect("capacity rejection must precede slot exhaustion");
         let (required, room) = error.into_parts();
         assert_eq!((required.get(), room), (9, 8));
-        let result = Limit::try_acquire(&pool, 8, identity);
-        let error = result.err().expect("the sole slot is still held");
-        let (identity,) = match error {
-            (identity, Error::Empty) => Some((identity,)),
-            _ => None,
-        }
-        .expect("the sole slot is still held");
+        let bound = Limit::try_bind(&pool, 8, identity).expect("the whole slot is admitted");
+        assert_eq!(bound.remaining(), 8);
+        assert!(bound.acquire().is_none(), "the sole slot is still held");
+        let (_, identity) = bound.into_parts();
         assert_eq!(identity.as_ptr(), origin);
         identity
     };
     {
-        let mut limit = (Limit::try_acquire(&pool, 5, identity))
+        let mut limit = Limit::try_bind(&pool, 5, identity)
+            .expect("five bytes are admitted")
+            .acquire()
             .expect("the recycled slot must admit five bytes");
         assert_eq!(pool.available(), 0);
         limit
@@ -273,29 +265,26 @@ fn fills_in_place() {
 fn retains_beyond_pool() {
     use o3::buffer::{View, hold, storage::Shared};
 
-    Capacity(0)
-        .try_scope(|budget| {
-            let scope;
-            let retained = {
-                let pool = pool::Pool::try_new(1, 16).expect("pool");
-                let mut cursor = pool.view().expect("slot");
-                cursor.write_slice(b"payload").expect("payload fits");
-                let source = cursor.freeze();
-                let plan = View::new(&source).try_get(1..6).expect("range");
-                let pointer = plan.as_slice().as_ptr();
-                scope = Tracker::begin();
-                let mut retained = MaybeUninit::<Shared<hold::Owner<'_>>>::uninit();
-                hold::raw::Retain::try_retain(plan, &budget, &mut retained)
-                    .expect("independent edge");
-                let retained = unsafe { retained.assume_init() };
-                assert_eq!(retained.as_ref().as_ptr(), pointer);
-                retained
-            };
-            scope.finish().assert_idle();
-            assert_eq!(budget.resident(), 0);
-            let ((), freed) = Tracker::activity(move || assert_eq!(retained.as_ref(), b"ayloa"));
-            assert_eq!(freed.allocations, 0);
-            assert_eq!(freed.deallocations, 1);
-        })
-        .expect("resident domain");
+    Capacity(0).scope(|budget| {
+        let scope;
+        let retained = {
+            let pool = pool::Pool::try_new(1, 16).expect("pool");
+            let mut span = pool.borrow().expect("slot");
+            span.try_append(b"payload").expect("payload fits").commit();
+            let source = span.freeze();
+            let plan = View::new(&source).try_get(1..6).expect("range");
+            let pointer = plan.as_slice().as_ptr();
+            scope = Tracker::begin();
+            let mut retained = MaybeUninit::<Shared<hold::Owner<'_>>>::uninit();
+            hold::raw::Retain::try_retain(plan, &budget, &mut retained).expect("independent edge");
+            let retained = unsafe { retained.assume_init() };
+            assert_eq!(retained.as_ref().as_ptr(), pointer);
+            retained
+        };
+        scope.finish().assert_idle();
+        assert_eq!(budget.resident(), 0);
+        let ((), freed) = Tracker::activity(move || assert_eq!(retained.as_ref(), b"ayloa"));
+        assert_eq!(freed.allocations, 0);
+        assert_eq!(freed.deallocations, 1);
+    });
 }

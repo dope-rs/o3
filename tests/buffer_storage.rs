@@ -114,47 +114,43 @@ fn detaches_empty_borrow() {
 
 #[test]
 fn denial_keeps_capacity() {
-    Capacity(6)
-        .try_scope(|budget| {
-            let (result, activity) =
-                Tracker::activity(|| resident::Exact::try_copy(&budget, b"payload"));
+    Capacity(6).scope(|budget| {
+        let (result, activity) =
+            Tracker::activity(|| resident::Exact::try_copy(&budget, b"payload"));
 
-            let error = match result {
-                Err(resident::AllocError::Budget(error)) => Some(error),
-                _ => None,
-            }
-            .expect("seven bytes must exceed the six-byte budget");
-            let (need, spare) = error.into_parts();
-            assert_eq!((need.get(), spare), (7, 6));
-            activity.assert_idle();
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident test domain must admit its budget");
+        let error = match result {
+            Err(resident::AllocError::Budget(error)) => Some(error),
+            _ => None,
+        }
+        .expect("seven bytes must exceed the six-byte budget");
+        let (need, spare) = error.into_parts();
+        assert_eq!((need.get(), spare), (7, 6));
+        activity.assert_idle();
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn exhaustion_refunds() {
-    Capacity(7)
-        .try_scope(|budget| {
-            let (result, activity) = Tracker::activity(|| {
-                Tracker::fail_after(0, || resident::Exact::try_copy(&budget, b"payload"))
-            });
-            assert!(matches!(
-                result,
-                Err(resident::AllocError::Exhausted(alloc::Exhausted))
-            ));
-            activity.assert_idle();
-            assert_eq!(budget.resident(), 0);
-            let ((), activity) = Tracker::measure(|| {
-                let exact = (resident::Exact::try_copy(&budget, b"payload"))
-                    .expect("the refunded budget must admit the retry");
-                assert_eq!(exact.as_ref(), b"payload");
-                assert_eq!(budget.resident(), 7);
-            });
-            assert_eq!(activity, [1, 16 + 7, 1, 16 + 7]);
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident test domain must admit its budget");
+    Capacity(7).scope(|budget| {
+        let (result, activity) = Tracker::activity(|| {
+            Tracker::fail_after(0, || resident::Exact::try_copy(&budget, b"payload"))
+        });
+        assert!(matches!(
+            result,
+            Err(resident::AllocError::Exhausted(alloc::Exhausted))
+        ));
+        activity.assert_idle();
+        assert_eq!(budget.resident(), 0);
+        let ((), activity) = Tracker::measure(|| {
+            let exact = (resident::Exact::try_copy(&budget, b"payload"))
+                .expect("the refunded budget must admit the retry");
+            assert_eq!(exact.as_ref(), b"payload");
+            assert_eq!(budget.resident(), 7);
+        });
+        assert_eq!(activity, [1, 16 + 7, 1, 16 + 7]);
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
@@ -263,37 +259,34 @@ fn bind_keeps_edge() {
 
 #[test]
 fn compact_retries() {
-    Capacity(16)
-        .try_scope(|budget| {
-            let mut owner = (storage::Owned::try_allocate(&budget, 16))
-                .expect("the initial owner must fit the budget");
-            let mut spare = owner.spare();
-            assert_eq!(spare.write(b"payload"), 7);
-            Commit::commit(spare);
-            let pointer = owner.as_ptr();
-            let (result, activity) =
-                Tracker::activity(|| Tracker::fail_after(0, || owner.try_compact()));
-            assert!(matches!(result, Err(alloc::Exhausted)));
-            activity.assert_idle();
-            assert_eq!(owner.as_ptr(), pointer);
-            assert_eq!(&owner[..], b"payload");
-            assert_eq!((owner.capacity(), budget.resident()), (16, 16));
-            let (result, resized) = Tracker::measure(|| owner.try_compact());
-            result.as_ref().expect("required fixture outcome");
-            assert_eq!((resized[0], resized[2]), (1, 1));
-            assert_eq!(resized[3] - resized[1], 9);
-            assert_eq!((owner.capacity(), budget.resident()), (7, 7));
-            let pointer = owner.as_ptr();
-            let shared =
-                Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(owner));
-            let ((), freed) = Tracker::measure(move || {
-                assert_eq!(shared.as_ref(), b"payload");
-                assert_eq!(shared.as_ref().as_ptr(), pointer);
-            });
-            assert_eq!((freed[0], freed[2], freed[3]), (0, 1, resized[1]));
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident test domain must admit its budget");
+    Capacity(16).scope(|budget| {
+        let mut owner = (storage::Owned::try_allocate(&budget, 16))
+            .expect("the initial owner must fit the budget");
+        let mut spare = owner.spare();
+        assert_eq!(spare.write(b"payload"), 7);
+        Commit::commit(spare);
+        let pointer = owner.as_ptr();
+        let (result, activity) =
+            Tracker::activity(|| Tracker::fail_after(0, || owner.try_compact()));
+        assert!(matches!(result, Err(alloc::Exhausted)));
+        activity.assert_idle();
+        assert_eq!(owner.as_ptr(), pointer);
+        assert_eq!(&owner[..], b"payload");
+        assert_eq!((owner.capacity(), budget.resident()), (16, 16));
+        let (result, resized) = Tracker::measure(|| owner.try_compact());
+        result.as_ref().expect("required fixture outcome");
+        assert_eq!((resized[0], resized[2]), (1, 1));
+        assert_eq!(resized[3] - resized[1], 9);
+        assert_eq!((owner.capacity(), budget.resident()), (7, 7));
+        let pointer = owner.as_ptr();
+        let shared = Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(owner));
+        let ((), freed) = Tracker::measure(move || {
+            assert_eq!(shared.as_ref(), b"payload");
+            assert_eq!(shared.as_ref().as_ptr(), pointer);
+        });
+        assert_eq!((freed[0], freed[2], freed[3]), (0, 1, resized[1]));
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
@@ -315,13 +308,13 @@ fn fixed_drop() {
         });
         assert_eq!(drops.get(), Some(1));
         if retain {
-            let context = arena.into_context();
+            let context = arena.context();
             assert_eq!(context.len, 1);
             assert_eq!(context.resident, NonZero::<u32>::MIN);
         } else {
             assert_eq!(arena.capacity(), NonZero::<u32>::MIN);
-            drop(arena);
         }
+        drop(arena);
         assert_eq!(drops.get(), Some(1));
     }
 }

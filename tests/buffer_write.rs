@@ -5,7 +5,10 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::cell::Cell;
 
-use common::{alloc::system::Tracker, buffer::scatter::Source};
+use common::{
+    alloc::system::Tracker,
+    buffer::scatter::{Pair, Source},
+};
 use o3::buffer::{
     pool,
     storage::{self, Owned},
@@ -28,23 +31,6 @@ fn commits_bounded_edit() {
     edit.write_slices([b"de", b"", b"fg"]).expect("exact fit");
     edit.commit();
     assert_eq!(lease.as_slice(), b"ABcdefg");
-}
-
-#[test]
-fn nests_prefix_edits() {
-    let mut owner = Owned::try_with(8).expect("nested prefixes and body");
-    let mut outer = edit::Edit::try_new(owner.spare(), b"??").expect("outer prefix");
-    {
-        let mut inner = edit::Edit::try_new(outer.spare(), b"??").expect("inner prefix");
-        let (prefix, mut suffix) = inner.parts();
-        suffix.write_slice(b"tail").expect("nested body");
-        write::Commit::commit(suffix);
-        *prefix = *b"IN";
-        inner.commit();
-    }
-    *outer.prefix() = *b"OU";
-    outer.commit();
-    assert_eq!(owner.as_ref(), b"OUINtail");
 }
 
 #[test]
@@ -77,7 +63,7 @@ fn keeps_prefixed_edit() {
     let mut empty = Owned::<()>::default();
     let mut output = edit::Edit::try_new(empty.spare(), &[]).expect("empty prefix");
     assert!(output.prefix().is_empty());
-    assert!(output.is_empty());
+    assert_eq!(output.len(), 0);
     output.commit();
     assert!(empty.is_empty());
 }
@@ -89,19 +75,22 @@ fn rollback_keeps_frames() {
     let pointer = bytes.as_ptr();
     Tracker::assert_idle(|| {
         let mut payload = write::Append::new(&mut bytes);
-        assert!(payload.is_empty());
+        assert!(payload.as_ref().is_empty());
         payload.write_slice(b"first").expect("first frame");
+        assert_eq!(payload.as_ref(), b"first");
         {
-            let mut frame = payload.append();
+            let mut frame = write::Append::new(&mut bytes);
             frame.write_byte(0xff).expect("frame type");
             frame.write_slice(&[0x11, 0x22]).expect("frame body");
             frame.try_fill(4, 0).expect("padding");
-            assert_eq!(frame.len(), 7);
+            assert_eq!(frame.as_ref().len(), 7);
             frame.rollback();
         }
-        assert_eq!(payload.as_ref(), b"first");
+        assert_eq!(bytes, b"headerfirst");
+        let mut payload = write::Append::new(&mut bytes);
         payload.write_slice(b"second").expect("second frame");
-        assert_eq!(payload.len(), 11);
+        assert_eq!(payload.as_ref(), b"second");
+        assert_eq!(payload.as_ref().as_ptr(), pointer.wrapping_add(11));
     });
     assert_eq!(bytes, b"headerfirstsecond");
     assert_eq!(bytes.as_ptr(), pointer);
@@ -119,7 +108,7 @@ fn rejects_vector_growth() {
         append.try_fill(usize::MAX, 0),
         Err(o3::alloc::Error::Overflow)
     );
-    assert!(append.is_empty());
+    assert!(append.as_ref().is_empty());
     assert_eq!(bytes, b"header");
     assert_eq!(bytes.as_ptr(), pointer);
 }
@@ -159,12 +148,30 @@ fn initializes_slice_prefix() {
 }
 
 #[test]
+fn admits_bounded_prefix() {
+    let mut bytes = [0; 6];
+    let mut out = write::raw::Slice::new(&mut bytes);
+    out.write_byte(b'x').expect("prefix");
+    out.bounded(Pair).expect("admitted bound");
+    assert_eq!(out.into_mut(), b"xabcd");
+
+    let mut bytes = [0; 4];
+    let mut out = write::raw::Slice::new(&mut bytes);
+    out.write_byte(b'x').expect("prefix");
+    let Err(error) = out.bounded(Pair) else {
+        unreachable!("capacity")
+    };
+    let (required, room) = error.into_parts();
+    assert_eq!((required.get(), room, out.as_ref()), (5, 3, &b"x"[..]));
+}
+
+#[test]
 fn publishes_tail() -> Result<(), &'static str> {
     let mut bytes = Vec::with_capacity(8);
     bytes.extend_from_slice(b"old");
     let pointer = bytes.as_ptr();
-    let mut stage = match write::Staged::<_, u32>::try_new(&mut bytes, 4) {
-        Ok(stage) => stage,
+    let mut stage = match write::Reserved::<u32>::try_new(&mut bytes, 4) {
+        Ok(reserved) => reserved.into_staged(),
         Err(_) => return Err("stage admission"),
     };
     assert!(stage.spare().try_tail::<5>(0).is_err());

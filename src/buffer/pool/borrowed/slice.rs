@@ -46,12 +46,16 @@ impl<'pool> Slice<'pool> {
         self.split_mut().0
     }
 
-    pub fn try_frame(
-        &mut self,
-        prefix: &[u8],
-        suffix: usize,
-    ) -> Result<borrowed::Frame<'_, 'pool>, borrowed::Error> {
-        pool::raw::try_frame(self, prefix, suffix)
+    pub fn truncate(&mut self, len: usize) {
+        self.span.truncate(len);
+    }
+
+    pub fn framing(&mut self) -> borrowed::Framing<'_, 'pool> {
+        let base = self.span.slots.data(self.span.key);
+        borrowed::Framing {
+            headroom: (self.data.addr() - base.addr()) as u32,
+            payload: self,
+        }
     }
 }
 

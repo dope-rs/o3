@@ -1,4 +1,4 @@
-use std::{mem, num, ptr, slice};
+use std::{mem, num, ptr};
 
 use crate::{
     buffer::{
@@ -7,7 +7,7 @@ use crate::{
         pool::owners,
         resident,
         resident::staging,
-        storage, write,
+        storage,
     },
     mem::{credit, rc},
 };
@@ -39,16 +39,18 @@ impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> Window<P, MAX_CAPACITY> 
 
 impl<'d> Window<resident::Budget<'d>, { u32::MAX as usize }> {
     pub(in crate::buffer) fn try_staged<I: buffer::raw::Transfer>(
-        reserve: staging::Reserve<(&mut Self, &mut u32), owners::Measured<I>>,
+        &mut self,
+        tail: &mut u32,
+        required: num::NonZero<u32>,
+        src: owners::Measured<I>,
+        pool: &staging::Pool<'d>,
     ) -> Result<(), alloc::Error<credit::Error>> {
-        let ((state, tail), target, src) = reserve.into_parts();
-        if let Some(end) = state.append_end(src.len()) {
-            state.append_at(state.head, src.into_input(), end);
+        if let Some(end) = self.append_end(src.len()) {
+            self.append_at(self.head, src.into_input(), end);
             return Ok(());
         }
-        let required = num::NonZero::<u32>::MIN
-            .saturating_add(((state.head - *tail) as usize + src.len() - 1) as u32);
-        state.try_full(tail, src.into_input(), required.into(), target.into())
+        let target = pool.growth::<true>(required, self.cap.get());
+        self.try_full(tail, src.into_input(), required.into(), target.into())
     }
 
     pub(in crate::buffer) fn from_staged<I: buffer::raw::Transfer>(
@@ -181,7 +183,7 @@ impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> Window<P, MAX_CAPACITY> 
     }
 }
 
-impl<'d> Window<resident::Budget<'d>, { u32::MAX as usize }> {
+impl Window<resident::Budget<'_>, { u32::MAX as usize }> {
     /// Consumes strict growth bound to this unchanged exclusive state.
     pub(in crate::buffer) fn try_reserve(
         reserve: staging::Reserve<(&mut Self, &mut u32), ()>,
@@ -239,23 +241,6 @@ unsafe impl<P: buffer::raw::Policy, const MAX: usize> buffer::raw::Prefix for Wi
 }
 
 impl<const MAX: usize> Window<(), MAX> {
-    /// Borrows the physical unpublished suffix without allocating or reclaiming bytes.
-    pub(in crate::buffer) fn spare(snapshot: &mut Snapshot<MAX>) -> write::raw::Spare<'_> {
-        let Some(state) = &mut snapshot.state else {
-            // SAFETY: an absent allocation has no initialized or writable bytes.
-            return unsafe { write::raw::Spare::from_parts(&mut [], &mut snapshot.tail) };
-        };
-        let pointer = buffer::raw::Header::data(state.buf.as_ptr())
-            .as_ptr()
-            .cast::<mem::MaybeUninit<u8>>();
-        let start = state.head as usize;
-        let len = (state.cap.get() - state.head) as usize;
-        // SAFETY: head excludes every published range and this loan owns the unpublished suffix.
-        let spare = unsafe { slice::from_raw_parts_mut(pointer.add(start), len) };
-        // SAFETY: the same allocation owns the suffix and its unchanged initialization word.
-        unsafe { write::raw::Spare::from_parts(spare, &mut state.head) }
-    }
-
     /// Transfers the initialized suffix, retaining its allocation even when empty.
     pub(in crate::buffer) fn freeze(snapshot: Snapshot<MAX>) -> storage::Shared {
         let Some(state) = snapshot.state else {

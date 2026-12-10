@@ -56,29 +56,27 @@ fn keeps_copy_authority() {
 
 #[test]
 fn preserves_copy_failure() {
-    Capacity(4)
-        .try_scope(|budget| {
-            let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
-            retain.try_bind(budget).expect("copy authority");
-            let copy = retain.try_copy(b"abc").expect("initial copy");
-            assert!(matches!(
-                retain.try_copy(b"de"),
-                Err(hold::CopyError::Resident(resident::AllocError::Budget(cause)))
-                    if cause.into_parts() == (NonZero::<usize>::MIN.saturating_add(1), 1)
-            ));
-            let failed = Tracker::fail_after(0, || retain.try_copy(b"d"));
-            assert!(matches!(
-                failed,
-                Err(hold::CopyError::Resident(resident::AllocError::Exhausted(
-                    o3::alloc::Exhausted
-                )))
-            ));
-            assert_eq!(copy.as_ref(), b"abc");
-            assert_eq!(budget.resident(), 3);
-            drop(copy);
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident domain");
+    Capacity(4).scope(|budget| {
+        let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
+        retain.try_bind(budget).expect("copy authority");
+        let copy = retain.try_copy(b"abc").expect("initial copy");
+        assert!(matches!(
+            retain.try_copy(b"de"),
+            Err(hold::CopyError::Resident(resident::AllocError::Budget(cause)))
+                if cause.into_parts() == (NonZero::<usize>::MIN.saturating_add(1), 1)
+        ));
+        let failed = Tracker::fail_after(0, || retain.try_copy(b"d"));
+        assert!(matches!(
+            failed,
+            Err(hold::CopyError::Resident(resident::AllocError::Exhausted(
+                o3::alloc::Exhausted
+            )))
+        ));
+        assert_eq!(copy.as_ref(), b"abc");
+        assert_eq!(budget.resident(), 3);
+        drop(copy);
+        assert_eq!(budget.resident(), 0);
+    });
 
     let retain = hold::Retention::<storage::Shared>::default();
     let failed = Tracker::fail_after(0, || retain.try_copy(b"body"));
@@ -96,19 +94,17 @@ fn preserves_copy_failure() {
 
 #[test]
 fn shrinks_empty() {
-    Capacity(16)
-        .try_scope(|budget| {
-            let result = storage::Owned::try_allocate(&budget, 16);
-            let mut empty = result.expect("the budget must admit sixteen bytes");
-            assert_eq!(budget.resident(), 16);
-            empty
-                .try_compact()
-                .as_ref()
-                .expect("required fixture outcome");
-            assert_eq!(empty.capacity(), 0);
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("asserted empty resident domain");
+    Capacity(16).scope(|budget| {
+        let result = storage::Owned::try_allocate(&budget, 16);
+        let mut empty = result.expect("the budget must admit sixteen bytes");
+        assert_eq!(budget.resident(), 16);
+        empty
+            .try_compact()
+            .as_ref()
+            .expect("required fixture outcome");
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
@@ -116,51 +112,45 @@ fn narrows_owned() {
     let result = storage::Shared::try_copy(b"topology");
     let bytes = result.expect("the topology bytes must allocate");
     let ptr = bytes.as_ref().as_ptr();
-    Capacity(0)
-        .try_scope(|budget| {
-            let scoped =
-                Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(bytes));
-            assert_eq!(scoped.as_ref(), b"topology");
-            assert_eq!(scoped.as_ref().as_ptr(), ptr);
-            assert_eq!(scoped.resident(), b"topology".len());
-            let owner = scoped.try_detach().expect("independent owner detaches");
-            assert_eq!(owner.as_ref(), b"topology");
-            assert_eq!(owner.as_ref().as_ptr(), ptr);
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("asserted empty resident domain");
+    Capacity(0).scope(|budget| {
+        let scoped = Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(bytes));
+        assert_eq!(scoped.as_ref(), b"topology");
+        assert_eq!(scoped.as_ref().as_ptr(), ptr);
+        assert_eq!(scoped.resident(), b"topology".len());
+        let owner = scoped.try_detach().expect("independent owner detaches");
+        assert_eq!(owner.as_ref(), b"topology");
+        assert_eq!(owner.as_ref().as_ptr(), ptr);
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn narrows_borrowed_bytes() {
     let bytes = b"borrowed-scoped".to_vec();
     let ptr = bytes.as_ptr();
-    Capacity(0)
-        .try_scope(|budget| {
-            let scoped = Tracker::assert_idle(|| {
-                storage::Shared::<resident::State<'_>>::from(bytes.as_slice())
-            });
-            assert_eq!(scoped.as_ref(), b"borrowed-scoped");
-            assert_eq!(scoped.as_ref().as_ptr(), ptr);
-            assert_eq!(scoped.resident(), 0);
-            assert_eq!(budget.resident(), 0);
+    Capacity(0).scope(|budget| {
+        let scoped =
+            Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(bytes.as_slice()));
+        assert_eq!(scoped.as_ref(), b"borrowed-scoped");
+        assert_eq!(scoped.as_ref().as_ptr(), ptr);
+        assert_eq!(scoped.resident(), 0);
+        assert_eq!(budget.resident(), 0);
 
-            let part = scoped
-                .try_clone()
-                .expect("borrowed projection must retain its source")
-                .project(9..scoped.len())
-                .expect("borrowed projection must fit");
-            assert_eq!(part.as_ref(), b"scoped");
-            assert_eq!(part.resident(), 0);
-            let Err(scoped) = scoped.try_detach() else {
-                panic!("borrowed owner stays bound");
-            };
-            assert_eq!(scoped.as_ref().as_ptr(), ptr);
-            let owner = storage::Shared::try_copy(scoped.as_ref()).expect("copy borrowed owner");
-            assert_eq!(owner.as_ref(), bytes);
-            assert_ne!(owner.as_ref().as_ptr(), ptr);
-        })
-        .expect("asserted empty resident domain");
+        let part = scoped
+            .try_clone()
+            .expect("borrowed projection must retain its source")
+            .project(9..scoped.len())
+            .expect("borrowed projection must fit");
+        assert_eq!(part.as_ref(), b"scoped");
+        assert_eq!(part.resident(), 0);
+        let Err(scoped) = scoped.try_detach() else {
+            panic!("borrowed owner stays bound");
+        };
+        assert_eq!(scoped.as_ref().as_ptr(), ptr);
+        let owner = storage::Shared::try_copy(scoped.as_ref()).expect("copy borrowed owner");
+        assert_eq!(owner.as_ref(), bytes);
+        assert_ne!(owner.as_ref().as_ptr(), ptr);
+    });
 }
 
 #[test]
@@ -193,27 +183,25 @@ fn grows_local_overflow() {
 
     let layout = (staging::Layout::new(2, plan, 1, 0)).expect("valid staging capacity");
 
-    Capacity(layout.resident().get() + 64)
-        .try_scope(|budget| {
-            let pool = (staging::Pool::try_new(&budget, layout))
-                .expect("overflow staging pool must fit its budget");
-            let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
+    Capacity(layout.resident().get() + 64).scope(|budget| {
+        let pool = (staging::Pool::try_new(&budget, layout))
+            .expect("overflow staging pool must fit its budget");
+        let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
 
-            assert_eq!(budget.resident(), 24);
-            assert_eq!(buf.resident(), 0);
-            buf.write_slice(b"12345678").expect("warm append");
-            assert_eq!(buf.resident(), 8);
-            assert_eq!(budget.resident(), 24);
-            buf.try_consume(8)
-                .expect("initialized eight-byte prefix must be consumable");
+        assert_eq!(budget.resident(), 24);
+        assert_eq!(buf.resident(), 0);
+        buf.write_slice(b"12345678").expect("warm append");
+        assert_eq!(buf.resident(), 8);
+        assert_eq!(budget.resident(), 24);
+        buf.try_consume(8)
+            .expect("initialized eight-byte prefix must be consumable");
 
-            buf.write_slice(b"abcdefghijkl").expect("local spill");
-            assert_eq!(budget.resident(), 40);
-            buf.try_reserve(32).expect("local reserve");
-            assert_eq!(buf.as_ref(), b"abcdefghijkl");
-            assert_eq!(budget.resident(), 56);
-        })
-        .expect("resident fixture budget");
+        buf.write_slice(b"abcdefghijkl").expect("local spill");
+        assert_eq!(budget.resident(), 40);
+        buf.try_reserve(32).expect("local reserve");
+        assert_eq!(buf.as_ref(), b"abcdefghijkl");
+        assert_eq!(budget.resident(), 56);
+    });
 }
 
 #[test]
@@ -261,30 +249,27 @@ fn retains_spill_causes() {
 
     let layout = (staging::Layout::new(1, plan, 0, 0)).expect("valid staging capacity");
 
-    Capacity(layout.resident().get())
-        .try_scope(|budget| {
-            let pool =
-                (staging::Pool::try_new(&budget, layout)).expect("pool fixture must succeed");
-            let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
-            buf.write_slice(b"abcdefgh").expect("warm append");
-            let ptr = buf.as_ref().as_ptr();
-            {
-                let charge = (budget.try_charge(16)).expect("charge fixture must succeed");
-                assert!(matches!(
-                    buf.write_slice(b"i"),
-                    Err(reserve::Error::Spill {
-                        source: write::Cause::Capacity(source),
-                        error: resident::AllocError::Budget(error),
-                    }) if source.into_parts() == (NonZero::<usize>::MIN, 0)
-                        && error.into_parts() == (NonZero::<usize>::MIN.saturating_add(15), 0)
-                ));
-                assert_eq!(buf.as_ref(), b"abcdefgh");
-                assert_eq!(buf.as_ref().as_ptr(), ptr);
-                assert_eq!(budget.resident(), 24);
-                assert_eq!(charge.capacity(), 16);
-            }
-            buf.write_slice(b"i").expect("retry after budget refund");
-            assert_eq!(buf.as_ref(), b"abcdefghi");
-        })
-        .expect("resident fixture budget");
+    Capacity(layout.resident().get()).scope(|budget| {
+        let pool = (staging::Pool::try_new(&budget, layout)).expect("pool fixture must succeed");
+        let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
+        buf.write_slice(b"abcdefgh").expect("warm append");
+        let ptr = buf.as_ref().as_ptr();
+        {
+            let charge = (budget.try_charge(16)).expect("charge fixture must succeed");
+            assert!(matches!(
+                buf.write_slice(b"i"),
+                Err(reserve::Error::Spill {
+                    source: write::Cause::Capacity(source),
+                    error: resident::AllocError::Budget(error),
+                }) if source.into_parts() == (NonZero::<usize>::MIN, 0)
+                    && error.into_parts() == (NonZero::<usize>::MIN.saturating_add(15), 0)
+            ));
+            assert_eq!(buf.as_ref(), b"abcdefgh");
+            assert_eq!(buf.as_ref().as_ptr(), ptr);
+            assert_eq!(budget.resident(), 24);
+            assert_eq!(charge.capacity(), 16);
+        }
+        buf.write_slice(b"i").expect("retry after budget refund");
+        assert_eq!(buf.as_ref(), b"abcdefghi");
+    });
 }

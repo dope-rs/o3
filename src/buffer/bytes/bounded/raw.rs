@@ -1,9 +1,4 @@
-use std::ops;
-
-use crate::{
-    base::num::bounded,
-    buffer::{self, bytes},
-};
+use crate::{base::num::bounded, buffer::bytes};
 
 /// An unchecked value awaiting its caller-owned extent proof.
 #[repr(transparent)]
@@ -26,16 +21,6 @@ impl<'a, const MAX: usize> Input<&'a [u8], MAX> {
     /// Transfers the unchanged source and its admitted extent into a borrowed prefix.
     pub const fn into_prefix(self) -> bytes::Prefix<'a, MAX> {
         bytes::Prefix(self.0)
-    }
-}
-
-impl<S: ?Sized> Input<buffer::View<'_, S>> {
-    /// # Safety
-    /// `range` must be contained in this view's unchanged initialized extent.
-    pub unsafe fn select(mut self, range: ops::Range<usize>) -> Self {
-        // SAFETY: the caller proves this subrange of the retained source borrow.
-        self.0.proof = unsafe { self.0.proof.get_unchecked(range) };
-        self
     }
 }
 

@@ -13,17 +13,29 @@ enum Current<'a, 'd, R: Copy> {
 }
 
 impl<'a, 'd, R: Copy> Current<'a, 'd, R> {
-    fn part(part: &'a super::Part<'d>, ranges: R) -> Self {
+    unsafe fn part(part: &'a super::Part<'d>, ranges: R, saved: u32) -> (Self, usize) {
         match part {
-            super::Part::Contiguous(owner) => Self::Contiguous(Some(owner.as_ref())),
-            super::Part::Ranges(owner, _) => Self::Ranges(owner.iter::<true>(), ranges),
+            super::Part::Contiguous(owner) => {
+                let bytes = owner.as_ref();
+                (Self::Contiguous(Some(bytes)), bytes.len())
+            }
+            super::Part::Ranges(owner, _) => {
+                let next = if saved == u32::MAX {
+                    owner.first
+                } else {
+                    saved
+                };
+                // SAFETY: the caller supplies a fresh or retained index in this part.
+                let cursor = unsafe { owner.iter_from::<true>(next) };
+                (Self::Ranges(cursor, ranges), owner.len.get())
+            }
         }
     }
 
-    fn next(&mut self) -> Option<&'a [u8]> {
+    fn next(&mut self) -> Option<(u32, &'a [u8])> {
         match self {
-            Self::Contiguous(bytes) => bytes.take(),
-            Self::Ranges(ranges, _) => ranges.next(),
+            Self::Contiguous(bytes) => Some((u32::MAX, bytes.take()?)),
+            Self::Ranges(ranges, _) => Some((ranges::raw::Iter::position(ranges), ranges.next()?)),
         }
     }
 }
@@ -238,7 +250,15 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
         let (mut current, len) = match &source.state {
             super::State::Contiguous { owner, .. } => {
                 *position = scatter::raw::Position::new();
-                (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
+                let bytes = owner.as_ref();
+                let rest = bytes.len() - offset;
+                // SAFETY: the caller admits offset inside this unchanged owner.
+                let current = unsafe { buffer::raw::range(bytes.as_ptr(), offset, rest) };
+                return Self {
+                    current,
+                    rest,
+                    ..Self::empty()
+                };
             }
             super::State::Ranges { owner, ranges } => {
                 position.index = linked::raw::Index::NONE;
@@ -258,72 +278,35 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
                     (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
                 }
                 super::Occupied::Multi(index) => {
-                    let row = unsafe { root.get().rows.value(index) };
-                    if position.index == linked::raw::Index::NONE {
-                        position.index = row.links.head_raw();
-                    }
-                    let mut rest = unsafe { linked::Iter::new(&root.get().nodes, position.index) };
+                    let (mut rest, len) = unsafe { chain(root.get(), index, position) };
                     let Some(owner) = rest.next() else {
                         return Cursor::empty();
                     };
                     parts = Some(Parts::Plain(rest));
-                    (
-                        Current::Contiguous(Some(owner.as_ref())),
-                        row.totals.len.get(),
-                    )
+                    (Current::Contiguous(Some(owner.as_ref())), len)
                 }
             },
             super::State::Ranged { root, key, ranges } => match unsafe { key.occupied() } {
                 super::Occupied::Single(index) => {
                     position.index = index;
-                    match unsafe { root.get().nodes.value(index) } {
-                        super::Part::Contiguous(owner) => {
-                            (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
-                        }
-                        super::Part::Ranges(owner, _) => {
-                            let index = if position.range == u32::MAX {
-                                owner.first
-                            } else {
-                                position.range
-                            };
-                            (
-                                Current::Ranges(unsafe { owner.iter_from::<true>(index) }, *ranges),
-                                owner.len.get(),
-                            )
-                        }
-                    }
+                    let part = unsafe { root.get().nodes.value(index) };
+                    unsafe { Current::part(part, *ranges, position.range) }
                 }
                 super::Occupied::Multi(index) => {
-                    let row = unsafe { root.get().rows.value(index) };
-                    if position.index == linked::raw::Index::NONE {
-                        position.index = row.links.head_raw();
-                    }
-                    let mut rest = unsafe { linked::Iter::new(&root.get().nodes, position.index) };
+                    let (mut rest, len) = unsafe { chain(root.get(), index, position) };
                     let Some(part) = rest.next() else {
                         return Cursor::empty();
                     };
-                    let current = match part {
-                        super::Part::Contiguous(owner) => Current::Contiguous(Some(owner.as_ref())),
-                        super::Part::Ranges(owner, _) => {
-                            let index = if position.range == u32::MAX {
-                                owner.first
-                            } else {
-                                position.range
-                            };
-                            Current::Ranges(unsafe { owner.iter_from::<true>(index) }, *ranges)
-                        }
-                    };
                     parts = Some(Parts::Ranged(rest, *ranges));
-                    (current, row.totals.len.get())
+                    (
+                        unsafe { Current::part(part, *ranges, position.range) }.0,
+                        len,
+                    )
                 }
             },
         };
         loop {
-            let range = match &current {
-                Current::Contiguous(_) => u32::MAX,
-                Current::Ranges(ranges, _) => ranges.position(),
-            };
-            if let Some(bytes) = current.next() {
+            if let Some((range, bytes)) = current.next() {
                 let skip = offset - position.start;
                 if skip < bytes.len() {
                     position.range = range;
@@ -349,7 +332,7 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
                         let Some((index, part)) = rest.next_entry() else {
                             return Cursor::empty();
                         };
-                        (index, Current::part(part, *ranges))
+                        (index, unsafe { Current::part(part, *ranges, u32::MAX) }.0)
                     }
                     Parts::Plain(rest) => {
                         let Some((index, owner)) = rest.next_entry() else {
@@ -363,4 +346,18 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
             }
         }
     }
+}
+
+unsafe fn chain<'a, T, L>(
+    root: &'a super::Header<T, L>,
+    index: linked::raw::Index,
+    position: &mut scatter::raw::Position,
+) -> (linked::Iter<'a, T>, usize) {
+    // SAFETY: index names the live chain and the checkpoint belongs to it.
+    let row = unsafe { root.rows.value(index) };
+    if position.index == linked::raw::Index::NONE {
+        position.index = row.links.head_raw();
+    }
+    let rest = unsafe { linked::Iter::new(&root.nodes, position.index) };
+    (rest, row.totals.len.get())
 }

@@ -20,7 +20,7 @@ use o3::{
         self, Residency as _,
         bytes::bounded,
         resident,
-        storage::{self, Owned, backing, provided, provided::account},
+        storage::{self, Owned, provided, provided::account},
         write::{self, Commit, Sink as _, SpareExt as _},
     },
 };
@@ -51,8 +51,7 @@ fn preserves_nonempty_owner() -> Result<(), &'static str> {
         .write_byte(3)
         .expect("reserved suffix");
     bytes[1] = 5;
-    bytes.truncate(num::NonZero::<usize>::MIN);
-    assert_eq!(bytes.len(), num::NonZero::<usize>::MIN);
+    assert_eq!(bytes.len(), num::NonZero::<usize>::MIN.saturating_add(2));
     let bytes = bounded::Value::try_new(bytes)
         .map_err(|error| error.into_parts().1)
         .expect("bounded nonempty owner")
@@ -60,7 +59,7 @@ fn preserves_nonempty_owner() -> Result<(), &'static str> {
         .into_inner();
     assert_eq!(
         (bytes.as_ptr(), bytes.capacity(), bytes.as_slice()),
-        (pointer, 4, &[1][..])
+        (pointer, 4, &[1, 5, 3][..])
     );
     Ok(())
 }
@@ -130,109 +129,102 @@ fn empty_owners_skip_alloc() {
         assert!(owner.is_empty());
     }
 
-    Capacity(8)
-        .try_scope(|budget| {
-            let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(&budget, 0));
-            assert_eq!(allocs, 0);
-            let owner =
-                (created).expect("the empty resident owner must initialize without allocation");
-            assert_eq!(owner.capacity(), 0);
-            assert!(owner.is_empty());
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident test domain must admit its budget");
+    Capacity(8).scope(|budget| {
+        let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(&budget, 0));
+        assert_eq!(allocs, 0);
+        let owner = (created).expect("the empty resident owner must initialize without allocation");
+        assert_eq!(owner.capacity(), 0);
+        assert!(owner.is_empty());
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn native_prefix() {
-    Capacity(8)
-        .try_scope(|budget| {
-            let mut owned = storage::Owned::try_allocate(&budget, 8).expect("native storage");
-            // SAFETY: native writes initialize exactly this suffix before completion.
-            unsafe {
-                buffer::raw::Target::spare(&mut owned)[0].write(b'a');
-                buffer::raw::Target::complete(&mut owned, 1);
-                buffer::raw::Target::complete(&mut owned, 0);
-                buffer::raw::Target::spare(&mut owned)[0].write(b'b');
-                buffer::raw::Target::complete(&mut owned, 1);
-            }
-            assert_eq!(owned.as_ref(), b"ab");
-            buffer::raw::Target::truncate(&mut owned, 1);
-            assert_eq!(buffer::raw::Target::capacity(&owned), 8);
-            assert_eq!(
-                storage::Shared::<resident::State<'_>>::from(owned).as_ref(),
-                b"a"
-            );
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("domain");
+    Capacity(8).scope(|budget| {
+        let mut owned = storage::Owned::try_allocate(&budget, 8).expect("native storage");
+        // SAFETY: native writes initialize exactly this suffix before completion.
+        unsafe {
+            buffer::raw::Target::spare(&mut owned)[0].write(b'a');
+            buffer::raw::Target::complete(&mut owned, 1);
+            buffer::raw::Target::complete(&mut owned, 0);
+            buffer::raw::Target::spare(&mut owned)[0].write(b'b');
+            buffer::raw::Target::complete(&mut owned, 1);
+        }
+        assert_eq!(owned.as_ref(), b"ab");
+        buffer::raw::Target::truncate(&mut owned, 1);
+        assert_eq!(buffer::raw::Target::capacity(&owned), 8);
+        assert_eq!(
+            storage::Shared::<resident::State<'_>>::from(owned).as_ref(),
+            b"a"
+        );
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn freezes_in_place() {
-    Capacity(8)
-        .try_scope(|budget| {
-            {
-                let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(&budget, 8));
-                assert_eq!(allocs, 1);
-                let mut owner = (created).expect("the measured resident owner must allocate once");
-                let ptr = owner.as_ptr();
-                let (shared, allocs) = Tracker::count(|| {
-                    let mut spare = owner.spare();
-                    spare
-                        .write_slice(b"resident")
-                        .expect("the payload must fit");
-                    Commit::commit(spare);
-                    owner
-                        .try_compact()
-                        .expect("the full owner must compact in place");
-                    assert_eq!(owner.capacity(), 8);
-                    storage::Shared::<resident::State<'_>>::from(owner)
-                });
-                assert_eq!(allocs, 0);
-                assert_eq!(shared.as_ref().as_ptr(), ptr);
-                assert_eq!(budget.resident(), 8);
-                assert_eq!(shared.as_ref(), b"resident");
-            }
-            assert_eq!(budget.resident(), 0);
-
-            {
-                let owner =
-                    storage::Owned::try_allocate(&budget, 8).expect("empty resident allocation");
-                let shared = storage::Shared::<resident::State<'_>>::from(owner);
-                assert!(shared.is_empty());
-                assert_eq!(budget.resident(), 0);
-            }
-
-            let mut owner = (storage::Owned::try_allocate(&budget, 8))
-                .expect("the compact-failure resident owner must allocate");
+    Capacity(8).scope(|budget| {
+        {
+            let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(&budget, 8));
+            assert_eq!(allocs, 1);
+            let mut owner = (created).expect("the measured resident owner must allocate once");
             let ptr = owner.as_ptr();
-            // SAFETY: this live eight-byte allocation receives a disjoint
-            // initialized four-byte prefix before publication.
-            unsafe {
+            let (shared, allocs) = Tracker::count(|| {
+                let mut spare = owner.spare();
+                spare
+                    .write_slice(b"resident")
+                    .expect("the payload must fit");
+                Commit::commit(spare);
                 owner
-                    .as_mut_ptr()
-                    .copy_from_nonoverlapping(b"part".as_ptr(), 4);
-                buffer::raw::Target::set_len(&mut owner, 4);
-            }
-            let compact = Tracker::fail_after(0, || owner.try_compact());
-            assert!(compact.is_err());
-            assert_eq!(owner.as_ptr(), ptr);
-            assert_eq!(&owner[..], b"part");
-            assert_eq!(owner.capacity(), 8);
+                    .try_compact()
+                    .expect("the full owner must compact in place");
+                assert_eq!(owner.capacity(), 8);
+                storage::Shared::<resident::State<'_>>::from(owner)
+            });
+            assert_eq!(allocs, 0);
+            assert_eq!(shared.as_ref().as_ptr(), ptr);
             assert_eq!(budget.resident(), 8);
-            {
-                let (shared, allocs) =
-                    Tracker::count(|| storage::Shared::<resident::State<'_>>::from(owner));
-                assert_eq!(allocs, 0);
-                assert_eq!(shared.as_ref().as_ptr(), ptr);
-                assert_eq!(shared.as_ref(), b"part");
-                assert_eq!(shared.resident(), 8);
-                assert_eq!(budget.resident(), 8);
-            }
+            assert_eq!(shared.as_ref(), b"resident");
+        }
+        assert_eq!(budget.resident(), 0);
+
+        {
+            let owner =
+                storage::Owned::try_allocate(&budget, 8).expect("empty resident allocation");
+            let shared = storage::Shared::<resident::State<'_>>::from(owner);
+            assert!(shared.is_empty());
             assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident test domain must admit its budget");
+        }
+
+        let mut owner = (storage::Owned::try_allocate(&budget, 8))
+            .expect("the compact-failure resident owner must allocate");
+        let ptr = owner.as_ptr();
+        // SAFETY: this live eight-byte allocation receives a disjoint
+        // initialized four-byte prefix before publication.
+        unsafe {
+            owner
+                .as_mut_ptr()
+                .copy_from_nonoverlapping(b"part".as_ptr(), 4);
+            buffer::raw::Target::set_len(&mut owner, 4);
+        }
+        let compact = Tracker::fail_after(0, || owner.try_compact());
+        assert!(compact.is_err());
+        assert_eq!(owner.as_ptr(), ptr);
+        assert_eq!(&owner[..], b"part");
+        assert_eq!(owner.capacity(), 8);
+        assert_eq!(budget.resident(), 8);
+        {
+            let (shared, allocs) =
+                Tracker::count(|| storage::Shared::<resident::State<'_>>::from(owner));
+            assert_eq!(allocs, 0);
+            assert_eq!(shared.as_ref().as_ptr(), ptr);
+            assert_eq!(shared.as_ref(), b"part");
+            assert_eq!(shared.resident(), 8);
+            assert_eq!(budget.resident(), 8);
+        }
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
@@ -258,10 +250,11 @@ fn fixed_scope() {
             assert_eq!(budget.resident(), 11);
             let first = storage::Shared::<resident::State<'_>>::from(first);
             let second = storage::Shared::<resident::State<'_>>::from(second);
-            let view = backing::View::from_scoped(&first).expect("test precondition");
-            let sibling = backing::View::from_scoped(&second).expect("test precondition");
             assert_eq!(first.resident(), 4);
-            assert!(view.contains(&sibling));
+            assert_eq!(
+                first.as_ref().as_ptr_range(),
+                second.as_ref().as_ptr_range()
+            );
             mem::forget(first);
             mem::forget(second);
             mem::forget(shared);
@@ -281,9 +274,9 @@ fn fixed_scope() {
             matches!(domain.get_mut().try_budget(32, token.proof()), Err(error) if error.retained.get() == 7)
         );
     });
-    let (context, activity) = Tracker::activity(|| arena.into_context());
+    let &Context = arena.context();
+    let ((), activity) = Tracker::activity(|| drop(arena));
     assert_eq!((activity.allocations, activity.deallocations), (0, 1));
-    let Context = context;
 }
 
 #[test]
@@ -302,7 +295,8 @@ fn exact_scope() {
                 let vacant = (root.vacant()).expect("test precondition");
                 let source = (vacant.try_insert(Item(*b"data", Counted(&drops)), 4))
                     .expect("buffer transition accepted");
-                let held = (source.try_account(&budget)).expect("buffer transition accepted");
+                let held = (source.into_shared().try_account(&budget))
+                    .expect("buffer transition accepted");
                 assert_eq!(held.as_ref(), b"data");
                 assert_eq!(budget.resident(), 4);
                 assert!(!root.has_returned());
@@ -314,6 +308,7 @@ fn exact_scope() {
                 .try_insert(item, 4)
                 .expect("buffer transition accepted");
             let held = source
+                .into_shared()
                 .try_account(&budget)
                 .expect("buffer transition accepted");
             mem::forget(held);
@@ -352,9 +347,7 @@ fn terminal_scope() {
                     let item = Item(bytes, Counted(&drops));
                     // SAFETY: Context projects this item's initialized four-byte extent.
                     let owner = unsafe { buffer::raw::Fixed::insert(vacant, item) };
-                    let held = owner
-                        .try_account(&budget)
-                        .map_err(|rejected| rejected.into_parts().1)?;
+                    let held = owner.into_shared().try_account(&budget)?;
                     mem::forget(held);
                 }
                 Ok::<_, account::Cause>(budget.resident())
@@ -409,6 +402,7 @@ fn joined_scopes() {
                     .try_insert(Item(*b"held", Counted(&drops)), 4)
                     .expect("buffer transition accepted");
                 let held = owner
+                    .into_shared()
                     .try_account(&budget)
                     .expect("buffer transition accepted");
                 let alias = held.try_clone().expect("proved clone");

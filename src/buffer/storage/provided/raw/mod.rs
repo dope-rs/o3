@@ -77,10 +77,6 @@ impl<T, C, L: Layout> Arena<T, C, L> {
     pub fn capacity(&self) -> NonZeroU32 {
         self.entries.extent()
     }
-    pub fn into_context(self) -> C {
-        self.entries.into_header().context
-    }
-
     fn scope_in<S, R>(
         &mut self,
         state: pin::Pin<&mut S>,
@@ -400,10 +396,6 @@ impl<'d, T: AsMut<[u8]>> Vacant<'d, T> {
 }
 
 impl<'d, T, C> Vacant<'d, T, (), &'d C> {
-    pub fn context(&self) -> &'d C {
-        self.context
-    }
-
     /// # Safety
     /// Own this context's completed item with its initialized prefix and exact fixed layout.
     pub(in crate::buffer) unsafe fn insert_fixed(self, item: T) -> Loan<'d, ()>
@@ -458,7 +450,7 @@ unsafe impl<L: Layout> mem::raw::Edge for Registration<'_, L> {
 
 // SAFETY: account edges retain the initialized debit; its finalizer owns both
 // refunds before returning the slot, without callbacks or premature reuse.
-unsafe impl<'d, L: Layout> mem::raw::Target for Registration<'d, L> {
+unsafe impl<L: Layout> mem::raw::Target for Registration<'_, L> {
     unsafe fn destroy(pointer: ptr::NonNull<Self>) {
         // SAFETY: activation issued this pointer from the complete repr(C) entry.
         let pointer = pointer.cast::<Entry<L>>();

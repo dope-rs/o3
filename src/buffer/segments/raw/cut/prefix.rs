@@ -19,6 +19,7 @@ pub(in crate::buffer::segments::raw) struct Prefix {
     pub(in crate::buffer::segments::raw) taken: u32,
     pub(in crate::buffer::segments::raw) total: segments::raw::Totals,
     pub(in crate::buffer::segments::raw) rest: NonZero<u32>,
+    pub(in crate::buffer::segments::raw) row: linked::raw::Index,
     pub(in crate::buffer::segments::raw) edge_mem: usize,
 }
 
@@ -36,25 +37,48 @@ impl Boundary<'_> {
 }
 
 impl Prefix {
+    /// # Safety
+    /// `key` exclusively owns this partition. The prefix has an admitted row
+    /// and `split` is its installed boundary node or NONE.
+    pub(in crate::buffer::segments::raw) unsafe fn partition(
+        &self,
+        root: &segments::raw::Plain<'_>,
+        key: &mut segments::raw::Key,
+        split: linked::raw::Index,
+        donor: Option<linked::raw::Index>,
+    ) -> segments::raw::Key {
+        unsafe {
+            self.suffix(root, key, donor);
+            self.publish(root, split, donor)
+        }
+    }
+
     pub(in crate::buffer::segments::raw) unsafe fn suffix(
         &self,
         root: &segments::raw::Plain<'_>,
         key: &mut segments::raw::Key,
         donor: Option<linked::raw::Index>,
     ) {
-        unsafe {
-            Self::update(
-                root,
-                key,
-                self.next,
-                self.rest,
-                self.total.len.get(),
-                self.total.resident - self.edge_mem,
-                donor,
-            )
+        let index = self.row;
+        if index != linked::raw::Index::NONE {
+            if self.rest.get() > 1 {
+                let row = unsafe { &mut *root.rows.value_ptr(index) };
+                row.links = unsafe { ends::Exclusive::from_ends(self.next, row.links.tail_raw()) };
+                row.totals.nodes = self.rest;
+                row.totals.len =
+                    unsafe { NonZero::new_unchecked(row.totals.len.get() - self.total.len.get()) };
+                row.totals.resident -= self.total.resident - self.edge_mem;
+                return;
+            }
+            if donor != Some(index) {
+                drop(unsafe { linked::raw::Live::detached(&root.rows, index) });
+            }
         }
+        *key = segments::raw::Key::single(self.next);
     }
 
+    /// # Safety
+    /// This prefix owns at least two nodes after installing split, and row space is admitted.
     pub(in crate::buffer::segments::raw) unsafe fn publish(
         &self,
         root: &segments::raw::Plain<'_>,
@@ -75,11 +99,11 @@ impl Prefix {
 impl<'d> Selection<'d> {
     pub(in crate::buffer::segments::raw) unsafe fn new<const N: usize>(
         root: &segments::raw::Plain<'d>,
-        key: &segments::raw::Key,
+        key: segments::raw::Occupied,
         amount: NonZero<usize>,
     ) -> (Selection<'d>, [Charge; N]) {
         let mut charge = [Charge::default(); N];
-        let (before, first) = match unsafe { key.occupied() } {
+        let (row, before, first) = match key {
             segments::raw::Occupied::Single(index) => {
                 let owner = unsafe { &mut *root.nodes.value_ptr(index) };
                 let resident = buffer::Residency::resident(owner);
@@ -103,6 +127,7 @@ impl<'d> Selection<'d> {
                             taken: 0,
                             total: prefix,
                             rest: NonZero::<u32>::MIN,
+                            row: linked::raw::Index::NONE,
                             edge_mem: resident,
                         },
                         boundary: Some(Boundary {
@@ -115,7 +140,7 @@ impl<'d> Selection<'d> {
             }
             segments::raw::Occupied::Multi(index) => {
                 let row = unsafe { root.rows.value(index) };
-                (row.totals.nodes, row.links.head_raw())
+                (index, row.totals.nodes, row.links.head_raw())
             }
         };
         let mut next = first;
@@ -169,6 +194,7 @@ impl<'d> Selection<'d> {
                     taken,
                     total: prefix,
                     rest,
+                    row,
                     edge_mem,
                 },
                 boundary,
@@ -179,41 +205,13 @@ impl<'d> Selection<'d> {
 }
 
 impl Prefix {
-    pub(in crate::buffer::segments::raw) unsafe fn retire<T>(
-        nodes: &linked::raw::Store<T>,
-        first: linked::raw::Index,
-        last: linked::raw::Index,
-        count: u32,
-    ) {
-        if count != 0 {
-            unsafe { nodes.set_next(last, linked::raw::Index::NONE) };
-            drop(unsafe { linked::raw::Drain::new(nodes, first) });
+    pub(super) unsafe fn retire(&self, root: &segments::raw::Plain<'_>) {
+        if self.taken != 0 {
+            unsafe { root.nodes.set_next(self.last, linked::raw::Index::NONE) };
+            drop(unsafe { linked::raw::Drain::new(&root.nodes, self.first) });
         }
     }
-}
 
-impl<'d> Selection<'d> {
-    pub(in crate::buffer::segments::raw) unsafe fn discard(
-        self,
-        root: &segments::raw::Plain<'d>,
-        key: &mut segments::raw::Key,
-    ) {
-        if let Some(boundary) = self.boundary {
-            unsafe { boundary.discard() };
-        }
-        unsafe { self.prefix.suffix(root, key, None) };
-        unsafe {
-            Prefix::retire(
-                &root.nodes,
-                self.prefix.first,
-                self.prefix.last,
-                self.prefix.taken,
-            )
-        };
-    }
-}
-
-impl Prefix {
     /// # Safety
     /// The distinct roots retain this unchanged proper prefix and its nonempty suffix.
     /// All output nodes are admitted; split is the installed frontier node or NONE.
@@ -274,32 +272,5 @@ impl<'d> Split<'d> {
             },
             None => linked::raw::Index::NONE,
         }
-    }
-}
-
-impl Prefix {
-    pub(in crate::buffer::segments::raw) unsafe fn update(
-        root: &segments::raw::Plain<'_>,
-        key: &mut segments::raw::Key,
-        head: linked::raw::Index,
-        rest: NonZero<u32>,
-        bytes: usize,
-        resident: usize,
-        donor: Option<linked::raw::Index>,
-    ) {
-        if let segments::raw::Occupied::Multi(index) = unsafe { key.occupied() } {
-            if rest.get() > 1 {
-                let row = unsafe { &mut *root.rows.value_ptr(index) };
-                row.links = unsafe { ends::Exclusive::from_ends(head, row.links.tail_raw()) };
-                row.totals.nodes = rest;
-                row.totals.len = unsafe { NonZero::new_unchecked(row.totals.len.get() - bytes) };
-                row.totals.resident -= resident;
-                return;
-            }
-            if donor != Some(index) {
-                drop(unsafe { linked::raw::Live::detached(&root.rows, index) });
-            }
-        }
-        *key = segments::raw::Key::single(head);
     }
 }

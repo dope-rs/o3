@@ -79,11 +79,6 @@ impl Count {
     }
 
     #[must_use]
-    pub const fn is_many(self) -> bool {
-        self.0 >= 2
-    }
-
-    #[must_use]
     pub fn checked_add(self, added: Self) -> Option<Self> {
         self.0.checked_add(added.0).map(Self)
     }

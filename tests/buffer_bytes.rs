@@ -14,90 +14,84 @@ use o3::{
         bytes::{Prefix, Source, TryRetain, bounded, bounded::raw::Input, window::reserve},
         hold::{self, ranges},
         resident, segments,
-        storage::{self, Shared, alloc::Error, backing},
+        storage::{self, Shared, alloc::Error},
         write::consume::Consume as _,
     },
 };
 
 #[test]
 fn retains_copy_charge() {
-    Capacity(4)
-        .try_scope(|budget| {
-            let source = bounded::Value::new(*b"body");
-            let source = source.view();
-            let count: U32<0, { bounded::MAX as u32 }> = (&source).into();
-            assert_eq!(count.get(), 4);
-            {
-                let charge = budget.try_charge(1).expect("one byte charge");
-                let result = budget.try_copy(&source);
-                assert!(matches!(result,
-                    Err(Error::Budget(error))
-                    if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(3), 3)
-                ));
-                assert_eq!(charge.capacity(), 1);
-            }
-            let (mut selected, pointer) = {
-                let (copied, activity) = Tracker::counts(|| budget.try_copy(&source));
-                let copied = copied.expect("four byte budget");
-                assert_eq!(activity, [1, 0]);
-                assert_eq!(copied.as_ref(), b"body");
-                assert_eq!(budget.resident(), 4);
-                let pointer = copied.as_ref().as_ptr();
-                let (selected, hot) =
-                    Tracker::activity(|| copied.try_clone().expect("retained edge").project(1..3));
-                let selected = selected.expect("buffer transition accepted");
+    Capacity(4).scope(|budget| {
+        let source = bounded::Value::new(*b"body");
+        let source = source.view();
+        let count: U32<0, { bounded::MAX as u32 }> = (&source).into();
+        assert_eq!(count.get(), 4);
+        {
+            let charge = budget.try_charge(1).expect("one byte charge");
+            let result = budget.try_copy(&source);
+            assert!(matches!(result,
+                Err(Error::Budget(error))
+                if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(3), 3)
+            ));
+            assert_eq!(charge.capacity(), 1);
+        }
+        let (mut selected, pointer) = {
+            let (copied, activity) = Tracker::counts(|| budget.try_copy(&source));
+            let copied = copied.expect("four byte budget");
+            assert_eq!(activity, [1, 0]);
+            assert_eq!(copied.as_ref(), b"body");
+            assert_eq!(budget.resident(), 4);
+            let pointer = copied.as_ref().as_ptr();
+            let (selected, hot) =
+                Tracker::activity(|| copied.try_clone().expect("retained edge").project(1..3));
+            let selected = selected.expect("buffer transition accepted");
 
-                hot.assert_idle();
-                (selected, pointer)
-            };
-            assert_eq!(selected.as_ref(), b"od");
-            assert_eq!(selected.as_ref().as_ptr(), pointer.wrapping_add(1));
-            assert_eq!(budget.resident(), 4);
-            selected.try_consume(1).expect("one byte prefix");
-            assert_eq!(selected.as_ref(), b"d");
-            assert_eq!(budget.resident(), 4);
-            selected.try_consume(1).expect("last byte");
-            assert!(selected.is_empty());
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident domain");
+            hot.assert_idle();
+            (selected, pointer)
+        };
+        assert_eq!(selected.as_ref(), b"od");
+        assert_eq!(selected.as_ref().as_ptr(), pointer.wrapping_add(1));
+        assert_eq!(budget.resident(), 4);
+        selected.try_consume(1).expect("one byte prefix");
+        assert_eq!(selected.as_ref(), b"d");
+        assert_eq!(budget.resident(), 4);
+        selected.try_consume(1).expect("last byte");
+        assert!(selected.is_empty());
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn copy_failure() {
-    Capacity(4)
-        .try_scope(|budget| {
-            let source = bounded::Value::new(*b"body");
-            let source = source.view();
-            let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
-            assert!(matches!(result, Err(Error::Allocation(alloc::Exhausted))));
-            assert_eq!(budget.resident(), 0);
-            assert_eq!(source.as_ref(), b"body");
-            {
-                let copied = budget
-                    .try_copy(&source)
-                    .expect("retry uses restored credit");
-                assert_eq!(copied.as_ref(), b"body");
-                assert_eq!(budget.resident(), 4);
-            }
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident domain");
+    Capacity(4).scope(|budget| {
+        let source = bounded::Value::new(*b"body");
+        let source = source.view();
+        let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
+        assert!(matches!(result, Err(Error::Allocation(alloc::Exhausted))));
+        assert_eq!(budget.resident(), 0);
+        assert_eq!(source.as_ref(), b"body");
+        {
+            let copied = budget
+                .try_copy(&source)
+                .expect("retry uses restored credit");
+            assert_eq!(copied.as_ref(), b"body");
+            assert_eq!(budget.resident(), 4);
+        }
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
 fn empty_copy() {
-    Capacity(0)
-        .try_scope(|budget| {
-            let source = bounded::Value::new(*b"");
-            let source = source.view();
-            let (copied, activity) = Tracker::activity(|| budget.try_copy(&source));
-            let copied = copied.expect("empty copy needs no credit");
-            assert!(copied.is_empty());
-            activity.assert_idle();
-            assert_eq!(budget.resident(), 0);
-        })
-        .expect("resident domain");
+    Capacity(0).scope(|budget| {
+        let source = bounded::Value::new(*b"");
+        let source = source.view();
+        let (copied, activity) = Tracker::activity(|| budget.try_copy(&source));
+        let copied = copied.expect("empty copy needs no credit");
+        assert!(copied.is_empty());
+        activity.assert_idle();
+        assert_eq!(budget.resident(), 0);
+    });
 }
 
 #[test]
@@ -118,20 +112,21 @@ fn splits_admitted_prefix() {
     // SAFETY: this unchanged literal has exactly the admitted five bytes.
     const PREFIX: Prefix<'static, 5> = unsafe { Input::<&[u8], 5>::new(b"bytes") }.into_prefix();
     let (first, rest) = PREFIX.split_first().expect("first byte");
-    let (head, tail) = rest.split_array::<2>().expect("two byte header");
-    let (last, empty) = tail.split_at(2).expect("complete tail");
     assert_eq!(*first, b'b');
-    assert_eq!(head, b"yt");
-    assert_eq!(last.as_slice(), b"es");
-    assert_eq!(last.len::<5>().get(), 2);
+    assert_eq!(rest.as_slice(), b"ytes");
+    assert_eq!(rest.len::<5>().get(), 4);
     assert_eq!(
-        last.as_slice().as_ptr(),
-        PREFIX.as_slice().as_ptr().wrapping_add(3)
+        rest.as_slice().as_ptr(),
+        PREFIX.as_slice().as_ptr().wrapping_add(1)
     );
-    assert_eq!(empty.len::<5>().get(), 0);
-    assert!(empty.split_first().is_none());
-    assert!(tail.split_array::<3>().is_none());
-    assert!(PREFIX.split_at(6).is_none());
+    let mut tail = rest;
+    for expected in *b"ytes" {
+        let (byte, next) = tail.split_first().expect("admitted byte");
+        assert_eq!(*byte, expected);
+        tail = next;
+    }
+    assert_eq!(tail.len::<5>().get(), 0);
+    assert!(tail.split_first().is_none());
 }
 
 #[test]
@@ -208,7 +203,7 @@ fn retains_selected_backing() {
     assert_eq!(scoped.as_ref().as_ptr(), start.wrapping_add(2));
     assert_eq!(Tracker::counts(|| drop(scoped)).1, [0, 1]);
     assert!(empty.is_empty());
-    assert!(backing::View::from_plain(&empty).is_none());
+    assert_eq!(Tracker::counts(|| drop(empty)).1, [0, 0]);
 }
 
 #[test]
@@ -287,6 +282,27 @@ fn keeps_spare_capacity() {
     assert_eq!(ring.len(), 25);
     ring.finish(&[99; 17]);
     assert_eq!(ring.as_slices().0, &[3; 25]);
+}
+
+#[test]
+fn borrows_exact_tail() {
+    let plan = reserve::Plan::<2>::new(NonZero::new(4).expect("capacity")).expect("ring plan");
+    let mut ring = reserve::raw::Ring::try_new(plan).expect("ring allocation");
+    reserve::Append::try_new(&mut ring, [b"abcd".as_slice()], 4)
+        .expect("initial bytes fit")
+        .commit();
+    reserve::Prefix::new(&mut ring, 3).commit();
+    reserve::Append::try_new(&mut ring, [b"e".as_slice()], 4)
+        .expect("one more byte fits")
+        .commit();
+    // SAFETY: two ordinary bytes are vacant, with only one before wrap.
+    assert!(unsafe { ring.tail(2) }.is_none());
+    // SAFETY: one byte fits and is initialized before it is published.
+    unsafe {
+        ring.tail(1).expect("last contiguous byte")[0].write(b'f');
+        ring.publish([], 1);
+    }
+    assert_eq!(ring.as_slices(), (b"def".as_slice(), [].as_slice()));
 }
 
 #[test]

@@ -98,7 +98,7 @@ impl<'d> Init<resident::Budget<'d>> {
 const _: () = assert!(size_of::<Init>() == size_of::<usize>());
 
 impl<'d> Complete<'d> {
-    pub(in crate::buffer) fn as_slice<'a>(&'a self) -> &'a [u8] {
+    pub(in crate::buffer) fn as_slice(&self) -> &[u8] {
         let pointer = self.pointer();
         let bytes = if self.pointer.addr().get() & 1 == 0 {
             // SAFETY: the plain Init constructor transfers its entire initialized allocation.

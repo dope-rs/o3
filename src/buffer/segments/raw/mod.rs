@@ -25,7 +25,7 @@ mod part;
 mod view;
 pub use cursor::Cursor;
 pub use cut::Cut;
-use cut::{Boundary, Prefix, Selection, Split};
+use cut::{Boundary, Selection, Split};
 pub use data::Data;
 pub use header::Header;
 pub(super) use header::Space;
@@ -131,13 +131,6 @@ impl<'d> Retained<'d> {
         super::Plan { segments, chains }
     }
 
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        match self.pool() {
-            Some(pool) => unsafe { pool.contiguous(&self.key) },
-            None => Some(&[]),
-        }
-    }
-
     pub fn chunks(&self) -> Cursor<'_, 'd, Infallible> {
         match self.pool() {
             Some(pool) => unsafe { Cursor::from_key(pool, &self.key) },
@@ -178,16 +171,21 @@ impl<'d> Retained<'d> {
         &mut self,
         bytes: &mut inline::Bytes<CAP, L>,
     ) {
-        let whole = self.len();
-        let mut output = bytes.fit(whole);
-        let amount = output.as_mut().len();
-        if amount == 0 {
+        let Some(key) = self.key.state() else {
             return;
-        }
+        };
+        // SAFETY: the live partition owns its original backing edge.
+        let root = unsafe { self.root.assume_init_ref() }.get();
+        let whole = unsafe { key.len(root) }.get();
+        let mut output = bytes.fit(whole);
+        let target = output.as_mut();
+        let Some(amount) = NonZero::new(target.len()) else {
+            return;
+        };
         unsafe {
             self.key
-                .copy_prefix(self.root.assume_init_ref().get(), output.as_mut(), whole);
-            if amount == whole {
+                .retire(root, key, amount, whole, [target.as_mut_ptr()]);
+            if amount.get() == whole {
                 self.root.assume_init_drop();
             }
         }
@@ -202,28 +200,26 @@ impl<'d> Retained<'d> {
         first: &Plain<'d>,
         limit: usize,
     ) -> Result<usize, super::Error> {
-        let whole = self.len();
+        let Some(old) = self.key.state() else {
+            return Ok(0);
+        };
+        let source = unsafe { self.root.assume_init_ref().get() };
+        let whole = unsafe { old.len(source) }.get();
         let Some(amount) = NonZero::new(limit.min(whole)) else {
             return Ok(0);
         };
+        let prefix = (amount.get() < whole).then_some(amount);
+        let origin = (source, &mut self.key, old);
         unsafe {
-            let source = self.root.assume_init_ref().get();
             if target.key.is_empty() {
-                target.key.try_move::<1>(
-                    first,
-                    source,
-                    &mut self.key,
-                    amount,
-                    whole,
-                    [&mut target.root],
-                )?;
-            } else {
-                let pool = target.root.assume_init_ref().get();
                 target
                     .key
-                    .try_move::<0>(pool, source, &mut self.key, amount, whole, [])?;
+                    .try_move::<1>(first, origin, prefix, [&mut target.root])?;
+            } else {
+                let pool = target.root.assume_init_ref().get();
+                target.key.try_move::<0>(pool, origin, prefix, [])?;
             }
-            if amount.get() == whole {
+            if prefix.is_none() {
                 self.root.assume_init_drop();
             }
         }

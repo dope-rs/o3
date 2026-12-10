@@ -1,9 +1,6 @@
 use crate::{
     buffer::segments::{self, assembly, ranges},
-    depot::{
-        arena::linked::{self, fifo::ends},
-        capacity,
-    },
+    depot::capacity,
     mem,
 };
 use std::{convert::Infallible, num::NonZero, ptr};
@@ -27,6 +24,33 @@ pub(in crate::buffer::segments::raw) enum State<'d, Inline: Copy, Ranges: Copy> 
         key: segments::raw::Key,
         ranges: Ranges,
     },
+}
+
+impl<'d, I: Copy, R: Copy> State<'d, I, R> {
+    unsafe fn take_plain(
+        output: *mut Self,
+        root: &mut mem::raw::Owner<segments::raw::Plain<'d>>,
+        key: &mut segments::raw::Key,
+    ) {
+        unsafe {
+            output.write(Self::Plain {
+                root: ptr::read(root),
+                key: ptr::read(key),
+            })
+        };
+    }
+
+    pub(in crate::buffer::segments::raw) fn totals<T: From<segments::raw::Totals<NonZero<u32>>>>(
+        &self,
+    ) -> T {
+        let totals = match self {
+            Self::Contiguous { owner, .. } => owner.into(),
+            Self::Ranges { owner, .. } => owner.into(),
+            Self::Plain { root, key } => unsafe { root.get().totals(&key.occupied()) }.into(),
+            Self::Ranged { root, key, .. } => unsafe { root.get().totals(&key.occupied()) },
+        };
+        totals.into()
+    }
 }
 
 impl<'d, R: Copy> State<'d, (), R> {
@@ -152,9 +176,7 @@ impl<'d, R: Copy> State<'d, (), R> {
             }
             (State::Contiguous { owner: value, .. }, State::Plain { root, key }) => {
                 unsafe { super::grow_inline::<_, _, _, true>(root, key, value) }?;
-                let root = unsafe { ptr::read(root) };
-                let key = unsafe { ptr::read(key) };
-                unsafe { ptr::write(output, State::Plain { root, key }) };
+                unsafe { Self::take_plain(output, root, key) };
             }
             (
                 State::Plain { root, key },
@@ -263,32 +285,15 @@ impl<'d, I: Copy> State<'d, I, Infallible> {
                     let right = unsafe { incoming.occupied() };
                     let total = segments::raw::Totals::<()>::from(&*left)
                         .try_join(unsafe { root.totals(&right) })?;
-                    let row = right.row();
-                    super::admit::<_, _, 1>(root, [capacity::Count::new(1)], row, total.nodes)?;
-                    let index = unsafe {
-                        linked::raw::Vacant::insert_one(&root.nodes, ptr::read(left)).into_index()
-                    };
-                    let links = unsafe { ends::Exclusive::from_ends(index, index) };
                     unsafe {
-                        super::append_links::<_, _, true>(
-                            root,
-                            incoming,
-                            Some(&right),
-                            links,
-                            total,
-                            row,
-                        );
-                    }
-                    let output = State::Plain {
-                        root: unsafe { ptr::read(input) },
-                        key: unsafe { ptr::read(incoming) },
-                    };
-                    unsafe { ptr::write(target, output) };
+                        super::append_one::<_, _, _, true>(root, incoming, &right, left, total)
+                    }?;
+                    unsafe { Self::take_plain(target, input, incoming) };
                 }
                 State::Contiguous { owner: right, .. } => {
                     let total = segments::raw::Totals::<()>::from(&*left)
                         .try_join(segments::raw::Totals::<()>::from(&*right))?;
-                    super::admit::<_, _, 1>(root, [capacity::Count::new(2)], None, total.nodes)?;
+                    root.admit(capacity::Count::new(2), true)?;
                     let edge = root.try_hold().map_err(segments::Error::Retain)?;
                     let key = unsafe { super::initial_pair(root, left, right, total) };
                     unsafe { ptr::write(target, State::Plain { root: edge, key }) };

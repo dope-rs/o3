@@ -214,17 +214,22 @@ impl<'d> Owned<'d> {
         })
     }
 
-    pub(in crate::buffer::segments) fn pop_front(&mut self) -> ControlFlow<()> {
+    /// # Safety
+    /// `len` is this owner's exact current first-span length.
+    pub(in crate::buffer::segments) unsafe fn pop_front(
+        &mut self,
+        len: NonZero<usize>,
+    ) -> ControlFlow<()> {
         let next = self.first + 1;
         if next == self.end {
             return ControlFlow::Break(());
         }
-        // SAFETY: both ranges belong to this unchanged retained owner.
-        let (start, end) = unsafe { self.span(self.first) };
-        let head = unsafe { self.span(next) }.0;
-        self.len = unsafe { NonZero::new_unchecked(self.len.get() - (end - start) as usize) };
+        // SAFETY: the next admitted span remains and leaves a positive byte count.
+        unsafe {
+            self.start = self.span(next).0;
+            self.len = NonZero::new_unchecked(self.len.get() - len.get());
+        }
         self.first = next;
-        self.start = head;
         ControlFlow::Continue(())
     }
 }

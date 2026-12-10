@@ -28,15 +28,6 @@ impl Policy {
         Self { min, factor }
     }
 
-    pub const fn compact() -> Self {
-        Self::new(usize::MAX, 0)
-    }
-
-    /// Prefers every shareable owner. Pair this policy with a hard resident budget.
-    pub const fn share() -> Self {
-        Self::new(0, usize::MAX)
-    }
-
     pub fn can_share(
         self,
         logical: impl TryInto<NonZero<usize>>,
@@ -48,23 +39,6 @@ impl Policy {
         match self.limit(logical) {
             Some(limit) => limit.get() == usize::MAX || resident.resident() <= limit.get(),
             None => false,
-        }
-    }
-
-    /// Selects retention and its resident ceiling for a nonempty input.
-    pub fn ceiling(
-        self,
-        logical: NonZero<usize>,
-        resident: &(impl buffer::Residency + ?Sized),
-    ) -> (bool, usize) {
-        let Some(limit) = self.limit(logical) else {
-            return (false, logical.get());
-        };
-        let resident = resident.resident();
-        if limit.get() == usize::MAX || resident <= limit.get() {
-            (true, logical.get().max(resident))
-        } else {
-            (false, logical.get())
         }
     }
 
@@ -134,6 +108,12 @@ impl<C: buffer::raw::Segment> Retention<C> {
 }
 
 impl<'d> Retention<storage::Shared<resident::State<'d>>> {
+    pub const fn bound(budget: resident::Budget<'d>) -> Self {
+        Self {
+            authority: Some(budget),
+        }
+    }
+
     /// Binds once to an exact resident domain. Rebinding that same domain is inert.
     pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), resident::BindError> {
         let bound = self.authority.get_or_insert(budget);

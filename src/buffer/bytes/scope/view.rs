@@ -41,18 +41,6 @@ impl<'a, 'id> View<'a, 'id> {
             scope::Range::new(self, count.get()..self.bytes.len()),
         ))
     }
-
-    pub fn try_rsplit<const N: usize>(
-        self,
-    ) -> Result<(&'a [u8; N], scope::Range<'id>), consume::Error> {
-        let Some((prefix, tail)) = self.bytes.split_last_chunk::<N>() else {
-            return Err(consume::Error::new(
-                num::NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1)),
-                self.bytes.len(),
-            ));
-        };
-        Ok((tail, scope::Range::new(self, 0..prefix.len())))
-    }
 }
 
 impl<'id> scope::Source for View<'_, 'id> {

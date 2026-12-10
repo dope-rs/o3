@@ -9,10 +9,7 @@ pub use span::{Span, append::Append};
 
 use crate::{
     buffer,
-    buffer::{
-        resident::{self, staging},
-        write::consume,
-    },
+    buffer::{resident, write::consume},
 };
 
 pub mod borrowed;
@@ -92,16 +89,15 @@ impl<L> Pool<state::Uninit, owners::Plain<L>>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    /// Copies one complete slice into a newly acquired slot.
-    pub fn try_copy(
+    pub fn try_copy_mut(
         &self,
         bytes: &[u8],
-    ) -> Result<Option<Span<owners::Plain<L>, Owned, Frozen>>, consume::Error> {
+    ) -> Result<Option<Span<owners::Plain<L>>>, consume::Error> {
         consume::Error::check(bytes.len(), self.capacity().get() as usize)?;
         let Some(span) = self.acquire() else {
             return Ok(None);
         };
-        Ok(Some(raw::copy_in(span, bytes, bytes.len()).freeze()))
+        Ok(Some(raw::copy_in(span, bytes, bytes.len())))
     }
 
     #[must_use]
@@ -132,21 +128,15 @@ impl<'d> Pool<state::Uninit, owners::Resident<'d>> {
     }
 
     pub(in crate::buffer) fn staged<I: buffer::raw::Transfer>(
-        reserve: staging::Reserve<&Self, &owners::Measured<I>>,
+        &self,
+        src: &owners::Measured<I>,
     ) -> Option<Span<owners::Resident<'d>>> {
-        let (pool, _, src) = reserve.into_parts();
-        Some(raw::copy_in(pool.acquire()?, src.input(), src.len()))
+        Some(raw::copy_in(self.acquire()?, src.input(), src.len()))
     }
 }
 
 const _: () =
     assert!(size_of::<Pool<state::Uninit, owners::Resident<'static>>>() == size_of::<usize>());
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Capacity(consume::Error),
-    Empty,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrowingError {
@@ -228,13 +218,6 @@ impl Growing {
     pub fn try_warm(plan: Layout, warm: num::NonZero<u32>) -> Result<Self, GrowingError> {
         let first = plan.try_prefix(warm)?;
         raw::try_groups(plan, Some(first)).map_err(GrowingError::Exhausted)
-    }
-
-    /// Returns unclaimed slots, including groups not yet allocated.
-    /// Allocating those groups may still exhaust memory.
-    pub fn available(&self) -> usize {
-        let vacant = self.plan.slots() - self.allocated.get();
-        vacant as usize + raw::groups(self).iter().map(Pool::available).sum::<usize>()
     }
 
     /// Returns whether every configured slot is already claimed.
