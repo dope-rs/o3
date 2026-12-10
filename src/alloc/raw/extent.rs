@@ -1,5 +1,7 @@
 use std::num::NonZero;
 
+use crate::base::num::bounded;
+
 /// Exact allocation length retained through deallocation.
 /// # Safety
 /// A value and all its copies must always report the same construction length.
@@ -38,5 +40,12 @@ unsafe impl Extent for NonZero<u16> {
 unsafe impl Extent for NonZero<usize> {
     fn len(&self) -> usize {
         self.get()
+    }
+}
+
+// SAFETY: a copy of the admitted count has the same allocation length.
+unsafe impl<const MIN: u32, const MAX: u32> Extent for bounded::raw::NonZeroU32<MIN, MAX> {
+    fn len(&self) -> usize {
+        self.into_usize()
     }
 }

@@ -1,6 +1,6 @@
 //! Single-value ownership in exclusively borrowed, uninitialized storage.
 
-use std::{borrow, ops, pin};
+use std::{borrow, ops};
 
 use crate::base::marker::ThreadBound;
 
@@ -24,6 +24,11 @@ impl<'a, T> Occupied<'a, T> {
         self.value
     }
 
+    /// Disarms the slot's destructor and returns the original exclusive borrow.
+    pub fn detach(self) -> &'a mut T {
+        raw::detach(self)
+    }
+
     /// Moves out the initialized value, releasing its borrowed backing.
     pub fn into_inner(self) -> T {
         self.take().0
@@ -39,19 +44,13 @@ impl<'a, T> Occupied<'a, T> {
     pub fn into_uninit(self) -> raw::Vacant<'a, T> {
         raw::Vacant::release(self)
     }
-
-    /// Pins this initialized value until the callback returns, then drops it in place.
-    /// The consumed owner retains destruction even if the callback forgets its pin.
-    pub fn with_pin<R>(mut self, run: impl for<'p> FnOnce(pin::Pin<&'p mut T>) -> R) -> R {
-        run(raw::pinned(&mut self))
-    }
 }
 
 impl<'a, T, U> Occupied<'a, (T, U)> {
     /// Transfers each field's destruction right at its original address.
     pub fn split(self) -> (Occupied<'a, T>, Occupied<'a, U>) {
         let bound = self.bound;
-        let (first, second) = raw::detach(self);
+        let (first, second) = self.detach();
         (Occupied::new(first, bound), Occupied::new(second, bound))
     }
 }

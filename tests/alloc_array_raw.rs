@@ -261,12 +261,14 @@ fn block_recovery() {
 fn plan_reuse() {
     use o3::alloc::array::Plan;
 
-    let len = hint::black_box(7_usize);
+    let len = hint::black_box(num::NonZero::<u32>::MIN.saturating_add(6));
     let (plan, activity) =
         Tracker::activity(|| Tracker::fail_after(0, || Plan::<u64, _>::try_new(len)));
     let plan = plan.expect("representable layout needs no allocation");
     activity.assert_idle();
     let mut first = plan.try_allocate(()).expect("first allocation");
+    assert_eq!(*first.extent(), len);
+    assert_eq!(size_of_val(&first), 2 * size_of::<usize>());
     first[6].write(29);
     let (failed, activity) = Tracker::activity(|| Tracker::fail_after(0, || plan.try_allocate(())));
     assert!(matches!(failed, Err(alloc::Exhausted)));
@@ -293,12 +295,6 @@ fn plan_limits() {
             Err(alloc::Overflow)
         ));
     });
-    let block = Plan::<u64, _>::try_new(num::NonZero::<u32>::MIN.saturating_add(6))
-        .expect("representable extent")
-        .try_allocate(())
-        .expect("admitted layout allocation");
-    assert_eq!(*block.extent(), num::NonZero::<u32>::MIN.saturating_add(6));
-    assert_eq!(size_of_val(&block), 2 * size_of::<usize>());
 }
 
 #[test]

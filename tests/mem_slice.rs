@@ -22,17 +22,3 @@ fn splits_while() {
     });
     assert!(!called && left.is_empty() && right.is_empty());
 }
-
-#[test]
-fn copies_tail() {
-    let source = [0, 1, 2, 3, 4, 5, 6, 7];
-    for start in 0..=source.len() {
-        let mut target = source;
-        assert_eq!(target.copy_tail(start).expect("suffix"), &source[start..]);
-    }
-    let mut target = source;
-    assert!(target.copy_tail(source.len() + 1).is_none());
-    assert!(target.copy_tail(usize::MAX).is_none());
-    assert_eq!(target, source);
-    assert_eq!([(); 4].copy_tail(2).expect("ZST suffix").len(), 2);
-}

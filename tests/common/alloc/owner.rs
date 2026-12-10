@@ -1,8 +1,13 @@
 use std::cell;
 
+use crate::common::Order;
+
 #[repr(align(128))]
 #[derive(Clone, Copy)]
 pub struct Aligned(pub u8);
+
+#[repr(align(128))]
+pub struct AlignedOrder<'a>(pub Order<'a>);
 
 pub struct Owner<'a> {
     pub drops: &'a cell::Cell<Option<usize>>,

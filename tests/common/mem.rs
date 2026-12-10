@@ -1,21 +1,9 @@
-use std::{cell::Cell, hint, marker, ptr};
+use std::{cell::Cell, hint, ptr};
 
 use o3::{
     alloc,
     mem::{self, Return},
 };
-
-pub struct Pinned<'a> {
-    pub address: Cell<*const Self>,
-    pub drops: super::Counted<&'a Cell<Option<usize>>>,
-    pub pin: marker::PhantomPinned,
-}
-
-impl Drop for Pinned<'_> {
-    fn drop(&mut self) {
-        assert_eq!(self.address.get(), ptr::from_ref(self));
-    }
-}
 
 pub enum Root {}
 pub enum Child {}

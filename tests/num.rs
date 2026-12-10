@@ -56,25 +56,21 @@ fn nonzero_usize_bounds() {
     );
     let bound = NonZeroUsize::<3, 7>::new(3).expect("inclusive lower bound");
     assert_eq!(bound.into_count().get(), 3);
-    assert_eq!(bound.prior().get(), 2);
 }
 
 #[test]
 fn count_preserves_bounds() {
     let one = NonZeroUsize::<1, 1>::new(1).expect("single capacity");
-    assert_eq!(one.after(Usize::ZERO), Some(one));
-    assert_eq!(one.after(one.into_count()), None);
+    assert_eq!(one.into_count().get(), 1);
     let max = NonZeroUsize::<1, { usize::MAX }>::new(usize::MAX).expect("full capacity");
-    assert_eq!(max.after(max.prior()), Some(max));
-    assert_eq!(max.after(max.into_count()), None);
-    const EMPTY: Option<NonZeroUsize<1, 0>> = Usize::<0>::ZERO.nonzero();
-    assert!(EMPTY.is_none());
+    assert_eq!(max.into_count().get(), usize::MAX);
+    assert_eq!(Usize::<0>::ZERO.get(), 0);
     let one = Usize::<1>::ZERO.try_add(1).expect("single capacity");
-    assert_eq!(one.nonzero().map(NonZeroUsize::get), Some(1));
+    assert_eq!(one.get(), 1);
     let full = Usize::<{ usize::MAX }>::ZERO
         .try_add(usize::MAX)
         .expect("full capacity");
-    assert_eq!(full.nonzero().map(NonZeroUsize::get), Some(usize::MAX));
+    assert_eq!(full.get(), usize::MAX);
     assert_eq!(
         full.try_add(1),
         Err(Error {

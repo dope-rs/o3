@@ -2,12 +2,12 @@ pub mod common;
 
 use std::{
     cell::Cell,
-    hint, marker,
+    hint,
     mem::{self, MaybeUninit},
     ptr,
 };
 
-use common::{Counted, Owner, mem::Pinned};
+use common::{Counted, Owner};
 use o3::{depot::array::raw::Drain, mem::slot};
 
 #[test]
@@ -78,32 +78,6 @@ fn retains_or_forgets_owner() {
     assert_eq!(drops.get(), Some(1));
     drop(replaced);
     assert_eq!(drops.get(), Some(2));
-}
-
-#[test]
-fn pins_until_drop() {
-    let drops = Cell::new(Some(0));
-    let inputs = Cell::new(Some(0));
-    let input = Owner {
-        drops: Counted(&inputs),
-        value: 42,
-    };
-    let mut backing = MaybeUninit::uninit();
-    let result = slot::raw::Vacant::new(&mut backing)
-        .insert(Pinned {
-            address: Cell::new(ptr::null()),
-            drops: Counted(&drops),
-            pin: marker::PhantomPinned,
-        })
-        .with_pin(|value| {
-            let input = input;
-            value.address.set(ptr::from_ref(value.as_ref().get_ref()));
-            assert_eq!(drops.get(), Some(0));
-            Err::<(), _>(input.value)
-        });
-    assert_eq!(result, Err(42));
-    assert_eq!(drops.get(), Some(1));
-    assert_eq!(inputs.get(), Some(1));
 }
 
 #[test]

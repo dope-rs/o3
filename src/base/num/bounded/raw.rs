@@ -55,6 +55,13 @@ impl<const MIN: u32, const MAX: u32> U32<MIN, MAX> {
         U32(self.0.abs_diff(other.0))
     }
 
+    pub const fn checked_sub(self, other: Self) -> Option<U32<0, MAX>> {
+        match self.0.checked_sub(other.0) {
+            Some(value) => Some(U32(value)),
+            None => None,
+        }
+    }
+
     pub const fn into_usize(self) -> usize {
         self.get() as usize
     }

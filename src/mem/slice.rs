@@ -1,11 +1,6 @@
 /// Slice operations that retain the boundary discovered in their original owner.
 pub trait Ext<T> {
     fn split_while(&self, test: impl FnMut(&T) -> bool) -> (&[T], &[T]);
-
-    /// Copies one admitted suffix to the start and returns that exact prefix.
-    fn copy_tail(&mut self, start: usize) -> Option<&mut [T]>
-    where
-        T: Copy;
 }
 
 impl<T> Ext<T> for [T] {
@@ -15,14 +10,5 @@ impl<T> Ext<T> for [T] {
             .position(|value| !test(value))
             .unwrap_or(self.len());
         self.split_at(end)
-    }
-
-    fn copy_tail(&mut self, start: usize) -> Option<&mut [T]>
-    where
-        T: Copy,
-    {
-        let len = self.len().checked_sub(start)?;
-        self.copy_within(start.., 0);
-        Some(&mut self[..len])
     }
 }

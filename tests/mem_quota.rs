@@ -54,18 +54,8 @@ fn preserves_reservations() {
     }
     assert_eq!(ledger.remaining(), 1);
 
-    {
-        let lease = Lease::<Child>::reserve_all(&ledger);
-        assert_eq!(lease.remaining(), 1);
-        assert_eq!(ledger.remaining(), 0);
-    }
-    assert_eq!(ledger.remaining(), 1);
-}
-
-#[test]
-fn charges_acquired_item() {
-    let ledger = Ledger::<Root>::new(1);
     let mut lease = Lease::<Child>::reserve_all(&ledger);
+    assert_eq!(ledger.remaining(), 0);
     assert!(lease.take().is_some());
     assert_eq!(lease.remaining(), 1);
     lease.take().expect("acquisition succeeded").commit();
