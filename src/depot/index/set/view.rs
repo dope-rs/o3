@@ -33,14 +33,4 @@ impl<'a, Tag, Raw: crate::depot::raw::Word, const N: usize> Plane<'a, Tag, Raw, 
         let row = bitmap::Access::find(set::View::new(self.state), self.id, start.offset())?;
         Some(set::Entry { row })
     }
-
-    pub fn pop_from(self, start: index::Ordinal<Tag, Raw>) -> Option<Removed<'a, Tag, Raw, N>> {
-        let removed =
-            bitmap::Access::pop_from(set::View::new(self.state), self.id, start.offset())?;
-        Some(set::Entry::new(removed))
-    }
 }
-
-/// Removed membership retains the original shared plane for restoration.
-type Removed<'a, Tag, Raw, const N: usize> =
-    set::Entry<&'a set::State<Tag, Raw, N>, Tag, Raw, N, set::Id<N>>;

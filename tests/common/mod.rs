@@ -16,8 +16,8 @@ pub struct Owner<'a> {
 pub struct Order<'a>(pub &'a Cell<Option<u64>>, pub u64);
 
 impl<'a> Order<'a> {
-    pub fn fill<const REVERSE: bool>(
-        mut guard: init::Guard<'_, Self, 3, REVERSE>,
+    pub fn fill(
+        mut guard: init::Guard<'_, Self, 3>,
         order: &'a Cell<Option<u64>>,
         fail: bool,
     ) -> Result<[Self; 3], u64> {

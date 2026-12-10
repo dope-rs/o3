@@ -19,14 +19,14 @@ pub struct Slot<'a, 'b, 'id, T, const N: usize> {
 
 /// Exclusive initialization of one caller-owned array.
 #[must_use = "dropping a guard releases its initialized prefix"]
-pub struct Guard<'a, T, const N: usize, const REVERSE: bool = false, P = ()> {
-    storage: array::raw::Drain<'a, T, REVERSE>,
+pub struct Guard<'a, T, const N: usize, P = ()> {
+    storage: array::raw::Drain<'a, T>,
     phase: P,
 }
 
-pub struct Row<'loan, 'a, 'source, T, V, const N: usize, const REVERSE: bool> {
+pub struct Row<'loan, 'a, 'source, T, V, const N: usize> {
     source: &'source V,
-    guard: &'loan mut Guard<'a, T, N, REVERSE, slice::Iter<'source, V>>,
+    guard: &'loan mut Guard<'a, T, N, slice::Iter<'source, V>>,
 }
 
 /// Marks a guard with an exact next uninitialized position.
@@ -80,7 +80,7 @@ impl<'a, 'id, T, const N: usize> Prefix<'a, 'id, T, N> {
     }
 }
 
-impl<'a, 'b, 'id, T, const N: usize> Slot<'a, 'b, 'id, T, N> {
+impl<'b, 'id, T, const N: usize> Slot<'_, 'b, 'id, T, N> {
     pub(in crate::depot) fn parts(self) -> (NonNull<array::raw::Drain<'b, T>>, array::Vacancy<N>) {
         (NonNull::from_mut(&mut self.prefix.storage), self.slot)
     }
@@ -91,7 +91,7 @@ impl<'a, 'b, 'id, T, const N: usize> Slot<'a, 'b, 'id, T, N> {
     }
 }
 
-impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE> {
+impl<'a, T, const N: usize> Guard<'a, T, N> {
     pub fn new(entries: &'a mut mem::MaybeUninit<[T; N]>) -> Self {
         Self {
             storage: array::raw::Drain::empty(entries.as_mut()),
@@ -103,16 +103,14 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE> {
     pub fn from_source<'source, U, V>(
         entries: &'a mut [mem::MaybeUninit<U>; N],
         source: &'source Prefix<'_, '_, V, N>,
-    ) -> Guard<'a, T, N, REVERSE, slice::Iter<'source, V>> {
+    ) -> Guard<'a, T, N, slice::Iter<'source, V>> {
         Guard {
             storage: array::raw::Drain::empty(entries),
             phase: source.as_slice().iter(),
         }
     }
 
-    pub fn next(
-        self,
-    ) -> ops::ControlFlow<Guard<'a, T, N, REVERSE, Full>, Guard<'a, T, N, REVERSE, Vacant>> {
+    pub fn next(self) -> ops::ControlFlow<Guard<'a, T, N, Full>, Guard<'a, T, N, Vacant>> {
         if self.storage.extent() < N {
             return ops::ControlFlow::Continue(self.phase(Vacant));
         }
@@ -120,10 +118,8 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE> {
     }
 }
 
-impl<'a, 'source, T, V, const N: usize, const REVERSE: bool>
-    Guard<'a, T, N, REVERSE, slice::Iter<'source, V>>
-{
-    pub fn next_source(&mut self) -> Option<Row<'_, 'a, 'source, T, V, N, REVERSE>> {
+impl<'a, 'source, T, V, const N: usize> Guard<'a, T, N, slice::Iter<'source, V>> {
+    pub fn next_source(&mut self) -> Option<Row<'_, 'a, 'source, T, V, N>> {
         let source = self.phase.next()?;
         Some(Row {
             source,
@@ -131,15 +127,13 @@ impl<'a, 'source, T, V, const N: usize, const REVERSE: bool>
         })
     }
 
-    pub fn finish(self) -> Guard<'a, T, N, REVERSE> {
+    pub fn finish(self) -> Guard<'a, T, N> {
         self.phase(())
     }
 }
 
-impl<'a, 'b, 'source, T, V, const N: usize, const REVERSE: bool>
-    Row<'a, 'b, 'source, T, V, N, REVERSE>
-{
-    pub(in crate::depot) fn storage(self) -> NonNull<array::raw::Drain<'b, T, REVERSE>> {
+impl<'b, 'source, T, V, const N: usize> Row<'_, 'b, 'source, T, V, N> {
+    pub(in crate::depot) fn storage(self) -> NonNull<array::raw::Drain<'b, T>> {
         NonNull::from_mut(&mut self.guard.storage)
     }
 
@@ -152,13 +146,13 @@ impl<'a, 'b, 'source, T, V, const N: usize, const REVERSE: bool>
     }
 }
 
-impl<T, const N: usize, const REVERSE: bool> Guard<'_, T, N, REVERSE, Full> {
+impl<T, const N: usize> Guard<'_, T, N, Full> {
     pub fn into_array(self) -> [T; N] {
         array::raw::Drain::take_full(self)
     }
 }
 
-impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE, Vacant> {
+impl<'a, T, const N: usize> Guard<'a, T, N, Vacant> {
     pub fn get<'b, U>(&self, values: &'b [U; N]) -> &'b U {
         array::raw::Drain::at(self, values)
     }
@@ -170,7 +164,7 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE, Vacant
         array::raw::Drain::paired(self, values)
     }
 
-    pub fn insert(self, value: T) -> Guard<'a, T, N, REVERSE> {
+    pub fn insert(self, value: T) -> Guard<'a, T, N> {
         Guard {
             storage: array::raw::Drain::fill_vacancy(self, value),
             phase: (),
@@ -178,12 +172,12 @@ impl<'a, T, const N: usize, const REVERSE: bool> Guard<'a, T, N, REVERSE, Vacant
     }
 }
 
-impl<'a, T, const N: usize, const REVERSE: bool, P> Guard<'a, T, N, REVERSE, P> {
+impl<'a, T, const N: usize, P> Guard<'a, T, N, P> {
     pub fn as_slice(&self) -> &[T] {
         self.storage.as_slice()
     }
 
-    fn phase<Q>(self, phase: Q) -> Guard<'a, T, N, REVERSE, Q> {
+    fn phase<Q>(self, phase: Q) -> Guard<'a, T, N, Q> {
         Guard {
             storage: self.storage,
             phase,
@@ -191,9 +185,9 @@ impl<'a, T, const N: usize, const REVERSE: bool, P> Guard<'a, T, N, REVERSE, P> 
     }
 }
 
-impl<'a, T, const N: usize, const REVERSE: bool, P> IntoIterator for Guard<'a, T, N, REVERSE, P> {
+impl<'a, T, const N: usize, P> IntoIterator for Guard<'a, T, N, P> {
     type Item = T;
-    type IntoIter = array::raw::Drain<'a, T, REVERSE>;
+    type IntoIter = array::raw::Drain<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.storage
@@ -203,6 +197,6 @@ impl<'a, T, const N: usize, const REVERSE: bool, P> IntoIterator for Guard<'a, T
 const _: () = {
     assert!(size_of::<Prefix<'static, 'static, u8, 256>>() == 2 * size_of::<usize>());
     assert!(size_of::<Guard<'static, u8, 1>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Guard<'static, u8, 1, false, Vacant>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Guard<'static, u8, 1, false, Full>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Guard<'static, u8, 1, Vacant>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Guard<'static, u8, 1, Full>>() == 2 * size_of::<usize>());
 };

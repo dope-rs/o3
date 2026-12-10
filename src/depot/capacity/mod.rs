@@ -3,7 +3,8 @@ use std::{mem, num::NonZero};
 pub use domain::Domain;
 pub use key::Key;
 
-use crate::{alloc, depot, depot::capacity};
+use crate::depot::{array::Len, capacity};
+use crate::{alloc, depot};
 
 mod domain;
 mod key;
@@ -130,6 +131,10 @@ impl<const MAX: usize> Limit<MAX> {
             return None;
         }
         Some(Self(NonZero::<u32>::MIN.saturating_add(value as u32 - 1)))
+    }
+
+    pub fn from_len(len: Len<MAX>) -> Option<Self> {
+        NonZero::new(len.get() as u32).map(Self)
     }
 
     pub const fn fixed<const N: usize>() -> Self {

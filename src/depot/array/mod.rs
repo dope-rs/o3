@@ -70,10 +70,6 @@ impl<const N: usize> Len<N> {
         self.0 == 0
     }
 
-    pub const fn is_full(self) -> bool {
-        self.0 == N as u32
-    }
-
     /// Returns the exact next position and the length after occupying it.
     pub const fn vacancy(self) -> Option<Vacancy<N>> {
         if self.0 >= N as u32 {
@@ -204,14 +200,14 @@ impl<T, const N: usize> crate::mem::Return for Withdrawn<'_, T, N> {
 impl<T, const N: usize> Vec<T, N> {
     pub const fn new() -> Self {
         Self {
-            raw: copy::Vec::EMPTY,
+            raw: raw::from_prefix([]),
         }
     }
 
     pub fn from_one(value: T) -> Self {
-        let mut owner = Self::new();
-        owner.raw.init_array([value]);
-        owner
+        Self {
+            raw: raw::from_prefix([value]),
+        }
     }
 
     pub fn from_fn(len: Len<N>, f: impl FnMut(Vacancy<N>) -> T) -> Self {
@@ -227,6 +223,10 @@ impl<T, const N: usize> Vec<T, N> {
         make: impl FnMut(&'a U) -> T,
     ) {
         self.raw.replace_from(source, make);
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        raw::pop(&mut self.raw)
     }
 
     pub fn push(&mut self, value: T) -> Result<(), T> {
@@ -265,9 +265,9 @@ impl<T, const N: usize> Default for Vec<T, N> {
 
 impl<T, const N: usize> From<[T; N]> for Vec<T, N> {
     fn from(values: [T; N]) -> Self {
-        let mut owner = Self::new();
-        owner.raw.init_array(values);
-        owner
+        Self {
+            raw: raw::from_prefix(values),
+        }
     }
 }
 
@@ -290,7 +290,7 @@ impl<T, const N: usize> IntoIterator for Vec<T, N> {
     type Item = T;
 
     fn into_iter(mut self) -> Self::IntoIter {
-        let prefix = mem::replace(&mut self.raw, copy::Vec::EMPTY);
+        let prefix = mem::replace(&mut self.raw, raw::from_prefix([]));
         IntoIter {
             raw: copy::IntoIter::new(prefix),
         }

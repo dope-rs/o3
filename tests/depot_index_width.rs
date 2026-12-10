@@ -12,8 +12,6 @@ fn retains_membership() {
         bitmap::Fill::Empty,
     )
     .expect("compact fixture");
-    let mut flat =
-        Bitmap::try_new(bitmap::Shape::<u32>::new(255), bitmap::Fill::Empty).expect("flat fixture");
     let mut model = BTreeSet::new();
     let mut cursor = 0u8;
     for step in 0usize..4096 {
@@ -21,9 +19,6 @@ fn retains_membership() {
         if step % 3 != 0 {
             bitmap::raw::Row::try_new(&compact, index)
                 .expect("compact row")
-                .update::<true>(());
-            bitmap::raw::Row::try_new(&flat, index)
-                .expect("flat row")
                 .update::<true>(());
             model.insert(index);
         } else {
@@ -35,10 +30,6 @@ fn retains_membership() {
                 .copied();
             let actual = (&mut compact).pop_from((), start).map(|row| row.index());
             assert_eq!(actual, expected);
-            assert_eq!(
-                (&mut flat).pop_from((), start).map(|row| row.index()),
-                expected
-            );
             if let Some(index) = expected {
                 model.remove(&index);
                 cursor = (index as u8).wrapping_add(1);
@@ -57,18 +48,12 @@ fn retains_membership() {
         );
     }
     for index in model {
-        let occupied = compact.first(()).expect("remaining compact member");
-        assert_eq!(occupied.remove().index(), index);
-        assert_eq!(
-            flat.first(())
-                .expect("remaining flat member")
-                .remove()
-                .index(),
-            index
-        );
+        let removed = (&mut compact)
+            .pop_from((), 0)
+            .expect("remaining compact member");
+        assert_eq!(removed.index(), index);
     }
     assert!(compact.is_empty(()));
-    assert!(flat.is_empty(()));
     assert!(bitmap::raw::Row::try_new(&compact, 255).is_err());
     assert!((&compact).find((), 255).is_none());
 }
@@ -109,10 +94,9 @@ fn initializes_width() {
         let mut owner = Bitmap::try_new(shape, bitmap::Fill::Full).expect("narrow fixture");
         for index in 0..bits as usize {
             assert_eq!(
-                owner
-                    .first(())
+                (&mut owner)
+                    .pop_from((), 0)
                     .expect("initialized member")
-                    .remove()
                     .index(),
                 index
             );

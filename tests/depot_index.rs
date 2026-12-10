@@ -80,7 +80,7 @@ fn sizes_boundary_levels() {
 #[test]
 fn rejects_first_admission() {
     for capacity in [0, 1, 64, 65, 4097] {
-        let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
+        let owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
             .expect("bitmap storage allocates");
         for index in [capacity as usize, usize::MAX] {
             let error = bitmap::raw::Row::try_new(&owner, index)
@@ -94,12 +94,6 @@ fn rejects_first_admission() {
                 }
             );
         }
-        if capacity != 0 {
-            let row =
-                bitmap::raw::Row::try_new(&mut owner, capacity as usize - 1).expect("bounded row");
-            let absent = row.occupied(()).err().expect("empty row");
-            assert_eq!(absent.index(), capacity as usize - 1);
-        }
     }
 }
 
@@ -111,14 +105,7 @@ fn consumes_occupancy() {
     row.update::<true>(());
     row.update::<true>(());
     Tracker::assert_idle(|| {
-        let row = bitmap::raw::Row::try_new(&mut owner, 4096).expect("row");
-        let result = row.occupied(());
-        let occupied = result
-            .map_err(|error| error.index())
-            .expect("bitmap index must be occupied");
-
-        assert_eq!(occupied.index(), 4096);
-        let removed = occupied.remove();
+        let removed = bitmap::Access::pop_from(&mut owner, (), 4096).expect("occupied row");
         assert_eq!(removed.index(), 4096);
     });
     assert!(bitmap::Access::is_empty(&owner, ()));
@@ -130,14 +117,13 @@ fn consumes_occupancy() {
 
 #[test]
 fn traverses_summaries() {
-    for capacity in [0, 1, 63, 64, 65, 4095, 4096, 4097, 262145] {
+    for capacity in [0, 1, 63, 64, 65, 255, 4095, 4096, 4097, 262145] {
         let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Full)
             .expect("bitmap storage allocates");
         Tracker::assert_idle(|| {
             for index in 0..capacity {
-                let member = bitmap::Access::first(&mut owner, ()).expect("remaining member");
+                let member = bitmap::Access::pop_from(&mut owner, (), 0).expect("remaining member");
                 assert_eq!(member.index(), index as usize);
-                assert_eq!(member.remove().index(), index as usize);
             }
             assert!(bitmap::Access::is_empty(&owner, ()));
             assert!(bitmap::Access::pop_from(&owner, (), usize::MAX).is_none());
@@ -177,8 +163,8 @@ fn retains_nonempty_domain() {
 
 #[test]
 fn preserves_summaries() {
-    for capacity in [1, 63, 64, 65, 4095, 4096, 4097, 262145] {
-        let owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
+    for capacity in [1, 63, 64, 65, 255, 4095, 4096, 4097, 262145] {
+        let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
             .expect("bitmap storage allocates");
         let mut model = vec![false; capacity as usize];
         let mut rng = Lcg::<1>::new(0xc37a_0b15_91d4_ee6du64);
@@ -210,7 +196,7 @@ fn preserves_summaries() {
                     let expected = (offset..model.len())
                         .chain(0..offset)
                         .find(|index| model[*index]);
-                    let removed = bitmap::Access::pop_from(&owner, (), start);
+                    let removed = bitmap::Access::pop_from(&mut owner, (), start);
                     assert_eq!(removed.as_ref().map(|row| row.index()), expected);
                     if let Some(index) = expected {
                         model[index] = false;

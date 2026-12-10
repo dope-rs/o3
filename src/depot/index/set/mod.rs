@@ -38,6 +38,15 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize, M> State<Tag, Raw, N, M>
         bitmap::raw::Row::try_new(set::View::new(self), index.offset())
             .is_ok_and(|row| row.contains(id))
     }
+
+    pub fn take_from(
+        &self,
+        id: set::Id<N>,
+        start: index::Ordinal<Tag, Raw>,
+    ) -> Option<set::Entry<&Self, Tag, Raw, N, set::Id<N>>> {
+        let removed = bitmap::Access::pop_from(set::View::new(self), id, start.offset())?;
+        Some(set::Entry::new(removed))
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<State<(), u16, 5>>() == 2 * std::mem::size_of::<usize>());
@@ -102,15 +111,6 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N, 
             block,
             mode: marker::PhantomData,
         })
-    }
-
-    pub fn take_from(
-        &self,
-        id: set::Id<N>,
-        start: index::Ordinal<Tag, Raw>,
-    ) -> Option<set::Entry<&Self, Tag, Raw, N, set::Id<N>>> {
-        let removed = bitmap::Access::pop_from(set::View::new(self), id, start.offset())?;
-        Some(set::Entry::new(removed))
     }
 }
 

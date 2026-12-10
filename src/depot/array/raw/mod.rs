@@ -89,6 +89,45 @@ pub(super) fn slice_mut<T, const N: usize>(source: &mut copy::Vec<T, N>) -> &mut
     unsafe { source.len.prefix_mut(&mut source.entries).assume_init_mut() }
 }
 
+pub(super) const fn from_prefix<T, const N: usize, const M: usize>(
+    values: [T; M],
+) -> copy::Vec<T, N> {
+    let len = Len::<N>::exact::<M>();
+    let mut out = mem::MaybeUninit::<copy::Vec<T, N>>::uninit();
+    let target = out.as_mut_ptr();
+    // SAFETY: M fits N and MaybeUninit<T> has T's layout. Moving the array
+    // initializes exactly the owned prefix. The remaining entries may be uninitialized.
+    unsafe {
+        (&raw mut (*target).entries).cast::<[T; M]>().write(values);
+        (&raw mut (*target).len).write(len);
+        out.assume_init()
+    }
+}
+
+pub(super) fn try_concat<T: Copy, const N: usize>(
+    head: &copy::Vec<T, N>,
+    tail: Option<&copy::Vec<T, N>>,
+) -> Result<copy::Vec<T, N>, array::Error> {
+    let start = head.len.get();
+    let len = match tail {
+        Some(tail) => Len::try_from(start + tail.len.get())?,
+        None => head.len,
+    };
+    let mut out = mem::MaybeUninit::<copy::Vec<T, N>>::uninit();
+    let target = out.as_mut_ptr();
+    // SAFETY: len admits both initialized slices in order. The fresh target is
+    // disjoint from them and its remaining entries permit uninitialized bytes.
+    unsafe {
+        let entries = (&raw mut (*target).entries).cast::<T>();
+        ptr::copy_nonoverlapping(head.as_ptr(), entries, start);
+        if let Some(tail) = tail {
+            ptr::copy_nonoverlapping(tail.as_ptr(), entries.add(start), tail.len.get());
+        }
+        (&raw mut (*target).len).write(len);
+        Ok(out.assume_init())
+    }
+}
+
 pub(super) fn retain<T: Copy, const N: usize>(
     source: &mut copy::Vec<T, N>,
     mut keep: impl FnMut(&T) -> bool,
@@ -108,7 +147,7 @@ pub(super) fn retain<T: Copy, const N: usize>(
     source.len = Len(written as u32);
 }
 
-pub(super) fn pop<T: Copy, const N: usize>(source: &mut copy::Vec<T, N>) -> Option<T> {
+pub(super) fn pop<T, const N: usize>(source: &mut copy::Vec<T, N>) -> Option<T> {
     let last = NonZero::new(source.len.0)?;
     source.len = Len(last.get() - 1);
     // SAFETY: the shortened position held the initialized last value.
