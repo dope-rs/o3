@@ -1,4 +1,4 @@
-use std::{borrow::Borrow, marker::PhantomData, mem};
+use std::{marker::PhantomData, mem};
 
 use crate::{
     alloc,
@@ -88,31 +88,6 @@ impl<V, C: depot::raw::Count> Flat<V, C> {
         }
     }
 
-    /// Returns the minimum occupied entry when a new key exceeds logical capacity.
-    pub fn entry_or_min<K: Ord + ?Sized>(
-        &mut self,
-        hash: u64,
-        matches: impl Fn(&V) -> bool,
-    ) -> Result<Entry<&mut Self>, map::Found<&mut Self>>
-    where
-        V: Borrow<K>,
-    {
-        const { assert!(C::MIN != 0) };
-        // SAFETY: positive logical capacity retains a nonempty directory with a spare bucket.
-        match unsafe { map::raw::spare(self, hash, matches) } {
-            map::Entry::Occupied(found) => Ok(map::Entry::Occupied(found)),
-            map::Entry::Vacant(vacant) if vacant.owner.has_room() => {
-                Ok(map::Entry::Vacant(vacant.with_phase(hash)))
-            }
-            map::Entry::Vacant(vacant) => {
-                let owner = vacant.owner;
-                // SAFETY: this full table of positive capacity has a live minimum.
-                let bucket = unsafe { owner.table.minimum::<K>() };
-                Err(map::Found { owner, bucket })
-            }
-        }
-    }
-
     /// # Safety
     /// This owner retains one unused logical entry.
     unsafe fn insert_new(&mut self, hash: u64, value: V) -> &mut V {
@@ -167,7 +142,7 @@ impl<'a, V, C: depot::raw::Count, D> depot::raw::Proof<(&'a mut Flat<V, C>, D), 
     pub fn admit(self, hash: u64, matches: impl Fn(&V) -> bool) -> (Entry<&'a mut Flat<V, C>>, D) {
         let (owner, context) = self.into_inner();
         // SAFETY: the admitted owner retains a spare physical bucket throughout the probe.
-        let entry = match unsafe { map::raw::spare(owner, hash, matches) } {
+        let entry = match unsafe { map::raw::spare::<_, 0>(owner, hash, matches) } {
             map::Entry::Occupied(found) => map::Entry::Occupied(found),
             map::Entry::Vacant(vacant) => map::Entry::Vacant(vacant.with_phase(hash)),
         };
@@ -212,19 +187,6 @@ impl<'a, V, C: depot::raw::Count> map::Found<&'a mut Flat<V, C>> {
 
     pub fn discard(self) {
         drop(self.remove());
-    }
-
-    pub fn replace(self, hash: u64, value: V) -> &'a mut V {
-        let (owner, bucket) = self.into_parts();
-        drop(
-            map::Found {
-                owner: &mut *owner,
-                bucket,
-            }
-            .remove(),
-        );
-        // SAFETY: the completed removal left a logical and physical vacancy in this owner.
-        unsafe { owner.insert_new(hash, value) }
     }
 }
 

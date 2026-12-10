@@ -64,55 +64,34 @@ fn keeps_allocation_bounds() {
 }
 
 #[test]
-fn retains_removed_slot() {
-    let drops = Cell::new(Some(0));
-    let mut slots = (Table::<Handle, _>::try_new(capacity::Count::new(2)))
-        .expect("the direct table must allocate");
-    let key = Handle::from_parts(Parts::new(
-        0,
-        Generation::MIN.checked_add(8).expect("fixture epoch"),
-    ));
-    slots
-        .select(key)
-        .ok()
-        .and_then(ControlFlow::continue_value)
-        .expect("the selected slot must be vacant")
-        .insert(Counted(&drops));
-    Tracker::assert_idle(|| {
-        let occupied = (slots.select(key).ok().and_then(ControlFlow::break_value))
-            .expect("the inserted key must remain occupied");
-        let (vacant, value) = occupied.take();
-        assert!(vacant.key() == key);
-        assert_eq!(drops.get(), Some(0));
-        vacant.insert(value);
-    });
-    assert_eq!(slots.len(), 1);
-    assert!(slots.get(key).is_some());
-    slots.clear();
-    assert_eq!(drops.get(), Some(1));
-    assert!(slots.is_empty());
-}
-
-#[test]
 fn drops_each_value_once() {
     let drops = Cell::new(Some(0));
     {
         let mut slots = (Table::<Handle, _>::try_new(capacity::Count::new(2)))
             .expect("the two-entry counted table must allocate");
-        let first = Handle::from_parts(Parts::new(0, Generation::MIN));
+        let epoch = Generation::MIN.checked_add(8).expect("fixture epoch");
+        let first = Handle::from_parts(Parts::new(0, epoch));
         let second = Handle::from_parts(Parts::new(1, Generation::MIN));
-        slots
-            .select(first)
-            .ok()
-            .and_then(ControlFlow::continue_value)
-            .expect("the selected slot must be vacant")
-            .insert(Counted(&drops));
-        slots
-            .select(second)
-            .ok()
-            .and_then(ControlFlow::continue_value)
-            .expect("the selected slot must be vacant")
-            .insert(Counted(&drops));
+        for key in [first, second] {
+            slots
+                .select(key)
+                .expect("admitted key")
+                .continue_value()
+                .expect("vacant slot")
+                .insert(Counted(&drops));
+        }
+        Tracker::assert_idle(|| {
+            let occupied = slots
+                .select(first)
+                .expect("admitted key")
+                .break_value()
+                .expect("occupied slot");
+            let (vacant, value) = occupied.take();
+            assert!(vacant.key() == first);
+            assert_eq!(drops.get(), Some(0));
+            vacant.insert(value);
+        });
+        assert_eq!(slots.len(), 2);
         {
             let removed = slots
                 .select(first)

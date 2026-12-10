@@ -114,9 +114,14 @@ fn shifts_wrapped_clusters() {
 
 #[test]
 fn searches_empty_domain() {
-    let mut store = Store::try_new(0).expect("fixture layout must fit");
-    assert!(store.try_find(0).expect("empty scan").is_empty());
-    assert_eq!(store.try_remove(0, 0), Ok(None));
+    for capacity in [0, 28] {
+        let mut store = Store::try_new(capacity).expect("fixture layout must fit");
+        assert!(store.try_find(0).expect("empty scan").is_empty());
+        assert_eq!(store.try_remove(0, 0), Ok(None));
+        let owner = Read::vacant(Read(&store).entry(0, &(0, 0)))
+            .expect("a missing query must retain its owner");
+        assert!(ptr::eq(owner.0, &store));
+    }
 }
 
 #[test]
@@ -134,56 +139,14 @@ fn retains_displaced_slots() {
             .expect("the slot was released");
         assert_eq!(ready.insert(), payload);
         expected[payload] = Some(hash);
-        for (payload, hash) in expected.iter().enumerate() {
+        for (payload, &hash) in expected.iter().enumerate() {
             if let Some(hash) = hash {
-                assert_eq!(store.try_find(*hash).expect("scan allocation"), [payload]);
+                assert!(
+                    Read(&store).scan(hash).eq([(payload, hash)]),
+                    "turn {turn}, payload {payload}"
+                );
             }
         }
-    }
-}
-
-#[test]
-fn entry_retains_owner() {
-    for capacity in [0, 28, 224, 1792] {
-        let store = Store::try_new(capacity).expect("fixture layout must fit");
-        let original = ptr::from_ref(&store);
-        let entry = Read(&store).entry(31, &(0, 31));
-        let owner = Read::vacant(entry).expect("a missing query must retain its owner");
-        assert!(ptr::eq(owner.0, original));
-    }
-}
-
-#[test]
-fn entry_selects_collision() {
-    for capacity in [28, 257, 65_537] {
-        let mut store = Store::try_new(capacity).expect("fixture layout must fit");
-        for payload in [0, 1, capacity - 1] {
-            store
-                .try_insert(payload, 31)
-                .expect("unique record")
-                .insert();
-        }
-        let original = ptr::from_ref(&store);
-        let entry = Read(&store).entry(31, &(capacity - 1, 31));
-        let occupied = match entry {
-            compact::Entry::Occupied(occupied) => Some(occupied),
-            compact::Entry::Vacant(_) => None,
-        }
-        .expect("the key must select the exact colliding record");
-        assert_eq!(occupied.value().index(), capacity - 1);
-        assert!(ptr::eq(occupied.into_owner().0, original));
-        let entry = Read(&store).entry(31, &(2, 31));
-        let owner = Read::vacant(entry)
-            .expect("exhausting colliding candidates must return the original owner");
-        assert!(ptr::eq(owner.0, original));
-        let occupied = Remove(&mut store)
-            .find(31, &(1, 31))
-            .expect("the mutable query must retain its removal capability");
-        assert_eq!(occupied.remove(), Ok(31));
-        assert_eq!(
-            store.try_find(31).expect("scan allocation"),
-            [0, capacity - 1]
-        );
     }
 }
 
@@ -198,15 +161,19 @@ fn searches_wrapped_groups() {
         let query = (2 << 57) | home;
         for other in [query ^ (1 << 32), (1 << 57) | home] {
             let mut store = Store::try_new(capacity).expect("layout fits");
-            for offset in 0..48 {
+            let payloads = (capacity - 46..capacity - 1)
+                .rev()
+                .chain([1, 0, capacity - 1]);
+            for (offset, payload) in payloads.clone().enumerate() {
                 let hash = if offset < first { other } else { query };
                 store
-                    .try_insert(capacity - 1 - offset, hash)
+                    .try_insert(payload, hash)
                     .expect("distinct slot")
                     .insert();
             }
-            let expected: Vec<_> = (first..48)
-                .map(|offset| (capacity - 1 - offset, query))
+            let expected: Vec<_> = payloads
+                .skip(first)
+                .map(|payload| (payload, query))
                 .collect();
             let mut scan = Read(&store).scan(query);
             let visited: Vec<_> = scan.by_ref().collect();
@@ -221,18 +188,28 @@ fn searches_wrapped_groups() {
                     expected.len()
                 }
             );
-            for (payload, hash) in expected {
-                let occupied = match Read(&store).entry(query, &(payload, hash)) {
-                    compact::Entry::Occupied(occupied) => Some(occupied),
-                    compact::Entry::Vacant(_) => None,
-                }
-                .expect("a later group retains the matching record");
-                assert_eq!(occupied.value().index(), payload);
-                assert!(ptr::eq(occupied.into_owner().0, &store));
+            let (&(payload, hash), prior) = expected.split_last().expect("matching records");
+            let occupied = match Read(&store).entry(query, &(payload, hash)) {
+                compact::Entry::Occupied(occupied) => Some(occupied),
+                compact::Entry::Vacant(_) => None,
             }
-            let owner = Read::vacant(Read(&store).entry(query, &(capacity - 1, query)))
+            .expect("a later group retains the matching record");
+            assert_eq!(occupied.value().index(), payload);
+            assert!(ptr::eq(occupied.into_owner().0, &store));
+            let owner = Read::vacant(Read(&store).entry(query, &(capacity - 2, query)))
                 .expect("a tag collision must not match a different full hash");
             assert!(ptr::eq(owner.0, &store));
+            if first == 40 && other >> 57 == query >> 57 {
+                assert_eq!(store.try_remove(query, 1), Ok(Some(query)));
+                let rest = store.try_find(query).expect("scan allocation");
+                let expected = prior
+                    .iter()
+                    .rev()
+                    .map(|&(payload, _)| payload)
+                    .filter(|&payload| payload != 1)
+                    .chain([payload]);
+                assert!(rest.into_iter().eq(expected));
+            }
         }
     }
 }

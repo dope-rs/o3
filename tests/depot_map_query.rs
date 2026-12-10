@@ -56,7 +56,7 @@ fn empty_admission() {
 
     let plan = priority::Plan::<u64, u64, u64>::new(0).expect("empty priority plan");
     let mut map = priority::Min::try_new(plan, Seed(0)).expect("empty priority map");
-    assert!(map.get(&1).is_none());
+    assert!(map.occupied(&1).is_none());
     assert_eq!(
         map.try_entry(1).err().expect("full empty map").into_parts(),
         (1, priority::errors::Full)

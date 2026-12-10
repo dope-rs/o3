@@ -12,13 +12,10 @@ use common::{
         model::{Random, drops::Tracked},
     },
 };
-use o3::{
-    alloc,
-    depot::{
-        capacity::{Count, Limit},
-        map::{self, Entry, Plan, flat::errors::Insert, priority},
-        raw::Proof,
-    },
+use o3::depot::{
+    capacity::Count,
+    map::{self, Entry, Plan, flat::errors::Insert, priority},
+    raw::Proof,
 };
 
 #[test]
@@ -107,30 +104,16 @@ fn retains_flat_admission() {
         }
     }
     assert_eq!(table.remove(7, |value| *value == 1), Some(1));
-    // SAFETY: backshift preserves the remaining entry's stored hash and value;
-    // the exclusive table loan retains it through this exact immutable matcher.
-    let source = unsafe {
-        Proof::new((&mut table, String::from("held"), 7, |value: &u32| {
-            *value == 2
-        }))
-    };
-    let (entry, held) = source.member();
-    assert_eq!((entry.remove(), held.as_str()), (2, "held"));
-}
-
-#[test]
-fn restores_flat_slot() {
-    let mut table = map::raw::Flat::try_new(Plan::fixed::<2>()).expect("table");
-    for value in [1, 2] {
-        table.try_insert(7, value, |_| false).expect("capacity");
-    }
-    assert_eq!(table.remove(7, |value| *value == 1), Some(1));
     // SAFETY: removal released one logical entry in this exact retained table.
     let source = unsafe { Proof::new((&mut table, String::from("held"))) };
     let (value, held) = source.insert(7, 3);
     assert_eq!((*value, held.as_str()), (3, "held"));
     assert_eq!(table.len(), 2);
-    assert_eq!(table.remove(7, |value| *value == 2), Some(2));
+    // SAFETY: backshift preserves the remaining entry's stored hash and value;
+    // the exclusive table loan retains it through this exact immutable matcher.
+    let source = unsafe { Proof::new((&mut table, held, 7, |value: &u32| *value == 2)) };
+    let (entry, held) = source.member();
+    assert_eq!((entry.remove(), held.as_str()), (2, "held"));
     assert_eq!(table.remove(7, |value| *value == 3), Some(3));
 }
 
@@ -177,37 +160,6 @@ fn binds_probe_to_mutation() {
         table.values().map(String::as_str).collect::<Vec<_>>(),
         ["reused"]
     );
-}
-
-#[test]
-fn replaces_full_minimum() -> Result<(), alloc::Error> {
-    let mut table = map::raw::Flat::try_new(Limit::<3>::fixed::<3>())?;
-    let hashes = [
-        u64::MAX,
-        u64::MAX - (1 << 32),
-        u64::MAX - (2 << 32),
-        u64::MAX - (3 << 32),
-    ];
-    for (hash, value) in hashes.into_iter().zip([9_u32, 5, 5]) {
-        assert!(table.try_insert(hash, value, |_| false).is_ok());
-    }
-
-    let entry = table.entry_or_min::<u32>(hashes[3], |_| false);
-    assert!(entry.is_err());
-    drop(entry);
-    for (hash, value) in hashes.into_iter().zip([9, 5, 5]) {
-        assert_eq!(table.get(hash, |_| true), Some(&value));
-    }
-
-    if let Err(victim) = table.entry_or_min::<u32>(hashes[3], |_| false) {
-        assert_eq!(victim.get(), &5);
-        victim.replace(hashes[3], 7);
-    }
-    assert_eq!(table.len(), 3);
-    for (hash, value) in hashes.into_iter().zip([Some(9), None, Some(5), Some(7)]) {
-        assert_eq!(table.get(hash, |_| true).copied(), value);
-    }
-    Ok(())
 }
 
 #[test]
@@ -334,8 +286,8 @@ fn moves_only_indices() {
             };
             entry.insert(rank, value);
         }
-        let address =
-            (map.get(&10).map(|value| value as *const _)).expect("inserted priority value");
+        let address = (map.occupied(&10).map(|entry| entry.get() as *const _))
+            .expect("inserted priority value");
         let mut entry = (map.occupied(&10)).expect("inserted priority key must be occupied");
         *entry.get_mut() += 1;
         assert_eq!(entry.priority(), &30);
@@ -345,7 +297,10 @@ fn moves_only_indices() {
             panic!("occupied");
         };
         entry.insert(40, 400);
-        assert_eq!(map.get(&10).map(|value| value as *const _), Some(address));
+        assert_eq!(
+            map.occupied(&10).map(|entry| entry.get() as *const _),
+            Some(address)
+        );
         assert_eq!(map.len(), 3);
         assert_eq!(map.peek(), Some((&10, &5, &101)));
         assert_eq!(map.pop(), Some((10, 5, 101)));
@@ -464,10 +419,10 @@ fn matches_collision_churn() {
                 );
             }
             _ => assert_eq!(
-                map.get(&key),
+                map.occupied(&key).map(|entry| *entry.get()),
                 model
                     .iter()
-                    .find_map(|entry| (entry.key == key).then_some(&entry.value))
+                    .find_map(|entry| (entry.key == key).then_some(entry.value))
             ),
         }
         assert_eq!(map.len(), model.len());
@@ -495,7 +450,7 @@ fn packs_small_planes() {
             assert_eq!(map.pop(), Some((3, 1, 30)));
             assert_eq!(map.remove(&1), Some(10));
             assert_eq!(map.pop(), Some((2, 2, 20)));
-            assert!(map.is_empty());
+            assert_eq!(map.len(), 0);
         });
         Tracker::begin()
     };

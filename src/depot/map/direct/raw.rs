@@ -81,17 +81,6 @@ impl<'a, K: crate::depot::raw::Key, V, P> Vacant<'a, K, V, P> {
         unsafe { ptr::NonNull::new_unchecked(self.table.block.as_mut_ptr().add(self.key.index())) }
     }
 
-    pub fn as_mut_ptr(&mut self) -> ptr::NonNull<V> {
-        unsafe { Entry::payload(self.row()) }
-    }
-
-    /// # Safety
-    /// This vacancy's exact value is initialized and has no other owner or loan.
-    pub unsafe fn assume_init(mut self) -> direct::Occupied<'a, K, V> {
-        let row = self.row();
-        unsafe { self.publish(row) }
-    }
-
     pub fn insert(mut self, value: V) -> direct::Occupied<'a, K, V> {
         let row = self.row();
         // SAFETY: initialize this exact destination before the table takes ownership.
