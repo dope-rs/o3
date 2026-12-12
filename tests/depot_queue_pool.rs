@@ -229,9 +229,10 @@ fn reuses_bound_lane() {
 fn borrowed_lane_indices() {
     let plan = pool::Plan::new(2, 2).expect("two lanes");
     let mut lanes =
-        pool::Lanes::<usize, _>::try_from_fn(plan, |index| index).expect("allocated lanes");
-    for lane in 0..lanes.len() {
-        let mut lane = lanes.try_bind_mut(lane).expect("allocated lane");
+        pool::Lanes::<usize, cell::Cell<usize>>::try_new(plan).expect("allocated lanes");
+    for index in 0..lanes.len() {
+        let mut lane = lanes.try_bind_mut(index).expect("allocated lane");
+        pool::View::from(&lane).state().set(index);
         let index = pool::View::from(&lane).state().get();
         lane.vacant().expect("free node").append(index);
     }

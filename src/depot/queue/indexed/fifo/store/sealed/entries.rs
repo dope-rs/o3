@@ -18,11 +18,10 @@ pub struct Entry<'a, T, P = (), const N: usize = 1, C: crate::depot::raw::ChainC
 }
 
 impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount> Entry<'a, T, P, N, C> {
-    pub(in crate::depot::queue::indexed::fifo::store) fn iter(
-        store: &'a Store<T, P, N, C>,
-        indices: impl Iterator<Item = links::Index>,
-    ) -> impl Iterator<Item = Self> {
-        indices.map(move |index| Self { store, index })
+    /// # Safety
+    /// The index names an initialized physical slot in this allocation.
+    pub(in crate::depot) unsafe fn at(store: &'a Store<T, P, N, C>, index: links::Index) -> Self {
+        Self { store, index }
     }
 
     fn row(&self) -> *const Node<T, P, N> {
@@ -239,6 +238,6 @@ unsafe impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> crate::depot
 {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
         let Self(store, plane) = self;
-        unsafe { store.at(index).hooks().get_unchecked(*plane) }
+        unsafe { Entry::at(store, index).hooks().get_unchecked(*plane) }
     }
 }

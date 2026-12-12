@@ -55,7 +55,7 @@ unsafe impl crate::depot::raw::Word for usize {
 }
 
 unsafe impl crate::depot::raw::Word for links::Index {
-    const ZERO: Self = unsafe { Self::new_raw(0) };
+    const ZERO: Self = links::Index::ZERO;
     const MAX: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(u32::MAX as usize - 2);
 
     fn offset(self) -> usize {

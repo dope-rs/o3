@@ -1,4 +1,4 @@
-use std::{cell, mem};
+use std::{cell, mem, ops};
 
 mod sealed;
 pub use sealed::{
@@ -10,7 +10,7 @@ use crate::{
     alloc::array,
     depot::{
         capacity,
-        queue::{indexed::shared, links},
+        queue::{indexed, links},
     },
 };
 
@@ -37,16 +37,28 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Default for Store<T
 impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Store<T, P, N, C> {
     pub(in crate::depot::queue::indexed) fn try_count(
         count: capacity::Count,
-        mut seed: impl FnMut(usize) -> P,
-    ) -> Result<Self, crate::alloc::Error> {
+    ) -> Result<Self, crate::alloc::Error>
+    where
+        P: crate::alloc::Blank,
+    {
         const { assert!(N > 0) };
-        let block = array::raw::Block::try_new(count, [const { links::raw::Chain::new() }; N])?
-            .init(|index| Node {
-                state: seed(index),
-                values: [const { cell::Cell::new(mem::MaybeUninit::uninit()) }; N],
-                hooks: [(); N].map(|()| links::Hook::vacant(index as u32, links::Index::END)),
-            });
-        Ok(Self { block })
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(
+            count,
+            [const { links::raw::Chain::new() }; N],
+        )?);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index() as u32;
+                    vacant.insert(Node {
+                        state: P::BLANK,
+                        values: [const { cell::Cell::new(mem::MaybeUninit::uninit()) }; N],
+                        hooks: [(); N].map(|()| links::Hook::vacant(index, links::Index::END)),
+                    })
+                }
+                ops::ControlFlow::Break(block) => return Ok(Self { block }),
+            };
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -59,13 +71,8 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Store<T, P, N, C> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Entry<'_, T, P, N, C>> {
-        Entry::iter(self, links::Index::positions(0..self.block.extent().raw()))
-    }
-
-    /// # Safety
-    /// The index names an initialized physical slot in this allocation.
-    pub(in crate::depot) unsafe fn at(&self, index: links::Index) -> Entry<'_, T, P, N, C> {
-        Entry { store: self, index }
+        links::Index::positions(0..self.block.extent().raw())
+            .map(move |index| Entry { store: self, index })
     }
 
     pub(in crate::depot::queue::indexed) fn resident_ptr(&mut self, index: links::Index) -> *mut P {
@@ -89,18 +96,18 @@ impl<T, P, const N: usize, C: crate::depot::raw::ChainCount> Drop for Store<T, P
     }
 }
 
-impl<T: Copy, P: Default, const N: usize> Store<T, P, N, ()> {
+impl<T: Copy, P: crate::alloc::Blank, const N: usize> Store<T, P, N, ()> {
     pub fn try_new(capacity: usize) -> Result<Self, crate::alloc::Error> {
-        Self::try_count(
-            capacity::Count::try_count(capacity, crate::alloc::Error::Overflow)?,
-            |_index| P::default(),
-        )
+        Self::try_count(capacity::Count::try_count(
+            capacity,
+            crate::alloc::Error::Overflow,
+        )?)
     }
 }
 
 impl<T: Copy, P, const N: usize> Store<T, P, N, ()> {
-    pub fn try_entry(&self, index: usize) -> Result<Entry<'_, T, P, N, ()>, shared::Bounds> {
-        self.get(index).ok_or(shared::Bounds {
+    pub fn try_entry(&self, index: usize) -> Result<Entry<'_, T, P, N, ()>, indexed::Bounds> {
+        self.get(index).ok_or(indexed::Bounds {
             index,
             capacity: self.capacity(),
         })

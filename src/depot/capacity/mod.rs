@@ -3,8 +3,8 @@ use std::{mem, num::NonZero};
 pub use domain::Domain;
 pub use key::Key;
 
-use crate::depot::{array::Len, capacity};
-use crate::{alloc, depot};
+use crate::alloc;
+use crate::depot::array::Len;
 
 mod domain;
 mod key;
@@ -150,55 +150,6 @@ impl<const MAX: usize> Limit<MAX> {
 
     pub const fn count(self) -> NonZero<u32> {
         self.0
-    }
-}
-
-// SAFETY: every copy retains the same immutable bounded count.
-unsafe impl<const MAX: usize> alloc::raw::Extent for Limit<MAX> {
-    fn len(&self) -> usize {
-        self.0.get() as usize
-    }
-}
-
-// SAFETY: every copy retains the same immutable represented count.
-unsafe impl alloc::raw::Extent for capacity::Count {
-    fn len(&self) -> usize {
-        self.0 as usize
-    }
-}
-
-// SAFETY: the original represented count is retained unchanged.
-unsafe impl depot::raw::Count for capacity::Count {
-    fn count(self) -> capacity::Count {
-        self
-    }
-}
-
-// SAFETY: every copy retains the same nonzero u32 count.
-unsafe impl depot::raw::Count for NonZero<u32> {
-    const MIN: u32 = 1;
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new(self.get())
-    }
-}
-
-// SAFETY: construction retains a nonzero count bounded by MAX and the u32 domain.
-unsafe impl<const MAX: usize> depot::raw::Count for Limit<MAX> {
-    const MIN: u32 = 1;
-    const MAX: u32 = Limit::<MAX>::MAX as u32;
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new(self.0.get())
-    }
-}
-
-// SAFETY: the represented count is exact and `0..count` yields every index once.
-unsafe impl alloc::raw::TailExtent for capacity::Count {
-    type Index = u32;
-
-    fn indices(self) -> impl Iterator<Item = Self::Index> {
-        0..self.raw()
     }
 }
 

@@ -71,7 +71,7 @@ impl<K, V> Record<K, V> {
 impl<K, V, const N: usize> Table<K, V, N> {
     pub fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         let layout = map::raw::Layout::try_plan(plan)?;
-        let nodes = store::Store::try_count(plan.capacity(), |_index| mem::MaybeUninit::uninit())?;
+        let nodes = store::Store::try_count(plan.capacity())?;
         let shape = layout.shape();
         let table = map::raw::Table::try_new(layout)?;
         Ok(Self {
@@ -171,7 +171,11 @@ impl<K, V, const N: usize> Table<K, V, N> {
     /// # Safety
     /// This same row is published in plane zero and retains its initialized record.
     unsafe fn record(&self, index: links::Index) -> &Record<K, V> {
-        unsafe { self.nodes.at(index).state().assume_init_ref() }
+        unsafe {
+            store::Entry::at(&self.nodes, index)
+                .state()
+                .assume_init_ref()
+        }
     }
 
     /// # Safety
@@ -198,7 +202,7 @@ impl<K, V, const N: usize> Vacant<'_, K, V, N> {
                     value,
                     bucket: reverse,
                 }));
-            owner.nodes.at(index).write_back::<0, false>(());
+            store::Entry::at(&owner.nodes, index).write_back::<0, false>(());
         }
     }
 }
@@ -221,7 +225,7 @@ impl<'a, K, V, const N: usize, const Q: usize> Occupied<'a, K, V, N, Q> {
         let bucket = unsafe { owner.record(index) }.bucket;
         // SAFETY: the retained row owns plane zero, Q when selected, and this directory bucket.
         unsafe {
-            owner.nodes.at(index).release::<Q>();
+            store::Entry::at(&owner.nodes, index).release::<Q>();
             map::raw::Hole::retire(&mut *owner, bucket);
         }
         let record = unsafe { owner.nodes.resident_ptr(index).read().assume_init() };
@@ -238,7 +242,7 @@ impl<K, V, const N: usize> Occupied<'_, K, V, N> {
             .nodes
             .resident_ptr(self.index)
             .cast::<Record<K, V>>();
-        let plane = unsafe { self.owner.nodes.at(self.index).classify::<Q>() };
+        let plane = unsafe { store::Entry::at(&self.owner.nodes, self.index).classify::<Q>() };
         (unsafe { &mut *ptr::addr_of_mut!((*record).value) }, plane)
     }
 }
@@ -309,7 +313,7 @@ impl<K, V, const N: usize> Drop for Table<K, V, N> {
             let mut next = self.nodes.queue::<0>().chain().first();
             while let Some(index) = next {
                 // SAFETY: save the next live row before dropping this initialized record.
-                next = unsafe { self.nodes.at(index) }.hooks()[0].next_index();
+                next = unsafe { store::Entry::at(&self.nodes, index) }.hooks()[0].next_index();
                 unsafe { (&mut *self.nodes.resident_ptr(index)).assume_init_drop() };
             }
         }

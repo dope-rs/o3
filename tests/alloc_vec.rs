@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell, mem, ptr};
+use std::{cell, mem, num::NonZero, ptr};
 
 use common::alloc::{AlignedZst, owner::Owner, system::Tracker};
 use o3::alloc::{self, BoxExt, Error, StrExt, VecExt};
@@ -149,6 +149,11 @@ fn growth_keeps_owners() {
 
 #[test]
 fn vacancy_preserves_owners() {
+    check_vacancy::<true>(4);
+    check_vacancy::<false>(2);
+}
+
+fn check_vacancy<const GEOMETRIC: bool>(capacity: usize) {
     let drops = cell::Cell::new(Some(0));
     {
         let mut values = Vec::try_new(1).expect("one owner slot");
@@ -158,14 +163,14 @@ fn vacancy_preserves_owners() {
         });
         let pointer = values.as_ptr();
         let (error, activity) = Tracker::activity(|| {
-            Tracker::fail_after(0, || alloc::VecExt::try_vacant(&mut values).err())
+            Tracker::fail_after(0, || values.try_vacant::<GEOMETRIC>().err())
         });
         assert_eq!(error, Some(Error::Exhausted));
         activity.assert_idle();
         assert_eq!(values.as_ptr(), pointer);
         assert_eq!(values.capacity(), 1);
         let failed: Result<(), alloc::Error> = Tracker::fail_after(1, || {
-            let vacant = alloc::VecExt::try_vacant(&mut values)?;
+            let vacant = values.try_vacant::<GEOMETRIC>()?;
             let value = BoxExt::try_new(2)?;
             vacant.insert(Owner {
                 drops: &drops,
@@ -174,7 +179,7 @@ fn vacancy_preserves_owners() {
             Ok(())
         });
         assert_eq!(failed, Err(Error::Exhausted));
-        assert!(values.capacity() > 1);
+        assert_eq!(values.capacity(), capacity);
         assert_eq!(values.len(), 1);
         assert_eq!(*values[0].value, 1);
 
@@ -184,7 +189,7 @@ fn vacancy_preserves_owners() {
             value: Box::new(2),
         };
         Tracker::assert_idle(|| {
-            VecExt::try_vacant(&mut values)
+            values.try_vacant::<GEOMETRIC>()
                 .expect("existing slot")
                 .insert(value)
         });
@@ -197,16 +202,47 @@ fn vacancy_preserves_owners() {
 
 #[test]
 fn vacancy_zero_sized() {
+    check_zst::<true>();
+    check_zst::<false>();
+}
+
+fn check_zst<const GEOMETRIC: bool>() {
     let mut values = vec![(); usize::MAX - 1];
     let (error, activity) = Tracker::activity(|| {
-        alloc::VecExt::try_vacant(&mut values)
+        values
+            .try_vacant::<GEOMETRIC>()
             .expect("last zero-sized slot")
             .insert(());
-        alloc::VecExt::try_vacant(&mut values).err()
+        values.try_vacant::<GEOMETRIC>().err()
     });
     assert_eq!(values.len(), usize::MAX);
     assert_eq!(error, Some(Error::Overflow));
     activity.assert_idle();
+}
+
+#[test]
+fn vacancy_spare_only() {
+    let mut values = Vec::try_new(1).expect("one slot");
+    let (full, activity) = Tracker::activity(|| {
+        values.vacant().expect("spare slot").insert(1_u32);
+        values.vacant().is_none()
+    });
+    assert!(full);
+    activity.assert_idle();
+    let pointer = values.as_ptr();
+    let extra = NonZero::new(3).expect("nonzero extra");
+    let failed = Tracker::fail_after(0, || values.try_spare::<false>(extra).err());
+    assert_eq!(failed, Some(Error::Exhausted));
+    assert_eq!(values.as_ptr(), pointer);
+    values
+        .try_spare::<false>(extra)
+        .expect("three more slots")
+        .insert(2);
+    assert_eq!(values.capacity(), 4);
+    let pointer = values.as_ptr();
+    Tracker::assert_idle(|| values.vacant().expect("grown slot").insert(3));
+    assert_eq!(values.as_ptr(), pointer);
+    assert_eq!(values, [1, 2, 3]);
 }
 
 #[test]

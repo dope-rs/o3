@@ -1,6 +1,12 @@
-use std::{alloc::Layout, mem, ops, ptr, slice};
+use std::{alloc::Layout, marker, mem, ops, ptr, slice};
+
+pub(in crate::alloc) use place::Place;
+pub(in crate::alloc) use site::Site;
 
 use crate::alloc::{self, array};
+
+mod place;
+mod site;
 
 /// Owns a completely initialized array and its exact allocation extent.
 #[must_use]
@@ -17,35 +23,150 @@ impl<T, E: alloc::raw::Extent, S> Block<mem::MaybeUninit<T>, E, S> {
         Ok(array::Plan::try_new(extent)?.try_allocate(state)?)
     }
 
-    /// Initializes the entire unpublished backing and transfers its ownership.
-    pub fn init(mut self, make: impl FnMut(usize) -> T) -> Block<T, E, S> {
-        alloc::raw::init(&mut self, make);
-        // SAFETY: the complete owned extent now contains initialized elements.
-        unsafe { self.assume_init() }
-    }
-
-    /// Initializes each element at its final address. On failure, drops the
-    /// completed prefix and releases the backing and state.
-    pub fn try_init<F>(
-        self,
-        mut make: impl FnMut(ptr::NonNull<T>) -> Result<T, F>,
-    ) -> Result<Block<T, E, S>, F> {
-        let base = self.pointer.cast::<T>();
-        let values = (0..self.extent.len()).map(move |index| {
-            // SAFETY: each index names a final position in the live backing.
-            make(unsafe { base.add(index) })
-        });
-        // SAFETY: the range covers exactly the extent of this backing.
-        unsafe { self.try_fill(values) }
-    }
-
     /// Initializes every element without requiring its storage index.
-    pub fn repeat_with(mut self, mut make: impl FnMut() -> T) -> Block<T, E, S> {
-        self.fill_with(|| mem::MaybeUninit::new(make()));
-        // SAFETY: the generator initialized the entire owned extent.
+    pub fn repeat_with(self, mut make: impl FnMut() -> T) -> Block<T, E, S> {
+        let mut fill = Fill::new(self);
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => vacant.insert(make()),
+                ops::ControlFlow::Break(block) => return block,
+            };
+        }
+    }
+}
+
+/// Marks a writer whose next position is admitted.
+#[derive(Debug)]
+pub struct Vacant;
+
+pub struct Filled<B>(marker::PhantomData<B>);
+
+impl<T, E: alloc::raw::Extent, S> Site for Block<mem::MaybeUninit<T>, E, S> {
+    type Item = T;
+    type Place = ptr::NonNull<T>;
+    type Full = Block<T, E, S>;
+
+    fn extent(&self) -> usize {
+        self.extent.len()
+    }
+
+    fn place(&mut self) -> ptr::NonNull<T> {
+        self.pointer.cast()
+    }
+
+    fn settle(self, _: Filled<Self>) -> Block<T, E, S> {
         unsafe { self.assume_init() }
     }
 }
+
+/// Owns an unpublished backing and the initialized prefix written so far.
+#[must_use = "dropping a writer releases its initialized prefix"]
+pub struct Fill<B: Site, P = ()> {
+    prefix: Prefix<B>,
+    phase: marker::PhantomData<P>,
+}
+
+struct Prefix<B: Site> {
+    site: B,
+    len: usize,
+}
+
+impl<B: Site> Fill<B> {
+    pub const fn new(site: B) -> Self {
+        Self {
+            prefix: Prefix { site, len: 0 },
+            phase: marker::PhantomData,
+        }
+    }
+
+    pub fn blank(self) -> B::Full
+    where
+        B::Item: alloc::Blank,
+    {
+        let mut fill = self;
+        loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => vacant.insert(alloc::Blank::BLANK),
+                ops::ControlFlow::Break(full) => return full,
+            };
+        }
+    }
+
+    pub fn next(self) -> ops::ControlFlow<B::Full, Fill<B, Vacant>> {
+        if self.prefix.len != self.prefix.site.extent() {
+            return ops::ControlFlow::Continue(Fill {
+                prefix: self.prefix,
+                phase: marker::PhantomData,
+            });
+        }
+        let prefix = mem::ManuallyDrop::new(self.prefix);
+        // SAFETY: the consumed writer transfers its backing once; every position is initialized.
+        let site = unsafe { ptr::read(&prefix.site) };
+        ops::ControlFlow::Break(site.settle(Filled(marker::PhantomData)))
+    }
+}
+
+impl<B: Site, P> Fill<B, P> {
+    pub const fn site(&self) -> &B {
+        &self.prefix.site
+    }
+}
+
+impl<B: Site> Fill<B, Vacant> {
+    pub const fn index(&self) -> usize {
+        self.prefix.len
+    }
+
+    pub fn insert(mut self, value: B::Item) -> Fill<B> {
+        // SAFETY: the admitted position is uninitialized and exclusively owned.
+        unsafe { Place::write(self.prefix.site.place(), self.prefix.len, value) };
+        self.prefix.len += 1;
+        Fill {
+            prefix: self.prefix,
+            phase: marker::PhantomData,
+        }
+    }
+}
+
+impl<B: Site> Fill<B, Vacant> {
+    pub fn as_mut_ptr(&mut self) -> B::Place {
+        // SAFETY: the vacant phase admits this position inside the live backing.
+        unsafe { Place::add(self.prefix.site.place(), self.prefix.len) }
+    }
+
+    /// # Safety
+    /// The admitted position of every plane is initialized.
+    pub unsafe fn assume(mut self) -> Fill<B> {
+        self.prefix.len += 1;
+        Fill {
+            prefix: self.prefix,
+            phase: marker::PhantomData,
+        }
+    }
+}
+
+impl<T, P> Fill<Block<mem::MaybeUninit<T>, usize>, P> {
+    pub fn into_vec(self) -> Vec<T> {
+        let prefix = mem::ManuallyDrop::new(self.prefix);
+        let mut values = spare(unsafe { ptr::read(&prefix.site) });
+        unsafe { values.set_len(prefix.len) };
+        values
+    }
+}
+
+impl<B: Site> Drop for Prefix<B> {
+    fn drop(&mut self) {
+        // SAFETY: exactly the first `len` positions are initialized.
+        unsafe { Place::clear(self.site.place(), self.len) };
+    }
+}
+
+const _: () = {
+    type Plain = Block<mem::MaybeUninit<u8>, usize>;
+    assert!(mem::size_of::<Filled<Plain>>() == 0);
+    assert!(mem::size_of::<Fill<Plain>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Fill<Plain, Vacant>>() == 3 * mem::size_of::<usize>());
+};
 
 impl<T, E: alloc::raw::Extent, S> Block<T, E, S> {
     pub const fn empty(extent: alloc::raw::Empty<E>, state: S) -> Self {
@@ -86,29 +207,16 @@ impl<T, E: alloc::raw::Extent, S> Block<T, E, S> {
 }
 
 impl<T> Block<T, usize, ()> {
-    /// Clones an exact slice in order through a fallible element factory.
-    pub fn try_clone(
-        source: &[T],
-        make: impl FnMut(&T) -> Result<T, alloc::Exhausted>,
-    ) -> Result<Self, alloc::Exhausted> {
-        let block = array::Plan::from_slice(source).try_allocate(())?;
-        // SAFETY: the retained slice supplies exactly the same element type,
-        // count and order as the allocation planned from this source.
-        unsafe { block.try_fill(source.iter().map(make)) }
+    pub fn into_boxed(self) -> Box<[T]> {
+        // SAFETY: the unit-state block transfers its entire initialized allocation,
+        // including the aligned empty representation, to its matching Box layout.
+        unsafe { Box::from_raw(into_slice(self)) }
     }
 
     /// Transfers the initialized allocation without copying its elements.
     pub fn into_vec(self) -> Vec<T> {
-        let slice = into_slice(self);
-        // SAFETY: this exact allocation's complete initialized length is also its capacity.
-        unsafe { Vec::from_raw_parts(slice.cast(), slice.len(), slice.len()) }
+        self.into_boxed().into_vec()
     }
-}
-
-pub(in crate::alloc) fn boxed<T>(block: Block<T, usize, ()>) -> Box<[T]> {
-    // SAFETY: the unit-state block transfers its entire initialized allocation,
-    // including the aligned empty representation, to its matching Box layout.
-    unsafe { Box::from_raw(into_slice(block)) }
 }
 
 fn into_slice<T>(block: Block<T, usize, ()>) -> *mut [T] {
@@ -231,32 +339,5 @@ impl<T, E: alloc::raw::Extent, S> Block<mem::MaybeUninit<T>, E, S> {
         }
         mem::swap(&mut self.extent, &mut spare.extent);
         mem::swap(&mut self.pointer, &mut spare.pointer);
-    }
-
-    /// # Safety
-    /// Every successful prefix fits this extent; completion fills it exactly.
-    /// Failure drops the initialized prefix before releasing the source and backing.
-    pub unsafe fn try_fill<F>(
-        mut self,
-        source: impl Iterator<Item = Result<T, F>>,
-    ) -> Result<Block<T, E, S>, F> {
-        let pointer = self.as_mut_ptr().cast::<T>();
-        let mut filled = 0;
-        for item in source {
-            match item {
-                Ok(value) => {
-                    // SAFETY: this success admits one more element in the exact allocation.
-                    unsafe { pointer.add(filled).write(value) };
-                    filled += 1;
-                }
-                Err(error) => {
-                    // SAFETY: only the first `filled` elements have been initialized.
-                    unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(pointer, filled)) };
-                    return Err(error);
-                }
-            }
-        }
-        // SAFETY: terminal iteration completed exactly the retained extent.
-        Ok(unsafe { self.assume_init() })
     }
 }

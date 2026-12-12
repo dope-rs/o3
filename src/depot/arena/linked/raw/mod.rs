@@ -3,7 +3,7 @@ use crate::{
     base::num::bounded,
     depot::{
         self,
-        arena::linked::{self, fifo, head},
+        arena::linked::{self, fifo, fifo::ends, head},
     },
 };
 use std::{cell, marker, mem, ptr};
@@ -25,6 +25,16 @@ pub use store::Store;
 pub use vacant::Vacant;
 
 pub struct Released;
+
+unsafe impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &ends::Cell<L> {
+    unsafe fn advance(self, next: L) {
+        let [first, last] = self.0.as_array_of_cells();
+        first.set(next);
+        if next == L::NONE {
+            last.set(L::NONE);
+        }
+    }
+}
 
 #[repr(C)]
 pub struct Node<T> {

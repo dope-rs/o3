@@ -6,7 +6,7 @@ use common::alloc::system::Tracker;
 use o3::base::num::bounded;
 use o3::depot::{
     queue::{
-        indexed::shared,
+        indexed,
         round::{Bounds, values},
     },
     raw::Proof,
@@ -27,7 +27,7 @@ fn rejects_bounds() {
         let slot = queue.try_slot(1).expect("resident");
         for index in [2, usize::MAX] {
             let error = queue.try_slot(index).err().expect("resident bounds");
-            assert_eq!(error, shared::Bounds { index, capacity: 2 });
+            assert_eq!(error, indexed::Bounds { index, capacity: 2 });
             let error = Bounds::Lane { index, capacity: 2 };
             assert_eq!(slot.try_lane(index).err(), Some(error));
             assert_eq!(queue.try_lane(index).err(), Some(error));
@@ -46,7 +46,7 @@ fn rejects_bounds() {
         .expect("empty domain has no resident");
     assert_eq!(
         error,
-        shared::Bounds {
+        indexed::Bounds {
             index: 0,
             capacity: 0
         }

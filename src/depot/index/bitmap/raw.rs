@@ -54,6 +54,28 @@ impl<W: bitmap::Width, S: crate::depot::raw::Words<W>> Row<S, (), (), W> {
     }
 }
 
+impl<'a, S, W> Row<&&'a S, (), (), W> {
+    pub(in crate::depot) fn flatten(self) -> Row<&'a S, (), (), W> {
+        Row {
+            source: *self.source,
+            index: self.index,
+            plane: (),
+            phase: marker::PhantomData,
+        }
+    }
+}
+
+impl<'a, S, W> Row<&'a &mut S, (), (), W> {
+    pub(in crate::depot) fn flatten(self) -> Row<&'a S, (), (), W> {
+        Row {
+            source: &**self.source,
+            index: self.index,
+            plane: (),
+            phase: marker::PhantomData,
+        }
+    }
+}
+
 impl<W: bitmap::Width, S: crate::depot::raw::Words<W>, P, M> Row<S, P, M, W> {
     pub(in crate::depot) const fn plane(&self) -> P
     where
@@ -239,8 +261,7 @@ impl<'a, W: bitmap::Width> Level<'a, W> {
         loop {
             let offset = index / W::BITS as usize;
             let word = unsafe { words.get_unchecked(offset) };
-            // SAFETY: both sealed primitive widths represent the bit value one.
-            let mask = unsafe { W::from_offset(1) } << (index % W::BITS as usize);
+            let mask = !(!W::ZERO << 1) << (index % W::BITS as usize);
             let next = if SET { current | mask } else { current & !mask };
             word.value.set(next);
             let stable = if SET {

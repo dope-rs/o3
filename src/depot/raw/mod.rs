@@ -21,7 +21,7 @@ use crate::depot::{
     capacity,
     index::{Initialized, Stored, bitmap, set},
     queue::{
-        indexed::keyed,
+        indexed::{keyed, planes::groups},
         links::{Hook, Index},
         tagged,
     },
@@ -59,9 +59,7 @@ pub unsafe trait Link: Copy + Eq {
     const NONE: Self;
     fn item(self) -> Option<Self::Item>;
     /// Stores one live item without changing its identity.
-    /// # Safety
-    /// `item` must be live in this link's exact domain.
-    unsafe fn some(item: Self::Item) -> Self;
+    fn some(item: Self::Item) -> Self;
 }
 
 unsafe impl<Tag> Link for linked::raw::Index<Tag> {
@@ -73,7 +71,7 @@ unsafe impl<Tag> Link for linked::raw::Index<Tag> {
         (self != Self::NONE).then_some(self)
     }
 
-    unsafe fn some(item: Self) -> Self {
+    fn some(item: Self) -> Self {
         item
     }
 }
@@ -128,6 +126,83 @@ pub unsafe trait Count<I: Compact = u32>: Copy {
     fn count(self) -> capacity::Count;
 }
 
+// SAFETY: every copy retains the same immutable bounded count.
+unsafe impl<const MAX: usize> crate::alloc::raw::Extent for capacity::Limit<MAX> {
+    fn len(&self) -> usize {
+        self.get()
+    }
+}
+
+// SAFETY: every copy retains the same immutable represented count.
+unsafe impl crate::alloc::raw::Extent for capacity::Count {
+    fn len(&self) -> usize {
+        self.get()
+    }
+}
+
+// SAFETY: the original represented count is retained unchanged.
+unsafe impl Count for capacity::Count {
+    fn count(self) -> capacity::Count {
+        self
+    }
+}
+
+// SAFETY: every copy retains the same nonzero u32 count.
+unsafe impl Count for NonZero<u32> {
+    const MIN: u32 = 1;
+
+    fn count(self) -> capacity::Count {
+        capacity::Count::new(self.get())
+    }
+}
+
+// SAFETY: construction retains a nonzero count bounded by MAX and the u32 domain.
+unsafe impl<const MAX: usize> Count for capacity::Limit<MAX> {
+    const MIN: u32 = 1;
+    const MAX: u32 = capacity::Limit::<MAX>::MAX as u32;
+
+    fn count(self) -> capacity::Count {
+        capacity::Count::new(capacity::Limit::count(self).get())
+    }
+}
+
+// SAFETY: the represented count is exact and `0..count` yields every index once.
+unsafe impl crate::alloc::raw::TailExtent for capacity::Count {
+    type Index = u32;
+}
+
+// SAFETY: construction retains the immutable root count and admits its exact product.
+unsafe impl<C: Count, const N: usize> Count for groups::Rows<C, N> {
+    const MAX: u32 = {
+        assert!(N != 0 && N <= u32::MAX as usize);
+        assert!(C::MAX as u64 * N as u64 <= u32::MAX as u64);
+        (C::MAX as u64 * N as u64) as u32
+    };
+    const MIN: u32 = {
+        let _ = Self::MAX;
+        (C::MIN as u64 * N as u64) as u32
+    };
+
+    fn count(self) -> capacity::Count {
+        capacity::Count::new((self.root().count().raw() as u64 * N as u64) as u32)
+    }
+}
+
+// SAFETY: construction retains a nonzero power of two within this immutable static bound.
+unsafe impl<C: Count, const MULTIPLIER: usize> Count for groups::Buckets<C, MULTIPLIER> {
+    const MAX: u32 = {
+        assert!(MULTIPLIER != 0 && MULTIPLIER <= u32::MAX as usize);
+        let count = (C::MAX as u64 * MULTIPLIER as u64).next_power_of_two();
+        assert!(count <= u32::MAX as u64);
+        count as u32
+    };
+    const MIN: u32 = 1;
+
+    fn count(self) -> capacity::Count {
+        capacity::Count::new(self.get().get())
+    }
+}
+
 /// A retained capability for one stationary set owner.
 /// # Safety
 /// Projections are pure; every projection and move retains the same live owner, extent, and lifetime.
@@ -135,6 +210,24 @@ pub unsafe trait SetSource<Tag, Raw, const N: usize> {
     type Mode;
 
     fn planes(&self) -> &set::State<Tag, Raw, N, Self::Mode>;
+}
+
+// SAFETY: a shared borrow retains one immutable allocation and extent.
+unsafe impl<Tag, Raw, const N: usize, M> SetSource<Tag, Raw, N> for &set::State<Tag, Raw, N, M> {
+    type Mode = M;
+
+    fn planes(&self) -> &set::State<Tag, Raw, N, M> {
+        self
+    }
+}
+
+// SAFETY: an exclusive borrow retains the full owner for the selected operation.
+unsafe impl<Tag, Raw, const N: usize> SetSource<Tag, Raw, N> for &mut set::State<Tag, Raw, N> {
+    type Mode = set::Planar;
+
+    fn planes(&self) -> &set::State<Tag, Raw, N> {
+        self
+    }
 }
 
 /// # Safety

@@ -1,4 +1,4 @@
-use crate::{base::marker::ThreadBound, mem};
+use crate::{alloc, base::marker::ThreadBound, mem};
 use std::ops::ControlFlow;
 
 /// Owns an optional value and its lifecycle metadata.
@@ -8,6 +8,10 @@ pub struct Storage<T, M = ()> {
     pub(in crate::mem) value: Option<T>,
     metadata: M,
     bound: ThreadBound,
+}
+
+impl<T, M: alloc::Blank> alloc::Blank for Storage<T, M> {
+    const BLANK: Self = Self::new(M::BLANK);
 }
 
 impl<T, M> Storage<T, M> {
@@ -60,7 +64,10 @@ impl<T, M> Storage<T, M> {
 
     pub fn insert(&mut self, value: T) -> mem::raw::Occupied<'_, T> {
         self.value = Some(value);
-        unsafe { self.occupy() }
+        mem::raw::Occupied {
+            source: &mut self.value,
+            bound: ThreadBound::NEW,
+        }
     }
 
     pub const fn metadata(&self) -> &M {
@@ -89,9 +96,15 @@ impl<T, M> Storage<T, M> {
 
     pub fn entry(&mut self) -> ControlFlow<mem::raw::Occupied<'_, T>, mem::raw::Vacant<'_, T>> {
         if self.value.is_some() {
-            ControlFlow::Break(unsafe { self.occupy() })
+            ControlFlow::Break(mem::raw::Occupied {
+                source: &mut self.value,
+                bound: ThreadBound::NEW,
+            })
         } else {
-            ControlFlow::Continue(unsafe { self.vacancy() })
+            ControlFlow::Continue(mem::raw::Vacant {
+                source: &mut self.value,
+                bound: ThreadBound::NEW,
+            })
         }
     }
 }

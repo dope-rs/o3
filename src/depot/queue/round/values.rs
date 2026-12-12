@@ -1,13 +1,13 @@
 //! Copy payloads whose initialization and lane membership have one owner.
 
-use std::{cell::Cell, mem, num::NonZero};
+use std::{cell::Cell, mem, num::NonZero, ops::ControlFlow};
 
 use crate::{
-    alloc,
+    alloc::{self, plane},
     base::num::bounded,
     depot::{
         self, capacity, index,
-        queue::{indexed::shared, links, resident, round},
+        queue::{indexed, links, resident, round},
     },
 };
 
@@ -55,23 +55,38 @@ impl<T: Copy, const G: usize> Values<T, G> {
         let count = capacity::Count::try_count(capacity, alloc::Overflow)?;
         let lanes = capacity::Count::try_narrow(lanes, alloc::Overflow)?;
         let extent = Capacity::try_layout(count, lanes)?;
-        let block = alloc::raw::Uninit::try_planes(
-            extent,
-            (),
-            |index| {
-                (
-                    depot::raw::Node::vacant(Cell::new(None), index as u32, links::Index::END),
-                    Cell::new(links::Index::from(NonZero::<u32>::MIN)),
-                )
-            },
-            |index| {
-                depot::raw::Node::vacant(links::raw::Chain::new(), index as u32, links::Index::END)
-            },
-        )?;
-        Ok(Self {
-            block,
-            groups: [const { links::raw::Cycle::new() }; G],
-        })
+        let mut fill = alloc::raw::Uninit::try_new(extent)?.fill::<(plane::Root, plane::Extra)>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let index = vacant.index() as u32;
+                    vacant.insert((
+                        depot::raw::Node::vacant(Cell::new(None), index, links::Index::END),
+                        Cell::new(links::Index::from(NonZero::<u32>::MIN)),
+                    ))
+                }
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Tail>();
+        loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let index = vacant.index() as u32;
+                    vacant.insert(depot::raw::Node::vacant(
+                        links::raw::Chain::new(),
+                        index,
+                        links::Index::END,
+                    ))
+                }
+                ControlFlow::Break(memory) => {
+                    return Ok(Self {
+                        block: memory.finish(()),
+                        groups: [const { links::raw::Cycle::new() }; G],
+                    });
+                }
+            };
+        }
     }
 }
 
@@ -83,7 +98,7 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
         Ok(Self { block, groups })
     }
 
-    pub fn try_slot(&self, index: usize) -> Result<Slot<'_, T, G, N>, shared::Bounds> {
+    pub fn try_slot(&self, index: usize) -> Result<Slot<'_, T, G, N>, indexed::Bounds> {
         Ok(Slot {
             owner: self,
             index: round::raw::Entry::try_index::<false>(self, index)?,
@@ -99,7 +114,7 @@ impl<T: Copy, const G: usize, const N: usize> Values<T, G, N> {
 
     pub fn try_lane(&self, index: usize) -> Result<Lane<'_, T, G, N>, round::Bounds> {
         let index = round::raw::Entry::try_index::<true>(self, index).map_err(
-            |shared::Bounds { index, capacity }| round::Bounds::Lane { index, capacity },
+            |indexed::Bounds { index, capacity }| round::Bounds::Lane { index, capacity },
         )?;
         Ok(Lane { owner: self, index })
     }

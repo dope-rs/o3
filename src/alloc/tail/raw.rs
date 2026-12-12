@@ -1,6 +1,6 @@
 use std::{alloc::Layout, marker::PhantomData, mem, ptr};
 
-use crate::alloc::{self, tail::Plan};
+use crate::alloc::{self, array, tail::Plan};
 
 #[repr(C)]
 pub(super) struct Prefix<H, T, N: alloc::raw::TailExtent> {
@@ -55,22 +55,12 @@ impl<H, T, N: alloc::raw::TailExtent> Uninit<H, T, N> {
         }
     }
 
-    pub fn fill(self, header: H, mut init: impl FnMut(&H, N::Index) -> T) -> Block<H, T, N> {
-        let indices = self.layout.value.indices();
-        let block = self.init(header);
-        let view = View::new(&block);
-        let slots = view.data().cast::<T>();
-        let header = view.header();
-        for index in indices {
-            // SAFETY: alloc::raw::TailExtent issues each ordinal exactly once, in the disjoint tail.
-            unsafe {
-                slots
-                    .add(alloc::raw::TailIndex::get(index))
-                    .write(init(header, index))
-            };
-        }
-        // SAFETY: the entire issued extent now contains initialized values.
-        unsafe { block.assume_init() }
+    pub fn fill(self, header: H) -> array::raw::Fill<Headed<H, T, N>> {
+        let extent = self.layout.value;
+        array::raw::Fill::new(Headed {
+            block: self.init(header),
+            extent,
+        })
     }
 
     pub fn repeat(self, header: H, value: T) -> Block<H, T, N>
@@ -83,6 +73,46 @@ impl<H, T, N: alloc::raw::TailExtent> Uninit<H, T, N> {
         unsafe { block.assume_init() }
     }
 }
+
+pub struct Headed<H, T, N: alloc::raw::TailExtent = usize> {
+    block: Block<H, mem::MaybeUninit<T>, N>,
+    extent: N,
+}
+
+impl<H, T, N: alloc::raw::TailExtent> array::raw::Site for Headed<H, T, N> {
+    type Item = T;
+    type Place = ptr::NonNull<T>;
+    type Full = Block<H, T, N>;
+
+    fn extent(&self) -> usize {
+        self.extent.len()
+    }
+
+    fn place(&mut self) -> ptr::NonNull<T> {
+        View::new(&self.block).data().cast()
+    }
+
+    fn settle(self, _: array::raw::Filled<Self>) -> Block<H, T, N> {
+        unsafe { self.block.assume_init() }
+    }
+}
+
+impl<H, T, N: alloc::raw::TailExtent, P> array::raw::Fill<Headed<H, T, N>, P> {
+    pub fn header(&self) -> &H {
+        View::new(&self.site().block).header()
+    }
+}
+
+impl<H, T, N: alloc::raw::TailExtent> array::raw::Fill<Headed<H, T, N>, array::raw::Vacant> {
+    pub fn ordinal(&self) -> N::Index {
+        alloc::raw::Sealed::cast(self.index())
+    }
+}
+
+const _: () = {
+    type Plain = array::raw::Fill<Headed<usize, usize>>;
+    assert!(mem::size_of::<Plain>() == 3 * mem::size_of::<usize>());
+};
 
 impl<H, T, N: alloc::raw::TailExtent> Drop for Uninit<H, T, N> {
     fn drop(&mut self) {

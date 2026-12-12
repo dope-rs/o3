@@ -1,14 +1,22 @@
-use std::{cell, marker, pin};
+use std::{cell, marker, mem, pin};
 
-use crate::base::cell::{Pair, brand, region::Sealed};
+use crate::base::cell::{
+    Pair, brand,
+    region::{Ordinal, Rank, Sealed},
+};
 
 /// One sealed generative state identity.
 pub trait Brand: Sealed {}
 
 /// The invariant identity of one generative region.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct Identity<'id, const ID: u8 = 0>(marker::PhantomData<*mut &'id ()>);
+pub struct Identity<'id, const ID: u8 = 0, P = ()>(marker::PhantomData<(*mut &'id (), P)>);
+
+#[repr(transparent)]
+pub struct Seed<'id, P = (), N = ()>(marker::PhantomData<(*mut &'id (), P, N)>);
+
+type Split<'id, P, N> = (Seed<'id, P, (N,)>, Seed<'id, (P, N)>);
 
 /// Exclusive access issued only by a generative scope.
 #[repr(transparent)]
@@ -24,26 +32,60 @@ pub struct Value<B: Sealed, T> {
     brand: marker::PhantomData<B>,
 }
 
-impl<const ID: u8> Sealed for Identity<'_, ID> {}
+impl<const ID: u8, P> Clone for Identity<'_, ID, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
-impl<const ID: u8> Brand for Identity<'_, ID> {}
+impl<const ID: u8, P> Copy for Identity<'_, ID, P> {}
 
-impl<const ID: u8> Identity<'_, ID> {
+impl<const ID: u8, P> Sealed for Identity<'_, ID, P> {}
+
+impl<const ID: u8, P> Brand for Identity<'_, ID, P> {}
+
+impl<const ID: u8, P> Identity<'_, ID, P> {
     pub const fn bind<T>(self, value: T) -> Value<Self, T> {
         Value::new(value)
     }
 }
 
+impl Seed<'_> {
+    pub fn scope<T: ?Sized, R>(
+        root: &mut T,
+        f: impl for<'id> FnOnce(Seed<'id>, &'id mut T) -> R,
+    ) -> R {
+        f(Seed(marker::PhantomData), root)
+    }
+}
+
+impl<'id, P, N> Seed<'id, P, N> {
+    pub const fn token(self) -> Token<Identity<'id, 0, P>> {
+        Token::new()
+    }
+
+    pub const fn split(self) -> Split<'id, P, N> {
+        (Seed(marker::PhantomData), Seed(marker::PhantomData))
+    }
+}
+
+impl<'id, P, N: Ordinal, M> Seed<'id, (P, N), M> {
+    pub const fn rank<const ID: u8>(self) -> Seed<'id, Rank<ID, P>> {
+        const { assert!(N::AT == ID as usize) };
+        Seed(marker::PhantomData)
+    }
+}
+
 impl Identity<'_> {
     pub fn scope<R>(f: impl for<'id> FnOnce(Identity<'id>) -> R) -> R {
-        f(Identity(marker::PhantomData))
+        Seed::scope(&mut (), |seed, ()| f(seed.token().proof()))
     }
 
     pub fn scope_mut<T: ?Sized, R>(
         root: &mut T,
         f: impl for<'id> FnOnce(Identity<'id>, &'id mut T) -> R,
     ) -> R {
-        f(Identity(marker::PhantomData), root)
+        Seed::scope(root, |seed, root| f(seed.token().proof(), root))
     }
 }
 
@@ -71,23 +113,23 @@ impl<B: Brand> Token<B> {
     }
 }
 
-impl<'id, const ID: u8> Token<Identity<'id, ID>> {
+impl<'id, const ID: u8, P> Token<Identity<'id, ID, P>> {
     /// Copies the opaque identity proof for capabilities owned by this region.
-    pub const fn proof(&self) -> Identity<'id, ID> {
+    pub const fn proof(&self) -> Identity<'id, ID, P> {
         Identity(marker::PhantomData)
     }
 }
 
 impl Token<Identity<'_>> {
     pub fn scope<R>(f: impl for<'id> FnOnce(Token<Identity<'id>>) -> R) -> R {
-        f(Token::new())
+        Seed::scope(&mut (), |seed, ()| f(seed.token()))
     }
 
     pub fn scope_pinned<T: ?Sized, R>(
-        root: pin::Pin<&mut T>,
+        mut root: pin::Pin<&mut T>,
         f: impl for<'id> FnOnce(Token<Identity<'id>>, pin::Pin<&'id mut T>) -> R,
     ) -> R {
-        f(Token::new(), root)
+        Seed::scope(&mut root, |seed, root| f(seed.token(), root.as_mut()))
     }
 }
 
@@ -131,6 +173,13 @@ impl<B: Brand, T> Value<B, T> {
 const _: () = {
     assert!(size_of::<Identity<'static>>() == 0);
     assert!(size_of::<Identity<'static, 1>>() == 0);
+    assert!(size_of::<Seed<'static>>() == 0);
+    assert!(!mem::needs_drop::<Seed<'static>>());
+    assert!(size_of::<Seed<'static, ((), ((),)), ((),)>>() == 0);
+    assert!(!mem::needs_drop::<Seed<'static, ((), ((),)), ((),)>>());
+    assert!(size_of::<Identity<'static, 0, ((), ((),))>>() == 0);
+    assert!(size_of::<Token<Identity<'static, 0, ((), ((),))>>>() == 0);
+    assert!(size_of::<Value<Identity<'static, 0, ((), ())>, u64>>() == size_of::<u64>());
     assert!(size_of::<Token<Identity<'static>>>() == 0);
     assert!(size_of::<Value<Identity<'static>, u64>>() == size_of::<u64>());
     assert!(align_of::<Value<Identity<'static>, u64>>() == align_of::<u64>());

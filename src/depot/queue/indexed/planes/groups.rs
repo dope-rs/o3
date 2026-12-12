@@ -1,7 +1,5 @@
 use std::{marker, num::NonZero};
 
-use crate::depot::capacity;
-
 /// A row count derived without erasing its admitted root count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
@@ -14,22 +12,9 @@ impl<C: crate::depot::raw::Count, const N: usize> Rows<C, N> {
         }
         Self(count)
     }
-}
 
-// SAFETY: construction retains the immutable root count and admits its exact product.
-unsafe impl<C: crate::depot::raw::Count, const N: usize> crate::depot::raw::Count for Rows<C, N> {
-    const MAX: u32 = {
-        assert!(N != 0 && N <= u32::MAX as usize);
-        assert!(C::MAX as u64 * N as u64 <= u32::MAX as u64);
-        (C::MAX as u64 * N as u64) as u32
-    };
-    const MIN: u32 = {
-        let _ = Self::MAX;
-        (C::MIN as u64 * N as u64) as u32
-    };
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new((self.0.count().raw() as u64 * N as u64) as u32)
+    pub(in crate::depot) const fn root(self) -> C {
+        self.0
     }
 }
 
@@ -52,21 +37,8 @@ impl<C: crate::depot::raw::Count, const MULTIPLIER: usize> Buckets<C, MULTIPLIER
             root: marker::PhantomData,
         }
     }
-}
 
-// SAFETY: construction retains a nonzero power of two within this immutable static bound.
-unsafe impl<C: crate::depot::raw::Count, const MULTIPLIER: usize> crate::depot::raw::Count
-    for Buckets<C, MULTIPLIER>
-{
-    const MAX: u32 = {
-        assert!(MULTIPLIER != 0 && MULTIPLIER <= u32::MAX as usize);
-        let count = (C::MAX as u64 * MULTIPLIER as u64).next_power_of_two();
-        assert!(count <= u32::MAX as u64);
-        count as u32
-    };
-    const MIN: u32 = 1;
-
-    fn count(self) -> capacity::Count {
-        capacity::Count::new(self.count.get())
+    pub(in crate::depot) const fn get(self) -> NonZero<u32> {
+        self.count
     }
 }

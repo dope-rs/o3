@@ -6,10 +6,11 @@ static ALLOCATOR: Tracker = Tracker;
 use std::{array, cell, collections::VecDeque, ptr};
 
 use common::{alloc::system::Tracker, depot::model::Lcg};
+use o3::alloc;
 use o3::depot::{
     index::Initialized,
     map,
-    queue::indexed::{fifo::store, planes, shared},
+    queue::indexed::{self, fifo::store, planes},
     raw::Proof,
 };
 
@@ -19,7 +20,7 @@ fn rejects_bounds() {
         let queue = store::Store::<u64, (), 1, ()>::try_new(capacity).expect("queue");
         for index in [capacity, usize::MAX] {
             let error = queue.try_entry(index).err().expect("outside allocation");
-            assert_eq!(error, shared::Bounds { index, capacity });
+            assert_eq!(error, indexed::Bounds { index, capacity });
         }
         assert!(queue.queue::<0>().next().is_none());
     }
@@ -140,14 +141,19 @@ fn shared_allocates_once() {
     freed.assert_freed(1, 96);
 }
 
+struct Bytes(cell::RefCell<Vec<u8>>);
+
+impl alloc::Blank for Bytes {
+    const BLANK: Self = Self(cell::RefCell::new(Vec::new()));
+}
+
 #[test]
 fn shared_drops_state() {
     let freed = {
-        let queue =
-            store::Store::<u64, cell::RefCell<Vec<u8>>, 1, ()>::try_new(2).expect("resident state");
-        *queue.try_entry(0).expect("first slot").state().borrow_mut() = vec![1; 32];
+        let queue = store::Store::<u64, Bytes, 1, ()>::try_new(2).expect("resident state");
+        *queue.try_entry(0).expect("first slot").state().0.borrow_mut() = vec![1; 32];
         let slot = queue.try_entry(1).expect("second slot");
-        *slot.state().borrow_mut() = vec![2; 64];
+        *slot.state().0.borrow_mut() = vec![2; 64];
         slot.push::<0>(5);
         Tracker::begin()
     };

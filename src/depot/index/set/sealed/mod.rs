@@ -1,4 +1,4 @@
-use std::{cell, iter, marker, slice};
+use std::{cell, marker, ops, slice};
 
 pub(super) mod entry;
 
@@ -58,15 +58,23 @@ impl<Tag, Raw, const N: usize> Extent<Tag, Raw, N> {
         fill: [bitmap::Fill; N],
     ) -> Result<array::raw::Block<bitmap::Word, Self>, alloc::Error> {
         let shape = self.shape();
-        let block = array::raw::Block::try_new(self, ())?;
-        if shape.bits() == 0 {
-            // SAFETY: the empty domain allocated zero cells.
-            return Ok(unsafe { block.assume_init() });
+        let mut rows = array::raw::Fill::new(array::raw::Block::try_new(self, ())?);
+        for _ in 0..N {
+            rows = match rows.next() {
+                ops::ControlFlow::Continue(vacant) => vacant.insert(bitmap::Word::zero()),
+                ops::ControlFlow::Break(block) => return Ok(block),
+            };
         }
-        let cursors = iter::repeat_with(bitmap::Word::zero).take(N);
-        let planes = fill.into_iter().flat_map(|plane| shape.fill(plane));
-        // SAFETY: the header has N words and each plane fills exactly shape.words().
-        unsafe { block.try_fill(cursors.chain(planes).map(Ok)) }
+        loop {
+            for plane in fill {
+                for word in shape.fill(plane) {
+                    rows = match rows.next() {
+                        ops::ControlFlow::Continue(vacant) => vacant.insert(word),
+                        ops::ControlFlow::Break(block) => return Ok(block),
+                    };
+                }
+            }
+        }
     }
 }
 

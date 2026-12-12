@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use o3::base::time::{Add, Millis, Nanos, Offset, Positive, Sub, Unix};
+use o3::base::time::{Add, Nanos, Offset, Positive, Sub, Unix};
 
 #[test]
 fn checks_unix_arithmetic() {
@@ -34,5 +34,4 @@ fn checks_unix_arithmetic() {
         assert_eq!(at.try_add(duration), Err(Add::Scale(offset)));
         assert_eq!(at.try_sub(duration), Err(Sub::Scale(offset)));
     }
-    assert_eq!(Unix::<Millis>::new(1_999).floor_secs().ticks(), 1);
 }

@@ -15,7 +15,7 @@ pub struct Exclusive<L: depot::raw::Link = u32>(pub(in crate::depot::arena::link
 
 /// Interior-mutable FIFO topology over external links.
 #[repr(transparent)]
-pub struct Cell<L: depot::raw::Link = u32>(cell::Cell<[L; 2]>);
+pub struct Cell<L: depot::raw::Link = u32>(pub(in crate::depot::arena::linked) cell::Cell<[L; 2]>);
 
 /// The observed front and its original endpoint storage.
 #[must_use]
@@ -86,17 +86,6 @@ impl<L: depot::raw::Link> Exclusive<L> {
         self.head_raw() == L::NONE
     }
 
-    /// # Safety
-    /// `next` is the stored successor of this live head being removed.
-    pub(crate) unsafe fn advance(&mut self, next: L) {
-        publish::<true, _>(
-            cell::Cell::from_mut(&mut self.0),
-            next,
-            L::NONE,
-            next == L::NONE,
-        );
-    }
-
     pub fn push_back(proof: fifo::Insertion<&mut Self, L::Item, false>) {
         let (owner, link, empty) = sealed::inserted::<L, _, false>(proof);
         publish::<false, _>(cell::Cell::from_mut(&mut owner.0), link, link, empty);
@@ -137,12 +126,6 @@ impl<L: depot::raw::Link> Cell<L> {
     pub fn append(proof: fifo::Joined<&Self, L>) {
         let (owner, head, tail, previous) = proof.into_inner();
         publish::<false, _>(&owner.0, head, tail, previous.is_none());
-    }
-}
-
-unsafe impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &Cell<L> {
-    unsafe fn advance(self, next: L) {
-        publish::<true, _>(&self.0, next, L::NONE, next == L::NONE);
     }
 }
 

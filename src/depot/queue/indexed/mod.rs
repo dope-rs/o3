@@ -8,8 +8,14 @@ pub mod fifo;
 pub mod keyed;
 pub mod lanes;
 pub mod planes;
-pub mod shared;
 pub mod slab;
+
+/// A requested identity outside this queue's allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds<I = usize> {
+    pub index: I,
+    pub capacity: usize,
+}
 
 type Live<S, I, P = ()> = depot::raw::Proof<(S, I), Initialized<P>>;
 type Membership<'a, T, P, const N: usize, const Q: usize> =

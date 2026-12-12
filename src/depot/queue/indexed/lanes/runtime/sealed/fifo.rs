@@ -1,9 +1,9 @@
-use std::{mem, num::NonZero};
+use std::{mem, num::NonZero, ops::ControlFlow};
 
-use runtime::capacity::Capacity;
+use runtime::sealed::capacity::Capacity;
 
 use crate::{
-    alloc,
+    alloc::{self, plane},
     depot::{
         self, capacity,
         queue::{
@@ -32,17 +32,27 @@ impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Unpin
 impl<T, C: depot::raw::Count, L: depot::raw::Count, H: tagged::raw::Head> Fifo<T, C, L, H> {
     pub fn try_new(shape: tagged::Domain<[H], C, L>) -> Result<Self, alloc::Error> {
         let extent = Capacity::try_new(shape)?;
-        Ok(Self {
-            block: alloc::raw::Uninit::try_from_fn(
-                extent,
-                (),
-                |index| {
-                    let index = unsafe { links::Index::new_usize(index) };
-                    lanes::Value::vacant(index)
-                },
-                |_lane| H::default(),
-            )?,
-        })
+        let mut fill = alloc::raw::Uninit::try_new(extent)?.fill::<plane::Root>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let index = unsafe { links::Index::new_usize(vacant.index()) };
+                    vacant.insert(lanes::Value::vacant(index))
+                }
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Tail>();
+        loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => vacant.insert(H::default()),
+                ControlFlow::Break(memory) => {
+                    return Ok(Self {
+                        block: memory.finish(()),
+                    });
+                }
+            };
+        }
     }
 
     pub fn endpoint(&self, hash: u64) -> NonZero<u32> {

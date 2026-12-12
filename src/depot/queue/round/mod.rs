@@ -1,6 +1,6 @@
 //! Fixed-domain insertion-ordered round-robin membership.
 
-use crate::depot::queue::{indexed::shared, links};
+use crate::depot::queue::{indexed, links};
 
 pub mod phase;
 pub mod raw;
@@ -13,8 +13,8 @@ pub enum Bounds {
     Lane { index: usize, capacity: usize },
 }
 
-impl From<shared::Bounds> for Bounds {
-    fn from(cause: shared::Bounds) -> Self {
+impl From<indexed::Bounds> for Bounds {
+    fn from(cause: indexed::Bounds) -> Self {
         Self::Slot {
             index: cause.index,
             capacity: cause.capacity,

@@ -79,7 +79,7 @@ unsafe impl<I: Copy + Eq> crate::depot::raw::Link for Option<I> {
         self
     }
 
-    unsafe fn some(item: I) -> Self {
+    fn some(item: I) -> Self {
         Some(item)
     }
 }
@@ -94,7 +94,7 @@ unsafe impl crate::depot::raw::Link for u16 {
         (self != Self::NONE).then_some(self)
     }
 
-    unsafe fn some(item: Self) -> Self {
+    fn some(item: Self) -> Self {
         item
     }
 }
@@ -109,7 +109,7 @@ unsafe impl crate::depot::raw::Link for u32 {
         (self != Self::NONE).then_some(self)
     }
 
-    unsafe fn some(item: Self) -> Self {
+    fn some(item: Self) -> Self {
         item
     }
 }
@@ -179,8 +179,7 @@ unsafe impl<W: bitmap::Width, S: depot::raw::Words<W>> depot::raw::Words<W> for 
     }
 
     fn row(entry: bitmap::raw::Row<&Self, (), (), W>, plane: Self::Plane) -> &[bitmap::Word<W>] {
-        let source = unsafe { depot::raw::Proof::new((*entry.source, entry.position())) };
-        S::row(bitmap::raw::Row::from_source(source), plane)
+        S::row(entry.flatten(), plane)
     }
 }
 
@@ -198,7 +197,6 @@ unsafe impl<W: bitmap::Width, S: depot::raw::Words<W>> depot::raw::Words<W> for 
     }
 
     fn row(entry: bitmap::raw::Row<&Self, (), (), W>, plane: Self::Plane) -> &[bitmap::Word<W>] {
-        let source = unsafe { depot::raw::Proof::new((&**entry.source, entry.position())) };
-        S::row(bitmap::raw::Row::from_source(source), plane)
+        S::row(entry.flatten(), plane)
     }
 }
