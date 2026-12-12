@@ -19,47 +19,22 @@ fn retains_key_and_plane() {
     let vacant = (table.select(key).ok().and_then(ControlFlow::continue_value))
         .expect("initial direct slot must be vacant");
     vacant.insert(31);
-    let mut count: usize = 5;
     let observed = Tracker::assert_idle(|| {
         // SAFETY: the checked insertion initialized this exact key in the retained table.
-        let live: depot::raw::Proof<_, Initialized<Sent>> =
-            unsafe { depot::raw::Proof::new((&mut table, key)) };
-        // SAFETY: this shared projection keeps the original table, initialized slot, and plane.
         let read: depot::raw::Proof<_, Initialized<Sent>> = unsafe {
-            let (table, key) = (live.source(), *live.key());
             depot::raw::Proof::new((
-                &**table,
+                &table,
                 <links::Index as depot::raw::Word>::from_offset(key.index()),
             ))
         };
         let (value, observed) = direct::Table::project(read);
-        assert!(observed == key);
         // SAFETY: the original live table loan still retains this initialized value.
         assert_eq!(unsafe { *value.as_ptr() }, 31);
-        // SAFETY: this consumes the same original owner and keeps its caller context and plane.
-        let live: depot::raw::Proof<_, Initialized<Sent>> = unsafe {
-            let (table, key) = live.into_inner();
-            depot::raw::Proof::new((
-                (table, &mut count),
-                <links::Index as depot::raw::Word>::from_offset(key.index()),
-            ))
-        };
-        let (mut slot, count): (direct::Occupied<'_, Id<'_>, u64, Sent>, _) =
-            direct::Occupied::from_live(live);
-        let observed = slot.key();
-        let value = slot.get_mut() as *mut u64;
-        // SAFETY: the parent slot remains owned, and its transition touches metadata only.
-        let value = unsafe { &mut *value };
-        let vacant: direct::raw::Vacant<'_, Id<'_>, u64, Sent> = slot.into_uninit();
-        assert!(vacant.table().is_empty());
-        let value = *value + 11;
-        *count = count.checked_add(1).expect("caller context increment");
-        vacant.insert(value);
         observed
     });
-    assert!((observed, count) == (key, 6));
+    assert!(observed == key);
     assert_eq!(table.len(), 1);
-    assert_eq!(table.get(key), Some(&42));
+    assert_eq!(table.get(key), Some(&31));
     assert!(
         table
             .select(Id::try_new(0, 8).expect("identity components fit"))
@@ -76,17 +51,14 @@ fn retains_key_and_plane() {
     );
     let slot = (table.select(key).ok().and_then(ControlFlow::break_value))
         .expect("restored identity must remain occupied");
-    assert_eq!(slot.remove(), 42);
+    assert_eq!(slot.remove(), 31);
     assert!(table.is_empty());
     assert!(table.get(key).is_none());
-    assert_eq!(size_of::<direct::Occupied<'_, Id<'_>, u64, Sent>>(), 16);
+    assert_eq!(size_of::<direct::Occupied<'_, Id<'_>, u64>>(), 16);
+    assert_eq!(size_of::<Option<direct::Occupied<'_, Id<'_>, u64>>>(), 16);
+    assert_eq!(size_of::<direct::raw::Vacant<'_, Id<'_>, u64>>(), 16);
     assert_eq!(
-        size_of::<Option<direct::Occupied<'_, Id<'_>, u64, Sent>>>(),
-        16
-    );
-    assert_eq!(size_of::<direct::raw::Vacant<'_, Id<'_>, u64, Sent>>(), 16);
-    assert_eq!(
-        size_of::<Option<direct::raw::Vacant<'_, Id<'_>, u64, Sent>>>(),
+        size_of::<Option<direct::raw::Vacant<'_, Id<'_>, u64>>>(),
         16
     );
 }
@@ -137,7 +109,7 @@ fn reports_observed_slot() {
                 .remove(),
             7
         );
-        assert!(table.key_at(0).is_none());
+        assert!(table.occupied_at(0).is_none());
         table
             .select(stale)
             .expect("admitted key")

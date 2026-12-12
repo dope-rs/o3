@@ -33,12 +33,6 @@ fn keeps_allocation_bounds() {
                 .insert(value);
         }
         assert_eq!(slots.get(last), Some(&7));
-        *slots
-            .select(last)
-            .expect("admitted key")
-            .break_value()
-            .expect("occupied slot")
-            .into_mut() += 1;
         assert_eq!(
             slots
                 .select(first)
@@ -52,7 +46,7 @@ fn keeps_allocation_bounds() {
 
     let ((), counts) = Tracker::measure(move || {
         assert_eq!(slots.len(), 1);
-        assert_eq!(slots.get(last), Some(&8));
+        assert_eq!(slots.get(last), Some(&7));
     });
     assert_eq!(counts, [0, 0, 1, bytes]);
 
@@ -80,17 +74,6 @@ fn drops_each_value_once() {
                 .expect("vacant slot")
                 .insert(Counted(&drops));
         }
-        Tracker::assert_idle(|| {
-            let occupied = slots
-                .select(first)
-                .expect("admitted key")
-                .break_value()
-                .expect("occupied slot");
-            let (vacant, value) = occupied.take();
-            assert!(vacant.key() == first);
-            assert_eq!(drops.get(), Some(0));
-            vacant.insert(value);
-        });
         assert_eq!(slots.len(), 2);
         {
             let removed = slots
@@ -179,18 +162,24 @@ fn matches_churn_model() {
                     .select(key)
                     .ok()
                     .and_then(ControlFlow::break_value)
-                    .map(|mut entry| {
-                        let stored = entry.get_mut();
-                        *stored = stored.wrapping_add(turn as u64);
-                        if action == 3 { entry.remove() } else { *stored }
-                    });
+                    .map(|entry| entry.remove().wrapping_add(turn as u64));
+                if action == 2
+                    && let Some(updated) = actual
+                {
+                    slots
+                        .select(key)
+                        .ok()
+                        .and_then(ControlFlow::continue_value)
+                        .expect("the removed slot must be vacant")
+                        .insert(updated);
+                }
                 assert_eq!(actual, expected);
             }
             4 => {
                 let expected = model
                     .get(index)
                     .and_then(|entry| entry.as_ref().map(|entry| entry.0));
-                assert!(slots.key_at(index) == expected);
+                assert!(slots.occupied_at(index).map(|entry| entry.key()) == expected);
             }
             _ if random & 0xfff == 0 => {
                 slots.clear();
@@ -210,7 +199,7 @@ fn matches_churn_model() {
         );
     }
 
-    let keys = (0..CAPACITY).map(|index| slots.key_at(index));
+    let keys = (0..CAPACITY).map(|index| slots.occupied_at(index).map(|entry| entry.key()));
     assert!(keys.eq(model.iter().map(|slot| slot.map(|entry| entry.0))));
     let values = model.iter().flatten().map(|(_, value)| value);
     assert!(slots.values().eq(values));

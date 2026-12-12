@@ -119,15 +119,12 @@ impl<T, H: map::Hasher<resident::Id>, const MAX: u32> Table<T, H, MAX> {
         id: resident::Id,
         read: impl Fn(&'a resident::raw::Record<T, MAX>) -> O,
     ) -> Option<Scan<O>> {
-        let Ok(found) = map::raw::scan::<_, Infallible, _, true>(
-            self,
-            self.hash.hash(&id),
-            |(bucket, index)| {
-                // SAFETY: the directory supplies a live index from this table.
-                let row = unsafe { resident::raw::published(self, index) };
+        let Ok(found) = unsafe {
+            map::raw::scan::<_, Infallible, _>(self, self.hash.hash(&id), |(bucket, index)| {
+                let row = resident::raw::published(self, index);
                 Ok(row.has_id(id).then(|| (bucket, index, read(row))))
-            },
-        );
+            })
+        };
         found
     }
 

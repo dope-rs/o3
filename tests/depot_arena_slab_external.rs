@@ -207,7 +207,7 @@ fn stale_after_wrap() {
 
 #[test]
 fn exclusive_cancel_epoch() {
-    let mut slab = (Exclusive::<u32, Generation<3>>::try_new(capacity::Count::new(2)))
+    let mut slab = (Exclusive::<u32, Generation<3>, (), 2>::try_new(capacity::Count::new(2)))
         .expect("two exclusive slab slots must fit");
     let index = {
         let free = (slab.try_grant_in(1..2)).expect("the indexed slot must initially be vacant");
@@ -217,13 +217,13 @@ fn exclusive_cancel_epoch() {
         hint::black_box(key.index())
     };
     // SAFETY: the reservation came from this slab, whose physical extent survives cancellation.
-    assert!(
-        Option::<external::Key<_, _>>::from(unsafe { depot::raw::Proof::new((&slab, index)) })
-            .is_none()
-    );
-    assert!(slab.key_at(hint::black_box(2)).is_none());
+    let owner =
+        external::Occupied::allocated(unsafe { depot::raw::Proof::new((&mut slab, index)) })
+            .err()
+            .expect("the cancelled slot must hand its owner back");
+    assert!(owner.occupied_at(hint::black_box(2)).is_none());
 
-    let key = (slab.try_grant_in(1..2)).expect("the cancelled reservation must restore its slot");
+    let key = (owner.try_grant_in(1..2)).expect("the cancelled reservation must restore its slot");
     let key = {
         let vacant = key.reserve();
         let key = vacant.key();
@@ -232,10 +232,10 @@ fn exclusive_cancel_epoch() {
     };
     assert_eq!(key.generation().get(), 2);
     // SAFETY: replacing the occupant leaves the original slot in the same extent.
-    assert_eq!(
-        Option::<external::Key<_, _>>::from(unsafe { depot::raw::Proof::new((&slab, index)) }),
-        Some(key)
-    );
+    assert!(matches!(
+        external::Occupied::allocated(unsafe { depot::raw::Proof::new((&mut slab, index)) }),
+        Ok(entry) if entry.key() == key
+    ));
     let value = slab
         .occupied(key)
         .expect("current key remains live")

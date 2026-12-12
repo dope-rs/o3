@@ -1,6 +1,9 @@
 use std::{marker, mem, ptr};
 
-use crate::depot::{index::Stored, map::direct};
+use crate::{
+    alloc,
+    depot::{index::Stored, map::direct},
+};
 
 /// One direct-address slot whose key records whether its value is initialized.
 #[repr(C)]
@@ -10,15 +13,15 @@ pub(in crate::depot) struct Entry<K: crate::depot::raw::Key, V> {
     domain: marker::PhantomData<Stored<K>>,
 }
 
-impl<K: crate::depot::raw::Key, V> Entry<K, V> {
-    pub(in crate::depot) fn vacant() -> Self {
-        Self {
-            key: K::VACANT,
-            value: mem::MaybeUninit::uninit(),
-            domain: marker::PhantomData,
-        }
-    }
+impl<K: crate::depot::raw::Key, V> alloc::Blank for Entry<K, V> {
+    const BLANK: Self = Self {
+        key: K::VACANT,
+        value: mem::MaybeUninit::uninit(),
+        domain: marker::PhantomData,
+    };
+}
 
+impl<K: crate::depot::raw::Key, V> Entry<K, V> {
     /// # Safety
     /// The row belongs to a live allocation. Its payload may be uninitialized.
     pub(super) unsafe fn payload(row: ptr::NonNull<Self>) -> ptr::NonNull<V> {
@@ -37,16 +40,6 @@ impl<K: crate::depot::raw::Key, V> Entry<K, V> {
     pub(super) unsafe fn identity(row: ptr::NonNull<Self>) -> K {
         unsafe { K::from_raw(Stored::new(ptr::addr_of!((*row.as_ptr()).key).read())) }
     }
-
-    /// # Safety
-    /// `index` names an occupied slot in this exact table.
-    pub(in crate::depot) unsafe fn occupied(
-        table: &mut direct::Table<K, V>,
-        index: usize,
-    ) -> (K, ptr::NonNull<Self>) {
-        let row = unsafe { ptr::NonNull::new_unchecked(table.block.as_mut_ptr().add(index)) };
-        (unsafe { Self::identity(row) }, row)
-    }
 }
 
 impl<K: crate::depot::raw::Key, V> Drop for Entry<K, V> {
@@ -61,13 +54,12 @@ impl<K: crate::depot::raw::Key, V> Drop for Entry<K, V> {
 
 /// A direct-address slot validated vacant for one exact key.
 #[must_use = "a vacant entry does nothing unless inserted"]
-pub struct Vacant<'a, K: crate::depot::raw::Key, V, P = ()> {
+pub struct Vacant<'a, K: crate::depot::raw::Key, V> {
     pub(in crate::depot::map::direct) table: &'a mut direct::Table<K, V>,
     pub(in crate::depot::map::direct) key: K,
-    pub(in crate::depot::map::direct) plane: marker::PhantomData<fn(P) -> P>,
 }
 
-impl<'a, K: crate::depot::raw::Key, V, P> Vacant<'a, K, V, P> {
+impl<'a, K: crate::depot::raw::Key, V> Vacant<'a, K, V> {
     pub fn key(&self) -> K {
         self.key
     }
@@ -95,7 +87,6 @@ impl<'a, K: crate::depot::raw::Key, V, P> Vacant<'a, K, V, P> {
         direct::Occupied {
             table: self.table,
             row,
-            plane: marker::PhantomData,
         }
     }
 }

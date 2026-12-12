@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{array, cell::Cell, hint, mem, num::NonZero, pin::pin, ptr};
+use std::{array, cell::Cell, hint, mem, num::NonZero, ops, pin::pin, ptr};
 
 use common::{
     Counted,
@@ -63,11 +63,10 @@ fn reuse_and_capacity() {
     assert!(slab.is_full());
     assert_eq!(next.index(), old.index());
     assert!(next.generation() != old.generation());
-    assert!(slab.try_get_ptr(old).is_err());
+    assert!(slab.try_position(old).is_err());
     assert_eq!(slab.remove(old), None);
-    let value = slab.try_get_ptr(next).expect("current initialized slot");
-    // SAFETY: this original table retains the admitted value unchanged.
-    assert_eq!(unsafe { *value }, "B");
+    let position = slab.try_position(next);
+    assert_eq!(position.map(|position| *position.read()).ok(), Some("B"));
     {
         let mut entry = Occupied::at(&mut slab, last.index()).expect("last slot");
         assert_eq!(entry.key(), last);
@@ -89,22 +88,25 @@ fn range_stays_partitioned() {
         .insert(3);
     assert!(slab::raw::Vacant::at(&mut slab, 2).is_none());
     assert!(slab::raw::Vacant::at(&mut slab, 6).is_none());
-    let pick = slab::raw::Vacant::in_range(&mut slab, 2..5)
-        .expect("free slot")
-        .insert(4);
-    assert_eq!(pick.index(), 4);
-    assert!(slab::raw::Vacant::in_range(&mut slab, 2..4).is_none());
-    assert!(slab::raw::Vacant::in_range(&mut slab, 5..5).is_none());
-    let last = slab::raw::Vacant::in_range(&mut slab, 5..u32::MAX)
-        .expect("clamped range")
-        .insert(5);
-    assert_eq!(last.index(), 5);
-    assert!(slab::raw::Vacant::in_range(&mut slab, 5..u32::MAX).is_none());
-    assert!(slab::raw::Vacant::in_range(&mut slab, 6..u32::MAX).is_none());
-    assert_eq!(slab.remove(last), Some(5));
-    assert_eq!(slab.remove(pick), Some(4));
     assert_eq!(slab.remove(first), Some(2));
     assert_eq!(slab.remove(second), Some(3));
+
+    let mut ranged =
+        external::Exclusive::<u32, Generation>::try_new(Count::new(6)).expect("six slots");
+    let mut fill = |range: ops::Range<u32>| {
+        let vacant = ranged.try_grant_in(range)?.reserve();
+        let index = vacant.key().index();
+        vacant.commit(index);
+        Ok::<_, slab::Vacancy>(index)
+    };
+    assert!(matches!(fill(2..3), Ok(2)));
+    assert!(matches!(fill(3..4), Ok(3)));
+    assert!(matches!(fill(2..5), Ok(4)));
+    assert!(matches!(fill(2..4), Err(slab::Vacancy::Full)));
+    assert!(matches!(fill(5..5), Err(slab::Vacancy::Full)));
+    assert!(matches!(fill(5..u32::MAX), Ok(5)));
+    assert!(matches!(fill(5..u32::MAX), Err(slab::Vacancy::Full)));
+    assert!(matches!(fill(6..u32::MAX), Err(slab::Vacancy::Full)));
 }
 
 #[test]

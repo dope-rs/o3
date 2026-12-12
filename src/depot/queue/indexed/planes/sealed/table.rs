@@ -191,9 +191,8 @@ impl<K, V, const N: usize> Vacant<'_, K, V, N> {
         let Self { place, index, key } = self;
         let (owner, bucket, hash) = place.into_parts();
         // SAFETY: this exact vacant bucket and physical row remain exclusively retained.
-        let reverse = unsafe { map::raw::Occupied::new(bucket.index()) };
         unsafe {
-            owner.table.insert(bucket, hash, index);
+            let (reverse, _) = owner.table.insert(bucket, hash, index);
             owner
                 .nodes
                 .resident_ptr(index)
@@ -249,7 +248,6 @@ impl<K, V, const N: usize> Occupied<'_, K, V, N> {
 
 // SAFETY: only initialized plane-zero records are present in this same-plan directory.
 unsafe impl<'a, K, V, const N: usize> map::raw::Query for &'a Table<K, V, N> {
-    const SPARE: bool = true;
     type Payload = links::Index;
     type Value = K;
     type Occupied = &'a Record<K, V>;
@@ -271,7 +269,6 @@ unsafe impl<'a, K, V, const N: usize> map::raw::Query for &'a Table<K, V, N> {
 
 // SAFETY: this exclusive directory query retains the same initialized row and its lifetime.
 unsafe impl<'a, K, V, const N: usize> map::raw::Query for &'a mut Table<K, V, N> {
-    const SPARE: bool = true;
     type Payload = links::Index;
     type Value = K;
     type Occupied = Occupied<'a, K, V, N>;

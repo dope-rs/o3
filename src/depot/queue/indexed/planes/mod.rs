@@ -5,6 +5,7 @@ use crate::depot::queue::links;
 pub mod groups;
 mod sealed;
 
+pub use sealed::rows::{Front, Head, Rows, Side};
 pub use sealed::table::{Error, Occupied, Record, Table, Vacant};
 
 #[repr(C)]

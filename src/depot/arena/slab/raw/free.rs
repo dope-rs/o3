@@ -53,25 +53,19 @@ where
             return Self::find(core, range, Some(excluded));
         };
         for head in core.heads.iter().take(groups.end).skip(groups.start) {
-            let mut index = head.get();
-            if index == links::Index::END {
+            let Some(mut index) = links::Index::decode(head.get()) else {
                 continue;
-            }
-            if index == excluded {
+            };
+            if index.raw() == excluded {
                 // SAFETY: the free head belongs to this core, and its Links own the successor.
-                index = unsafe {
-                    core.slots
-                        .as_ref()
-                        .get_unchecked(index as usize)
-                        .links()
-                        .next
-                };
-                if index == links::Index::END {
+                let next = unsafe { core.slots.as_ref().get_unchecked(index.get()).links().next };
+                let Some(next) = links::Index::decode(next) else {
                     continue;
-                }
+                };
+                index = next;
             }
             // SAFETY: this exclusive loan retains the head or its free successor.
-            return Some(unsafe { Self::new(core, links::Index::new_raw(index)) });
+            return Some(unsafe { Self::new(core, index) });
         }
         None
     }

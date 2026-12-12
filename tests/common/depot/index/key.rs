@@ -2,7 +2,10 @@
 
 use std::{marker, num};
 
-use o3::{depot, depot::index::Stored};
+use o3::{
+    depot,
+    depot::{index::Stored, map::keyed::exact},
+};
 
 /// A nonzero identity with a 16-bit slot index and 48-bit generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,5 +56,19 @@ unsafe impl depot::raw::Key for Id<'_> {
             unsafe { num::NonZero::<u64>::new_unchecked(raw.into_raw()) },
             marker::PhantomData,
         )
+    }
+}
+
+impl exact::Index for Id<'_> {
+    fn index(self) -> usize {
+        self.0.get() as u16 as usize
+    }
+
+    fn word(self) -> num::NonZero<u64> {
+        self.0
+    }
+
+    fn key(word: exact::Stored<Self>) -> Self {
+        Self(word.get(), marker::PhantomData)
     }
 }

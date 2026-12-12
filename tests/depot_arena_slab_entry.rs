@@ -5,7 +5,7 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::{
     cell::{self, Cell},
-    mem, ptr,
+    mem,
 };
 
 use common::{Counted, alloc::system::Tracker};
@@ -173,16 +173,9 @@ fn drop_retires_identity() {
     .expect("slab must allocate");
     let first = (table.insert(Counted(&drops))).expect("slab must retain capacity for this item");
     let last = {
-        let value = {
-            let mut entry = Occupied::try_new(&mut table, first)
-                .expect("slab key must retain its original slot observation");
-            // SAFETY: move the value once before retiring its exact exclusive slot.
-            unsafe {
-                let value = ptr::read(entry.get_mut());
-                entry.release();
-                value
-            }
-        };
+        let value = Occupied::try_new(&mut table, first)
+            .expect("slab key must retain its original slot observation")
+            .remove();
         assert_eq!(value.0.get(), Some(0));
         assert!(Occupied::try_new(&mut table, first).is_err());
         (table.insert(Counted(&drops))).expect("slab must retain capacity for this item")

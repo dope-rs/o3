@@ -48,22 +48,13 @@ impl Plan {
         self.capacity
     }
 
-    pub(crate) const fn buckets(self) -> usize {
+    pub const fn buckets(self) -> usize {
         let capacity = self.capacity.get();
         if capacity == 0 {
             0
         } else {
             (capacity * 2).next_power_of_two()
         }
-    }
-}
-
-// SAFETY: every copy retains the original count admitted within the map index domain.
-unsafe impl crate::depot::raw::Count for Plan {
-    const MAX: u32 = Plan::MAX.get() as u32;
-
-    fn count(self) -> capacity::Count {
-        self.capacity
     }
 }
 

@@ -89,20 +89,6 @@ impl<T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITI
     }
 }
 
-impl<T, Tag, const PARTITIONS: usize> Exclusive<T, num::Epoch, Tag, PARTITIONS> {
-    pub const fn next(&self) -> Option<num::Epoch> {
-        self.next
-    }
-
-    /// Raises the issuance floor; either exhausted domain remains exhausted.
-    pub fn advance_to(&mut self, floor: Option<num::Epoch>) {
-        self.next = self
-            .next
-            .zip(floor)
-            .map(|(current, floor)| current.max(floor));
-    }
-}
-
 impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     pub fn capacity(&self) -> capacity::Count {
         self.core.slots.count()
@@ -119,11 +105,6 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
     pub fn get(&'a self, key: Key<G, Tag>) -> Option<&'a T> {
         let stamp = slab::raw::Position::at(&self.core, key.index())?.read();
         (stamp.generation == key.generation()).then_some(&stamp.value)
-    }
-
-    pub fn key_at(&'a self, index: u32) -> Option<Key<G, Tag>> {
-        let stamp = slab::raw::Position::at(&self.core, index)?.read();
-        Some(Key::new(index, stamp.generation))
     }
 }
 

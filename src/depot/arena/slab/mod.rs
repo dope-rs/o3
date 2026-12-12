@@ -52,6 +52,16 @@ pub enum State<B, R> {
 }
 
 impl<B, R> State<B, R> {
+    fn busy(self) -> Option<B> {
+        if const { size_of::<Option<B>>() != 0 }
+            && let Self::Busy(busy) = self
+        {
+            Some(busy)
+        } else {
+            None
+        }
+    }
+
     /// Classifies one admitted slot, retaining the live-borrow witness for its caller.
     fn classify<const MAX: u32, C>(
         self,
@@ -75,6 +85,33 @@ impl<B, R> State<B, R> {
 pub enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
     Vacant(slab::raw::Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
     Occupied(raw::Occupied<'a, T, Tag, MAX, entries::Exclusive, 1, false>),
+}
+
+pub enum Lodged<O, P, L> {
+    Occupied(O),
+    Parked(P, L),
+}
+
+type Held<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L> = Lodged<
+    raw::Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>>,
+    raw::Parked<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>>,
+    L,
+>;
+
+impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq>
+    Held<'a, T, Tag, MAX, RECYCLE, L>
+where
+    cycle::Mode<RECYCLE>: cycle::Policy,
+{
+    pub fn at(
+        owner: &'a mut Store<T, Tag, MAX, 1, entries::Exclusive<RECYCLE, L>>,
+        index: u32,
+    ) -> Option<Self> {
+        Some(match raw::Parked::<T, Tag, MAX, _>::seen(&owner.core, index)? {
+            (live, None) => Lodged::Occupied(raw::Occupied::new(live.take())),
+            (live, Some(mark)) => Lodged::Parked(raw::Parked::new(live.take()), mark),
+        })
+    }
 }
 
 type Lookup<T, Tag, const MAX: u32, M, I = u32> = Result<

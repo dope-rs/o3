@@ -1,12 +1,7 @@
-use std::{cmp, ptr};
-
-use crate::{alloc, depot::heap};
-
-/// # Safety
-/// Preserve the caller-admitted initialized prefix, reverse map and ordering domain.
-/// Comparisons preserve storage and membership; mutations never expose or reenter a hole.
-pub unsafe trait Source: Sized {
-    type Value;
+pub trait Source {
+    type Rank<'a>: Copy + Ord
+    where
+        Self: 'a;
 
     fn len(&self) -> u32;
 
@@ -15,175 +10,54 @@ pub unsafe trait Source: Sized {
     }
 
     /// # Safety
-    /// Restore the initialized prefix and reverse map before releasing this loan.
-    unsafe fn len_mut(&mut self) -> &mut u32;
+    /// `spot` is a member below `len`.
+    unsafe fn rank(&self, spot: u32) -> Self::Rank<'_>;
 
     /// # Safety
-    /// The position is initialized and value belongs to this same ordering domain.
-    unsafe fn compare(&self, position: usize, value: &Self::Value) -> cmp::Ordering;
+    /// `from` is a member below `len` and `to` is the hole.
+    unsafe fn shift(&self, from: u32, to: u32);
 
     /// # Safety
-    /// The position is initialized and value preserves its encoded identity.
-    unsafe fn direction(&self, position: usize, value: &Self::Value) -> cmp::Ordering {
-        unsafe { self.compare(position, value) }
-    }
-
-    /// # Safety
-    /// Both positions are initialized in this unchanged owner.
-    unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering;
-
-    /// # Safety
-    /// This initialized position is transferred once; REMOVE ends its membership.
-    unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> Self::Value;
-
-    /// # Safety
-    /// Source is initialized, target is the distinct hole, and both belong to this owner.
-    unsafe fn shift(&mut self, source: usize, target: usize);
-
-    /// # Safety
-    /// The target is this owner's final hole. Without PLACE its identity is unchanged.
-    unsafe fn write<const PLACE: bool>(&mut self, position: usize, value: Self::Value);
-
-    /// # Safety
-    /// The caller retains this root's initialized-prefix/reverse-map bijection.
-    /// It admits the absent value and one spare position below u32::MAX.
-    unsafe fn append(&mut self, value: Self::Value) -> usize {
-        let position = self.len() as usize;
-        unsafe { *self.len_mut() = position as u32 + 1 };
-        let mut hole = heap::raw::Hole {
-            owner: self,
-            value: &value,
-            position,
-        };
-        unsafe { hole.up() };
-        let position = hole.position;
-        unsafe { self.write::<true>(position, value) };
-        position
-    }
-
-    /// # Safety
-    /// Retain this initialized member and the prefix/reverse-map bijection.
-    /// Preserve its reverse-map entry; UPDATE also preserves encoded identity and ancillary records.
-    unsafe fn replace<const UPDATE: bool>(
-        &mut self,
-        position: usize,
-        value: Self::Value,
-    ) -> (usize, Self::Value) {
-        let order = if UPDATE {
-            unsafe { self.direction(position, &value) }
-        } else {
-            cmp::Ordering::Equal
-        };
-        let old = unsafe { self.read::<false>(position) };
-        let len = self.len() as usize;
-        let mut hole = heap::raw::Hole {
-            owner: self,
-            value: &value,
-            position,
-        };
-        if UPDATE {
-            match order {
-                cmp::Ordering::Less => unsafe { hole.up() },
-                cmp::Ordering::Greater => unsafe { hole.down(len) },
-                cmp::Ordering::Equal => {}
+    /// `spot` is the hole, every spot above it on its root path is a member.
+    unsafe fn rise<'a>(&'a self, mut spot: u32, rank: Self::Rank<'a>) -> u32 {
+        while spot != 0 {
+            let parent = (spot - 1) / 2;
+            if unsafe { self.rank(parent) } <= rank {
+                break;
             }
-        } else {
-            unsafe { hole.repair(len) };
+            unsafe { self.shift(parent, spot) };
+            spot = parent;
         }
-        let end = hole.position;
-        if !UPDATE || end != position {
-            unsafe { self.write::<true>(end, value) };
-        } else {
-            unsafe { self.write::<false>(end, value) };
-        }
-        (end, old)
+        spot
     }
 
     /// # Safety
-    /// The caller retains this root's initialized-prefix/reverse-map bijection and
-    /// this position is its initialized heap member.
-    unsafe fn remove(&mut self, position: usize) -> Self::Value {
-        let value = unsafe { self.read::<true>(position) };
-        unsafe { self.close_hole(position) };
-        value
-    }
-
-    /// # Safety
-    /// The caller has just removed the member at `position` with `read::<true>`.
-    unsafe fn close_hole(&mut self, position: usize) {
-        let tail = (self.len() - 1) as usize;
-        if position != tail {
-            let mut hole = heap::raw::Hole {
-                owner: self,
-                value: tail,
-                position,
-            };
-            // SAFETY: the tail remains initialized outside the active tree until its final move.
-            unsafe {
-                hole.repair(tail);
-                hole.shift(tail);
+    /// `spot` is the hole below `len`, every other spot below `len` is a member.
+    unsafe fn sink<'a>(&'a self, mut spot: u32, rank: Self::Rank<'a>) -> u32 {
+        loop {
+            if spot >= self.len() / 2 {
+                return spot;
             }
-        }
-        unsafe { *self.len_mut() = tail as u32 };
-    }
-}
-
-// SAFETY: the final owner retains the admitted dense prefix and reverse map together.
-unsafe impl<K: crate::depot::raw::Address, P: Ord, R, C: alloc::raw::Extent, X, const INDEXED: bool>
-    Source for alloc::raw::Block<heap::raw::Capacity<(K, P), u32, R, C, INDEXED>, u32, X>
-{
-    type Value = (K, P);
-
-    fn len(&self) -> u32 {
-        self.state
-    }
-
-    unsafe fn len_mut(&mut self) -> &mut u32 {
-        &mut self.state
-    }
-
-    unsafe fn compare(&self, position: usize, value: &Self::Value) -> cmp::Ordering {
-        let other = unsafe { self.heap_value(position) };
-        match value.1.cmp(&other.1) {
-            cmp::Ordering::Equal if INDEXED => value.0.index().cmp(&other.0.index()),
-            order => order,
+            let mut child = spot * 2 + 1;
+            if child + 1 < self.len() && unsafe { self.rank(child + 1) < self.rank(child) } {
+                child += 1;
+            }
+            if rank <= unsafe { self.rank(child) } {
+                return spot;
+            }
+            unsafe { self.shift(child, spot) };
+            spot = child;
         }
     }
 
-    unsafe fn direction(&self, position: usize, value: &Self::Value) -> cmp::Ordering {
-        let other = unsafe { self.heap_value(position) };
-        value.1.cmp(&other.1)
-    }
-
-    unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering {
-        let left = unsafe { self.heap_value(left) };
-        unsafe { self.compare(right, left) }
-    }
-
-    unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> Self::Value {
-        let (_, values, reverse) = self.parts_mut();
-        let value = unsafe { values.get_unchecked(position).assume_init_read() };
-        if REMOVE {
-            unsafe { *reverse.get_unchecked_mut(value.0.index()) = u32::MAX };
+    /// # Safety
+    /// `spot` is the hole below `len`, every other spot below `len` is a member.
+    unsafe fn settle<'a>(&'a self, spot: u32, rank: Self::Rank<'a>) -> u32 {
+        let up = unsafe { self.rise(spot, rank) };
+        if up == spot {
+            unsafe { self.sink(spot, rank) }
+        } else {
+            up
         }
-        value
-    }
-
-    unsafe fn shift(&mut self, source: usize, target: usize) {
-        let (_, values, reverse) = self.parts_mut();
-        let [to, from] = unsafe { values.get_disjoint_unchecked_mut([target, source]) };
-        let value = unsafe { from.assume_init_ref() };
-        unsafe {
-            *reverse.get_unchecked_mut(value.0.index()) = target as u32;
-            ptr::copy_nonoverlapping(value, to.as_mut_ptr(), 1);
-        }
-    }
-
-    unsafe fn write<const PLACE: bool>(&mut self, position: usize, value: Self::Value) {
-        let (_, values, reverse) = self.parts_mut();
-        if PLACE {
-            unsafe { *reverse.get_unchecked_mut(value.0.index()) = position as u32 };
-        }
-        unsafe { values.get_unchecked_mut(position) }.write(value);
     }
 }

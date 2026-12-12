@@ -7,7 +7,7 @@ use o3::depot::map::{self, priority};
 
 #[test]
 fn bounds_raw_queries() {
-    for (plan, width) in [(map::Plan::fixed::<0>(), 0), (map::Plan::fixed::<1>(), 2)] {
+    for (plan, width) in [(map::Plan::fixed::<0>(), 0), (map::Plan::fixed::<2>(), 2)] {
         let mut table = Directory::try_new(plan).expect("raw directory");
         for value in 0..width {
             let (entry, hash) = match map::raw::Insertion::reserve(&mut table, 1, |_| false) {
@@ -17,7 +17,9 @@ fn bounds_raw_queries() {
             .expect("vacant raw bucket");
             let (owner, bucket, ()) = entry.into_parts();
             // SAFETY: the consumed vacancy retains this exact owner, bucket and hash.
-            unsafe { owner.table.insert(bucket, hash, value) };
+            let (occupied, stored) = unsafe { owner.table.insert(bucket, hash, value) };
+            assert_eq!(*stored, value);
+            assert_eq!(unsafe { *owner.table.payload(&occupied) }, value);
         }
 
         let visits = Cell::new(0);
@@ -30,10 +32,13 @@ fn bounds_raw_queries() {
             .is_none()
         );
         assert_eq!(visits.get(), width);
-        assert!(matches!(
-            map::raw::Insertion::reserve(&mut table, 1, |_| false),
-            map::Entry::Vacant(None)
-        ));
+        assert_eq!(
+            matches!(
+                map::raw::Insertion::reserve(&mut table, 1, |_| false),
+                map::Entry::Vacant(None)
+            ),
+            width == 0
+        );
         if width != 0 {
             assert_eq!(
                 map::raw::Query::find(&mut table, 1, |value| *value == 1)

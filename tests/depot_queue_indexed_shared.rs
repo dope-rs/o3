@@ -3,15 +3,27 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{array, cell, collections::VecDeque, ptr};
+use std::{array, cell, collections::VecDeque, num::NonZero, ptr};
 
 use common::{alloc::system::Tracker, depot::model::Lcg};
-use o3::alloc;
-use o3::depot::{
-    index::Initialized,
-    map,
-    queue::indexed::{self, fifo::store, planes},
-    raw::Proof,
+use o3::{
+    alloc,
+    depot::{
+        index::Initialized,
+        map::{
+            self,
+            keyed::{
+                self, linked,
+                pool::{self, Pool},
+            },
+        },
+        queue::indexed::{
+            self,
+            fifo::store,
+            planes::{self, Front},
+        },
+        raw::Proof,
+    },
 };
 
 #[test]
@@ -180,107 +192,166 @@ fn shared_planes_allocate() {
     freed.assert_freed(1, 160);
 }
 
-fn fronts<'k>(table: &planes::Table<&'k str, common::Owner<'_>, 3>) -> [Option<&'k str>; 3] {
+struct Member<'k, 'd> {
+    key: &'k str,
+    owner: common::Owner<'d>,
+}
+
+#[derive(Clone, Copy)]
+struct Name<'k>(&'k str);
+
+type Members<'k, 'd> = linked::Table<planes::Rows<Member<'k, 'd>, 3>, Box<[Option<linked::Link>]>>;
+
+impl keyed::Cell for Member<'_, '_> {
+    fn home(&self) -> u64 {
+        0
+    }
+}
+
+impl<'k, 'd> keyed::Probe<Member<'k, 'd>> for Name<'k> {
+    fn hash(self) -> u64 {
+        0
+    }
+
+    fn same<'r>(self, item: &'r Member<'k, 'd>) -> Option<&'r Member<'k, 'd>> {
+        (item.key == self.0).then_some(item)
+    }
+}
+
+impl<'k, 'd> keyed::Key<Member<'k, 'd>> for Name<'k> {
+    type Rest = common::Owner<'d>;
+
+    fn make(self, owner: common::Owner<'d>) -> Member<'k, 'd> {
+        Member { key: self.0, owner }
+    }
+}
+
+fn seat(index: u32) -> NonZero<u32> {
+    NonZero::new(index + 1).expect("seat")
+}
+
+fn fronts<'k>(table: &Members<'k, '_>) -> [Option<&'k str>; 3] {
     [
-        table.front::<0>().map(|record| *record.key()),
-        table.front::<1>().map(|record| *record.key()),
-        table.front::<2>().map(|record| *record.key()),
+        table.pool().front::<0>().map(|member| member.key),
+        table.pool().front::<1>().map(|member| member.key),
+        table.pool().front::<2>().map(|member| member.key),
     ]
+}
+
+fn at<'t, 'd>(table: &'t Members<'_, 'd>, index: u32) -> Option<&'t common::Owner<'d>> {
+    match table.pool().lodged(seat(index))? {
+        map::Entry::Occupied(row) => Some(&row.get().owner),
+        map::Entry::Vacant((_, never)) => match never {},
+    }
 }
 
 #[test]
 fn retains_members() {
     let drops = cell::Cell::new(Some(0));
-    let mut table =
-        planes::Table::<&str, _, 3>::try_new(map::Plan::new(3).expect("plan")).expect("table");
+    let mut table = Members::try_new(map::Plan::new(3).expect("plan")).expect("table");
     for (index, key) in [(2, "alpha"), (0, "beta")] {
-        table
-            .try_vacant::<str>(index, 0, key)
-            .expect("vacant")
-            .insert(common::Owner {
-                drops: common::Counted(&drops),
-                value: index,
-            });
+        let Ok(map::Entry::Vacant(spare)) = linked::Spare::at(&mut table, seat(index)) else {
+            panic!("vacant row")
+        };
+        let map::Entry::Vacant(place) = spare.entry(Name(key)) else {
+            panic!("vacant key")
+        };
+        place.insert(common::Owner {
+            drops: common::Counted(&drops),
+            value: index as usize,
+        });
     }
+    assert_eq!(table.pool().limit(), 3);
     assert!(matches!(
-        table.try_vacant::<str>(3, 0, "alpha"),
-        Err(planes::Error::Bounds {
-            key: "alpha",
-            index: 3,
-            capacity: 3
-        })
+        linked::Spare::at(&mut table, seat(3)),
+        Err(pool::Outside)
     ));
-    assert!(matches!(
-        table.try_vacant::<str>(2, 0, "beta"),
-        Err(planes::Error::Occupied {
-            key: "beta",
-            stored: "alpha",
-            index: 2
-        })
-    ));
-    assert!(matches!(
-        table.try_vacant::<str>(1, 0, "alpha"),
-        Err(planes::Error::Key {
-            key: "alpha",
-            stored: "alpha",
-            index: 1
-        })
-    ));
-    let address = ptr::from_ref(table.at(2).expect("physical slot").get());
+    let Ok(map::Entry::Occupied(held)) = linked::Spare::at(&mut table, seat(2)) else {
+        panic!("held row")
+    };
+    assert_eq!(held.get().key, "alpha");
+    let Ok(map::Entry::Vacant(spare)) = linked::Spare::at(&mut table, seat(1)) else {
+        panic!("vacant row")
+    };
+    let map::Entry::Occupied(found) = spare.entry(Name("alpha")) else {
+        panic!("present key")
+    };
+    assert_eq!((found.get().key, found.slot()), ("alpha", seat(2)));
+    let address = ptr::from_ref(at(&table, 2).expect("physical slot"));
     assert_eq!(
-        ptr::from_ref(table.get(0, "alpha").expect("directory").get()),
+        ptr::from_ref(&table.get(Name("alpha")).expect("directory").owner),
         address
     );
     {
-        let mut row = table.slot(2).expect("row");
-        let (_, plane) = row.split::<1>();
-        let map::Entry::Vacant(plane) = plane else {
+        let mut row = table.held(seat(2)).expect("row");
+        let (_, side) = row.split();
+        let map::Entry::Vacant(plane) = side.plane::<1>() else {
             panic!("unlinked plane")
         };
         plane.push_back(());
-        let (value, plane) = row.split::<2>();
-        assert_eq!(ptr::from_mut(value).cast_const(), address);
-        value.value = 7;
-        let map::Entry::Vacant(plane) = plane else {
+        let (member, side) = row.split();
+        assert_eq!(ptr::from_mut(&mut member.owner).cast_const(), address);
+        member.owner.value = 7;
+        let map::Entry::Vacant(plane) = side.plane::<2>() else {
             panic!("unlinked plane")
         };
         plane.push_back(());
-        value.value = 8;
+        member.owner.value = 8;
     }
     assert_eq!(fronts(&table), [Some("alpha"); 3]);
     assert_eq!(
-        ptr::from_ref(table.front::<1>().expect("first plane").get()),
+        ptr::from_ref(&table.pool().front::<1>().expect("first plane").owner),
         address
     );
+    assert_eq!(
+        table.front::<2>().expect("head").get().slot(),
+        seat(2)
+    );
     {
-        let mut row = table.slot(2).expect("row");
-        let (_, plane) = row.split::<1>();
-        let map::Entry::Occupied(plane) = plane else {
+        let mut row = table.occupied(Name("alpha")).expect("row by key");
+        let (_, side) = row.split();
+        let map::Entry::Occupied(plane) = side.plane::<1>() else {
             panic!("linked plane")
         };
         let _ = plane.unlink();
     }
     assert_eq!(fronts(&table), [Some("alpha"), None, Some("alpha")]);
-    assert!(table.is_empty::<1>() && !table.is_empty::<2>());
-    let (key, value) = table.slot(2).expect("physical row").remove();
-    assert_eq!((key, value.value), ("alpha", 8));
-    assert!(table.at(2).is_none());
-    assert!(table.get(0, "alpha").is_none());
+    assert!(table.pool().is_empty::<1>() && !table.pool().is_empty::<2>());
+    let member = table.held(seat(2)).expect("physical row").into_inner();
+    assert_eq!((member.key, member.owner.value), ("alpha", 8));
+    assert!(at(&table, 2).is_none());
+    assert!(table.get(Name("alpha")).is_none());
     assert_eq!(fronts(&table), [Some("beta"), None, None]);
-    assert!(!table.is_empty::<0>() && table.is_empty::<1>() && table.is_empty::<2>());
-    let (key, sibling) = table.entry(0, "beta").expect("shifted directory").remove();
-    assert_eq!((key, sibling.value), ("beta", 0));
+    assert!(
+        !table.pool().is_empty::<0>()
+            && table.pool().is_empty::<1>()
+            && table.pool().is_empty::<2>()
+    );
+    let sibling = table
+        .front::<0>()
+        .expect("remaining head")
+        .into_inner()
+        .into_inner();
+    assert_eq!((sibling.key, sibling.owner.value), ("beta", 0));
+    assert!(table.occupied(Name("beta")).is_none());
     assert_eq!(drops.get(), Some(0));
-    drop((value, sibling));
+    drop((member, sibling));
     assert_eq!(drops.get(), Some(2));
-    table
-        .try_vacant::<str>(2, 0, "beta")
-        .expect("reused row")
-        .insert(common::Owner {
+    let Ok(map::Entry::Vacant(spare)) = linked::Spare::at(&mut table, seat(2)) else {
+        panic!("reused row")
+    };
+    spare.push(Member {
+        key: "beta",
+        owner: common::Owner {
             drops: common::Counted(&drops),
             value: 3,
-        });
-    assert_eq!(ptr::from_ref(table.at(2).expect("same row").get()), address);
+        },
+    });
+    assert_eq!(
+        ptr::from_ref(at(&table, 2).expect("same row")),
+        address
+    );
+    assert!(table.occupied(Name("beta")).is_some());
     drop(table);
     assert_eq!(drops.get(), Some(3));
 }
