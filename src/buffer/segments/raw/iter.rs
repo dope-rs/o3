@@ -17,8 +17,8 @@ impl<'a, 'd, I: Copy, R: Copy> Iter<'a, 'd, I, R> {
 
     fn next_node(&mut self, node: &'a linked::raw::Node<super::Part<'d>>) {
         self.node = match &self.source.state {
-            super::State::Ranged { root, .. } => match node.next::<()>().get() {
-                Some(index) => ptr::from_ref(unsafe { root.get().nodes.slot(index) }).cast(),
+            super::State::Ranged(held, _) => match node.next::<()>().get() {
+                Some(index) => ptr::from_ref(unsafe { held.root.nodes.slot(index) }).cast(),
                 None => ptr::null(),
             },
             _ => ptr::null(),
@@ -37,7 +37,7 @@ impl<'a, 'd, I: Copy, R: Copy> Iterator for Iter<'a, 'd, I, R> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let super::State::Plain { root, .. } = &self.source.state {
+        if let super::State::Plain(held) = &self.source.state {
             let node = unsafe {
                 self.node
                     .cast::<linked::raw::Node<super::Run<'d>>>()
@@ -45,7 +45,7 @@ impl<'a, 'd, I: Copy, R: Copy> Iterator for Iter<'a, 'd, I, R> {
             }?;
             let owner: &'a super::Run<'d> = unsafe { &*node.value_ptr() };
             self.node = match node.next::<()>().get() {
-                Some(index) => ptr::from_ref(unsafe { root.get().nodes.slot(index) }).cast(),
+                Some(index) => ptr::from_ref(unsafe { held.root.nodes.slot(index) }).cast(),
                 None => ptr::null(),
             };
             return Some(owner.as_ref());
@@ -71,7 +71,7 @@ impl<'a, 'd, I: Copy, R: Copy> Iterator for Iter<'a, 'd, I, R> {
                 }
             } else {
                 return match &self.source.state {
-                    super::State::Plain { .. } | super::State::Ranged { .. } => None,
+                    super::State::Plain(_) | super::State::Ranged(..) => None,
                     super::State::Contiguous { owner, .. } if self.range == 0 => {
                         self.range = 1;
                         Some(owner.as_ref())
@@ -93,16 +93,16 @@ impl<'a, 'd, I: Copy, R: Copy> From<&'a super::Data<'d, I, R>> for Iter<'a, 'd, 
         let (node, range) = match &source.state {
             super::State::Contiguous { .. } => (ptr::null(), 0),
             super::State::Ranges { owner, .. } => (ptr::null(), owner.first),
-            super::State::Plain { root, key } => {
-                let index = unsafe { key.occupied().head(root.get()) };
+            super::State::Plain(held) => {
+                let index = super::Bound::from(held).head();
                 (
-                    ptr::from_ref(unsafe { root.get().nodes.slot(index.raw()) }).cast(),
+                    ptr::from_ref(unsafe { held.root.nodes.slot(index.raw()) }).cast(),
                     0,
                 )
             }
-            super::State::Ranged { root, key, .. } => {
-                let index = unsafe { key.occupied().head(root.get()) };
-                let node = unsafe { root.get().nodes.slot(index.raw()) };
+            super::State::Ranged(held, _) => {
+                let index = super::Bound::from(held).head();
+                let node = unsafe { held.root.nodes.slot(index.raw()) };
                 let range = Iter::<I, R>::first_range(unsafe { &*node.value_ptr() });
                 (ptr::from_ref(node).cast(), range)
             }

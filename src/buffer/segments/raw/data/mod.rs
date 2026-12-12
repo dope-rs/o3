@@ -23,16 +23,6 @@ pub struct Data<'d, Inline: Copy = (), Ranges: Copy = ()> {
     pub(super) state: super::State<'d, Inline, Ranges>,
 }
 
-impl<I: Copy, R: Copy> Drop for Data<'_, I, R> {
-    fn drop(&mut self) {
-        match &self.state {
-            super::State::Contiguous { .. } | super::State::Ranges { .. } => {}
-            super::State::Plain { root, key } => unsafe { key.clear(root.get()) },
-            super::State::Ranged { root, key, .. } => unsafe { key.clear(root.get()) },
-        }
-    }
-}
-
 impl<'d, R: Copy> From<super::Part<'d, R>> for Data<'d, (), R> {
     fn from(part: super::Part<'d, R>) -> Self {
         Self {
@@ -101,25 +91,23 @@ impl<'d, R: Copy> Data<'d, (), R> {
             super::State::Ranges { owner, .. } => {
                 // SAFETY: the caller admitted this nonempty first span.
                 if unsafe { owner.pop_front(NonZero::new_unchecked(len)) }.is_continue() {
-                    if N != 0 && owner.resident() != 0 {
+                    if N != 0 && buffer::Residency::resident(owner) != 0 {
                         for target in targets {
                             super::add_charge(target, len, 0, 0);
                         }
                     }
                     return 0;
                 }
-                let resident = owner.resident();
+                let resident = buffer::Residency::resident(owner);
                 unsafe {
                     ptr::drop_in_place(source);
                     ptr::write(output, None);
                 }
                 resident
             }
-            super::State::Plain { root, key } => unsafe {
-                retire::pop_first(root, key, state, output, len)
-            },
-            super::State::Ranged { root, key, ranges } => unsafe {
-                retire::pop_ranged(root, key, *ranges, output, len, &mut targets)
+            super::State::Plain(held) => unsafe { retire::pop_first(held, state, output, len) },
+            super::State::Ranged(held, ranges) => unsafe {
+                retire::pop_ranged(held, *ranges, output, len, &mut targets)
             },
         };
         if N != 0 && resident != 0 {
@@ -141,17 +129,14 @@ impl<'d, R: Copy> From<super::Run<'d>> for Data<'d, (), R> {
 
 impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
     pub fn into_inline(self) -> Data<'d, (), R> {
-        let source = ManuallyDrop::new(self);
         Data {
-            state: match unsafe { ptr::read(&source.state) } {
+            state: match self.state {
                 super::State::Contiguous { owner, .. } => {
                     super::State::Contiguous { owner, inline: () }
                 }
                 super::State::Ranges { owner, ranges } => super::State::Ranges { owner, ranges },
-                super::State::Plain { root, key } => super::State::Plain { root, key },
-                super::State::Ranged { root, key, ranges } => {
-                    super::State::Ranged { root, key, ranges }
-                }
+                super::State::Plain(held) => super::State::Plain(held),
+                super::State::Ranged(held, ranges) => super::State::Ranged(held, ranges),
             },
         }
     }
@@ -182,24 +167,21 @@ impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
                 super::Group::Ranges(owner, *ranges).charge(total);
                 unsafe { ptr::drop_in_place(owner) };
             }
-            super::State::Plain { root, key } => unsafe { super::release_key(root, key, total) },
-            super::State::Ranged { root, key, .. } => unsafe {
-                super::release_key(root, key, total)
-            },
+            super::State::Plain(held) => unsafe { super::release_key(held, total) },
+            super::State::Ranged(held, _) => unsafe { super::release_key(held, total) },
         }
     }
 }
 
 impl<'d> From<Data<'d, (), Infallible>> for Data<'d> {
     fn from(source: Data<'d, (), Infallible>) -> Self {
-        let source = ManuallyDrop::new(source);
         Self {
-            state: match unsafe { ptr::read(&source.state) } {
+            state: match source.state {
                 super::State::Contiguous { owner, inline: () } => {
                     super::State::Contiguous { owner, inline: () }
                 }
-                super::State::Plain { root, key } => super::State::Plain { root, key },
-                super::State::Ranges { ranges, .. } | super::State::Ranged { ranges, .. } => {
+                super::State::Plain(held) => super::State::Plain(held),
+                super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
                     match ranges {}
                 }
             },
@@ -237,15 +219,13 @@ impl<I: Copy, R: Copy> Data<'_, I, R> {
         let bytes = match &self.state {
             super::State::Contiguous { owner, .. } => owner.as_ref(),
             super::State::Ranges { owner, .. } => owner.first(),
-            super::State::Plain { root, key } => {
-                let root = root.get();
-                let index = unsafe { key.occupied().head(root) };
-                unsafe { root.nodes.value(index) }.as_ref()
+            super::State::Plain(held) => {
+                let index = super::Bound::from(held).head();
+                unsafe { held.root.nodes.value(index) }.as_ref()
             }
-            super::State::Ranged { root, key, .. } => {
-                let root = root.get();
-                let index = unsafe { key.occupied().head(root) };
-                unsafe { root.nodes.value(index) }.first()
+            super::State::Ranged(held, _) => {
+                let index = super::Bound::from(held).head();
+                unsafe { held.root.nodes.value(index) }.first()
             }
         };
         // SAFETY: every stored node and range was issued with positive length.
@@ -256,14 +236,14 @@ impl<I: Copy, R: Copy> Data<'_, I, R> {
         match &self.state {
             super::State::Contiguous { owner, .. } => Some(owner.as_ref()),
             super::State::Ranges { owner, .. } => owner.contiguous(),
-            super::State::Plain { root, key } => match unsafe { key.occupied() } {
+            super::State::Plain(super::Held { root, key }) => match key.decode() {
                 super::Occupied::Single(index) => {
-                    Some(unsafe { root.get().nodes.value(index) }.as_ref())
+                    Some(unsafe { root.nodes.value(index) }.as_ref())
                 }
                 super::Occupied::Multi(_) => None,
             },
-            super::State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => match unsafe { root.get().nodes.value(index) } {
+            super::State::Ranged(super::Held { root, key }, _) => match key.decode() {
+                super::Occupied::Single(index) => match unsafe { root.nodes.value(index) } {
                     super::Part::Contiguous(owner) => Some(owner.as_ref()),
                     super::Part::Ranges(owner, _) => owner.contiguous(),
                 },
@@ -278,14 +258,14 @@ impl<I: Copy, R: Copy> Data<'_, I, R> {
                 super::Group::<()>::Contiguous(owner).extent()
             }
             super::State::Ranges { owner, ranges } => super::Group::Ranges(owner, *ranges).extent(),
-            super::State::Plain { root, key } => {
+            super::State::Plain(held) => {
                 let total = out.write(Charge::default());
-                unsafe { super::charge_key(root.get(), key, total) };
+                super::charge_key(held, total);
                 return total;
             }
-            super::State::Ranged { root, key, .. } => {
+            super::State::Ranged(held, _) => {
                 let total = out.write(Charge::default());
-                unsafe { super::charge_key(root.get(), key, total) };
+                super::charge_key(held, total);
                 return total;
             }
         };
@@ -317,10 +297,10 @@ impl<'d> Data<'d, (), Infallible> {
     ) -> (usize, usize) {
         let output = ptr::from_mut(&mut source.state);
         if *offset != 0
-            && let super::State::Plain { root, key } = &mut source.state
-            && let super::Occupied::Multi(index) = unsafe { key.occupied() }
+            && let super::State::Plain(held) = &mut source.state
+            && let super::Occupied::Multi(index) = held.key.decode()
         {
-            unsafe { retire::pop_plain::<_, false, N>(root, output, index, offset, targets) }
+            unsafe { retire::pop_plain::<_, false, N>(held, output, index, offset, targets) }
         } else {
             (0, 0)
         }
@@ -360,14 +340,13 @@ impl<'d, I: Copy> Data<'d, I, Infallible> {
         root: &super::Plain<'d>,
     ) -> Result<(), Rejected<Data<'d, J, Infallible>, segments::Error>> {
         let Some(target) = target else {
-            let source = ManuallyDrop::new(source);
-            let state = match unsafe { ptr::read(&source.state) } {
+            let state = match source.state {
                 super::State::Contiguous { owner, inline } => super::State::Contiguous {
                     owner,
                     inline: mem::raw::Convert::into(inline),
                 },
-                super::State::Plain { root, key } => super::State::Plain { root, key },
-                super::State::Ranges { ranges, .. } | super::State::Ranged { ranges, .. } => {
+                super::State::Plain(held) => super::State::Plain(held),
+                super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
                     match ranges {}
                 }
             };
@@ -414,7 +393,7 @@ impl<'d> Data<'d> {
         let resident = match &last {
             base::Either::Left(owner) => buffer::Residency::resident(owner),
             base::Either::Right(input) => {
-                buffer::Residency::resident(input.as_parts().0.get().source())
+                buffer::Residency::resident(input.as_parts().0.source())
             }
         };
         let added = super::Totals {

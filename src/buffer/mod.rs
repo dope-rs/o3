@@ -1,10 +1,10 @@
-use std::{cell::Cell, convert, ops};
+use std::{cell::Cell, convert, num::NonZero, ops};
 
 use storage::{inline, provided, range};
 
 use crate::{
     buffer::pool::owners,
-    mem::{self, rc},
+    mem::{self, rc, slot},
 };
 
 pub mod raw;
@@ -87,6 +87,22 @@ impl<'source, S: ?Sized> View<'source, S> {
         Self {
             source,
             proof: source.as_ref(),
+        }
+    }
+
+    pub fn try_hold<'d, 'p, B>(
+        self,
+        budget: resident::Budget<'d, S::Payer>,
+        policy: hold::Policy,
+        out: slot::Vacant<'p, storage::Shared<resident::State<'d>>, B>,
+    ) -> Result<slot::Occupied<'p, storage::Shared<resident::State<'d>>, B>, hold::Error>
+    where
+        S: hold::raw::Retain<'d>,
+    {
+        if NonZero::new(self.len()).is_some_and(|logical| policy.can_share(logical, &self)) {
+            S::try_retain(self, budget, out)
+        } else {
+            S::try_copy(self, budget, out)
         }
     }
 }

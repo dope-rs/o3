@@ -185,10 +185,6 @@ impl<'a, T> Shared<'a, T> {
         }
     }
 
-    pub fn is_unique(&self) -> bool {
-        crate::mem::raw::Edge::is_unique(self.entry.get())
-    }
-
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
             entry: self.entry.try_clone()?,
@@ -207,6 +203,18 @@ impl<'a, T> Shared<'a, T> {
                 owner: marker::PhantomData,
             }),
         }
+    }
+
+    pub fn try_unique(self) -> Result<Unique<'a, Resident<T>, Initialized>, Self> {
+        if !crate::mem::raw::Edge::is_unique(&*self.entry) {
+            return Err(self);
+        }
+        let entry = self.entry.into_raw();
+        unsafe { crate::mem::raw::Edge::retire(entry.as_ref()) };
+        Ok(Unique {
+            entry: entry.cast(),
+            owner: marker::PhantomData,
+        })
     }
 }
 

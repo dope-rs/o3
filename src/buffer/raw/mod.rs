@@ -297,17 +297,10 @@ pub unsafe trait Segment:
     }
 
     /// Splits off at most `limit` visible bytes without copying the payload.
-    fn try_split(mut self, limit: usize) -> Result<(Self, Option<Self>), (rc::Error, Self)> {
-        let Some(tail) = strict_prefix(&mut self, limit) else {
-            return Ok((self, None));
-        };
-        // SAFETY: strict_prefix admitted these bytes on the exclusively held source.
-        let prefix = match unsafe { Source::view(&*tail.source, 0..tail.proof.end) }.try_retain() {
-            Ok(result) => result,
-            Err(error) => return Err((error, self)),
-        };
-        tail.commit();
-        Ok((prefix, Some(self)))
+    fn try_split(&mut self, limit: usize) -> Result<Option<storage::NonEmpty<Self>>, rc::Error> {
+        strict_prefix(self, limit)
+            .map(Input::try_split)
+            .transpose()
     }
 }
 
@@ -327,7 +320,7 @@ pub trait Fixed<T> {
     unsafe fn insert<'d>(
         vacant: provided::raw::Vacant<'d, T, (), &'d Self>,
         item: T,
-    ) -> provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, ()>>
+    ) -> provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>
     where
         Self: Sized,
     {

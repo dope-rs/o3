@@ -11,6 +11,7 @@ use common::{
 };
 use o3::{
     alloc,
+    base::cell::region,
     buffer::{
         self,
         bytes::{
@@ -44,7 +45,8 @@ fn transfers_frozen() {
     let frozen = copied.expect("pool slot").freeze();
     let (shared, allocs) = Tracker::count(|| frozen.into_shared());
     assert_eq!(allocs, 0);
-    scope::Owner::with(shared, |owner| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(shared, seed);
         let selected = &owner.as_ref()[2..5];
         let pointer = selected.as_ptr();
         let range =
@@ -67,7 +69,8 @@ fn releases_empty_selection() {
     let frozen = copied.expect("pool slot").freeze();
     let (shared, allocs) = Tracker::count(|| frozen.into_shared());
     assert_eq!(allocs, 0);
-    scope::Owner::with(shared, |owner| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(shared, seed);
         let range = (owner.view().select(&owner.as_ref()[2..2]))
             .expect("an empty head subslice must belong to the head");
         let (body, allocs) = Tracker::count(|| owner.project(range));
@@ -82,7 +85,8 @@ fn rejects_foreign_storage() {
     let first = storage::Shared::try_copy(b"same bytes").expect("the first owner must allocate");
     let second = storage::Shared::try_copy(b"same bytes").expect("the second owner must allocate");
     assert!(buffer::View::new(&first).select(second.as_ref()).is_none());
-    scope::Owner::with(first, |first| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let first = scope::Owner::new(first, seed);
         assert!(first.view().select(second.as_ref()).is_none());
         assert!(first.view().select(first.as_ref()).is_some());
     });
@@ -99,7 +103,8 @@ fn selects_nested_bounds() {
     let empty = nested.select(&source[5..5]).expect("empty endpoint");
     assert_eq!(empty.as_slice().as_ptr(), source[5..].as_ptr());
     assert!(empty.is_empty());
-    scope::Owner::with(source.to_vec(), |owner| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(source.to_vec(), seed);
         let selected = owner.view().try_get(1..5).expect("contained bounds");
         assert_eq!(owner.project(selected), b"bcde");
     });
@@ -111,7 +116,8 @@ fn retains_vec_backing() {
     let pointer = bytes.as_ptr();
     let capacity = bytes.capacity();
     let empty = Tracker::assert_idle(|| {
-        scope::Owner::with(bytes, |owner| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(bytes, seed);
             let range = owner.view().try_get(3..3).expect("empty interior range");
             owner.project(range)
         })
@@ -220,7 +226,8 @@ fn keeps_mutable_owner() {
     let mut bytes = *b"abcdef";
     let pointer = bytes.as_ptr();
     let two = NonZero::<usize>::MIN.saturating_add(1);
-    let suffix = scope::Owner::with(bytes.as_mut_slice(), |owner| {
+    let suffix = region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(bytes.as_mut_slice(), seed);
         let (prefix, suffix, range) = owner.view().try_split_at(two).expect("prefix fits");
         assert_eq!(prefix, b"ab");
         assert_eq!(prefix.as_ptr(), pointer);
@@ -231,7 +238,8 @@ fn keeps_mutable_owner() {
     assert_eq!(suffix.as_ptr(), pointer.wrapping_add(2));
 
     let five = NonZero::<usize>::MIN.saturating_add(4);
-    let suffix = scope::Owner::with(suffix, |owner| {
+    let suffix = region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(suffix, seed);
         Capacity(4).rejects(owner.view().try_split_at(five), 5);
         owner.into_inner()
     });
@@ -243,7 +251,8 @@ fn keeps_mutable_owner() {
 fn trailer_keeps_borrow() {
     let source = [1, 2, 3, 4, 5, 6];
     let owner = storage::Shared::<resident::State<'_>>::from(source.as_slice());
-    let result = scope::Owner::with(owner, |owner| {
+    let result = region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(owner, seed);
         let (tail, range) = rsplit::<4>(owner.view())?;
         assert_eq!(tail.as_ptr(), source[2..].as_ptr());
         let header = u32::from_le_bytes(*tail);
@@ -260,7 +269,8 @@ fn vec_keeps_allocation() {
     let source = vec![1, 2, 3, 4, 5, 6];
     let pointer = source.as_ptr();
     let capacity = source.capacity();
-    let result = scope::Owner::with(source, |owner| {
+    let result = region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(source, seed);
         let (tail, range) = rsplit::<4>(owner.view())?;
         let header = u32::from_le_bytes(*tail);
         Ok::<_, consume::Error>((header, owner.project(range)))
@@ -277,7 +287,8 @@ fn shared_keeps_owner() {
     let source =
         (storage::Shared::try_copy(&[1, 2, 3, 4, 5, 6])).expect("source allocation succeeds");
     let pointer = source.as_ref().as_ptr();
-    let result = scope::Owner::with(source, |owner| {
+    let result = region::Seed::scope(&mut (), |seed, ()| {
+        let owner = scope::Owner::new(source, seed);
         let (tail, range) = rsplit::<4>(owner.view())?;
         let header = tail[0];
         Ok::<_, consume::Error>((header, owner.project(range)))
@@ -294,7 +305,8 @@ fn clones_scoped_ranges() {
     let pointer = source.as_ref().as_ptr();
     let source = storage::Shared::<resident::State<'_>>::from(source);
     let (left, right) = Tracker::assert_idle(|| {
-        scope::Owner::with(source, |owner| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(source, seed);
             let cloned = owner.try_clone().expect("same source retention");
             let first = Selected::try_new(&owner, 1..3).expect("first selection");
             let second = Selected::try_new(&owner, 3..6).expect("second selection");
@@ -304,7 +316,9 @@ fn clones_scoped_ranges() {
             (cloned.project(first), owner.project(second))
         })
     });
-    let bytes = scope::Owner::with(&left, |owner| owner.borrow().as_slice());
+    let bytes = region::Seed::scope(&mut (), |seed, ()| {
+        scope::Owner::new(&left, seed).borrow().as_slice()
+    });
     assert_eq!(bytes, b"bc");
     assert_eq!(bytes.as_ptr(), pointer.wrapping_add(1));
     assert_eq!(right.as_ref(), b"def");

@@ -74,32 +74,22 @@ where
         &'a mut self,
         source: &'source [u8],
     ) -> Result<pool::Append<'a, &'source [u8], L, M>, consume::Error> {
-        let input = owners::Measured::slice(source);
-        self.try_input(input)
+        consume::Error::check(source.len(), self.spare_len())?;
+        Ok(self.admit(source))
     }
 
-    fn try_input<I>(
-        &mut self,
-        input: owners::Measured<I>,
-    ) -> Result<pool::Append<'_, I, L, M>, consume::Error> {
-        consume::Error::check(input.len(), self.spare_len())?;
+    fn admit<I: owners::Known>(&mut self, input: I) -> pool::Append<'_, I, L, M> {
         self.compact_for(input.len());
-        Ok(pool::Append {
+        pool::Append {
             target: &mut self.lease,
             input,
-        })
+        }
     }
 
     /// Copies the largest source prefix admitted by this cursor.
     pub fn write(&mut self, source: &[u8]) -> usize {
         let len = source.len().min(self.spare_len());
-        let input = owners::Measured::slice(&source[..len]);
-        self.compact_for(len);
-        pool::Append {
-            target: &mut self.lease,
-            input,
-        }
-        .commit();
+        self.admit(&source[..len]).commit();
         len
     }
 }
@@ -166,7 +156,8 @@ where
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         let input = owners::Measured::try_slices(slices, usize::MAX)?;
-        self.try_input(input)?.commit();
+        consume::Error::check(input.len(), self.spare_len())?;
+        self.admit(input).commit();
         Ok(())
     }
 }

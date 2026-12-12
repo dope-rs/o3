@@ -4,7 +4,7 @@ use crate::{
     buffer::{
         self, bytes, resident,
         storage::{self, inline},
-        write::consume,
+        write::{self, consume},
     },
     mem,
     mem::rc,
@@ -31,9 +31,7 @@ unsafe impl<const CAP: usize, L: buffer::raw::Length> buffer::raw::Target
     }
 
     unsafe fn spare(&mut self) -> &mut [MaybeUninit<u8>] {
-        let (_, _, spare) = inline_parts(self);
-        // SAFETY: the spare is exclusive and MaybeUninit has the byte layout.
-        unsafe { slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), spare.len()) }
+        write::raw::Writer::parts(self).1
     }
 
     unsafe fn complete(&mut self, amount: usize) {
@@ -42,6 +40,18 @@ unsafe impl<const CAP: usize, L: buffer::raw::Length> buffer::raw::Target
 
     unsafe fn set_len(&mut self, len: usize) {
         self.len = L::from_usize(len);
+    }
+}
+
+unsafe impl<const CAP: usize, L: buffer::raw::Length> write::raw::Writer for inline::Bytes<CAP, L> {
+    type Len = L;
+
+    fn parts(&mut self) -> (&mut L, &mut [MaybeUninit<u8>]) {
+        let (len, _, spare) = inline_parts(self);
+        // SAFETY: the spare is exclusive and MaybeUninit has the byte layout.
+        (len, unsafe {
+            slice::from_raw_parts_mut(spare.as_mut_ptr().cast(), spare.len())
+        })
     }
 }
 

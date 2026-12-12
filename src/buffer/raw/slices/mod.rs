@@ -80,9 +80,9 @@ impl<const N: usize> Slices<'_, N> {
     /// Copies the admitted source into one fresh allocation charged to `budget`.
     pub fn try_copy<'d>(
         self,
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
     ) -> Result<resident::Exact<'d>, alloc::Error<credit::Error>> {
-        let init = self.try_init::<resident::Budget<'d>>(*budget)?;
+        let init = self.try_init::<resident::Budget<'d>>(budget)?;
         Ok(resident::Exact::from_init(init))
     }
 }

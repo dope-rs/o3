@@ -37,7 +37,7 @@ fn layouts_match() {
     for ((slots, capacity), expected) in INPUTS.into_iter().zip(EXPECTED) {
         assert_eq!(Layout::new(std::hint::black_box(slots), capacity), expected);
     }
-    const STATIC: Layout = Layout::constant::<5, 17>();
+    const STATIC: Layout = Fixed::<5, 17>::LAYOUT;
     const FIXED: Fixed<5, 17> = Fixed::new();
     assert_eq!(Ok(STATIC), EXPECTED[1]);
     assert_eq!(Layout::from(FIXED), STATIC);

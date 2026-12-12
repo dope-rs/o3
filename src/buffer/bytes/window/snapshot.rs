@@ -122,3 +122,9 @@ impl<const MAX: usize> write::Sink for Snapshot<MAX> {
         buffer::raw::Window::write(self, slices)
     }
 }
+
+impl<const MAX: usize> write::Init for Snapshot<MAX> {
+    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
+        buffer::raw::Window::init(self, source)
+    }
+}

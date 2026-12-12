@@ -5,7 +5,7 @@ use crate::{
     },
     depot::arena::linked,
 };
-use std::{convert::Infallible, iter, num::NonZero};
+use std::{iter, num::NonZero};
 
 enum Current<'a, 'd, R: Copy> {
     Contiguous(Option<&'a [u8]>),
@@ -66,11 +66,11 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
                 None,
                 owner.len.get(),
             ),
-            super::State::Plain { root, key } => {
-                return unsafe { Self::plain(root.get(), key.occupied()) };
+            super::State::Plain(held) => {
+                return Self::plain(super::Bound::from(held));
             }
-            super::State::Ranged { root, key, ranges } => match unsafe { key.occupied() } {
-                super::Occupied::Single(index) => match unsafe { root.get().nodes.value(index) } {
+            super::State::Ranged(super::Held { root, key }, ranges) => match key.decode() {
+                super::Occupied::Single(index) => match unsafe { root.nodes.value(index) } {
                     super::Part::Contiguous(owner) => {
                         (owner.as_ref(), None, None, owner.len().get())
                     }
@@ -82,12 +82,12 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
                     ),
                 },
                 super::Occupied::Multi(index) => {
-                    let row = unsafe { root.get().rows.value(index) };
+                    let row = unsafe { root.rows.value(index) };
                     (
                         &[][..],
                         None,
                         Some(Parts::Ranged(
-                            unsafe { linked::Iter::new(&root.get().nodes, row.links.head_raw()) },
+                            unsafe { linked::Iter::new(&root.nodes, row.links.head_raw()) },
                             *ranges,
                         )),
                         row.totals.len.get(),
@@ -98,8 +98,9 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
         Self::start(current, ranges, parts, rest)
     }
 
-    unsafe fn plain(root: &'a super::Plain<'d>, key: super::Occupied) -> Self {
-        let (current, parts, rest) = match key {
+    pub(super) fn plain(bound: super::Bound<'a, super::Run<'d>>) -> Self {
+        let root = bound.root;
+        let (current, parts, rest) = match bound.state {
             super::Occupied::Single(index) => {
                 let owner = unsafe { root.nodes.value(index) };
                 (owner.as_ref(), None, owner.len().get())
@@ -229,17 +230,6 @@ unsafe impl<'a, R: Copy> buffer::raw::Scatter<'a> for Cursor<'a, '_, R> {
     }
 }
 
-impl<'a, 'd> Cursor<'a, 'd, Infallible> {
-    /// # Safety
-    /// key belongs to this live root; its nodes and bytes remain borrowed.
-    pub unsafe fn from_key(root: &'a super::Plain<'d>, key: &'a super::Key) -> Self {
-        match key.state() {
-            None => Self::empty(),
-            Some(key) => unsafe { Self::plain(root, key) },
-        }
-    }
-}
-
 impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
     pub(super) unsafe fn resume<I: Copy>(
         source: &'a super::Data<'d, I, R>,
@@ -271,14 +261,14 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
                     owner.len.get(),
                 )
             }
-            super::State::Plain { root, key } => match unsafe { key.occupied() } {
+            super::State::Plain(super::Held { root, key }) => match key.decode() {
                 super::Occupied::Single(index) => {
                     position.index = index;
-                    let owner = unsafe { root.get().nodes.value(index) };
+                    let owner = unsafe { root.nodes.value(index) };
                     (Current::Contiguous(Some(owner.as_ref())), owner.len().get())
                 }
                 super::Occupied::Multi(index) => {
-                    let (mut rest, len) = unsafe { chain(root.get(), index, position) };
+                    let (mut rest, len) = unsafe { chain(root, index, position) };
                     let Some(owner) = rest.next() else {
                         return Cursor::empty();
                     };
@@ -286,14 +276,14 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
                     (Current::Contiguous(Some(owner.as_ref())), len)
                 }
             },
-            super::State::Ranged { root, key, ranges } => match unsafe { key.occupied() } {
+            super::State::Ranged(super::Held { root, key }, ranges) => match key.decode() {
                 super::Occupied::Single(index) => {
                     position.index = index;
-                    let part = unsafe { root.get().nodes.value(index) };
+                    let part = unsafe { root.nodes.value(index) };
                     unsafe { Current::part(part, *ranges, position.range) }
                 }
                 super::Occupied::Multi(index) => {
-                    let (mut rest, len) = unsafe { chain(root.get(), index, position) };
+                    let (mut rest, len) = unsafe { chain(root, index, position) };
                     let Some(part) = rest.next() else {
                         return Cursor::empty();
                     };

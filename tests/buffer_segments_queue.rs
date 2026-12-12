@@ -5,7 +5,7 @@ use common::alloc::system::Tracker;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{mem::MaybeUninit, pin::Pin, ptr};
+use std::{mem::MaybeUninit, num::NonZero, ops::Range, ptr};
 
 use o3::{
     base::cell::region,
@@ -13,7 +13,7 @@ use o3::{
         Residency as _, hold, resident,
         segments::{
             self, queue,
-            raw::{Data, Header, Key, Retained},
+            raw::{Data, Header},
         },
         storage::{self, Shared, inline},
         write::consume::Consume as _,
@@ -33,14 +33,10 @@ fn projects_suffixes() -> Result<(), &'static str> {
         },
     )
     .expect("metadata");
-    let mut held = Retained::new();
     let empty = queue.prefix(usize::MAX).get(0..0).expect("empty range");
-    // SAFETY: the empty key and uninitialized edge are the final destination of this slice.
-    unsafe {
-        pool.get()
-            .try_bound(&empty, &retain, hold::Policy::new(usize::MAX, 0), &mut held)
-    }
-    .expect("empty projection needs no copy authority");
+    let held = pool
+        .try_bound(&empty, &retain, hold::Policy::new(usize::MAX, 0))
+        .expect("empty projection needs no copy authority");
     assert_eq!(held.count(), segments::Count::EMPTY);
     assert!(held.is_empty());
 
@@ -69,52 +65,34 @@ fn projects_suffixes() -> Result<(), &'static str> {
             },
         )
         .expect("insufficient metadata");
-        // SAFETY: failed admission leaves this empty key and uninitialized edge unchanged.
-        let error = unsafe {
-            short.get().try_bound(
-                &suffix,
-                &retain,
-                hold::Policy::new(usize::MAX, 0),
-                &mut held,
-            )
-        }
-        .err()
-        .ok_or("segment shortage precedes descriptor and copy failures")?;
+        let error = short
+            .try_bound(&suffix, &retain, hold::Policy::new(usize::MAX, 0))
+            .err()
+            .ok_or("segment shortage precedes descriptor and copy failures")?;
         assert!(matches!(
             error,
             queue::RetainError::Segments(segments::Error::SegmentCapacity(cause))
                 if cause.requested.get() == 2 && cause.available == 1
         ));
-        assert!(short.get().available() == short.get().capacity());
-        // SAFETY: the preceding failure did not initialize the destination.
-        let error = unsafe {
-            pool.get().try_bound(
-                &suffix,
-                &retain,
-                hold::Policy::new(usize::MAX, 0),
-                &mut held,
-            )
-        }
-        .err()
-        .ok_or("nonempty copy requires authority")?;
+        assert!(short.available() == short.capacity());
+        let error = pool
+            .try_bound(&suffix, &retain, hold::Policy::new(usize::MAX, 0))
+            .err()
+            .ok_or("nonempty copy requires authority")?;
         assert_eq!(
             error,
             queue::RetainError::Copy(hold::CopyError::Authority(resident::BindError::Unbound))
         );
-        assert!(pool.get().available() == pool.get().capacity());
+        assert!(pool.available() == pool.capacity());
 
         for (range, count) in [(0..9, 3), (3..9, 2), (4..9, 2), (9..9, 0)] {
             let slice = queue
                 .prefix(usize::MAX)
                 .get(range.clone())
                 .expect("suffix range");
-            let mut held = Retained::new();
-            // SAFETY: this unchanged slice publishes into its empty final fields.
-            unsafe {
-                pool.get()
-                    .try_bound(&slice, &retain, hold::Policy::new(0, usize::MAX), &mut held)
-            }
-            .expect("metadata and source remain reusable");
+            let mut held = pool
+                .try_bound(&slice, &retain, hold::Policy::new(0, usize::MAX))
+                .expect("metadata and source remain reusable");
             assert_eq!(held.count().into_raw(), count);
             let input = &bytes[range];
             assert!(held.chunks().flatten().eq(input));
@@ -127,7 +105,7 @@ fn projects_suffixes() -> Result<(), &'static str> {
             assert_eq!(&output.as_ref()[start..], prefix);
             assert!(held.chunks().flatten().eq(suffix));
             let count = suffix.len().div_ceil(3);
-            let free = pool.get().available();
+            let free = pool.available();
             assert_eq!(held.count().into_raw() as usize, count);
             assert_eq!(
                 (free.segments, free.chains),
@@ -162,13 +140,9 @@ fn projects_mixed_owners() {
     .expect("projected metadata");
     let retain = hold::Retention::<Shared>::default();
     let slice = queue.prefix(usize::MAX).get(0..6).expect("mixed range");
-    let mut held = Retained::new();
-    // SAFETY: this valid nonempty slice publishes into its empty final fields.
-    unsafe {
-        pool.get()
-            .try_bound(&slice, &retain, hold::Policy::new(1, 2), &mut held)
-    }
-    .expect("share small owner and copy large projection");
+    let mut held = pool
+        .try_bound(&slice, &retain, hold::Policy::new(1, 2))
+        .expect("share small owner and copy large projection");
     assert!(held.chunks().flatten().eq(b"abcdxx"));
     {
         let mut chunks = held.chunks();
@@ -193,21 +167,17 @@ fn projects_mixed_owners() {
         ((1, 1), 1, Some(b"xx".as_slice()))
     );
     drop(source);
-    assert!(pool.get().available() == pool.get().capacity());
+    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
 fn restores_projection() -> Result<(), &'static str> {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(
-        Pin::new(&mut domain),
-        |token, domain| -> Result<(), &'static str> {
-            let budget = domain
-                .get_mut()
-                .try_budget(2, token.proof())
-                .expect("two copied bytes");
-            let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
-            retain.try_bind(budget).expect("copy authority");
+    region::Seed::scope(
+        &mut domain,
+        |seed, domain| -> Result<(), &'static str> {
+            let budget = domain.try_budget(2, seed).expect("two copied bytes");
+            let retain = hold::Retention::bound(budget.any());
             let mut queue =
                 queue::Fifo::try_with(queue::Capacity::new(Count::new(76), Count::new(4)))
                     .expect("source queue");
@@ -228,28 +198,24 @@ fn restores_projection() -> Result<(), &'static str> {
                 },
             )
             .expect("projected metadata");
-            let mut sibling = Key::EMPTY;
+            let mut sibling = segments::raw::Lane::new(&pool);
             let owner = storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(
                 b"x".as_slice(),
             ))
             .expect("nonempty sibling");
-            // SAFETY: sibling is this root's empty final key and is held until clearing.
-            unsafe { sibling.try_insert(pool.get(), owner) }
+            sibling
+                .try_push(owner)
                 .as_ref()
                 .expect("independent source");
-            let spare = pool.get().available();
+            let spare = pool.available();
             let slice = queue
                 .prefix(usize::MAX)
                 .get(0..14)
                 .expect("one unread owner after failure");
-            let mut held = Retained::new();
-            // SAFETY: this valid slice publishes only to the empty key and uninitialized edge.
-            let error = unsafe {
-                pool.get()
-                    .try_bound(&slice, &retain, hold::Policy::new(8, 2), &mut held)
-            }
-            .err()
-            .ok_or("second copy exceeds the unchanged budget")?;
+            let error = pool
+                .try_bound(&slice, &retain, hold::Policy::new(8, 2))
+                .err()
+                .ok_or("second copy exceeds the unchanged budget")?;
             assert!(matches!(
                 error,
                 queue::RetainError::Copy(hold::CopyError::Resident(
@@ -257,36 +223,28 @@ fn restores_projection() -> Result<(), &'static str> {
                 )) if cause.into_parts().0.get() == 2 && cause.into_parts().1 == 0
             ));
             assert_eq!(budget.resident(), 0);
-            assert!(pool.get().available() == spare);
+            assert!(pool.available() == spare);
             let mut bytes = [0; 14];
             queue::Array::try_new(&queue.cursor(), 0)
                 .expect("unchanged source range")
                 .copy(&mut bytes);
             assert_eq!(&bytes, b"abcdefghijklmm");
 
-            // SAFETY: failed retention restored the same uninitialized destination.
-            unsafe {
-                pool.get()
-                    .try_bound(&slice, &retain, hold::Policy::new(0, usize::MAX), &mut held)
-            }
-            .expect("all metadata was returned");
+            let held = pool
+                .try_bound(&slice, &retain, hold::Policy::new(0, usize::MAX))
+                .expect("all metadata was returned");
             assert_eq!(held.count().into_raw(), 4);
             assert!(
-                pool.get().available()
+                pool.available()
                     == segments::Plan {
                         segments: 0,
                         chains: 0,
                     }
             );
             drop(held);
-            // SAFETY: sibling is the unchanged key inserted in this root above.
-            assert_eq!(
-                unsafe { pool.get().contiguous(&sibling) },
-                Some(b"x".as_slice())
-            );
-            // SAFETY: the last sibling loan ended and its key is no longer used.
-            unsafe { sibling.clear(pool.get()) };
-            assert!(pool.get().available() == pool.get().capacity());
+            assert_eq!(sibling.contiguous(), Some(b"x".as_slice()));
+            sibling.clear();
+            assert!(pool.available() == pool.capacity());
             Ok(())
         },
     )
@@ -299,8 +257,8 @@ fn replaces_full_partition() {
         chains: 1,
     })
     .expect("three slots");
-    let mut body = segments::raw::Partition::new(pool.get());
-    let mut sibling = segments::raw::Partition::new(pool.get());
+    let mut body = segments::raw::Lane::new(&pool);
+    let mut sibling = segments::raw::Lane::new(&pool);
     let owner =
         |bytes: &'static [u8]| storage::NonEmpty::try_new(Shared::from(bytes)).expect("nonempty");
     sibling
@@ -309,7 +267,7 @@ fn replaces_full_partition() {
     for bytes in [b"a", b"b"] {
         body.try_push(owner(bytes)).expect("input slot");
     }
-    let mut empty = segments::raw::Partition::new(pool.get());
+    let mut empty = segments::raw::Lane::new(&pool);
     let Err(rejected) = empty.try_replace(Some(owner(b"decoded"))) else {
         panic!("no spare node");
     };
@@ -319,13 +277,13 @@ fn replaces_full_partition() {
     );
     body.try_replace(Some(output)).expect("reuse occupied tail");
     assert_eq!(body.contiguous(), Some(b"decoded".as_slice()));
-    let free = pool.get().available();
+    let free = pool.available();
     assert_eq!((free.segments, free.chains), (1, 1));
     body.try_replace(None).expect("release the final node");
     assert_eq!(body.count(), segments::Count::EMPTY);
     assert_eq!(sibling.contiguous(), Some(b"x".as_slice()));
     drop(sibling);
-    assert!(pool.get().available() == pool.get().capacity());
+    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -544,4 +502,132 @@ fn releases_queue_edges() -> Result<(), &'static str> {
         (b"abc".as_slice(), b"def".as_slice(), b"gh".as_slice())
     );
     Ok(())
+}
+
+type Pool<'d> = Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>;
+
+fn held<'d>(pool: &Pool<'d>, parts: &[&'static [u8]]) -> segments::raw::Retained<'d> {
+    let retain = hold::Retention::<storage::Shared<resident::State<'d>>>::default();
+    let mut queue = queue::Fifo::try_with(queue::Capacity::new(Count::new(64), Count::new(4)))
+        .expect("source queue");
+    for part in parts {
+        queue
+            .try_push(storage::Shared::<resident::State<'d>>::from(*part))
+            .as_ref()
+            .expect("source owner");
+    }
+    let slice = queue.prefix(usize::MAX);
+    pool.try_bound(&slice, &retain, hold::Policy::new(0, usize::MAX))
+        .expect("shared projection")
+}
+
+#[test]
+fn joins_same_pool() {
+    let pool = Pool::try_new(segments::Plan {
+        segments: 4,
+        chains: 2,
+    })
+    .expect("pool");
+    let mut left = held(&pool, &[b"ab", b"c"]);
+    let mut right = held(&pool, &[b"d"]);
+    let mut empty = segments::raw::Retained::new();
+    unsafe { left.try_join(&mut empty) }.expect("empty source");
+    unsafe { left.try_join(&mut right) }.expect("same pool");
+    assert!(right.is_empty());
+    assert_eq!((left.len(), left.count().into_raw()), (4, 3));
+    assert!(left.chunks().flatten().eq(b"abcd"));
+    unsafe { empty.try_join(&mut left) }.expect("empty target");
+    assert!(left.is_empty());
+    assert!(empty.chunks().flatten().eq(b"abcd"));
+    drop(empty);
+    assert!(pool.available() == pool.capacity());
+}
+
+#[test]
+fn moves_into_empty() {
+    let plan = segments::Plan {
+        segments: 3,
+        chains: 1,
+    };
+    let origin = Pool::try_new(plan).expect("origin");
+    let target = segments::raw::Inbox::try_new(plan).expect("target");
+    let mut source = held(&origin, &[b"ab", b"cd"]);
+    let mut output = segments::raw::Retained::new();
+    let moved = source.try_move(&mut output, &target, 3);
+    assert_eq!(moved, Ok(3));
+    assert!(output.chunks().flatten().eq(b"abc"));
+    assert!(source.chunks().flatten().eq(b"d"));
+    let moved = source.try_move(&mut output, &target, usize::MAX);
+    assert_eq!(moved, Ok(1));
+    assert!(source.is_empty());
+    assert!(origin.available() == origin.capacity());
+    assert!(output.chunks().flatten().eq(b"abcd"));
+    drop(output);
+    assert!(target.capacity() == plan);
+    let mut source = held(&origin, &[b"a", b"b", b"c"]);
+    let mut output = segments::raw::Retained::new();
+    assert_eq!(source.try_move(&mut output, &target, usize::MAX), Ok(3));
+    assert!(output.chunks().flatten().eq(b"abc"));
+}
+
+#[test]
+fn rejects_bad_ranges() {
+    let pool = Pool::try_new(segments::Plan {
+        segments: 3,
+        chains: 1,
+    })
+    .expect("pool");
+    let mut body = segments::raw::Lane::new(&pool);
+    for part in [b"ab", b"cd"] {
+        body.try_push(storage::NonEmpty::from(part)).expect("push");
+    }
+    let reversed = Range { start: 3, end: 1 };
+    for (range, required) in [(5..9, 9), (reversed, 3)] {
+        let Err(segments::Error::Boundary(cause)) = body.try_take(range) else {
+            panic!("range must be refused");
+        };
+        assert_eq!(cause.into_parts(), (NonZero::new(required).expect("positive"), 4));
+        assert_eq!((body.len(), body.count().into_raw()), (4, 2));
+    }
+    assert!(body.try_take(0..0).expect("empty range").is_none());
+    assert_eq!(body.len(), 4);
+    assert!(body.try_take(3..3).expect("positive empty range").is_none());
+    assert_eq!(body.contiguous(), Some(b"d".as_slice()));
+    let data = body.try_take(0..1).expect("rest").expect("payload");
+    assert!((&data).into_iter().flatten().eq(b"d"));
+    drop(data);
+    assert!(body.is_empty());
+    assert!(pool.available() == pool.capacity());
+}
+
+#[test]
+fn inbox_returns_owner() {
+    let plan = segments::Plan {
+        segments: 2,
+        chains: 1,
+    };
+    let origin = Pool::try_new(plan).expect("origin");
+    let mut source = segments::raw::Lane::new(&origin);
+    for part in [b"a", b"b"] {
+        source.try_push(storage::NonEmpty::from(part)).expect("push");
+    }
+    let inbox = segments::raw::Inbox::try_new(plan).expect("inbox");
+    let mut occupied = inbox.try_open().expect("partition");
+    let mut waiting = inbox.try_open().expect("partition");
+    occupied
+        .try_push(storage::NonEmpty::from(b"x"))
+        .expect("occupy");
+    let data = source.try_take(0..2).expect("range").expect("payload");
+    let Err(rejected) = waiting.try_append(data) else {
+        panic!("two nodes required");
+    };
+    let (data, why) = rejected.into_parts();
+    assert!(matches!(why, segments::Error::SegmentCapacity(_)));
+    assert!(waiting.is_empty());
+    assert_eq!(occupied.pop().expect("old").as_ref(), b"x");
+    assert!(waiting.try_append(data).is_ok());
+    assert_eq!(waiting.pop().expect("first").as_ref(), b"a");
+    assert_eq!(waiting.pop().expect("second").as_ref(), b"b");
+    assert!(waiting.is_empty());
+    assert!(origin.available() == origin.capacity());
 }

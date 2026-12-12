@@ -1,6 +1,6 @@
 use crate::buffer::{
     pool,
-    pool::{borrowed, state},
+    pool::{borrowed, owners, state},
 };
 
 /// One checked initialized range for every acquisition from its original pool.
@@ -47,7 +47,9 @@ impl<'pool, const SUFFIX: usize> Source<'pool, SUFFIX> {
 
     pub fn acquire(&self) -> Option<borrowed::Slice<'pool, SUFFIX>> {
         let mut span = self.pool.borrow()?;
-        let data = span.slots.data(span.key).wrapping_add(self.start as usize);
+        let data = owners::raw::Ptr::data(&span)
+            .as_ptr()
+            .wrapping_add(self.start as usize);
         span.len = self.end - self.start;
         Some(borrowed::Slice { span, data })
     }

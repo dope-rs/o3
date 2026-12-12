@@ -29,8 +29,7 @@ impl From<storage::NonEmpty<storage::Owned>> for storage::NonEmpty<storage::Shar
 
 impl From<storage::NonEmpty<pool::Span>> for storage::NonEmpty<storage::Shared> {
     fn from(source: storage::NonEmpty<pool::Span>) -> Self {
-        let len = source.len();
         // SAFETY: the original span retains this admitted positive prefix.
-        Self(unsafe { pool::raw::into_nonempty(source.into_storage(), 0, len) }.into())
+        Self(unsafe { pool::raw::into_nonempty(source.into_storage()) }.into())
     }
 }

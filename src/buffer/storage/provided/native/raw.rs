@@ -3,13 +3,8 @@ use crate::{
     buffer::storage::provided,
     mem::slot,
 };
-use provided::view;
-use std::{
-    cell, marker, mem,
-    mem::{align_of, size_of},
-    num::NonZero,
-    ptr, slice,
-};
+use provided::{sealed, view};
+use std::{marker, mem, mem::size_of, num::NonZero, ptr, slice};
 
 /// # Safety
 /// `resident()` and each admitted BID's address stay fixed while entered.
@@ -19,33 +14,40 @@ pub unsafe trait Context {
     fn buffer_ptr(&self, bid: u16, resident: NonZero<u32>) -> *mut u8;
 }
 
-#[repr(C)]
-struct Header<C, D = mem::MaybeUninit<provided::raw::Domain<()>>> {
-    domain: D,
-    issued: cell::Cell<u32>,
-    context: C,
+struct Ring;
+
+type State = sealed::State<(), Ring>;
+type Slot = sealed::Slot<(), ()>;
+type Header<C, S = mem::MaybeUninit<State>> = sealed::Header<C, S>;
+
+impl alloc::Blank for Ring {
+    const BLANK: Self = Self;
+}
+
+impl sealed::Chain<()> for Ring {
+    fn link(
+        &mut self,
+        _: ptr::NonNull<provided::raw::Entry<()>>,
+    ) -> mem::MaybeUninit<provided::raw::Data<()>> {
+        mem::MaybeUninit::uninit()
+    }
 }
 
 pub struct Allocation<C> {
-    memory: tail::raw::Uninit<Header<C>, provided::raw::Entry<()>, NonZero<u16>>,
+    memory: tail::raw::Uninit<Header<C>, Slot, NonZero<u16>>,
 }
 
 pub struct Arena<C> {
-    entries: tail::raw::Block<Header<C>, mem::MaybeUninit<provided::raw::Entry<()>>, NonZero<u16>>,
+    entries: tail::raw::Block<Header<C>, mem::MaybeUninit<Slot>, NonZero<u16>>,
 }
 
 pub struct Root<'d, C> {
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
-    view: tail::raw::View<
-        'd,
-        Header<C, provided::raw::Domain<()>>,
-        provided::raw::Entry<()>,
-        NonZero<u16>,
-    >,
+    view: tail::raw::View<'d, Header<C, State>, Slot, NonZero<u16>>,
 }
 
 pub struct Pending<'d, C> {
-    entry: ptr::NonNull<provided::raw::Entry<()>>,
+    slot: &'d Slot,
     context: marker::PhantomData<fn(&'d C) -> &'d C>,
 }
 
@@ -72,7 +74,7 @@ impl<C> Arena<C> {
     pub unsafe fn refund_ended(&mut self) {
         for entry in self.entries.as_mut_slice() {
             // SAFETY: enter initialized every entry; the terminal ended all issued access.
-            unsafe { entry.assume_init_ref().refund_ended() };
+            unsafe { entry.assume_init_ref().entry.refund_ended() };
         }
     }
 }
@@ -82,33 +84,9 @@ impl<C: Context> Arena<C> {
     /// This inactive arena and mapping are retained for one generative scope.
     /// End all native and issued access before refund_ended or reentry.
     pub unsafe fn enter(&mut self, accounts: u32) -> Root<'_, C> {
-        const {
-            assert!(size_of::<Header<C>>() == size_of::<Header<C, provided::raw::Domain<()>>>());
-            assert!(align_of::<Header<C>>() == align_of::<Header<C, provided::raw::Domain<()>>>());
-            assert!(
-                mem::offset_of!(Header<C>, context)
-                    == mem::offset_of!(Header<C, provided::raw::Domain<()>>, context)
-            );
-        }
-        let capacity = self.entries.extent();
         let resident = self.context().resident();
-        let base = tail::raw::View::new(&self.entries).as_ptr();
-        let (header, entries) = self.entries.parts_mut();
-        header.domain.write(provided::raw::Domain::new(
-            resident,
-            accounts,
-            capacity.into(),
-        ));
-        header.issued.set(0);
-        for entry in entries {
-            entry.write(provided::raw::Entry::new(
-                base.cast(),
-                mem::MaybeUninit::uninit(),
-            ));
-        }
         Root {
-            // SAFETY: this original allocation now contains its admitted active layout.
-            view: unsafe { tail::raw::View::from_raw(base) },
+            view: sealed::State::activate(&mut self.entries, resident, accounts),
             scope: marker::PhantomData,
         }
     }
@@ -117,9 +95,8 @@ impl<C: Context> Arena<C> {
 impl<C> Allocation<C> {
     pub fn initialize(self, context: C) -> Arena<C> {
         Arena {
-            entries: self.memory.init(Header {
-                domain: mem::MaybeUninit::uninit(),
-                issued: cell::Cell::new(0),
+            entries: self.memory.init(sealed::Header {
+                state: mem::MaybeUninit::uninit(),
                 context,
             }),
         }
@@ -136,11 +113,14 @@ impl<'d, C> Root<'d, C> {
     }
 
     pub fn is_full(&self) -> bool {
-        self.view.header().issued.get() == self.capacity().get()
+        self.view
+            .as_slice()
+            .iter()
+            .all(|slot| slot.entry.is_issued())
     }
 
     pub fn has_returned(&self) -> bool {
-        self.view.header().domain.returned.has_items()
+        self.view.header().state.domain.returned.has_items()
     }
 
     /// # Safety
@@ -148,27 +128,22 @@ impl<'d, C> Root<'d, C> {
     /// Preserve this packet's original BID through every consuming transition.
     pub unsafe fn select(&self, bid: u16) -> Result<Pending<'d, C>, Index> {
         let view = self.view;
-        let entry = match view.as_slice().get(usize::from(bid)) {
-            Some(entry) => entry,
-            None => {
-                return Err(Index {
-                    index: bid,
-                    capacity: view.len_proof().extent(),
-                });
-            }
-        };
-        Ok(Pending {
-            entry: ptr::NonNull::from(entry),
-            context: marker::PhantomData,
-        })
+        match view.as_slice().get(usize::from(bid)) {
+            Some(slot) => Ok(Pending {
+                slot,
+                context: marker::PhantomData,
+            }),
+            None => Err(Index {
+                index: bid,
+                capacity: view.len_proof().extent(),
+            }),
+        }
     }
 
     pub fn pop_returned(&self) -> Option<u16> {
-        let header = self.view.header();
-        let entry = header.domain.returned.pop()?;
-        header.issued.set(header.issued.get() - 1);
-        // SAFETY: this domain returns only entries in its original u16-sized tail.
-        Some(unsafe { entry.as_ptr().offset_from(self.view.as_slice().as_ptr()) } as u16)
+        let entry = self.view.header().state.domain.returned.pop()?;
+        // SAFETY: this domain returns only entries of its own live tail.
+        Some(unsafe { entry.as_ref() }.ordinal)
     }
 }
 
@@ -180,36 +155,32 @@ impl<C> Clone for Root<'_, C> {
 }
 
 impl<'d, C: Context> Pending<'d, C> {
+    pub fn bid(&self) -> u16 {
+        self.slot.entry.ordinal
+    }
+
     /// # Safety
-    /// `bid` is the same packet BID admitted by select. The completion
-    /// initialized its prefix and this packet still owns its unique native token.
+    /// The completion initialized its prefix and this packet still owns its unique native token.
     pub unsafe fn publish<'event>(
         self,
-        bid: u16,
         len: usize,
-        output: slot::raw::Vacant<'event, provided::Loan<'d, ()>>,
+        output: slot::Vacant<'event, provided::Loan<'d, ()>>,
     ) -> Result<slot::Occupied<'event, provided::Loan<'d, ()>>, (Self, view::LengthError)> {
+        let slot = self.slot;
         // SAFETY: this pending token retains its live entry. The domain is
         // the first field of the original active header.
-        let entry = unsafe { self.entry.as_ref() };
-        let header = unsafe {
-            entry
-                .domain
-                .cast::<Header<C, provided::raw::Domain<()>>>()
-                .as_ref()
-        };
-        let resident = header.domain.resident;
+        let header = unsafe { slot.entry.domain.cast::<Header<C, State>>().as_ref() };
+        let resident = header.state.domain.resident;
         if len > resident.get() as usize {
             return Err((self, view::LengthError::new(len, resident.get())));
         }
         // SAFETY: this pending BID owns the initialized prefix in the same live
         // mapping, and len is bounded by that mapping's resident capacity.
-        let bytes =
-            unsafe { slice::from_raw_parts_mut(header.context.buffer_ptr(bid, resident), len) };
+        let bytes = unsafe {
+            slice::from_raw_parts_mut(header.context.buffer_ptr(slot.entry.ordinal, resident), len)
+        };
         // SAFETY: this affine pending token owns the native slot and its admitted disjoint bytes.
-        let loan = unsafe { provided::raw::Slice::publish(entry, bytes) };
-        header.issued.set(header.issued.get() + 1);
-        Ok(output.insert(loan))
+        Ok(output.insert(unsafe { provided::raw::Slice::publish(slot, bytes) }))
     }
 }
 
@@ -217,4 +188,5 @@ const _: () = {
     assert!(size_of::<Root<'_, ()>>() == size_of::<usize>());
     assert!(size_of::<Pending<'_, ()>>() == size_of::<usize>());
     assert!(size_of::<Arena<()>>() == size_of::<usize>());
+    assert!(size_of::<Slot>() == 3 * size_of::<usize>());
 };

@@ -32,7 +32,7 @@ unsafe impl IndexedHook for links::Hook {
     fn is_linked(&self, index: links::Index) -> bool {
         index.is_linked(self)
     }
-    unsafe fn next(&self) -> u32 {
+    fn next(&self) -> u32 {
         self.next.get()
     }
 }
@@ -124,22 +124,25 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
             return None;
         }
         // SAFETY: this exclusive allocation retains an unclaimed slot.
-        let [index] = unsafe { self.claim() };
+        let ([index], [[]]) = unsafe { self.claim::<1, 0>() };
         Some(index)
     }
 
     /// # Safety
-    /// The exclusive block has at least M available slots. Each returned slot
+    /// The exclusive block has at least K * (R + 1) available slots. Each returned slot
     /// must be published or released according to its generation and payload phase.
-    pub(in crate::depot) unsafe fn claim<const M: usize>(&mut self) -> [links::Index; M] {
+    pub(in crate::depot) unsafe fn claim<const K: usize, const R: usize>(
+        &mut self,
+    ) -> ([links::Index; K], [[links::Index; R]; K]) {
         let metadata = self.metadata;
-        let indices = array::from_fn(|_offset| {
+        let base = self.allocation;
+        let take = || {
             // SAFETY: requesting an element excludes the immutable zero-capacity block.
-            let state = unsafe { self.state_mut() };
+            let state = unsafe { &mut *base.as_ptr() };
             if let Some(index) = links::Index::decode(state.free) {
                 // SAFETY: this free-list head is initialized and detached.
                 let slot = unsafe { metadata.add(index.get()).as_mut() };
-                state.free = unsafe { slot.hook.next() };
+                state.free = slot.hook.next();
                 slot.hook = H::new(index, None);
                 index
             } else {
@@ -153,12 +156,13 @@ impl<T, Tag, const MAX: u32, H: IndexedHook, const N: usize, C: crate::depot::ra
                 state.initialized += 1;
                 index
             }
-        });
-        if M != 0 {
-            // SAFETY: positive admission excludes the immutable empty block and fits in u32.
-            unsafe { self.state_mut() }.available -= M as u32;
+        };
+        let heads = array::from_fn(|_run| take());
+        let tails = array::from_fn(|_run| array::from_fn(|_offset| take()));
+        if K != 0 {
+            unsafe { self.state_mut() }.available -= const { capacity::run_slots::<K, R>() as u32 };
         }
-        indices
+        (heads, tails)
     }
 
     /// # Safety

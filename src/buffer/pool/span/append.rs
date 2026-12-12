@@ -7,7 +7,7 @@ where
     owners::Plain<L>: buffer::raw::Backing,
 {
     pub(in crate::buffer::pool) target: &'a mut pool::Span<owners::Plain<L>, M>,
-    pub(in crate::buffer::pool) input: owners::Measured<I>,
+    pub(in crate::buffer::pool) input: I,
 }
 
 impl<'a, I, L, M> Append<'a, I, L, M>
@@ -17,18 +17,9 @@ where
     /// Publishes the admitted input in its original destination.
     pub fn commit(self)
     where
-        I: buffer::raw::Transfer,
+        I: owners::Known,
     {
         pool::raw::commit(self);
-    }
-
-    pub(in crate::buffer::pool) fn try_lease(
-        target: &'a mut pool::Span<owners::Plain<L>, M>,
-        input: owners::Measured<I>,
-    ) -> Result<Self, Error> {
-        let spare = target.capacity().get() as usize - target.len();
-        Error::check(input.len(), spare)?;
-        Ok(Self { target, input })
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -37,7 +28,7 @@ where
 }
 
 impl<'a, 'source, L, M, const P: usize, const N: usize>
-    Append<'a, ([u8; P], [&'source [u8]; N]), L, M>
+    Append<'a, owners::Measured<([u8; P], [&'source [u8]; N])>, L, M>
 where
     owners::Plain<L>: buffer::raw::Backing,
 {
@@ -48,14 +39,17 @@ where
         sources: [&'source [u8]; N],
     ) -> Result<Self, Error> {
         let input = owners::Measured::try_prefixed((prefix, sources))?;
-        Self::try_lease(target, input)
+        Error::check(input.len(), target.capacity().get() as usize - target.len())?;
+        Ok(Self { target, input })
     }
 }
 
 const _: () = {
-    assert!(size_of::<Append<'_, &[u8]>>() == 4 * size_of::<usize>());
+    assert!(size_of::<Append<'_, &[u8]>>() == 3 * size_of::<usize>());
     assert!(
-        size_of::<Append<'_, &[u8], pool::Layout, pool::Borrowed<'_>>>() == 4 * size_of::<usize>()
+        size_of::<Append<'_, &[u8], pool::Layout, pool::Borrowed<'_>>>() == 3 * size_of::<usize>()
     );
-    assert!(size_of::<Append<'_, ([u8; 8], [&[u8]; 4])>>() == 11 * size_of::<usize>());
+    assert!(
+        size_of::<Append<'_, owners::Measured<([u8; 8], [&[u8]; 4])>>>() == 11 * size_of::<usize>()
+    );
 };

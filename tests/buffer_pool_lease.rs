@@ -103,14 +103,14 @@ fn copies_fixed_sources() {
         .expect("allocate the fixed-width pool");
     let mut lease = Tracker::assert_idle(|| {
         let lease = pool
-            .copy([b"abcd", b"efgh", b"ijkl", b"mnop"])
+            .copy(pool::Fragments::new([b"abcd", b"efgh", b"ijkl", b"mnop"]))
             .expect("the fixed-width slot is available");
         assert_eq!(lease.as_slice(), b"abcdefghijklmnop");
         let pointer = lease.as_slice().as_ptr();
-        assert!(pool.copy([b"next"; 4]).is_none());
+        assert!(pool.copy(pool::Fragments::new([b"next"; 4])).is_none());
         drop(lease);
         let reused = pool
-            .copy([b"next"; 4])
+            .copy(pool::Fragments::new([b"next"; 4]))
             .expect("the fixed-width slot was returned");
         assert_eq!(reused.as_slice().as_ptr(), pointer);
         reused

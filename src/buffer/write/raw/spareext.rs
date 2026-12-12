@@ -6,10 +6,7 @@ use std::slice::from_raw_parts_mut;
 
 impl<T: buffer::raw::Exclusive> SpareExt for T {
     fn spare(&mut self) -> write::raw::Spare<'_> {
-        let (len, spare) = buffer::raw::Exclusive::spare_parts(self);
-        // SAFETY: the owner retains both parts of its own exclusive suffix, and
-        // its u32 capacity bounds their combined initialized length.
-        unsafe { write::raw::Spare::from_parts(spare, len) }
+        buffer::raw::Exclusive::spare(self)
     }
 
     fn try_prefix<const N: usize>(
@@ -31,8 +28,7 @@ impl<T: buffer::raw::Exclusive> SpareExt for T {
                 from_raw_parts_mut(pointer.add(used), capacity as usize - used),
             )
         };
-        // SAFETY: the same owner provides this spare suffix and length word.
-        let spare = unsafe { write::raw::Spare::from_parts(spare, len) };
+        let spare = write::raw::Spare::from_parts(spare, len);
         Ok(edit::Edit::new(prefix, spare))
     }
 }

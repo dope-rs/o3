@@ -1,22 +1,22 @@
-use std::marker;
+use std::{marker, num};
 
 use crate::{
     base::marker::ThreadBound,
-    mem::{self, lease},
+    mem::{self, credit, lease},
 };
 
 /// A single-threaded counter from which refundable reservations are drawn.
-#[repr(transparent)]
-pub struct Ledger<Tag = ()> {
+pub struct Ledger<Tag = (), L = ()> {
     pub(in crate::mem) remaining: mem::raw::Account,
+    limit: L,
     tag: marker::PhantomData<fn(Tag) -> Tag>,
 }
 
-/// Returns one unit to the exact ledger which created its lease.
 #[repr(transparent)]
-pub struct Return<'source, Tag = ()> {
+pub struct Return<'source, Tag = (), A = ()> {
     source: &'source mem::raw::Account,
     tag: marker::PhantomData<fn(Tag) -> Tag>,
+    item: marker::PhantomData<fn(A) -> A>,
 }
 
 /// An exclusive consumable reservation.
@@ -54,16 +54,48 @@ impl Take<'_> {
     }
 }
 
-impl<Tag> Ledger<Tag> {
-    pub const fn new(left: usize) -> Self {
+impl<Tag, L> Ledger<Tag, L> {
+    pub fn remaining(&self) -> usize {
+        self.remaining.get()
+    }
+}
+
+impl<Tag> Ledger<Tag, usize> {
+    pub const fn bounded(limit: usize) -> Self {
         Self {
-            remaining: mem::raw::Account::new(left),
+            remaining: mem::raw::Account::new(limit),
+            limit,
             tag: marker::PhantomData,
         }
     }
 
-    pub fn remaining(&self) -> usize {
-        self.remaining.get()
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn try_acquire(
+        &self,
+        amount: num::NonZeroUsize,
+    ) -> Result<mem::Lease<Return<'_, Tag, num::NonZeroUsize>>, credit::Error> {
+        self.remaining.try_acquire(amount)?;
+        Ok(mem::Lease::new(
+            Return {
+                source: &self.remaining,
+                tag: marker::PhantomData,
+                item: marker::PhantomData,
+            },
+            amount,
+        ))
+    }
+}
+
+impl<Tag> Ledger<Tag> {
+    pub const fn new(left: usize) -> Self {
+        Self {
+            remaining: mem::raw::Account::new(left),
+            limit: (),
+            tag: marker::PhantomData,
+        }
     }
 
     /// Replaces the available quota after every reservation has ended.
@@ -82,6 +114,7 @@ impl<Tag> Ledger<Tag> {
             Return {
                 source: &self.remaining,
                 tag: marker::PhantomData,
+                item: marker::PhantomData,
             },
             (),
         ))
@@ -133,12 +166,28 @@ impl<Tag> mem::Return for Return<'_, Tag> {
     }
 }
 
+impl<Tag> mem::Return for Return<'_, Tag, num::NonZeroUsize> {
+    type Item = num::NonZeroUsize;
+
+    fn return_item(self, amount: Self::Item) {
+        self.source.refund(amount.get());
+    }
+}
+
 const _: () = {
     use std::mem::{align_of, size_of};
 
     assert!(size_of::<Ledger>() == size_of::<usize>());
     assert!(align_of::<Ledger>() == align_of::<usize>());
     assert!(size_of::<Return<'static>>() == size_of::<usize>());
+    assert!(size_of::<Ledger<(), usize>>() == 2 * size_of::<usize>());
+    assert!(
+        size_of::<mem::Lease<Return<'static, (), num::NonZeroUsize>>>() == 2 * size_of::<usize>()
+    );
+    assert!(
+        size_of::<Option<mem::Lease<Return<'static, (), num::NonZeroUsize>>>>()
+            == 2 * size_of::<usize>()
+    );
     assert!(size_of::<mem::Lease<Return<'static>>>() == size_of::<usize>());
     assert!(size_of::<Option<mem::Lease<Return<'static>>>>() == size_of::<usize>());
     assert!(size_of::<mem::Lease<Return<'static>, lease::Open>>() == size_of::<usize>());

@@ -1,6 +1,6 @@
 //! Allocation-owner retention projected onto accounting authorities.
 
-use std::{num::NonZero, ptr};
+use std::num::NonZero;
 
 pub use charge::Charge;
 pub use error::Error;
@@ -30,12 +30,9 @@ impl Policy {
 
     pub fn can_share(
         self,
-        logical: impl TryInto<NonZero<usize>>,
+        logical: NonZero<usize>,
         resident: &(impl buffer::Residency + ?Sized),
     ) -> bool {
-        let Ok(logical) = logical.try_into() else {
-            return false;
-        };
         match self.limit(logical) {
             Some(limit) => limit.get() == usize::MAX || resident.resident() <= limit.get(),
             None => false,
@@ -111,16 +108,6 @@ impl<'d> Retention<storage::Shared<resident::State<'d>>> {
     pub const fn bound(budget: resident::Budget<'d>) -> Self {
         Self {
             authority: Some(budget),
-        }
-    }
-
-    /// Binds once to an exact resident domain. Rebinding that same domain is inert.
-    pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), resident::BindError> {
-        let bound = self.authority.get_or_insert(budget);
-        if ptr::eq(bound.core(), budget.core()) {
-            Ok(())
-        } else {
-            Err(resident::BindError::Foreign)
         }
     }
 }

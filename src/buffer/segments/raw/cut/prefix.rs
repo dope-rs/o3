@@ -43,10 +43,10 @@ impl Prefix {
     pub(in crate::buffer::segments::raw) unsafe fn partition(
         &self,
         root: &segments::raw::Plain<'_>,
-        key: &mut segments::raw::Key,
+        key: &mut impl From<segments::raw::Live>,
         split: linked::raw::Index,
         donor: Option<linked::raw::Index>,
-    ) -> segments::raw::Key {
+    ) -> segments::raw::Live {
         unsafe {
             self.suffix(root, key, donor);
             self.publish(root, split, donor)
@@ -56,7 +56,7 @@ impl Prefix {
     pub(in crate::buffer::segments::raw) unsafe fn suffix(
         &self,
         root: &segments::raw::Plain<'_>,
-        key: &mut segments::raw::Key,
+        key: &mut impl From<segments::raw::Live>,
         donor: Option<linked::raw::Index>,
     ) {
         let index = self.row;
@@ -74,7 +74,7 @@ impl Prefix {
                 drop(unsafe { linked::raw::Live::detached(&root.rows, index) });
             }
         }
-        *key = segments::raw::Key::single(self.next);
+        *key = segments::raw::Live::single(self.next).into();
     }
 
     /// # Safety
@@ -84,7 +84,7 @@ impl Prefix {
         root: &segments::raw::Plain<'_>,
         split: linked::raw::Index,
         row: Option<linked::raw::Index>,
-    ) -> segments::raw::Key {
+    ) -> segments::raw::Live {
         unsafe { root.nodes.set_next(self.last, split) };
         let tail = if split == linked::raw::Index::NONE {
             self.last
@@ -98,12 +98,12 @@ impl Prefix {
 
 impl<'d> Selection<'d> {
     pub(in crate::buffer::segments::raw) unsafe fn new<const N: usize>(
-        root: &segments::raw::Plain<'d>,
-        key: segments::raw::Occupied,
+        bound: segments::raw::Bound<'_, segments::raw::Run<'d>>,
         amount: NonZero<usize>,
     ) -> (Selection<'d>, [Charge; N]) {
         let mut charge = [Charge::default(); N];
-        let (row, before, first) = match key {
+        let root = bound.root;
+        let (row, before, first) = match bound.state {
             segments::raw::Occupied::Single(index) => {
                 let owner = unsafe { &mut *root.nodes.value_ptr(index) };
                 let resident = buffer::Residency::resident(owner);
@@ -218,7 +218,7 @@ impl Prefix {
     pub(in crate::buffer::segments::raw) unsafe fn transfer<'d>(
         &self,
         input: &segments::raw::Plain<'d>,
-        source: &mut segments::raw::Key,
+        source: &mut impl From<segments::raw::Live>,
         output: &segments::raw::Plain<'d>,
         split: linked::raw::Index,
     ) -> ends::Exclusive<linked::raw::Index> {

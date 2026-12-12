@@ -202,7 +202,7 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
     unsafe fn take(self, key: Key, balance: i64) -> pool::Span<K, pool::Owned, S> {
         use crate::mem::raw::Edge;
 
-        let slot = self.slot(key);
+        let slot = unsafe { self.ptr(key).as_ref() };
         let header = self.header();
         // SAFETY: the vacant slot has no aliases until the span is published.
         unsafe {
@@ -220,10 +220,21 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
         }
     }
 
-    pub(in crate::buffer::pool) fn data(self, key: Key) -> *mut u8 {
-        let offset = self.data_offset().get() + key.get() as usize * self.capacity().get() as usize;
+    pub(in crate::buffer::pool) fn data<M>(span: &pool::Span<K, M, S>) -> ptr::NonNull<u8> {
+        let slots = span.slots;
+        let offset =
+            slots.data_offset().get() + span.key.get() as usize * slots.capacity().get() as usize;
         // SAFETY: the published allocation contains every byte of this slot.
-        unsafe { self.raw.as_ptr().cast::<u8>().add(offset) }
+        unsafe { slots.raw.cast::<u8>().add(offset) }
+    }
+
+    pub(in crate::buffer::pool) fn place<M>(span: &pool::Span<K, M, S>) -> ptr::NonNull<Slot<K>> {
+        span.slots.ptr(span.key)
+    }
+
+    pub(in crate::buffer::pool) fn entry<M>(span: &pool::Span<K, M, S>) -> &Slot<K> {
+        // SAFETY: the capability borrow retains this initialized slot.
+        unsafe { span.slots.ptr(span.key).as_ref() }
     }
 
     pub(in crate::buffer) unsafe fn deallocate(self) {
@@ -253,14 +264,9 @@ impl<K: crate::buffer::raw::Backing, S> Ptr<K, S> {
         }
     }
 
-    pub(in crate::buffer::pool) fn ptr(self, key: Key) -> ptr::NonNull<Slot<K>> {
+    fn ptr(self, key: Key) -> ptr::NonNull<Slot<K>> {
         // SAFETY: this key was issued from the slot array after this exact header.
         unsafe { self.raw.add(1).cast::<Slot<K>>().add(key.get() as usize) }
-    }
-
-    pub(in crate::buffer::pool) fn slot(&self, key: Key) -> &Slot<K> {
-        // SAFETY: the capability borrow retains this initialized slot.
-        unsafe { self.ptr(key).as_ref() }
     }
 
     /// Detaches the root with a balance equal to the negated occupied count.
@@ -381,7 +387,7 @@ impl<K: crate::buffer::raw::Backing> Slot<K> {
         use crate::mem::raw::Edge as _;
 
         let span = ManuallyDrop::new(span);
-        let slot = span.slots.ptr(span.key);
+        let slot = Ptr::place(&span);
         // SAFETY: a counted span transfers its live edge. An exclusive uncounted
         // span establishes that edge before publishing the same slot and root mode.
         unsafe {

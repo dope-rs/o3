@@ -1,6 +1,7 @@
 use std::marker;
 
 use crate::{
+    base::cell::region,
     buffer,
     buffer::{bytes::scope, pool, pool::owners, resident, storage},
     mem::rc,
@@ -45,12 +46,12 @@ impl Owner<'_, storage::Shared<resident::State<'_>>> {
     }
 }
 
-impl<S> Owner<'_, S> {
-    pub fn with<T>(storage: S, run: impl for<'id> FnOnce(Owner<'id, S>) -> T) -> T {
-        run(Owner {
+impl<'id, S> Owner<'id, S> {
+    pub fn new(storage: S, _: region::Seed<'id>) -> Self {
+        Self {
             storage,
             brand: marker::PhantomData,
-        })
+        }
     }
 
     pub fn into_inner(self) -> S {

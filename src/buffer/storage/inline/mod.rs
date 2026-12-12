@@ -7,7 +7,6 @@ use crate::{
     buffer::{
         bytes,
         storage::{self, inline},
-        write,
         write::consume::Error,
     },
 };
@@ -173,21 +172,6 @@ impl<const CAP: usize, L: crate::buffer::raw::Length> AsRef<[u8]> for Bytes<CAP,
 impl<const CAP: usize, L: crate::buffer::raw::Length> AsMut<[u8]> for Bytes<CAP, L> {
     fn as_mut(&mut self) -> &mut [u8] {
         storage::raw::inline_parts(self).1
-    }
-}
-
-impl<const CAP: usize, L: crate::buffer::raw::Length> write::Sink for Bytes<CAP, L> {
-    type Error = Error;
-
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        let mut output = self.try_reserve(bytes.len())?;
-        output.as_mut().copy_from_slice(bytes);
-        output.commit();
-        Ok(())
-    }
-
-    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        self.try_replace(self.len(), CAP, slices)
     }
 }
 

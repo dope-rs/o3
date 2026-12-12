@@ -130,9 +130,10 @@ impl Local {
 
     pub fn try_buf<'d>(
         &self,
-        budget: &resident::Budget<'d>,
-    ) -> Result<staging::Buf<'d>, reserve::Error> {
-        let pool = staging::Pool::try_new(budget, self.0).map_err(reserve::Error::Resident)?;
+        budget: resident::Budget<'d, ()>,
+    ) -> Result<staging::Buf<'d, ()>, reserve::Error> {
+        let pool =
+            staging::Pool::try_new(budget.any(), self.0).map_err(reserve::Error::Resident)?;
         let mut buf = staging::Buf::try_from(&pool)
             .map_err(resident::AllocError::Retain)
             .map_err(reserve::Error::Resident)?;

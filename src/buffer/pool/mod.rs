@@ -7,10 +7,7 @@ pub(in crate::buffer) use layout::Tally;
 pub use layout::{Layout, fixed::Fixed, width::Width};
 pub use span::{Span, append::Append};
 
-use crate::{
-    buffer,
-    buffer::{resident, write::consume},
-};
+use crate::buffer::{resident, write::consume};
 
 pub mod borrowed;
 mod layout;
@@ -41,19 +38,40 @@ where
     }
 }
 
+struct EqualWidth<const PARTS: usize, const WIDTH: usize, const CAPACITY: usize>(());
+
+impl<const PARTS: usize, const WIDTH: usize, const CAPACITY: usize>
+    EqualWidth<PARTS, WIDTH, CAPACITY>
+{
+    const VALUE: Self = {
+        assert!(matches!(PARTS.checked_mul(WIDTH), Some(bytes) if bytes == CAPACITY));
+        Self(())
+    };
+}
+
+pub struct Fragments<'a, const PARTS: usize, const WIDTH: usize, const CAPACITY: usize> {
+    parts: [&'a [u8; WIDTH]; PARTS],
+    shape: EqualWidth<PARTS, WIDTH, CAPACITY>,
+}
+
+impl<'a, const PARTS: usize, const WIDTH: usize, const CAPACITY: usize>
+    Fragments<'a, PARTS, WIDTH, CAPACITY>
+{
+    pub const fn new(parts: [&'a [u8; WIDTH]; PARTS]) -> Self {
+        Self {
+            parts,
+            shape: EqualWidth::VALUE,
+        }
+    }
+}
+
 impl<S: state::State, const CAPACITY: usize> Pool<S, owners::Plain<Width<CAPACITY>>> {
-    /// Copies fixed-width source arrays into one newly acquired complete slot.
     pub fn copy<const PARTS: usize, const WIDTH: usize>(
         &self,
-        sources: [&[u8; WIDTH]; PARTS],
+        parts: Fragments<'_, PARTS, WIDTH, CAPACITY>,
     ) -> Option<Span<owners::Plain<Width<CAPACITY>>, Owned, S>> {
-        const { assert!(PARTS * WIDTH == CAPACITY, "width") }
         let span = self.acquire()?;
-        Some(raw::copy_in(
-            span,
-            sources.map(|source| source.as_slice()),
-            CAPACITY,
-        ))
+        Some(raw::copy_in(span, owners::Measured::fragments(parts)))
     }
 }
 
@@ -97,7 +115,7 @@ where
         let Some(span) = self.acquire() else {
             return Ok(None);
         };
-        Ok(Some(raw::copy_in(span, bytes, bytes.len())))
+        Ok(Some(raw::copy_in(span, bytes)))
     }
 
     #[must_use]
@@ -127,11 +145,11 @@ impl<'d> Pool<state::Uninit, owners::Resident<'d>> {
         Ok(Self { core })
     }
 
-    pub(in crate::buffer) fn staged<I: buffer::raw::Transfer>(
+    pub(in crate::buffer) fn staged<I: owners::Known>(
         &self,
-        src: &owners::Measured<I>,
+        src: &I,
     ) -> Option<Span<owners::Resident<'d>>> {
-        Some(raw::copy_in(self.acquire()?, src.input(), src.len()))
+        Some(raw::copy_in(self.acquire()?, src))
     }
 }
 

@@ -1,5 +1,3 @@
-use std::pin::Pin;
-
 use o3::{
     base::cell::region,
     buffer::{resident, write::consume},
@@ -19,17 +17,17 @@ impl Capacity {
     }
 
     #[track_caller]
-    pub fn scope(self, op: impl for<'d> FnOnce(resident::Budget<'d>)) {
+    pub fn scope(self, op: impl for<'d> FnOnce(resident::Budget<'d, ()>)) {
         assert_eq!(self.try_scope(op), Ok(()));
     }
 
     pub fn try_scope<R>(
         self,
-        op: impl for<'d> FnOnce(resident::Budget<'d>) -> R,
+        op: impl for<'d> FnOnce(resident::Budget<'d, ()>) -> R,
     ) -> Result<R, resident::Reuse> {
         let mut domain = resident::Domain::new();
-        region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-            let budget = domain.get_mut().try_budget(self.0, token.proof())?;
+        region::Seed::scope(&mut domain, |seed, domain| {
+            let budget = domain.try_budget(self.0, seed)?;
             Ok(op(budget))
         })
     }

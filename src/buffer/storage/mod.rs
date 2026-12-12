@@ -177,11 +177,20 @@ impl<O: range::Empty> Shared<O> {
     }
 }
 
-impl<'d, L: provided::raw::Layout> Shared<provided::raw::Owner<'d, L>> {
+impl<'d, L: provided::raw::Layout> Shared<provided::raw::Owner<'d, provided::raw::Open, L>> {
+    pub fn bill<A: provided::raw::Bill>(self) -> Shared<provided::raw::Owner<'d, A, L>> {
+        Shared {
+            owner: self.owner.bill(),
+            bytes: self.bytes,
+        }
+    }
+}
+
+impl<'d, A: provided::raw::Bill, L: provided::raw::Layout> Shared<provided::raw::Owner<'d, A, L>> {
     /// Checks admission against this source's exact budget lifetime.
     pub fn try_account(
         &self,
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d, A::Payer>,
     ) -> Result<
         Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>,
         account::Cause,
@@ -192,7 +201,7 @@ impl<'d, L: provided::raw::Layout> Shared<provided::raw::Owner<'d, L>> {
     pub fn try_get(
         &self,
         range: ops::Range<usize>,
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d, A::Payer>,
     ) -> Result<
         Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>,
         account::Error,

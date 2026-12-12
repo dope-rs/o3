@@ -9,7 +9,7 @@ use common::{
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
-        provided::{Fixed, Item},
+        provided::{Fixed, Item, scope::Scoped as _},
     },
 };
 use o3::{
@@ -116,7 +116,7 @@ fn detaches_empty_borrow() {
 fn denial_keeps_capacity() {
     Capacity(6).scope(|budget| {
         let (result, activity) =
-            Tracker::activity(|| resident::Exact::try_copy(&budget, b"payload"));
+            Tracker::activity(|| resident::Exact::try_copy(budget.any(), b"payload"));
 
         let error = match result {
             Err(resident::AllocError::Budget(error)) => Some(error),
@@ -133,8 +133,9 @@ fn denial_keeps_capacity() {
 #[test]
 fn exhaustion_refunds() {
     Capacity(7).scope(|budget| {
+        let budget = budget.any();
         let (result, activity) = Tracker::activity(|| {
-            Tracker::fail_after(0, || resident::Exact::try_copy(&budget, b"payload"))
+            Tracker::fail_after(0, || resident::Exact::try_copy(budget, b"payload"))
         });
         assert!(matches!(
             result,
@@ -143,7 +144,7 @@ fn exhaustion_refunds() {
         activity.assert_idle();
         assert_eq!(budget.resident(), 0);
         let ((), activity) = Tracker::measure(|| {
-            let exact = (resident::Exact::try_copy(&budget, b"payload"))
+            let exact = (resident::Exact::try_copy(budget, b"payload"))
                 .expect("the refunded budget must admit the retry");
             assert_eq!(exact.as_ref(), b"payload");
             assert_eq!(budget.resident(), 7);
@@ -260,7 +261,8 @@ fn bind_keeps_edge() {
 #[test]
 fn compact_retries() {
     Capacity(16).scope(|budget| {
-        let mut owner = (storage::Owned::try_allocate(&budget, 16))
+        let budget = budget.any();
+        let mut owner = (storage::Owned::try_allocate(budget, 16))
             .expect("the initial owner must fit the budget");
         let mut spare = owner.spare();
         assert_eq!(spare.write(b"payload"), 7);
@@ -341,4 +343,26 @@ fn exact_drop() {
         assert_eq!(drops.get(), Some(1));
     }
     assert_eq!(drops.get(), Some(1));
+}
+
+fn present(bytes: &[u8]) -> storage::NonEmpty<storage::Shared<resident::State<'_>>> {
+    storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(bytes))
+        .expect("nonempty source")
+}
+
+#[test]
+fn nonempty_split_bounds() {
+    let one = NonZero::new(1).expect("nonzero");
+    let mut head = present(b"abcd");
+    let rest = head.try_split(one).expect("strict prefix");
+    assert_eq!((&*head, rest.as_deref()), (&b"a"[..], Some(&b"bcd"[..])));
+    for limit in [4, 9] {
+        let limit = NonZero::new(limit).expect("nonzero");
+        let mut head = present(b"abcd");
+        let rest = head.try_split(limit).expect("whole source");
+        assert_eq!((&*head, rest.is_none()), (&b"abcd"[..], true));
+    }
+    let mut head = present(b"a");
+    let rest = head.try_split(one).expect("single byte");
+    assert_eq!((&*head, rest.is_none()), (&b"a"[..], true));
 }

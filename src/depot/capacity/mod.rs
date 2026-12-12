@@ -9,6 +9,10 @@ use crate::depot::array::Len;
 mod domain;
 mod key;
 
+pub(in crate::depot) const fn run_slots<const K: usize, const R: usize>() -> usize {
+    K + K * R
+}
+
 /// A count representable by every u32-indexed collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]

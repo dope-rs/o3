@@ -1,6 +1,5 @@
 use std::{
-    array, cell, convert::Infallible, fmt::Debug, hint, marker, mem::MaybeUninit, num::NonZero,
-    ops, ptr,
+    array, cell, convert::Infallible, hint, marker, mem::MaybeUninit, num::NonZero, ops, ptr,
 };
 
 pub(crate) use account::Account;
@@ -22,7 +21,7 @@ pub use vacant::Vacant;
 /// # Safety
 /// `source` is `Some` and remains initialized for the returned loan.
 pub(crate) unsafe fn initialized<T>(source: &Option<T>) -> &T {
-    unsafe { source.as_slice().get_unchecked(0) }
+    unsafe { &*source.as_slice().as_ptr() }
 }
 
 /// # Safety
@@ -162,8 +161,7 @@ pub unsafe trait Edge<W: Counter = u32> {
     #[inline]
     unsafe fn try_retain(&self) -> Result<(), rc::Error> {
         let count = self.count();
-        // SAFETY: the caller retains this exact live domain.
-        let current: W = Into::into(unsafe { count.value.get().nonzero() });
+        let current = count.value.get();
         count
             .value
             .set(current.checked_add(W::ONE).ok_or(rc::Error::Exhausted)?);
@@ -176,9 +174,7 @@ pub unsafe trait Edge<W: Counter = u32> {
     #[inline]
     unsafe fn release(&self) -> rc::Release {
         let count = self.count();
-        // SAFETY: the caller transfers one live edge from this exact domain.
-        let current: W = Into::into(unsafe { count.value.get().nonzero() });
-        let next = current - W::ONE;
+        let next = count.value.get() - W::ONE;
         let release = if next == W::ZERO {
             rc::Release::Last
         } else {
@@ -221,7 +217,7 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
         let amount = self.get();
         let held = held.as_array_of_cells();
         let shared = shared.as_array_of_cells();
-        let mut next = [const { MaybeUninit::<(W, W)>::uninit() }; N];
+        let mut next = [(W::ZERO, W::ZERO); N];
         for index in Self::AXES {
             let current = held[index].get();
             let request = amount[index];
@@ -243,13 +239,12 @@ pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
                 });
             }
             if COMMIT {
-                next[index].write((total, spare - required));
+                next[index] = (total, spare - required);
             }
         }
         if COMMIT {
             for index in Self::AXES {
-                // SAFETY: the completed first loop initialized every active-axis pair.
-                let (owned, spare) = unsafe { next[index].assume_init() };
+                let (owned, spare) = next[index];
                 held[index].set(owned);
                 shared[index].set(spare);
             }
@@ -322,10 +317,9 @@ unsafe impl<const N: usize, W: crate::mem::raw::Word> Amount<N, W> for [W; N] {
     }
 }
 
-/// # Safety
 /// Representable arithmetic is exact.
 /// `checked_add` rejects overflow; `sub_or_zero` clamps negative differences to zero.
-pub unsafe trait Word:
+pub trait Word:
     Copy + Eq + Ord + ops::Add<Output = Self> + ops::Sub<Output = Self> + owner::Sealed
 {
     const ZERO: Self;
@@ -335,8 +329,7 @@ pub unsafe trait Word:
     fn sub_or_zero(self, other: Self) -> Self;
 }
 
-// SAFETY: u32 is sealed; checked addition rejects overflow and subtraction saturates.
-unsafe impl Word for u32 {
+impl Word for u32 {
     const ZERO: Self = 0;
 
     fn checked_add(self, other: Self) -> Option<Self> {
@@ -348,8 +341,7 @@ unsafe impl Word for u32 {
     }
 }
 
-// SAFETY: usize is sealed; checked addition rejects overflow and subtraction saturates.
-unsafe impl Word for usize {
+impl Word for usize {
     const ZERO: Self = 0;
 
     fn checked_add(self, other: Self) -> Option<Self> {
@@ -363,38 +355,18 @@ unsafe impl Word for usize {
 
 /// Supported local reference-count integers and their nonzero representations.
 pub trait Counter: Word {
-    type NonZero: Copy + Debug + Into<Self>;
-
     const ONE: Self;
     const TWO: Self;
-
-    /// # Safety
-    /// The value is nonzero.
-    unsafe fn nonzero(self) -> Self::NonZero;
 }
 
 impl Counter for u32 {
-    type NonZero = NonZero<Self>;
-
     const ONE: Self = 1;
     const TWO: Self = 2;
-
-    unsafe fn nonzero(self) -> Self::NonZero {
-        // SAFETY: the caller proves the count is nonzero.
-        unsafe { NonZero::new_unchecked(self) }
-    }
 }
 
 impl Counter for usize {
-    type NonZero = NonZero<Self>;
-
     const ONE: Self = 1;
     const TWO: Self = 2;
-
-    unsafe fn nonzero(self) -> Self::NonZero {
-        // SAFETY: the caller proves the count is nonzero.
-        unsafe { NonZero::new_unchecked(self) }
-    }
 }
 
 /// A reservation which can split exclusive child leases through shared access.

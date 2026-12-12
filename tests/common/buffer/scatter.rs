@@ -37,3 +37,20 @@ unsafe impl write::raw::Bounded for Pair {
         out.write_pair(b"ab", b"cd")
     }
 }
+
+pub struct Placed<'a> {
+    pub body: Source<'a>,
+    pub tail: &'a [u8],
+    pub slack: usize,
+}
+
+unsafe impl write::raw::Bounded for Placed<'_> {
+    fn limit(&self) -> usize {
+        self.body.0.len() + self.tail.len() + self.slack
+    }
+
+    fn write<W: write::Init>(&self, out: &mut W) -> Result<(), W::Error> {
+        out.try_init(&self.body)?;
+        out.write_slice(self.tail)
+    }
+}

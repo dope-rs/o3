@@ -8,7 +8,5 @@ pub unsafe trait IndexedHook {
     type Chain: Default;
     fn new(index: links::Index, next: Option<links::Index>) -> Self;
     fn is_linked(&self, index: links::Index) -> bool;
-    /// # Safety
-    /// This hook is detached and belongs to the storage owner's free chain.
-    unsafe fn next(&self) -> u32;
+    fn next(&self) -> u32;
 }

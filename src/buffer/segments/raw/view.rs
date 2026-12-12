@@ -129,9 +129,9 @@ impl<'a, 'd, R: Copy> View<'a, 'd, R> {
                     ranges: *ranges,
                 }
             }
-            super::State::Plain { root, key } => {
+            super::State::Plain(held) => {
                 let mut nodes = unsafe {
-                    linked::Iter::new(&root.get().nodes, key.occupied().head(root.get()))
+                    linked::Iter::new(&held.root.nodes, super::Bound::from(held).head())
                 };
                 loop {
                     let owner = nodes.next()?;
@@ -144,13 +144,13 @@ impl<'a, 'd, R: Copy> View<'a, 'd, R> {
                     index -= 1;
                 }
             }
-            super::State::Ranged { root, key, ranges } => {
+            super::State::Ranged(held, ranges) => {
                 let mut nodes = unsafe {
-                    linked::Iter::new(&root.get().nodes, key.occupied().head(root.get()))
+                    linked::Iter::new(&held.root.nodes, super::Bound::from(held).head())
                 };
                 loop {
                     let part = nodes.next()?;
-                    let count = part.count().get() as usize;
+                    let count = super::Measure::extent(part).1.get() as usize;
                     if index < count {
                         break match part {
                             super::Part::Contiguous(owner) => Span::Contiguous {

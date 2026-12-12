@@ -1,12 +1,12 @@
 //! Allocation accounting tied to a stable generative lifetime root.
 
-use std::{convert::Infallible, mem::ManuallyDrop, num, ops::ControlFlow};
+use std::{convert::Infallible, marker, mem::ManuallyDrop, num, ops::ControlFlow};
 
 use crate::{
     base::cell::region,
     buffer::{
         bytes::bounded,
-        pool,
+        pool::{self, owners},
         storage::{self, alloc},
         write::consume,
     },
@@ -37,6 +37,10 @@ impl Default for Domain {
     }
 }
 
+impl crate::alloc::Blank for Domain {
+    const BLANK: Self = Self::new();
+}
+
 impl Domain {
     pub const fn new() -> Self {
         Self {
@@ -51,9 +55,53 @@ const _: () = assert!(size_of::<Domain>() == size_of::<usize>() * 2);
 /// A one-word authorization naming one exact stable accounting counter.
 /// Credits measure retained payload capacity, excluding allocator metadata and padding.
 /// Retaining a pool slot can reserve credits without allocating another backing.
-#[derive(Clone, Copy, Debug)]
-pub struct Budget<'d> {
-    core: (&'d Domain, region::Identity<'d>),
+#[derive(Debug)]
+pub struct Budget<'d, P = Any> {
+    core: (&'d Domain, marker::PhantomData<region::Identity<'d, 0, P>>),
+}
+
+#[derive(Debug)]
+pub enum Any {}
+
+pub trait Payer: Unpin {}
+
+impl Payer for () {}
+
+impl<P: Unpin, N: Unpin> Payer for (P, N) {}
+
+impl<const ID: u8, P: Unpin> Payer for region::Rank<ID, P> {}
+
+pub(in crate::buffer) trait Apart {}
+
+impl Apart for Option<storage::raw::Tag> {}
+
+impl<L> Apart for Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>> where
+    owners::Plain<L>: crate::buffer::raw::Backing
+{
+}
+
+impl<P> Clone for Budget<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P> Copy for Budget<'_, P> {}
+
+impl<'d, P> Budget<'d, P> {
+    pub fn capacity(self) -> usize {
+        self.core.0.capacity
+    }
+
+    pub fn resident(self) -> usize {
+        self.core.0.resident.get()
+    }
+
+    pub const fn any(self) -> Budget<'d> {
+        Budget {
+            core: (self.core.0, marker::PhantomData),
+        }
+    }
 }
 
 pub(in crate::buffer) trait Admission {
@@ -68,34 +116,18 @@ impl Admission for () {
     type Declined = Infallible;
 }
 
-pub(in crate::buffer) struct Cap(pub(in crate::buffer) usize);
-
-impl Admission for Cap {
-    type Declined = ();
-
-    fn check(&self, budget: Budget<'_>, extra: usize) -> ControlFlow<()> {
-        let used = budget.resident();
-        if used > self.0 || extra > self.0 - used {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindError {
     Unbound,
-    Foreign,
 }
 
 impl Domain {
     /// Activates an empty counter for the exact region carried by `proof`.
-    pub fn try_budget<'d>(
+    pub fn try_budget<'d, P, N>(
         &'d mut self,
         capacity: usize,
-        proof: region::Identity<'d>,
-    ) -> Result<Budget<'d>, Reuse> {
+        _: region::Seed<'d, P, N>,
+    ) -> Result<Budget<'d, P>, Reuse> {
         if let Some(retained) = num::NonZero::new(self.resident.get()) {
             return Err(Reuse {
                 retained,
@@ -105,7 +137,7 @@ impl Domain {
         }
         self.capacity = capacity;
         Ok(Budget {
-            core: (self, proof),
+            core: (self, marker::PhantomData),
         })
     }
 }
@@ -115,20 +147,12 @@ impl<'d> Budget<'d> {
         self.core.0
     }
 
-    pub fn capacity(self) -> usize {
-        self.core().capacity
-    }
-
-    pub fn resident(self) -> usize {
-        self.core().resident.get()
-    }
-
     pub fn try_copy(
-        &self,
+        self,
         source: &impl bounded::Source,
     ) -> Result<storage::Shared<State<'d>>, alloc::Error<credit::Error>> {
         match crate::buffer::raw::Slices::from_source(source) {
-            Some(slices) => Ok(slices.try_init(*self)?.into_buf().into()),
+            Some(slices) => Ok(slices.try_init(self)?.into_buf().into()),
             None => Ok(storage::Shared::<State<'d>>::new()),
         }
     }
@@ -154,6 +178,8 @@ impl<'d> Budget<'d> {
 
 const _: () = assert!(size_of::<Budget<'static>>() == size_of::<usize>());
 const _: () = assert!(size_of::<Option<Budget<'static>>>() == size_of::<Budget<'static>>());
+const _: () = assert!(size_of::<Option<Budget<'static, ((), ())>>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Budget<'static, region::Rank<0, ()>>>() == size_of::<usize>());
 
 /// One exact resident debit. The lifetime cannot be detached by safe code.
 pub struct Charge<'d> {

@@ -14,6 +14,7 @@ use provided::{account, native, view};
 use crate::common::Counted;
 
 pub mod scope;
+use scope::Scoped as _;
 
 #[derive(Debug)]
 pub struct Item<'a> {
@@ -37,8 +38,8 @@ impl<'a> Item<'a> {
 
     pub fn try_scope(
         f: impl for<'d> FnOnce(
-            provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d>>,
-            resident::Budget<'d>,
+            provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Paid<()>>>,
+            resident::Budget<'d, ()>,
             &provided::raw::Root<'d, [u8; 7]>,
         ),
     ) -> Result<(), Error> {
@@ -46,16 +47,16 @@ impl<'a> Item<'a> {
             .map_err(Error::Allocation)?
             .initialize(());
         let mut domain = resident::Domain::new();
-        arena.scope(Pin::new(&mut domain), |token, arena, domain| {
+        arena.scope(Pin::new(&mut domain), |seed, arena, domain| {
             let budget = domain
                 .get_mut()
-                .try_budget(7, token.proof())
+                .try_budget(7, seed)
                 .map_err(Error::Budget)?;
             let slot = arena.vacant().ok_or(Error::SlotEmpty)?;
             let unique = slot
                 .try_insert(*b"exactly", 7)
                 .map_err(|rejected| Error::Projection(rejected.discard()))?;
-            f(unique, budget, &arena);
+            f(unique.bill(), budget, &arena);
             Ok(())
         })
     }

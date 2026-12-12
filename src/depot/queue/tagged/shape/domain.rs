@@ -101,15 +101,6 @@ impl<H, const N: usize> Domain<[H; N]> {
     }
 }
 
-// SAFETY: Domain retains the immutable count consumed by its allocation.
-unsafe impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> alloc::raw::Extent
-    for Domain<H, C, L>
-{
-    fn len(&self) -> usize {
-        self.capacity.count().get()
-    }
-}
-
 const _: () = {
     assert!(mem::size_of::<Domain>() == 2 * mem::size_of::<u32>());
     assert!(mem::size_of::<Domain<[links::raw::Chain; 2]>>() == mem::size_of::<Domain>());
