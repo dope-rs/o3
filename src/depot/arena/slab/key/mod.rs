@@ -2,7 +2,12 @@ use crate::base::num::{self, bounded, sealed::Sealed};
 use crate::mem::Rejected;
 use std::{convert, marker, mem, num::NonZero};
 
-use crate::depot::{self, capacity};
+use crate::depot::{
+    self,
+    arena::slab::{self, entries},
+    capacity,
+    queue::links,
+};
 
 pub mod cycle;
 mod sealed;
@@ -42,6 +47,24 @@ impl<Tag, const MAX: u32> Handle<Tag, MAX> {
 
     pub const fn parts(self) -> Parts<MAX> {
         self.parts
+    }
+
+    pub fn exact<T, const N: usize, M: entries::Mode>(
+        self,
+        owner: &slab::Store<T, Tag, MAX, N, M>,
+    ) -> Option<links::Index> {
+        Some(slab::raw::Position::key(&owner.core, self.parts)?.index())
+    }
+
+    pub fn lodged<T, const N: usize, const RECYCLE: bool, L: Copy + Eq>(
+        self,
+        owner: &slab::Store<T, Tag, MAX, N, entries::Exclusive<RECYCLE, L>>,
+    ) -> Option<(links::Index, Option<L>)>
+    where
+        cycle::Mode<RECYCLE>: cycle::Policy,
+    {
+        let (live, mark) = slab::raw::Parked::<T, Tag, MAX, _, N>::keyed(&owner.core, self.parts)?;
+        Some((live.index(), mark))
     }
 }
 

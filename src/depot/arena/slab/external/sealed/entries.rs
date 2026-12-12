@@ -1,4 +1,4 @@
-use std::{convert::Infallible, marker, mem::MaybeUninit};
+use std::{marker, mem::MaybeUninit};
 
 use crate::{
     base::num,
@@ -7,8 +7,10 @@ use crate::{
         arena::slab::{
             self, Plane, entries, external,
             external::{errors, shared},
+            key::cycle,
             lookup,
         },
+        capacity,
         index::Initialized,
         queue::links,
     },
@@ -16,8 +18,12 @@ use crate::{
 
 type Allocated<'a, T, G, Tag> =
     depot::raw::Proof<(&'a shared::Storage<T, G, Tag>, u32), Initialized<entries::Allocated>>;
-type Position<'a, T, G> =
-    slab::raw::Position<'a, external::Stamped<T, G>, 1, entries::Interior<true>, 1>;
+type Position<'a, T, G, M, const N: usize> =
+    slab::raw::Position<'a, external::Stamped<T, G>, 1, M, N>;
+type Miss<M> = lookup::Error<
+    <M as entries::Mode>::Busy,
+    <<M as entries::Mode>::Cycle as cycle::Policy>::Retired,
+>;
 
 /// A physical reservation with one issued logical identity.
 pub struct Vacant<
@@ -198,24 +204,60 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
     }
 }
 
-impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> {
-    pub fn forget(self) {
-        // SAFETY: the exclusive entry is consumed and its payload destructor is relinquished.
-        unsafe { self.entry.release() };
-    }
+pub trait Owner<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize>: Sized {
+    type Phase: depot::Predicate;
+    type Miss;
+
+    fn observe(
+        proof: depot::raw::Proof<(Self, u32), Self::Phase>,
+    ) -> Result<Position<'a, T, G, M, N>, Self::Miss>;
+}
+
+impl<'a, T, G: num::Step, Tag> Owner<'a, T, G, Tag, entries::Interior<true>, 1>
+    for &'a shared::Storage<T, G, Tag>
+{
+    type Phase = Initialized<entries::Allocated>;
+    type Miss = Miss<entries::Interior<true>>;
 
     fn observe(
         proof: Allocated<'a, T, G, Tag>,
-    ) -> Result<Position<'a, T, G>, lookup::Error<(), Infallible>> {
+    ) -> Result<Position<'a, T, G, entries::Interior<true>, 1>, Self::Miss> {
         let (owner, index) = proof.into_inner();
         // SAFETY: the proof retains this physical slot. Its current state is still dynamic.
         unsafe { slab::raw::Position::allocated(&owner.core, index) }
     }
+}
 
-    pub fn allocated(
-        proof: Allocated<'a, T, G, Tag>,
-    ) -> Result<Self, lookup::Error<(), Infallible>> {
-        Ok(Self::new(Self::observe(proof)?.take()))
+impl<'a, T, G: num::Step, Tag, const N: usize> Owner<'a, T, G, Tag, entries::Exclusive<true>, N>
+    for &'a mut external::Exclusive<T, G, Tag, N>
+{
+    type Phase = capacity::Physical;
+    type Miss = Self;
+
+    fn observe(
+        proof: depot::raw::Proof<(Self, u32), capacity::Physical>,
+    ) -> Result<Position<'a, T, G, entries::Exclusive<true>, N>, Self> {
+        let (owner, index) = proof.into_inner();
+        let seen = unsafe { slab::raw::Position::allocated(&owner.core, index) };
+        match seen.map(|live| live.index()) {
+            Ok(index) => Ok(unsafe { slab::raw::Position::new(&owner.core, index) }),
+            Err(_) => Err(owner),
+        }
+    }
+}
+
+impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Occupied<'a, T, G, Tag, M, N> {
+    pub fn allocated<O: Owner<'a, T, G, Tag, M, N>>(
+        proof: depot::raw::Proof<(O, u32), O::Phase>,
+    ) -> Result<Self, O::Miss> {
+        Ok(Self::new(O::observe(proof)?.take()))
+    }
+}
+
+impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> {
+    pub fn forget(self) {
+        // SAFETY: the exclusive entry is consumed and its payload destructor is relinquished.
+        unsafe { self.entry.release() };
     }
 
     pub fn try_bound(
@@ -224,7 +266,7 @@ impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> 
     ) -> Result<Self, errors::Lookup<G, Tag, ()>> {
         let key = external::Key::new(*proof.key(), epoch);
         Ok(Self::new(
-            slab::raw::Position::stamped(key, Self::observe(proof))?.take(),
+            slab::raw::Position::stamped(key, Owner::<T, G, Tag, _, 1>::observe(proof))?.take(),
         ))
     }
 }

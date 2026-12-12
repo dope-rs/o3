@@ -1,9 +1,6 @@
 use std::num;
 
-use crate::{
-    depot,
-    depot::{index::Initialized, map::compact},
-};
+use crate::depot::map::compact;
 
 /// Publishes the exact admitted record through its retained directory owner.
 pub trait Insert: Sized {
@@ -17,13 +14,6 @@ impl<Q: compact::raw::Insert> Insert for Q {
         compact::raw::Store::new(self).insert()
     }
 }
-
-/// The record plane of a borrowed directory owner.
-///
-/// Live keys name initialized records below the retained owner's the record domain.
-/// Directory bucket indices are a different plane and do not establish this proof.
-#[derive(Debug)]
-pub enum Payload {}
 
 pub mod raw;
 
@@ -152,15 +142,6 @@ impl RecordIndex {
 }
 
 impl<'a, Q: compact::raw::Read> Value<'a, Q> {
-    /// Consumes an initialized, bounded record in this exact source's payload plane.
-    pub fn new(live: depot::raw::Proof<(&'a Q, u32), Initialized<compact::Payload>>) -> Self {
-        let (owner, index) = live.into_inner();
-        Self {
-            owner,
-            index: RecordIndex(index),
-        }
-    }
-
     pub const fn owner(&self) -> &'a Q {
         self.owner
     }

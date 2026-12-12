@@ -120,7 +120,7 @@ impl<K: depot::raw::Address, P: Copy + Ord, R, X> Table<K, P, R, X> {
     }
 
     pub fn is_empty(&self) -> bool {
-        heap::raw::Source::is_empty(&self.block)
+        self.block.state == 0
     }
 }
 
@@ -132,7 +132,7 @@ impl<K: depot::raw::Address, P: Ord, R, X> Minimum<'_, K, P, R, X> {
 
     pub fn remove(self) -> (K, P) {
         // SAFETY: consuming the root loan retires that initialized position.
-        unsafe { heap::raw::Source::remove(self.0, 0) }
+        unsafe { heap::raw::View::new(self.0).remove(0) }
     }
 }
 
@@ -151,11 +151,11 @@ impl<'a, K: depot::raw::Address, P, R, I> Row<'a, K, P, R, NonNull<R>, I> {
 impl<'a, K: depot::raw::Address, P: Copy + Ord, R, X> Row<'a, K, P, R, X, ()> {
     pub fn insert(self, value: P) -> Row<'a, K, P, R, X, u32> {
         // SAFETY: this admitted index has no member, leaving room for publication.
-        let index = unsafe { heap::raw::Source::append(self.block, (self.key, value)) };
+        let index = unsafe { heap::raw::View::new(self.block).append((self.key, value)) };
         Row {
             block: self.block,
             key: self.key,
-            index: index as u32,
+            index,
         }
     }
 }
@@ -163,13 +163,8 @@ impl<'a, K: depot::raw::Address, P: Copy + Ord, R, X> Row<'a, K, P, R, X, ()> {
 impl<'a, K: depot::raw::Address, P: Copy + Ord, R> Row<'a, K, P, R, NonNull<R>, u32> {
     pub fn reset(self, value: P) -> &'a mut R {
         let key = self.key;
-        let block = if self.value() == value {
-            self.block
-        } else {
-            self.update::<true>(value)
-        };
         // SAFETY: the resident stays at its admitted physical key through heap repair.
-        unsafe { block.resident_mut(key) }
+        unsafe { self.update(value).resident_mut(key) }
     }
 }
 
@@ -183,29 +178,28 @@ impl<'a, K: depot::raw::Address, P: Copy + Ord, R, X> Row<'a, K, P, R, X, u32> {
         unsafe { self.block.heap_value(self.index as usize) }.1
     }
 
-    fn update<const UPDATE: bool>(self, value: P) -> &'a mut Storage<K, P, R, X> {
-        let item = (self.key, value);
+    fn update(self, value: P) -> &'a mut Storage<K, P, R, X> {
         // SAFETY: the sole row retains this live key and its current dense index.
-        unsafe { heap::raw::Source::replace::<UPDATE>(self.block, self.index as usize, item) };
+        unsafe { heap::raw::View::new(self.block).replace(self.index, (self.key, value)) };
         self.block
     }
 
-    pub fn replace<const UPDATE: bool>(self, value: P) -> u32 {
+    pub fn replace(self, value: P) -> u32 {
         let index = self.index;
-        self.update::<UPDATE>(value);
+        self.update(value);
         index
     }
 
     pub fn remove(self) -> u32 {
         // SAFETY: the consumed row removes its initialized member exactly once.
-        unsafe { heap::raw::Source::remove(self.block, self.index as usize) };
+        unsafe { heap::raw::View::new(self.block).remove(self.index) };
         self.index
     }
 
     /// Returns the dense position the member occupied before this mutation.
-    pub fn commit<const UPDATE: bool>(self, next: Option<P>) -> u32 {
+    pub fn commit(self, next: Option<P>) -> u32 {
         match next {
-            Some(value) => self.replace::<UPDATE>(value),
+            Some(value) => self.replace(value),
             None => self.remove(),
         }
     }

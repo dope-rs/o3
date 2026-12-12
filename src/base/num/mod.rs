@@ -17,7 +17,7 @@ pub trait Step: Copy + Eq + sealed::Sealed {
 /// A non-wrapping nonzero identity confined to its constructing thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct Epoch(NonZero<u64>, ThreadBound);
+pub struct Epoch<const MAX: u64 = { u64::MAX }>(NonZero<u64>, ThreadBound);
 
 impl Epoch {
     pub const INITIAL: Self = Self(NonZero::<u64>::MIN, ThreadBound::NEW);
@@ -25,7 +25,9 @@ impl Epoch {
     pub const fn new(value: NonZero<u64>, thread: ThreadBound) -> Self {
         Self(value, thread)
     }
+}
 
+impl<const MAX: u64> Epoch<MAX> {
     pub const fn get(self) -> NonZero<u64> {
         self.0
     }
@@ -37,16 +39,19 @@ impl Epoch {
     #[must_use]
     pub const fn checked_add(self, value: u64) -> Option<Self> {
         match self.0.checked_add(value) {
-            Some(next) => Some(Self(next, self.1)),
-            None => None,
+            Some(next) if next.get() <= MAX => Some(Self(next, self.1)),
+            Some(_) | None => None,
         }
     }
 }
 
-impl sealed::Sealed for Epoch {}
+impl<const MAX: u64> sealed::Sealed for Epoch<MAX> {}
 
-impl Step for Epoch {
-    const INITIAL: Self = Self::INITIAL;
+impl<const MAX: u64> Step for Epoch<MAX> {
+    const INITIAL: Self = {
+        assert!(MAX >= 1);
+        Self(NonZero::<u64>::MIN, ThreadBound::NEW)
+    };
 
     fn next(self) -> Option<Self> {
         self.checked_add(1)

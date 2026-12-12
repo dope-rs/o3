@@ -4,13 +4,25 @@ use crate::depot::{capacity, map};
 
 mod flat;
 mod layout;
+mod sealed;
 mod table;
 
 pub use flat::Flat;
 pub use layout::Layout;
 pub use table::Table;
 
-pub(in crate::depot::map) fn scan<D: Directory, E, O: Copy, const SPARE: bool>(
+// SAFETY: every copy retains the original count admitted within the map index domain.
+unsafe impl crate::depot::raw::Count for map::Plan {
+    const MAX: u32 = map::Plan::MAX.get() as u32;
+
+    fn count(self) -> capacity::Count {
+        self.capacity
+    }
+}
+
+/// # Safety
+/// A nonempty directory retains a vacant bucket.
+pub(in crate::depot::map) unsafe fn scan<D: Directory, E, O: Copy>(
     owner: &D,
     hash: u64,
     matches: impl Fn(D::Occupied) -> Result<Option<O>, E>,
@@ -19,54 +31,7 @@ pub(in crate::depot::map) fn scan<D: Directory, E, O: Copy, const SPARE: bool>(
     if width == 0 {
         return Ok(None);
     }
-    let mask = width - 1;
-    if SPARE {
-        // SAFETY: SPARE retains a vacancy in this nonempty directory.
-        return unsafe { scan_spare(owner, hash, mask, matches) }.map(Some);
-    }
-    let start = hash as usize & mask;
-    let mut index = start;
-    loop {
-        if let Some(entry) = unsafe { at(owner, index, hash, &matches) }? {
-            return Ok(Some(entry));
-        }
-        index = (index + 1) & mask;
-        if index == start {
-            return Ok(None);
-        }
-    }
-}
-
-/// # Safety
-/// The mask is the nonempty directory's bucket count minus one; it retains a vacancy.
-unsafe fn scan_spare<D: Directory, E, O: Copy>(
-    owner: &D,
-    hash: u64,
-    mask: usize,
-    matches: impl Fn(D::Occupied) -> Result<Option<O>, E>,
-) -> Result<map::Entry<O, Vacant>, E> {
-    let mut index = hash as usize & mask;
-    loop {
-        if let Some(entry) = unsafe { at(owner, index, hash, &matches) }? {
-            return Ok(entry);
-        }
-        index = (index + 1) & mask;
-    }
-}
-
-/// # Safety
-/// The index is in this directory.
-unsafe fn at<D: Directory, E, O: Copy>(
-    owner: &D,
-    index: usize,
-    hash: u64,
-    matches: &impl Fn(D::Occupied) -> Result<Option<O>, E>,
-) -> Result<Option<map::Entry<O, Vacant>>, E> {
-    Ok(match unsafe { owner.candidate(index, hash) } {
-        Candidate::Vacant => Some(map::Entry::Vacant(unsafe { Vacant::new(index) })),
-        Candidate::Occupied(slot) => matches(slot)?.map(map::Entry::Occupied),
-        Candidate::Skip => None,
-    })
+    unsafe { sealed::probe(owner, hash, width - 1, matches) }.map(Some)
 }
 
 /// # Safety
@@ -115,10 +80,8 @@ fn distance(index: usize, hash: u64, mask: usize) -> usize {
 
 /// # Safety
 /// The owner loan retains the same directory and occupied payloads. Projection must preserve their exact owner, bucket, and initialized lifetime.
-/// If `SPARE` is true, every nonempty directory retains a vacancy; if `NONEMPTY` is true, its bucket count is nonzero throughout the query.
+/// Every nonempty directory retains a vacancy; if `NONEMPTY` is true, its bucket count is nonzero throughout the query.
 pub unsafe trait Query: Sized {
-    /// Carries the owner's nonempty-directory vacancy guarantee into probing.
-    const SPARE: bool = false;
     const NONEMPTY: bool = false;
 
     type Payload;
@@ -284,7 +247,7 @@ pub(crate) unsafe fn spare<Q: map::raw::Query, const CAPACITY: usize>(
         const { map::Plan::fixed::<CAPACITY>().buckets().saturating_sub(1) }
     };
     let Ok(entry) = unsafe {
-        scan_spare(buckets, hash, mask, |bucket| {
+        sealed::probe(buckets, hash, mask, |bucket| {
             let value = Q::value(map::Found {
                 owner: &owner,
                 bucket,
@@ -312,14 +275,12 @@ fn query<Q: map::raw::Query, E>(
 ) -> Result<Option<map::Entry<Occupied, Vacant>>, E> {
     let buckets = &owner.table().directory;
     let matches = |bucket| Ok(matches(Q::value(map::Found { owner, bucket }))?.then_some(bucket));
-    if Q::NONEMPTY && Q::SPARE {
-        // SAFETY: the same owner retains a nonempty directory and a physical vacancy.
-        return unsafe { scan_spare(buckets, hash, buckets.buckets() - 1, matches) }.map(Some);
-    }
-    if Q::SPARE {
-        scan::<_, _, _, true>(buckets, hash, matches)
-    } else {
-        scan::<_, _, _, false>(buckets, hash, matches)
+    unsafe {
+        if Q::NONEMPTY {
+            sealed::probe(buckets, hash, buckets.buckets() - 1, matches).map(Some)
+        } else {
+            scan(buckets, hash, matches)
+        }
     }
 }
 

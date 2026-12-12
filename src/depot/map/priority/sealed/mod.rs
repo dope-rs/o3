@@ -1,4 +1,4 @@
-use std::{cmp, convert::Infallible, mem, ptr};
+use std::{convert::Infallible, mem, ptr};
 
 use crate::{
     alloc,
@@ -70,12 +70,12 @@ impl<K, V, P: Ord> Core<K, V, P> {
         K: Eq,
     {
         // SAFETY: twice the logical capacity leaves a spare bucket in every nonempty directory.
-        let Ok(found) =
-            map::raw::scan::<_, Infallible, _, true>(&self.table.directory, hash, |bucket| {
-                // SAFETY: the probe supplies an occupied bucket from this table.
-                let index = unsafe { *self.table.payload(&bucket) };
-                Ok(unsafe { self.node(index) }.key.eq(key).then_some(index))
-            });
+        let Ok(found) = unsafe {
+            map::raw::scan::<_, Infallible, _>(&self.table.directory, hash, |bucket| {
+                let index = *self.table.payload(&bucket);
+                Ok(self.node(index).key.eq(key).then_some(index))
+            })
+        };
         found
     }
 
@@ -104,46 +104,37 @@ unsafe impl<K, V, P: Ord> map::raw::Shift for Core<K, V, P> {
     }
 }
 
-// SAFETY: heap operations touch only the live index prefix or its admitted next slot.
-// Each placement repairs the reverse heap position of that stable resident.
-unsafe impl<K, V, P: Ord> heap::raw::Source for Core<K, V, P> {
-    type Value = u32;
+impl<K, V, P: Ord> heap::raw::Source for Core<K, V, P> {
+    type Rank<'a>
+        = (&'a P, u32)
+    where
+        Self: 'a;
 
     fn len(&self) -> u32 {
         self.len
     }
 
-    unsafe fn len_mut(&mut self) -> &mut u32 {
-        &mut self.len
+    unsafe fn rank(&self, spot: u32) -> Self::Rank<'_> {
+        unsafe { self.order(self.indices.add(spot as usize).read()) }
     }
 
-    unsafe fn compare(&self, position: usize, index: &u32) -> cmp::Ordering {
-        let other = unsafe { self.indices.add(position).read() };
-        let left = &unsafe { self.node(*index) }.priority;
-        let right = &unsafe { self.node(other) }.priority;
-        (left, *index).cmp(&(right, other))
+    unsafe fn shift(&self, from: u32, to: u32) {
+        unsafe { self.put(to, self.indices.add(from as usize).read()) }
+    }
+}
+
+impl<K, V, P: Ord> Core<K, V, P> {
+    // SAFETY: index names an initialized resident of this core.
+    unsafe fn order(&self, index: u32) -> (&P, u32) {
+        (&unsafe { self.node(index) }.priority, index)
     }
 
-    unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering {
-        let index = unsafe { self.indices.add(left).read() };
-        unsafe { self.compare(right, &index) }
-    }
-
-    unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> u32 {
-        unsafe { self.indices.add(position).read() }
-    }
-
-    unsafe fn shift(&mut self, source: usize, target: usize) {
-        let index = unsafe { self.indices.add(source).read() };
-        unsafe { self.write::<true>(target, index) };
-    }
-
-    unsafe fn write<const PLACE: bool>(&mut self, position: usize, index: u32) {
-        unsafe { self.indices.add(position).write(index) };
-        if PLACE {
-            unsafe { self.node_mut(index) }
-                .position
-                .write(position as u32);
+    // SAFETY: spot is the hole of the heap prefix and index names an initialized resident.
+    unsafe fn put(&self, spot: u32, index: u32) {
+        unsafe {
+            self.indices.add(spot as usize).write(index);
+            (&raw mut (*self.nodes.add(index as usize).as_ptr()).position)
+                .write(mem::MaybeUninit::new(spot));
         }
     }
 }

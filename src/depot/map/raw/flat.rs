@@ -193,7 +193,7 @@ impl<'a, V, C: depot::raw::Count> map::Found<&'a mut Flat<V, C>> {
 impl<'a, V, C: depot::raw::Count> map::Vacancy<&'a mut Flat<V, C>, u64> {
     pub fn insert(self, value: V) -> &'a mut V {
         // SAFETY: this admission retains the hash, bucket, exclusive owner and logical capacity.
-        let value = unsafe { self.owner.table.insert(self.bucket, self.phase, value) };
+        let (_, value) = unsafe { self.owner.table.insert(self.bucket, self.phase, value) };
         self.owner.len += 1;
         value
     }
@@ -209,7 +209,6 @@ const _: () = {
 
 // SAFETY: live payloads retain their original directory and a nonempty directory always has a spare bucket.
 unsafe impl<'a, V, C: depot::raw::Count> map::raw::Query for &'a Flat<V, C> {
-    const SPARE: bool = true;
     const NONEMPTY: bool = C::MIN != 0;
     type Payload = V;
     type Value = V;
@@ -231,7 +230,6 @@ unsafe impl<'a, V, C: depot::raw::Count> map::raw::Query for &'a Flat<V, C> {
 
 // SAFETY: the exclusive loan retains the same bounds, payloads and vacancy guarantee.
 unsafe impl<V, C: depot::raw::Count> map::raw::Query for &mut Flat<V, C> {
-    const SPARE: bool = true;
     const NONEMPTY: bool = C::MIN != 0;
     type Payload = V;
     type Value = V;

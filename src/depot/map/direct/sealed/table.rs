@@ -1,7 +1,7 @@
-use std::{marker, ops::ControlFlow, ptr};
+use std::{ops::ControlFlow, ptr};
 
 use crate::{
-    alloc::array,
+    alloc::{self, array},
     depot::{
         capacity,
         index::Stored,
@@ -9,7 +9,6 @@ use crate::{
             self,
             sealed::{Live, Selection},
         },
-        queue::links,
     },
 };
 
@@ -21,10 +20,11 @@ pub struct Table<K: crate::depot::raw::Key, V> {
 
 impl<K: crate::depot::raw::Key, V> Table<K, V> {
     /// Allocates and initializes one exact backing table.
-    pub fn try_new(capacity: capacity::Count) -> Result<Self, crate::alloc::Error> {
-        let block = array::raw::Block::try_new(capacity, capacity::Count::EMPTY)?
-            .repeat_with(direct::raw::Entry::vacant);
-        Ok(Self { block })
+    pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
+        let block = array::raw::Block::try_new(capacity, capacity::Count::EMPTY)?;
+        Ok(Self {
+            block: array::raw::Fill::new(block).blank(),
+        })
     }
 
     pub const fn capacity(&self) -> usize {
@@ -37,17 +37,6 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
 
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// # Safety
-    /// `index` is occupied in this exact table for the retained borrow.
-    pub(in crate::depot) unsafe fn value(&self, index: links::Index) -> &V {
-        unsafe {
-            self.block
-                .get_unchecked(index.get())
-                .value
-                .assume_init_ref()
-        }
     }
 
     /// # Safety
@@ -100,8 +89,9 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
         Some((key, ptr::NonNull::from(row)))
     }
 
-    pub fn key_at(&self, index: usize) -> Option<K> {
-        self.block.get(index)?.key()
+    pub fn occupied_at(&mut self, index: usize) -> Option<direct::Occupied<'_, K, V>> {
+        let (_, row) = self.entry_row(index)?;
+        Some(direct::Occupied { table: self, row })
     }
 
     /// Returns the raw address and complete identity of the admitted slot.
@@ -122,16 +112,10 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
         key: K,
     ) -> Selection<K, direct::Occupied<'_, K, V>, direct::raw::Vacant<'_, K, V>> {
         Ok(match self.select_row(key)? {
-            ControlFlow::Break(row) => ControlFlow::Break(direct::Occupied {
-                table: self,
-                row,
-                plane: marker::PhantomData,
-            }),
-            ControlFlow::Continue(_) => ControlFlow::Continue(direct::raw::Vacant {
-                table: self,
-                key,
-                plane: marker::PhantomData,
-            }),
+            ControlFlow::Break(row) => ControlFlow::Break(direct::Occupied { table: self, row }),
+            ControlFlow::Continue(_) => {
+                ControlFlow::Continue(direct::raw::Vacant { table: self, key })
+            }
         })
     }
 
@@ -166,7 +150,7 @@ impl<K: crate::depot::raw::Key, V> Table<K, V> {
         let (len, entries) = self.block.parts_mut();
         for entry in entries {
             if entry.key != K::VACANT {
-                *entry = direct::raw::Entry::vacant();
+                *entry = alloc::Blank::BLANK;
             }
         }
         *len = capacity::Count::EMPTY;

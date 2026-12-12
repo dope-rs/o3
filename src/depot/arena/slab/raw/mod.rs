@@ -6,7 +6,7 @@ use crate::depot::{
         key::{self, cycle, cycle::Policy},
     },
     capacity,
-    index::Unborrowed,
+    index::{Initialized, Unborrowed},
     queue::links,
 };
 use std::{marker, mem, mem::MaybeUninit, ops, pin::Pin, ptr};
@@ -14,14 +14,21 @@ mod core;
 mod entry;
 mod free;
 mod occupied;
+mod parked;
 mod position;
 mod slots;
 pub(in crate::depot) use core::Core;
 pub(in crate::depot) use entry::Entry;
 pub(in crate::depot::arena::slab) use free::Free;
 pub use occupied::Occupied;
+pub use parked::Parked;
 pub use position::Position;
 pub use slots::Slots;
+
+type Live<'a, T, Tag, const MAX: u32, M, const N: usize, P> = depot::raw::Proof<
+    (&'a mut slab::Store<T, Tag, MAX, N, M>, links::Index),
+    Initialized<P>,
+>;
 
 type Split<'a, T, Tag, const MAX: u32, const N: usize> = slab::Lookup<
     (
@@ -93,10 +100,10 @@ impl<
 impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
     Vacant<'a, T, Tag, MAX, M, N, ROOT>
 {
-    pub fn insert(mut self, value: T) -> key::Handle<Tag, MAX> {
-        self.uninit().write(value);
-        // SAFETY: this original reservation now holds the complete unborrowed value.
-        unsafe { self.entry.publish_key() }.0
+    pub fn insert(self, value: T) -> key::Handle<Tag, MAX> {
+        let key = key::Handle::new(self.entry.index().raw(), self.entry.generation());
+        self.entry.install::<false>(value);
+        key
     }
 
     pub fn uninit(&mut self) -> &mut mem::MaybeUninit<T> {
@@ -192,6 +199,20 @@ impl<'a, T, Tag, const MAX: u32> Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, 
         Self::new(unsafe { Free::take_head(&owner.core, head, index) })
     }
 }
+impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq>
+    Vacant<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>>
+where
+    cycle::Mode<RECYCLE>: Policy,
+{
+    /// # Safety
+    /// `index` is this unchanged owner's `next()`.
+    pub unsafe fn from_next(
+        owner: &'a mut slab::Store<T, Tag, MAX, 1, entries::Exclusive<RECYCLE, L>>,
+        index: links::Index,
+    ) -> Self {
+        Self::new(unsafe { Free::take_head(&owner.core, &owner.core.heads[0], index) })
+    }
+}
 impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
     Vacant<'a, T, Tag, MAX, entries::Exclusive, N, ROOT>
 {
@@ -231,7 +252,7 @@ where
         parts: key::Parts<MAX>,
     ) -> Option<Self> {
         let core = &owner.into_ref().get_ref().core;
-        let entry = Position::key(core, parts.index(), parts.generation())?;
+        let entry = Position::key(core, parts)?;
         Some(Self {
             entry: entry.take(),
             tag: marker::PhantomData,
