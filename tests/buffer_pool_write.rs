@@ -264,8 +264,10 @@ fn fills_in_place() {
 #[test]
 fn retains_beyond_pool() {
     use o3::buffer::{View, hold, storage::Shared};
+    use o3::mem::slot;
 
     Capacity(0).scope(|budget| {
+        let budget = budget.any();
         let scope;
         let retained = {
             let pool = pool::Pool::try_new(1, 16).expect("pool");
@@ -276,8 +278,13 @@ fn retains_beyond_pool() {
             let pointer = plan.as_slice().as_ptr();
             scope = Tracker::begin();
             let mut retained = MaybeUninit::<Shared<hold::Owner<'_>>>::uninit();
-            hold::raw::Retain::try_retain(plan, &budget, &mut retained).expect("independent edge");
-            let retained = unsafe { retained.assume_init() };
+            let retained = hold::raw::Retain::try_retain(
+                plan,
+                budget,
+                slot::Vacant::new(&mut retained),
+            )
+            .expect("independent edge")
+            .into_inner();
             assert_eq!(retained.as_ref().as_ptr(), pointer);
             retained
         };

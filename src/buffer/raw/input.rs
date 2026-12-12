@@ -68,7 +68,24 @@ impl<T: buffer::raw::Segment> Input<&mut T, ops::RangeTo<usize>> {
             proof: self.proof.end..end,
         });
     }
+
+    pub(super) fn try_split(self) -> Result<storage::NonEmpty<T>, rc::Error> {
+        let end = self.source.as_ref().len();
+        let tail = unsafe {
+            storage::raw::present(buffer::raw::Source::view(
+                &*self.source,
+                self.proof.end..end,
+            ))
+        }
+        .try_retain()?;
+        T::project(Input {
+            source: self.source,
+            proof: 0..self.proof.end,
+        });
+        Ok(tail)
+    }
 }
+
 
 impl<'a, R: buffer::raw::Source> Input<&'a mut R> {
     pub fn try_prefix<const MAX: u32>(

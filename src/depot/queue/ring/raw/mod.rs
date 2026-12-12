@@ -120,14 +120,12 @@ impl<'a, T> Front<'a, T> {
     }
 
     pub fn detach(self) -> slot::Occupied<'a, T> {
-        // SAFETY: unlinking transfers this initialized front into the occupied loan.
-        unsafe { self.into_uninit().assume_init() }
+        let queue = self.0;
+        unsafe { slot::raw::Adopt::occupied(queue.storage.unlink(&mut queue.state).cast::<T>()) }
     }
 
-    pub fn into_uninit(self) -> slot::raw::Vacant<'a, T> {
-        let queue = self.0;
-        // SAFETY: Front proves nonempty. The exclusive loan outlives the detached slot.
-        unsafe { slot::raw::Vacant::new(&mut *queue.storage.unlink(&mut queue.state)) }
+    pub fn into_uninit(self) -> slot::Vacant<'a, T> {
+        self.detach().into_uninit()
     }
 }
 
@@ -249,12 +247,13 @@ impl<T> Storage<T, Cell<u32>> {
         Some(value)
     }
 
-    pub(super) fn publish<const FRONT: bool>(lease: ring::Lease<'_, T>, value: T) {
-        let pool = lease.pool;
+    pub(super) fn publish(permit: ring::Permit<'_, T>, value: T) {
+        let pool = permit.pool;
         let mut state = pool.state.get();
         // SAFETY: this consumed reservation admits one write in the original pool.
-        unsafe { pool.storage.write::<FRONT>(&mut state, value) };
+        unsafe { pool.storage.write::<false>(&mut state, value) };
         pool.state.set(state);
+        mem::forget(permit);
     }
 
     pub(super) fn retire_pool(pool: &mut ring::Pool<T>) {

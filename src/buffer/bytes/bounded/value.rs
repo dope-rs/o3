@@ -1,6 +1,7 @@
 use std::{borrow::Borrow, mem::MaybeUninit, num::NonZero, ops};
 
 use crate::buffer::{Accounted, bytes};
+use hold::limits;
 use provided::account;
 
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
         storage::{provided, range},
         write::consume,
     },
-    mem::{self, rc},
+    mem::{self, rc, slot},
 };
 
 /// Value whose stable extent fits a signed 32-bit count.
@@ -47,12 +48,33 @@ impl<'a> TryFrom<&'a mut [MaybeUninit<u8>]> for Value<&'a mut [MaybeUninit<u8>]>
     }
 }
 
-impl<'d, L: provided::raw::Layout> provided::Mutable<'d>
-    for Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>
+impl<'d, B, L: provided::raw::Layout>
+    Value<provided::raw::Slice<B, provided::raw::Owner<'d, provided::raw::Open, L>>>
 {
+    pub fn bill<A: provided::raw::Bill>(
+        self,
+    ) -> Value<provided::raw::Slice<B, provided::raw::Owner<'d, A, L>>> {
+        Value(self.0.bill())
+    }
+}
+
+impl<'d, L: provided::raw::Layout>
+    Value<storage::Shared<provided::raw::Owner<'d, provided::raw::Open, L>>>
+{
+    pub fn bill<A: provided::raw::Bill>(
+        self,
+    ) -> Value<storage::Shared<provided::raw::Owner<'d, A, L>>> {
+        Value(self.0.bill())
+    }
+}
+
+impl<'d, A: provided::raw::Bill, L: provided::raw::Layout> provided::Mutable<'d>
+    for Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, L>>>
+{
+    type Payer = A::Payer;
     type Account = Value<Accounted<'d, L>>;
     type Prefix<'a>
-        = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
+        = Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, A, L>>>
     where
         Self: 'a;
 
@@ -67,11 +89,13 @@ impl<T: buffer::raw::Mutable> AsMut<[u8]> for Value<T> {
     }
 }
 
-impl<'d, L: provided::raw::Layout>
-    From<Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>>
-    for Value<storage::Shared<provided::raw::Owner<'d, L>>>
+impl<'d, A, L: provided::raw::Layout>
+    From<Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, L>>>>
+    for Value<storage::Shared<provided::raw::Owner<'d, A, L>>>
 {
-    fn from(bytes: Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, L>>>) -> Self {
+    fn from(
+        bytes: Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, L>>>,
+    ) -> Self {
         Value(bytes.0.into_shared())
     }
 }
@@ -123,21 +147,27 @@ impl<T: buffer::Residency> buffer::Residency for Value<T> {
     }
 }
 
-impl<'d, L: provided::raw::Layout> provided::Frozen<'d>
-    for Value<storage::Shared<provided::raw::Owner<'d, L>>>
+impl<'d, A: provided::raw::Bill, L: provided::raw::Layout> provided::Frozen<'d>
+    for Value<storage::Shared<provided::raw::Owner<'d, A, L>>>
 {
+    type Payer = A::Payer;
     type Account = Value<Accounted<'d, L>>;
 
-    fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
+    fn try_account(
+        &self,
+        budget: resident::Budget<'d, A::Payer>,
+    ) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
     }
 }
 
-impl<'d, L: provided::raw::Layout> Value<storage::Shared<provided::raw::Owner<'d, L>>> {
+impl<'d, A: provided::raw::Bill, L: provided::raw::Layout>
+    Value<storage::Shared<provided::raw::Owner<'d, A, L>>>
+{
     pub fn try_get(
         &self,
         range: ops::Range<usize>,
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d, A::Payer>,
     ) -> Result<Value<Accounted<'d, L>>, account::Error> {
         Ok(Value(self.0.try_get(range, budget)?))
     }
@@ -189,12 +219,14 @@ const _: () = {
 // SAFETY: this selected bounded slice copies its bytes without retaining a source edge.
 // Its original copy initializer writes the same destination once after successful admission.
 unsafe impl<'d> hold::raw::Retain<'d> for Value<&[u8]> {
-    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+    type Payer = resident::Any;
+
+    fn try_copy<'p, T: From<storage::Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        Ok(storage::Owned::try_copy(&view, budget, place)?)
+        budget: resident::Budget<'d>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        Ok(storage::Owned::try_copy(&view, budget, out)?)
     }
 }
 
@@ -204,37 +236,45 @@ unsafe impl<'d, O> hold::raw::Retain<'d> for Value<storage::Shared<O>>
 where
     storage::Shared<O>: hold::raw::Retain<'d>,
 {
-    fn try_copy<T: From<storage::Owned<resident::Budget<'d>>>>(
+    type Payer = <storage::Shared<O> as hold::raw::Retain<'d>>::Payer;
+
+    fn try_copy<'p, T: From<storage::Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        Ok(storage::Owned::try_copy(&view, budget, place)?)
+        budget: resident::Budget<'d, Self::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        Ok(storage::Owned::try_copy(&view, budget.any(), out)?)
     }
 
     fn try_retain<
+        'p,
         T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>,
+        B,
     >(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        hold::raw::Retain::try_retain(view.into_inner(), budget, place)
+        budget: resident::Budget<'d, Self::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        hold::raw::Retain::try_retain(view.into_inner(), budget, out)
     }
 
-    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
+    fn try_share<'p, T: From<storage::Shared<hold::Owner<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        hold::raw::Retain::try_share(view.into_inner(), budget, limit, place)
+        budget: resident::Budget<'d, Self::Payer>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<
+        ops::ControlFlow<slot::Vacant<'p, T, B>, slot::Occupied<'p, T, B>>,
+        mem::Rejected<slot::Vacant<'p, T, B>, hold::Error>,
+    > {
+        hold::raw::Retain::try_share(view.into_inner(), budget, limit, out)
     }
 }
 
-impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
-    for Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
+impl<'a, 'd, A: provided::raw::Bill, L: provided::raw::Layout> provided::Mutable<'d>
+    for Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, A, L>>>
 {
+    type Payer = A::Payer;
     type Account = Value<Accounted<'d, L>>;
     type Prefix<'b>
         = Self
@@ -246,53 +286,35 @@ impl<'a, 'd, L: provided::raw::Layout> provided::Mutable<'d>
     }
 }
 
-impl<'a, 'd, L: provided::raw::Layout> provided::Frozen<'d>
-    for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>
+impl<'a, 'd, A: provided::raw::Bill, L: provided::raw::Layout> provided::Frozen<'d>
+    for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, A, L>>>
 {
+    type Payer = A::Payer;
     type Account = Value<Accounted<'d, L>>;
 
-    fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
+    fn try_account(
+        &self,
+        budget: resident::Budget<'d, A::Payer>,
+    ) -> Result<Self::Account, account::Cause> {
         Ok(Value(self.0.try_account(budget)?))
     }
 }
 
 const _: () = {
-    assert!(
-        size_of::<
-            Value<provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static>>>,
-        >() == 3 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<
-            Option<
-                Value<
-                    provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static>>,
-                >,
-            >,
-        >() == 3 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<Value<provided::raw::Slice<&[u8], &'static provided::raw::Owner<'static>>>>()
-            == 3 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<
-            Result<
-                Value<
-                    provided::raw::Slice<&'static mut [u8], &'static provided::raw::Owner<'static>>,
-                >,
-                consume::Error,
-            >,
-        >() == 3 * size_of::<usize>()
-    );
+    type Prefix<'a, B> =
+        Value<provided::raw::Slice<B, &'a provided::raw::Owner<'a, provided::raw::Open>>>;
+    assert!(size_of::<Prefix<'_, &mut [u8]>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Option<Prefix<'_, &mut [u8]>>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Prefix<'_, &[u8]>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Result<Prefix<'_, &mut [u8]>, consume::Error>>() == 3 * size_of::<usize>());
 };
 
-impl<'a, 'd, L: provided::raw::Layout>
-    From<Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>>
-    for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>>
+impl<'a, 'd, A, L: provided::raw::Layout>
+    From<Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, A, L>>>>
+    for Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, A, L>>>
 {
     fn from(
-        prefix: Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>,
+        prefix: Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, A, L>>>,
     ) -> Self {
         Value(prefix.0.into())
     }
@@ -323,7 +345,8 @@ impl<'d, L: provided::raw::Layout> buffer::View<'_, Value<Accounted<'d, L>>> {
 
 const _: () = {
     assert!(
-        size_of::<buffer::View<'static, Value<storage::Shared<provided::raw::Owner<'static>>>>>()
-            == 3 * size_of::<usize>()
+        size_of::<
+            buffer::View<'_, Value<storage::Shared<provided::raw::Owner<'_, provided::raw::Open>>>>,
+        >() == 3 * size_of::<usize>()
     );
 };

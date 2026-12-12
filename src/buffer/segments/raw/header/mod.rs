@@ -14,12 +14,12 @@ use crate::{
         arena::linked::{self, fifo::ends},
         capacity,
     },
-    mem::{self, rc},
+    mem::{self, rc, slot},
 };
 use std::{alloc::Layout, mem::MaybeUninit, num::NonZero, ptr};
 
 mod totals;
-pub(super) use totals::{Descriptor, Logical, Totals};
+pub(super) use totals::{Descriptor, Logical, Measure, Total, Totals};
 
 pub(in crate::buffer::segments) enum Space {
     Nodes(capacity::Shortage),
@@ -157,51 +157,44 @@ impl<T, L> Header<T, L> {
 }
 
 impl<'d> Header<super::Run<'d>> {
-    /// # Safety
-    /// The destination is empty.
-    pub unsafe fn try_retain<S: hold::raw::Retain<'d> + ?Sized, E>(
+    pub fn try_retain<S: hold::raw::Retain<'d> + ?Sized, E>(
         &self,
         view: buffer::View<'_, S>,
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d, S::Payer>,
         choice: bool,
-        target: &mut super::Retained<'d>,
-    ) -> Result<(), E>
+    ) -> Result<super::Retained<'d>, E>
     where
         E: From<segments::Error> + From<hold::Error>,
     {
         if view.is_empty() {
-            return Ok(());
+            return Ok(super::Retained::new());
         }
         let node = linked::raw::Vacant::try_new(&self.nodes)
             .ok_or(segments::Error::SegmentCapacity(capacity::Shortage::ONE))?;
         let edge = self.try_hold().map_err(segments::Error::Retain)?;
         let mut owner = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
-        if choice {
-            S::try_retain(view, budget, &mut owner)?;
+        let out = slot::Vacant::new(&mut owner);
+        let owner = if choice {
+            S::try_retain(view, budget, out)?
         } else {
-            S::try_copy(view, budget, &mut owner)?;
-        }
-        let owner = unsafe { storage::raw::present(owner.assume_init()) };
+            S::try_copy(view, budget, out)?
+        };
+        let owner = unsafe { storage::raw::present(owner.into_inner()) };
         let index = unsafe { node.insert(owner).into_index() };
-        target.root.write(edge);
-        target.key = super::Key::single(index);
-        Ok(())
+        Ok(super::Retained::held(edge, super::Live::single(index)))
     }
 
-    /// # Safety
-    /// The destination is empty.
-    pub unsafe fn try_bound<C>(
+    pub fn try_bound<C>(
         &self,
         source: &queue::Slice<'_, C>,
         retain: &hold::Retention<C>,
         policy: hold::Policy,
-        target: &mut super::Retained<'d>,
-    ) -> Result<(), queue::RetainError>
+    ) -> Result<super::Retained<'d>, queue::RetainError>
     where
         C: buffer::raw::Segment + Into<storage::Shared<resident::State<'d>>>,
     {
         let Some(len) = NonZero::new(source.len()) else {
-            return Ok(());
+            return Ok(super::Retained::new());
         };
         let mut parts = source.fragments();
         // SAFETY: this cursor covers exactly the admitted nonempty source slice.
@@ -268,15 +261,13 @@ impl<'d> Header<super::Run<'d>> {
                     len,
                     resident,
                 };
-                super::Key::multi(unsafe {
+                super::Live::multi(unsafe {
                     row.insert(super::Descriptor { links, totals }).into_index()
                 })
             }
-            None => super::Key::single(links.head_raw()),
+            None => super::Live::single(links.head_raw()),
         };
-        target.root.write(edge);
-        target.key = selected;
-        Ok(())
+        Ok(super::Retained::held(edge, selected))
     }
 }
 
@@ -306,51 +297,6 @@ impl<T, L> Allocation<T, L> {
     }
 }
 
-impl<T, L: Copy> Header<T, L> {
-    pub(super) unsafe fn totals(&self, key: &super::Occupied) -> super::Totals<L>
-    where
-        super::Totals<L>: for<'a> From<&'a T>,
-    {
-        match *key {
-            super::Occupied::Single(index) => {
-                super::Totals::from(unsafe { self.nodes.value(index) })
-            }
-            super::Occupied::Multi(index) => unsafe { self.rows.value(index) }.totals,
-        }
-    }
-}
-impl Header<super::Run<'_>> {
-    /// # Safety
-    /// key is an unchanged live partition in this root.
-    pub unsafe fn len(&self, key: &super::Key) -> usize {
-        key.state().map_or(0, |key| unsafe { key.len(self) }.get())
-    }
-
-    /// # Safety
-    /// key is an unchanged live partition in this root.
-    pub unsafe fn count(&self, key: &super::Key) -> segments::Count {
-        match key.state() {
-            None => segments::Count::EMPTY,
-            Some(super::Occupied::Single(_)) => segments::Count::ONE,
-            Some(super::Occupied::Multi(index)) => {
-                segments::Count::new(unsafe { self.rows.value(index) }.totals.nodes.get())
-            }
-        }
-    }
-
-    /// # Safety
-    /// key is an unchanged live partition in this root for the returned borrow.
-    pub unsafe fn contiguous<'a>(&'a self, key: &'a super::Key) -> Option<&'a [u8]> {
-        match key.state() {
-            None => Some(&[]),
-            Some(super::Occupied::Single(index)) => {
-                Some(unsafe { self.nodes.value(index) }.as_ref())
-            }
-            Some(super::Occupied::Multi(_)) => None,
-        }
-    }
-}
-
 impl<T, L> Header<T, L> {
     /// # Safety
     /// The links own at least two live nodes in this root. The descriptor
@@ -360,7 +306,7 @@ impl<T, L> Header<T, L> {
         links: ends::Exclusive<linked::raw::Index>,
         totals: super::Totals<L>,
         row: Option<linked::raw::Index>,
-    ) -> super::Key {
+    ) -> super::Live {
         let value = super::Descriptor { links, totals };
         let index = match row {
             Some(index) => {
@@ -369,6 +315,6 @@ impl<T, L> Header<T, L> {
             }
             None => unsafe { linked::raw::Vacant::insert_one(&self.rows, value).into_index() },
         };
-        super::Key::multi(index)
+        super::Live::multi(index)
     }
 }

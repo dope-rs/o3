@@ -225,12 +225,12 @@ fn retains_capacity() {
     for expected in [1, 2] {
         let (value, lease) = pool.take_front().expect("publication order");
         assert_eq!(value, expected);
-        lease.release();
+        drop(lease);
     }
     let first = pool.try_reserve().expect("released first slot");
     let second = pool.try_reserve().expect("released second slot");
-    first.release();
-    second.release();
+    drop(first);
+    drop(second);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn rotates_reservations() {
         });
         while let Some((value, lease)) = pool.take_front() {
             assert_eq!(Some(value), model.pop_front());
-            lease.release();
+            drop(lease);
         }
         assert!(model.is_empty());
     }
@@ -273,13 +273,13 @@ fn releases_reservations() {
     let pool = ring::Pool::<()>::try_new(Count::new(1)).expect("zero-sized slot");
     for _ in 0..4096 {
         let lease = pool.try_reserve().expect("available reservation");
-        lease.release();
+        drop(lease);
     }
     let lease = pool.try_reserve().expect("retained reservation");
     assert!(pool.try_reserve().is_err());
     assert!(pool.is_empty());
-    lease.release();
-    pool.try_reserve().expect("released capacity").release();
+    drop(lease);
+    drop(pool.try_reserve().expect("released capacity"));
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn drops_queued_values_once() {
                     .push_back(Box::new(value));
             }
             let (value, lease) = pool.take_front().expect("detached value");
-            lease.release();
+            drop(lease);
             pool.try_reserve()
                 .expect("released slot")
                 .push_back(Box::new(4));

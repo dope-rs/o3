@@ -5,12 +5,14 @@ use crate::{
         segments::{Count, ranges},
         storage::{self, inline},
     },
+    alloc,
     depot::arena::linked,
-    mem::{self, Rejected},
+    mem::{self, rc},
 };
 use std::{
     convert::Infallible,
-    mem::{MaybeUninit, replace},
+    marker::PhantomData,
+    mem::ManuallyDrop,
     num::NonZero,
     ops::ControlFlow,
     ptr,
@@ -20,7 +22,7 @@ mod cut;
 mod data;
 mod header;
 mod iter;
-mod key;
+mod lane;
 mod part;
 mod view;
 pub use cursor::Cursor;
@@ -29,10 +31,10 @@ use cut::{Boundary, Selection, Split};
 pub use data::Data;
 pub use header::Header;
 pub(super) use header::Space;
-use header::{Descriptor, Logical, Totals};
+use header::{Descriptor, Logical, Measure, Total, Totals};
 pub use iter::Iter;
-pub use key::Key;
-use key::{Occupied, State};
+pub use lane::Lane;
+use lane::{Bound, Live, Occupied, State};
 pub use part::Part;
 use part::{Group, add_charge, charge_key, release_key};
 pub use view::View;
@@ -75,248 +77,184 @@ type Ranged<'d> = Header<Part<'d>, NonZero<u32>>;
 
 /// A segment partition which retains its pool only while it contains bytes.
 #[derive(Debug)]
-pub struct Retained<'d> {
-    root: MaybeUninit<mem::raw::Owner<Plain<'d>>>,
-    key: Key,
+pub struct Retained<'d, const IMPORT: bool = false> {
+    held: Option<Held<Run<'d>>>,
 }
 
-impl<'d> Retained<'d> {
+#[derive(Debug)]
+struct Held<T, L = ()> {
+    root: mem::raw::Owner<Header<T, L>>,
+    key: Live,
+}
+
+const _: () = assert!(size_of::<Held<Run<'static>>>() == 2 * size_of::<usize>());
+
+impl<T, L> Held<T, L> {
+    fn into_parts(self) -> (mem::raw::Owner<Header<T, L>>, Live) {
+        let held = ManuallyDrop::new(self);
+        unsafe { (ptr::read(&held.root), ptr::read(&held.key)) }
+    }
+}
+
+impl<T, L> Drop for Held<T, L> {
+    fn drop(&mut self) {
+        unsafe { self.key.decode().clear(&*self.root) };
+    }
+}
+
+impl<'d, const IMPORT: bool> Retained<'d, IMPORT> {
     pub const fn new() -> Self {
-        Self {
-            root: MaybeUninit::uninit(),
-            key: Key::EMPTY,
-        }
+        Self { held: None }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.key.is_empty()
-    }
-
-    fn pool(&self) -> Option<&Plain<'d>> {
-        if self.key.is_empty() {
-            None
-        } else {
-            // SAFETY: publishing the first key installs its edge in the same partition.
-            Some(unsafe { self.root.assume_init_ref() }.get())
-        }
+        self.held.is_none()
     }
 
     pub fn len(&self) -> usize {
-        match self.pool() {
-            Some(pool) => unsafe { pool.len(&self.key) },
+        match &self.held {
+            Some(held) => Bound::from(held).len().get(),
             None => 0,
         }
     }
 
     pub fn count(&self) -> Count {
-        match self.pool() {
-            Some(pool) => unsafe { pool.count(&self.key) },
+        match &self.held {
+            Some(held) => Bound::from(held).count(),
             None => Count::EMPTY,
         }
     }
 
     pub fn usage(&self) -> super::Plan {
-        let (segments, chains) = match self.key.state() {
+        let (segments, chains) = match &self.held {
             None => (0, 0),
-            Some(Occupied::Single(_)) => (1, 0),
-            Some(Occupied::Multi(index)) => {
-                // SAFETY: this key owns this live descriptor in the retained pool.
-                let pool = unsafe { self.root.assume_init_ref() }.get();
-                (
-                    unsafe { pool.rows.value(index) }.totals.nodes.get() as usize,
-                    1,
-                )
-            }
+            Some(held) => match held.key.decode() {
+                Occupied::Single(_) => (1, 0),
+                Occupied::Multi(index) => {
+                    // SAFETY: this key owns this live descriptor in the retained pool.
+                    let row = unsafe { held.root.rows.value(index) };
+                    (row.totals.nodes.get() as usize, 1)
+                }
+            },
         };
         super::Plan { segments, chains }
     }
 
     pub fn chunks(&self) -> Cursor<'_, 'd, Infallible> {
-        match self.pool() {
-            Some(pool) => unsafe { Cursor::from_key(pool, &self.key) },
+        match &self.held {
+            Some(held) => Cursor::plain(Bound::from(held)),
             None => Cursor::empty(),
         }
-    }
-
-    pub fn take(&mut self) -> Option<Data<'d, Infallible, Infallible>> {
-        if self.key.is_empty() {
-            return None;
-        }
-        let key = replace(&mut self.key, Key::EMPTY);
-        // SAFETY: the nonempty key and its edge transfer together exactly once.
-        Some(unsafe { key.into_data(self.root.assume_init_read()) })
-    }
-
-    /// # Safety
-    /// Both nonempty partitions belong to the same pool.
-    pub unsafe fn try_join(&mut self, source: &mut Self) -> Result<(), super::Error> {
-        let Some(right) = source.key.state() else {
-            return Ok(());
-        };
-        let Some(left) = self.key.state() else {
-            self.root.write(unsafe { source.root.assume_init_read() });
-            self.key = replace(&mut source.key, Key::EMPTY);
-            return Ok(());
-        };
-        unsafe {
-            let pool = self.root.assume_init_ref().get();
-            self.key.join(pool, left, right)?;
-            source.key = Key::EMPTY;
-            source.root.assume_init_drop();
-        }
-        Ok(())
     }
 
     pub fn copy_prefix<const CAP: usize, L: buffer::raw::Length>(
         &mut self,
         bytes: &mut inline::Bytes<CAP, L>,
     ) {
-        let Some(key) = self.key.state() else {
+        let Some(held) = &mut self.held else {
             return;
         };
-        // SAFETY: the live partition owns its original backing edge.
-        let root = unsafe { self.root.assume_init_ref() }.get();
-        let whole = unsafe { key.len(root) }.get();
-        let mut output = bytes.fit(whole);
-        let target = output.as_mut();
-        let Some(amount) = NonZero::new(target.len()) else {
-            return;
-        };
-        unsafe {
-            self.key
-                .retire(root, key, amount, whole, [target.as_mut_ptr()]);
-            if amount.get() == whole {
-                self.root.assume_init_drop();
-            }
+        if lane::Retirement::copy(held, bytes).is_break() {
+            drop(self.held.take().map(Held::into_parts));
         }
-        output.commit();
+    }
+}
+
+impl<'d> Retained<'d> {
+    fn held(root: mem::raw::Owner<Plain<'d>>, key: Live) -> Self {
+        Self {
+            held: Some(Held { root, key }),
+        }
+    }
+
+    pub fn take(&mut self) -> Option<Data<'d, Infallible, Infallible>> {
+        Some(Data {
+            state: State::Plain(self.held.take()?),
+        })
     }
 
     /// # Safety
-    /// Source and destination pools are distinct. A nonempty target retains its original pool.
-    pub unsafe fn try_move(
+    /// Both nonempty partitions belong to the same pool.
+    pub unsafe fn try_join(&mut self, source: &mut Self) -> Result<(), super::Error> {
+        let Some(right) = &source.held else {
+            return Ok(());
+        };
+        let Some(left) = &mut self.held else {
+            self.held = source.held.take();
+            return Ok(());
+        };
+        let total = Bound::from(&*left)
+            .totals()
+            .try_join(Bound::from(right).totals())?;
+        let (old, right) = (left.key.decode(), right.key.decode());
+        unsafe { right.append::<_, _, 0>(&*left.root, &mut left.key, Some(old), [], total) }?;
+        drop(source.held.take().map(Held::into_parts));
+        Ok(())
+    }
+
+    pub fn try_move(
         &mut self,
-        target: &mut Self,
-        first: &Plain<'d>,
+        target: &mut Retained<'d, true>,
+        first: &Inbox<'d>,
         limit: usize,
     ) -> Result<usize, super::Error> {
-        let Some(old) = self.key.state() else {
+        let Some(held) = &mut self.held else {
             return Ok(0);
         };
-        let source = unsafe { self.root.assume_init_ref().get() };
-        let whole = unsafe { old.len(source) }.get();
+        let whole = Bound::from(&*held).len().get();
         let Some(amount) = NonZero::new(limit.min(whole)) else {
             return Ok(0);
         };
         let prefix = (amount.get() < whole).then_some(amount);
-        let origin = (source, &mut self.key, old);
-        unsafe {
-            if target.key.is_empty() {
-                target
-                    .key
-                    .try_move::<1>(first, origin, prefix, [&mut target.root])?;
-            } else {
-                let pool = target.root.assume_init_ref().get();
-                target.key.try_move::<0>(pool, origin, prefix, [])?;
+        match &mut target.held {
+            Some(existing) => unsafe {
+                lane::try_move(lane::Existing::from(existing), held, prefix)
+            }?,
+            vacant @ None => {
+                let (root, key) =
+                    unsafe { lane::try_move(lane::Fresh(&first.0), held, prefix) }?;
+                *vacant = Some(Held { root, key });
             }
-            if prefix.is_none() {
-                self.root.assume_init_drop();
-            }
+        }
+        if prefix.is_none() {
+            drop(self.held.take().map(Held::into_parts));
         }
         Ok(amount.get())
     }
 }
 
-impl Default for Retained<'_> {
+impl<const IMPORT: bool> Default for Retained<'_, IMPORT> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Drop for Retained<'_> {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool() {
-            unsafe {
-                self.key.clear(pool);
-                self.root.assume_init_drop();
-            }
-        }
+const _: () = {
+    assert!(size_of::<Retained<'static>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Retained<'static, true>>() == 2 * size_of::<usize>());
+};
+
+pub struct Inbox<'d>(mem::raw::Owner<Plain<'d>>);
+
+impl<'d> Inbox<'d> {
+    pub fn try_new(plan: super::Plan) -> Result<Self, alloc::Error> {
+        Ok(Self(Plain::try_new(plan)?))
+    }
+
+    pub fn capacity(&self) -> super::Plan {
+        self.0.capacity()
+    }
+
+    pub fn try_open(&self) -> Result<Lane<'d, mem::raw::Owner<Plain<'d>>, true>, rc::Error> {
+        Ok(Lane {
+            root: self.0.try_clone()?,
+            live: None,
+            life: PhantomData,
+        })
     }
 }
 
-/// One exclusively owned partition of a borrowed segment pool.
-pub struct Partition<'pool, 'd> {
-    root: &'pool Plain<'d>,
-    key: Key,
-}
-
-impl<'pool, 'd> Partition<'pool, 'd> {
-    pub fn new(root: &'pool Plain<'d>) -> Self {
-        Self {
-            root,
-            key: Key::EMPTY,
-        }
-    }
-
-    pub fn count(&self) -> Count {
-        unsafe { self.root.count(&self.key) }
-    }
-
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        unsafe { self.root.contiguous(&self.key) }
-    }
-
-    pub fn len(&self) -> usize {
-        unsafe { self.root.len(&self.key) }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.key.is_empty()
-    }
-
-    pub fn chunks(&self) -> Cursor<'_, 'd, Infallible> {
-        unsafe { Cursor::from_key(self.root, &self.key) }
-    }
-
-    pub fn try_push(&mut self, owner: Run<'d>) -> Result<(), Rejected<Run<'d>, super::Error>> {
-        unsafe { self.key.try_insert(self.root, owner) }
-    }
-
-    /// Reuses the last input slot when the replacement is nonempty.
-    pub fn try_replace(
-        &mut self,
-        owner: Option<Run<'d>>,
-    ) -> Result<(), Rejected<Run<'d>, super::Error>> {
-        let Some(owner) = owner else {
-            unsafe { replace(&mut self.key, Key::EMPTY).clear(self.root) };
-            return Ok(());
-        };
-        match self.key.state() {
-            None => return self.try_push(owner),
-            Some(Occupied::Single(index)) => unsafe { *self.root.nodes.value_ptr(index) = owner },
-            Some(Occupied::Multi(index)) => {
-                let row = unsafe { linked::raw::Live::detached(&self.root.rows, index) };
-                let mut head = row.get().links.head_raw();
-                let tail = row.get().links.tail_raw();
-                while head != tail {
-                    let node = unsafe { linked::raw::Live::detached(&self.root.nodes, head) };
-                    head = unsafe { self.root.nodes.next(head) };
-                    drop(node);
-                }
-                unsafe { *self.root.nodes.value_ptr(tail) = owner };
-                self.key = Key::single(tail);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Partition<'_, '_> {
-    fn drop(&mut self) {
-        // SAFETY: the original pool outlives the sole key and its last byte loan.
-        unsafe { self.key.clear(self.root) };
-    }
-}
+const _: () = assert!(size_of::<Inbox<'static>>() == size_of::<usize>());
 
 pub enum Progress {
     Input,
@@ -359,21 +297,21 @@ impl Progress {
                             len
                         }
                         State::Ranges { owner, .. } => owner.len.get(),
-                        State::Plain { root, key } => match unsafe { key.occupied() } {
+                        State::Plain(Held { root, key }) => match key.decode() {
                             Occupied::Single(index) => {
-                                let owner = unsafe { root.get().nodes.take::<_, true>(index) };
+                                let owner = unsafe { root.nodes.take::<_, true>(index) };
                                 let original = unsafe { ptr::read(root) };
                                 unsafe { ptr::write(input, None) };
                                 drop(original);
                                 return Ok(ControlFlow::Break(owner.into_storage()));
                             }
                             Occupied::Multi(index) => {
-                                unsafe { root.get().rows.value(index) }.totals.len.get()
+                                unsafe { root.rows.value(index) }.totals.len.get()
                             }
                         },
-                        State::Ranged { root, key, .. } => match unsafe { key.occupied() } {
+                        State::Ranged(Held { root, key }, _) => match key.decode() {
                             Occupied::Single(index) => {
-                                let metadata = unsafe { &*ptr::from_ref(root.get()) };
+                                let metadata = unsafe { &*ptr::from_ref(&**root) };
                                 match unsafe { &mut *metadata.nodes.value_ptr(index) } {
                                     Part::Contiguous(owner) => {
                                         let owner = unsafe { ptr::read(owner) };
@@ -392,7 +330,7 @@ impl Progress {
                                 }
                             }
                             Occupied::Multi(index) => {
-                                unsafe { root.get().rows.value(index) }.totals.len.get()
+                                unsafe { root.rows.value(index) }.totals.len.get()
                             }
                         },
                     };

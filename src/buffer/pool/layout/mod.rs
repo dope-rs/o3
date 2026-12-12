@@ -71,21 +71,6 @@ impl Layout {
         num::NonZero::<usize>::MIN.saturating_add(header + cells)
     }
 
-    /// Builds a dynamic layout from compile-time dimensions.
-    #[must_use]
-    pub const fn constant<const SLOTS: usize, const CAPACITY: usize>() -> Self {
-        const {
-            match Self::new(SLOTS, CAPACITY) {
-                Ok(layout) => layout,
-                Err(_) => panic!("layout"),
-            }
-        }
-    }
-
-    const fn assert_valid<const SLOTS: usize, const CAPACITY: usize>() {
-        assert!(Self::new(SLOTS, CAPACITY).is_ok(), "layout");
-    }
-
     pub const fn slots(self) -> u32 {
         self.slots
     }
@@ -107,8 +92,8 @@ impl Tally {
 }
 
 impl<const SLOTS: usize, const CAPACITY: usize> From<fixed::Fixed<SLOTS, CAPACITY>> for Layout {
-    fn from(fixed::Fixed(()): fixed::Fixed<SLOTS, CAPACITY>) -> Self {
-        Self::constant::<SLOTS, CAPACITY>()
+    fn from(_: fixed::Fixed<SLOTS, CAPACITY>) -> Self {
+        fixed::Fixed::<SLOTS, CAPACITY>::LAYOUT
     }
 }
 
@@ -116,7 +101,7 @@ impl<const CAPACITY: usize> From<width::Width<CAPACITY>> for Layout {
     fn from(width::Width(slots): width::Width<CAPACITY>) -> Self {
         Self {
             slots,
-            capacity: num::NonZero::<u32>::MIN.saturating_add(CAPACITY as u32 - 1),
+            capacity: fixed::Fixed::<0, CAPACITY>::LAYOUT.capacity,
         }
     }
 }
@@ -150,6 +135,7 @@ const _: () = {
     assert!(
         size_of::<owners::Header>() as u128 + cells <= alloc::raw::Layout::<owners::Header>::MAX
     );
+    assert!(Layout::new(1, u32::MAX as usize).is_ok());
     assert!(size_of::<Layout>() == size_of::<u64>());
     assert!(size_of::<Tally>() == 3 * size_of::<u32>());
     assert!(size_of::<Result<Layout, pool::LayoutError>>() == 16);
@@ -172,7 +158,6 @@ impl NonEmpty {
     }
 
     pub(in crate::buffer::pool) fn new(capacity: num::NonZero<u32>) -> Self {
-        const { Layout::assert_valid::<1, { u32::MAX as usize }>() };
         Self {
             slots: num::NonZero::<u32>::MIN,
             capacity,

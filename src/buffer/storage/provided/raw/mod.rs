@@ -1,14 +1,16 @@
 use crate::{
     alloc::{self, tail},
-    base::cell::region,
-    buffer::{self, resident, storage::provided::view},
+    buffer::{
+        self, resident,
+        storage::provided::{sealed, view},
+    },
     mem::{self, Rejected, slot},
 };
 use std::{
     cell, marker,
-    mem::{ManuallyDrop, MaybeUninit, align_of, needs_drop, offset_of, size_of},
+    mem::{ManuallyDrop, MaybeUninit, needs_drop, offset_of, size_of},
     num::NonZeroU32,
-    pin, ptr,
+    ptr,
     slice::Iter,
 };
 
@@ -17,13 +19,35 @@ mod layout;
 mod owner;
 mod slice;
 
-use crate::buffer::storage::provided::Loan;
+use crate::buffer::storage::provided::{Loan, Sealed};
 pub use layout::Layout;
 pub use owner::Owner;
 pub use slice::Slice;
 
-use domain::{Data, Phase};
-pub(super) use domain::{Domain, Entry};
+use domain::Phase;
+pub(super) use domain::{Data, Domain, Entry};
+
+#[derive(Debug)]
+pub enum Open {}
+
+#[derive(Debug)]
+pub struct Paid<P>(marker::PhantomData<P>);
+
+pub trait Bill: Sealed {
+    type Payer;
+}
+
+impl Sealed for Open {}
+
+impl<P: resident::Payer> Sealed for Paid<P> {}
+
+impl Bill for Open {
+    type Payer = Open;
+}
+
+impl<P: resident::Payer> Bill for Paid<P> {
+    type Payer = P;
+}
 
 type Link<L> = ptr::NonNull<Entry<L>>;
 struct Node<'d, L: Layout, const READY: bool> {
@@ -39,14 +63,8 @@ pub struct Arena<T, C = (), L: Layout = cell::Cell<u32>> {
     entries: tail::raw::Block<InactiveHeader<C, L>, MaybeUninit<Slot<T, L>>, NonZeroU32>,
 }
 
-#[repr(C)]
-struct Header<C, S> {
-    state: S,
-    context: C,
-}
-
-type InactiveHeader<C, L> = Header<C, MaybeUninit<State<L>>>;
-type ActiveHeader<C, L> = Header<C, State<L>>;
+type InactiveHeader<C, L> = sealed::Header<C, MaybeUninit<State<L>>>;
+type ActiveHeader<C, L> = sealed::Header<C, State<L>>;
 
 pub struct Scope<'d, T, L: Layout> {
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
@@ -77,64 +95,13 @@ impl<T, C, L: Layout> Arena<T, C, L> {
     pub fn capacity(&self) -> NonZeroU32 {
         self.entries.extent()
     }
-    fn scope_in<S, R>(
-        &mut self,
-        state: pin::Pin<&mut S>,
-        resident: L::Shared,
-        run: impl for<'d> FnOnce(
-            region::Token<region::Identity<'d>>,
-            Root<'d, T, C, L>,
-            pin::Pin<&'d mut S>,
-        ) -> R,
-    ) -> R {
-        let mut input = (self, state);
-        region::Token::scope_pinned(pin::Pin::new(&mut input), |token, input| {
-            let (arena, state) = input.get_mut();
-            // SAFETY: the complete generative call borrows this inactive allocation;
-            // the hidden scope reclaims every issued capability before it returns.
-            let root = unsafe { arena.prepare(arena.capacity().get(), resident) };
-            let scope = root.scope();
-            let result = run(token, root, state.as_mut());
-            for _item in scope {}
-            result
-        })
-    }
 
     /// # Safety
     /// Retain this inactive arena until all issued access ends and the scope is fully consumed.
     /// Fixed `resident` equals this context's admitted ceiling; budgets outlive reclamation.
     unsafe fn prepare<'d>(&'d mut self, limit: u32, resident: L::Shared) -> Root<'d, T, C, L> {
-        const {
-            assert!(size_of::<InactiveHeader<C, L>>() == size_of::<ActiveHeader<C, L>>());
-            assert!(align_of::<InactiveHeader<C, L>>() == align_of::<ActiveHeader<C, L>>());
-            assert!(
-                offset_of!(InactiveHeader<C, L>, context)
-                    == offset_of!(ActiveHeader<C, L>, context)
-            );
-        }
-        let capacity = self.entries.extent();
-        let pointer = tail::raw::View::new(&self.entries).as_ptr();
-        let (header, values) = self.entries.parts_mut();
-        let mut free = None;
-        for slot in values.iter_mut() {
-            let entry = ptr::NonNull::from(slot).cast::<Entry<L>>();
-            // SAFETY: this generation exclusively initializes each complete slot;
-            // its item remains in UnsafeCell<MaybeUninit<T>> until insertion.
-            unsafe {
-                entry
-                    .as_ptr()
-                    .write(Entry::new(pointer.cast(), MaybeUninit::new(Data { free })))
-            };
-            free = Some(entry);
-        }
-        header.state.write(State {
-            domain: Domain::new(resident, limit, capacity),
-            free: cell::Cell::new(free),
-        });
         Root {
-            // SAFETY: every Entry is initialized; the remaining Slot fields admit
-            // uninitialized bytes. This allocation retains its exact active layout.
-            view: unsafe { tail::raw::View::from_raw(pointer) },
+            view: sealed::State::activate(&mut self.entries, resident, limit),
             slots: marker::PhantomData,
         }
     }
@@ -143,7 +110,7 @@ impl<T, C, L: Layout> Arena<T, C, L> {
 impl<T, C, L: Layout> Allocation<T, C, L> {
     pub fn initialize(self, context: C) -> Arena<T, C, L> {
         Arena {
-            entries: self.memory.init(Header {
+            entries: self.memory.init(sealed::Header {
                 state: MaybeUninit::uninit(),
                 context,
             }),
@@ -174,18 +141,6 @@ impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
         for _item in root.scope() {}
     }
 
-    pub fn scope<S, R>(
-        &mut self,
-        state: pin::Pin<&mut S>,
-        run: impl for<'d> FnOnce(
-            region::Token<region::Identity<'d>>,
-            Root<'d, T, C, ()>,
-            pin::Pin<&'d mut S>,
-        ) -> R,
-    ) -> R {
-        let resident = self.context().resident();
-        self.scope_in(state, resident, run)
-    }
 }
 
 impl<'d, T, L: Layout> Iterator for Scope<'d, T, L> {
@@ -218,34 +173,9 @@ impl<T, C> Arena<T, C> {
         let root = unsafe { self.prepare(self.capacity().get(), ()) };
         (root, root.scope())
     }
-
-    pub fn scope<S, R>(
-        &mut self,
-        state: pin::Pin<&mut S>,
-        run: impl for<'d> FnOnce(
-            region::Token<region::Identity<'d>>,
-            Root<'d, T, C>,
-            pin::Pin<&'d mut S>,
-        ) -> R,
-    ) -> R {
-        self.scope_in(state, (), run)
-    }
 }
 
-#[repr(C, align(8))]
-struct Slot<T, L: Layout> {
-    entry: Entry<L>,
-    item: cell::UnsafeCell<MaybeUninit<T>>,
-}
-
-impl<T, L: Layout> Slot<T, L> {
-    /// # Safety
-    /// The caller exclusively owns the initialized item after all projections end.
-    unsafe fn occupied(&self) -> slot::Occupied<'_, T> {
-        // SAFETY: the slot retains this item at its final address for the exclusive loan.
-        unsafe { slot::raw::Vacant::new(&mut *self.item.get()).assume_init() }
-    }
-}
+type Slot<T, L> = sealed::Slot<L, cell::UnsafeCell<MaybeUninit<T>>>;
 
 /// Borrowed access to the exact active header and slot layout.
 #[repr(transparent)]
@@ -286,10 +216,11 @@ impl<'d, T, C, L: Layout> Root<'d, T, C, L> {
         let slot = unsafe { head.cast::<Slot<T, L>>().as_ref() };
         // SAFETY: the detached slot owns its item after every external and account edge ended.
         let value = unsafe { slot.occupied() }.into_inner();
-        state.push_free(Empty {
+        Empty {
             entry: head,
             scope: marker::PhantomData,
-        });
+        }
+        .free(state);
         Some(value)
     }
     pub fn has_returned(&self) -> bool {
@@ -319,29 +250,25 @@ impl<'d, T, C> Root<'d, T, C, ()> {
     }
 }
 
-/// Free slots and fixed extent belong to the inactive-item arena.
-#[repr(C)]
-struct State<L: Layout> {
-    domain: Domain<L>,
-    free: cell::Cell<Option<Link<L>>>,
+type State<L> = sealed::State<L, cell::Cell<Option<Link<L>>>>;
+
+impl<L: Layout> sealed::Chain<L> for cell::Cell<Option<Link<L>>> {
+    fn link(&mut self, entry: Link<L>) -> MaybeUninit<Data<L>> {
+        MaybeUninit::new(Data {
+            free: self.replace(Some(entry)),
+        })
+    }
 }
 
-impl<L: Layout> State<L> {
-    fn push_free(&self, node: Empty<'_, L>) {
+impl<L: Layout> Node<'_, L, false> {
+    fn free(self, state: &State<L>) {
         // SAFETY: this affine vacancy retains its exact detached slot.
-        unsafe { node.entry.as_ref() }
+        unsafe { self.entry.as_ref() }
             .data
             .set(MaybeUninit::new(Data {
-                free: self.free.get(),
+                free: state.free.get(),
             }));
-        self.free.set(Some(node.entry));
-    }
-
-    /// # Safety
-    /// This domain is the first field of the original owning item arena.
-    unsafe fn from_domain<'d>(domain: ptr::NonNull<Domain<L>>) -> &'d Self {
-        // SAFETY: this pointer retains the original header allocation and State is its first field.
-        unsafe { domain.cast::<Self>().as_ref() }
+        state.free.set(Some(self.entry));
     }
 }
 
@@ -355,10 +282,12 @@ pub struct Vacant<'d, T, L: Layout = cell::Cell<u32>, C: Copy = ()> {
 impl<T, L: Layout, C: Copy> Drop for Vacant<'_, T, L, C> {
     fn drop(&mut self) {
         // SAFETY: this typed vacancy originates in the owning item arena.
-        unsafe { State::from_domain(self.slot.entry.domain) }.push_free(Empty {
+        let state = unsafe { self.slot.entry.domain.cast::<State<L>>().as_ref() };
+        Empty {
             entry: ptr::NonNull::from(self.slot).cast(),
             scope: marker::PhantomData,
-        });
+        }
+        .free(state);
     }
 }
 
@@ -366,7 +295,7 @@ impl<'d, T, L: Layout, C: Copy> Vacant<'d, T, L, C> {
     fn publish(self, view: buffer::raw::Projection<'d, '_>) -> Loan<'d, L> {
         let slot = ManuallyDrop::new(self).slot;
         // SAFETY: consuming this initialized vacancy transfers its sole external edge.
-        unsafe { Slice::publish(&slot.entry, view.into_inner()) }
+        unsafe { Slice::publish(slot, view.into_inner()) }
     }
 }
 
@@ -430,11 +359,6 @@ pub struct Registration<'d, L: Layout = cell::Cell<u32>> {
 }
 
 impl<'d, L: Layout> Registration<'d, L> {
-    pub(in crate::buffer) fn payer(owner: &mem::raw::Owner<Self>) -> resident::Budget<'d> {
-        // SAFETY: this live owner retains the original entry allocation and budget for its generation.
-        unsafe { owner.as_ptr().cast::<Entry<L>>().as_ref().payer() }
-    }
-
     pub(in crate::buffer) fn resident(owner: &mem::raw::Owner<Self>) -> usize {
         // SAFETY: this live owner retains the original entry and its admitted resident ceiling.
         unsafe { owner.as_ptr().cast::<Entry<L>>().as_ref().capacity() as usize }

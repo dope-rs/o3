@@ -23,8 +23,22 @@ impl<const CAPACITY: usize> Capacity<CAPACITY> {
     pub(in crate::buffer) fn overwrite<M>(
         out: &mut Span<owners::Plain<Width<CAPACITY>>, M>,
     ) -> Spare<'_, 0, mem::MaybeUninit<u32>, Self> {
-        // SAFETY: the width admission fixes the size of every slot in this backing.
-        unsafe { replacement(out, Self) }
+        let pointer = buffer::raw::Exclusive::as_mut_ptr(out);
+        let len = buffer::raw::Exclusive::len_mut(out);
+        *len = 0;
+        // SAFETY: the exclusive owner lends its stable allocation and disjoint count.
+        let (pointer, target) = unsafe {
+            (
+                ptr::NonNull::new_unchecked(pointer),
+                &mut *ptr::from_mut(len).cast(),
+            )
+        };
+        Spare {
+            capacity: Self,
+            pointer,
+            target,
+            len: 0,
+        }
     }
 }
 
@@ -35,10 +49,7 @@ impl<const CAPACITY: usize> Borrow<u32> for Capacity<CAPACITY> {
 }
 
 impl<'a> Spare<'a> {
-    /// # Safety
-    /// `spare` is this live owner's exclusive unpublished suffix for `'a`;
-    /// `target` counts its initialized prefix and their total length fits `u32`.
-    pub unsafe fn from_parts(spare: &'a mut [mem::MaybeUninit<u8>], target: &'a mut u32) -> Self {
+    pub fn from_parts(spare: &'a mut [mem::MaybeUninit<u8>], target: &'a mut u32) -> Self {
         Self {
             capacity: spare.len() as u32,
             pointer: ptr::NonNull::from(spare).cast(),
@@ -77,29 +88,6 @@ impl<'a, C: Borrow<u32>> Spare<'a, 0, mem::MaybeUninit<u32>, C> {
     }
 }
 
-/// # Safety
-/// `capacity` is the total capacity of this exact exclusive owner.
-unsafe fn replacement<C: Borrow<u32>>(
-    out: &mut impl buffer::raw::Exclusive,
-    capacity: C,
-) -> Spare<'_, 0, mem::MaybeUninit<u32>, C> {
-    let pointer = out.as_mut_ptr();
-    let len = out.len_mut();
-    *len = 0;
-    // SAFETY: the exclusive owner lends its stable allocation and disjoint count.
-    let (pointer, target) = unsafe {
-        (
-            ptr::NonNull::new_unchecked(pointer),
-            &mut *ptr::from_mut(len).cast(),
-        )
-    };
-    Spare {
-        capacity,
-        pointer,
-        target,
-        len: 0,
-    }
-}
 
 impl<'a> Spare<'a, 0, bounded::Value<Vec<u8>>> {
     /// # Safety
@@ -143,7 +131,7 @@ impl<const N: usize, T, C: Borrow<u32>> Spare<'_, N, T, C> {
     }
 
     /// # Safety
-    /// Advance the count only over initialized bytes within the returned suffix.
+    /// Preserve previously initialized backing and advance the count only over initialized bytes within the returned suffix.
     pub unsafe fn spare_parts(&mut self) -> (&mut u32, &mut [mem::MaybeUninit<u8>]) {
         buffer::raw::Exclusive::spare_parts(self)
     }

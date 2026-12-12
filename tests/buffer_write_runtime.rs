@@ -186,22 +186,22 @@ fn lent_progress() {
 }
 
 #[test]
-fn rejects_incomplete_head() {
+fn stages_room() {
     let mut bytes = [MaybeUninit::uninit(); 10];
     let mut parent = write::raw::Slice::uninit(&mut bytes);
     parent.write_byte(b'p').expect("existing prefix");
-    assert!(matches!(parent.try_split(3, usize::MAX), Err(error)
-        if { let (required, room) = error.into_parts(); (required.get(), room) == (usize::MAX, 6) }));
-    let mut split = parent.try_split(3, 4).expect("partition");
-    split.body().write_slice(b"bc").expect("body first");
-    assert_eq!(split.body().into_mut(), b"bc");
-    assert!(matches!(split.try_commit(), Err(error)
-        if { let (expected, actual) = error.into_parts(); (expected.get(), actual) == (3, 0) }));
+    assert!(matches!(parent.try_stage(usize::MAX), Err(error)
+        if { let (required, room) = error.into_parts(); (required.get(), room) == (usize::MAX, 9) }));
+    {
+        let mut split = parent.try_stage(4).expect("partition");
+        split.body().write_slice(b"bc").expect("body first");
+        assert_eq!(split.body().into_mut(), b"bc");
+    }
     assert_eq!(parent.len(), 1);
 
-    let mut split = parent.try_split(0, 4).expect("retry partition");
+    let mut split = parent.try_stage(4).expect("retry partition");
     split.body().write_slice(b"de").expect("body only");
-    split.try_commit().expect("contiguous prefix");
+    split.commit();
     assert_eq!(parent.into_mut(), b"pde");
 }
 

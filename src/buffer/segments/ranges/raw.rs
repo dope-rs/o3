@@ -73,7 +73,7 @@ impl<'d> Header<'d> {
 
 impl<'d> Owned<'d> {
     pub fn source(&self) -> &storage::Shared<resident::State<'d>> {
-        self.owner.get().source()
+        self.owner.source()
     }
 
     pub fn into_owner(self) -> mem::raw::Owner<Header<'d>> {
@@ -113,10 +113,6 @@ impl<'d> Owned<'d> {
         unsafe { NonZero::new_unchecked(self.end - self.first) }
     }
 
-    pub(in crate::buffer::segments) fn resident(&self) -> usize {
-        buffer::Residency::resident(&self.owner.get().source)
-    }
-
     pub(in crate::buffer::segments) unsafe fn span(&self, index: u32) -> (u32, u32) {
         // SAFETY: this edge retains the original header and its immutable tail.
         let view: tail::raw::View<'_, Header<'d>, (u32, u32)> =
@@ -136,7 +132,6 @@ impl<'d> Owned<'d> {
         // SAFETY: each clipped range remains within this same immutable source.
         unsafe {
             self.owner
-                .get()
                 .source
                 .as_ref()
                 .get_unchecked(start as usize..end as usize)
@@ -261,6 +256,12 @@ impl<'a, const RUNS: bool> Iterator for Iter<'a, '_, RUNS> {
         } else {
             (len, Some(len))
         }
+    }
+}
+
+impl buffer::Residency for Owned<'_> {
+    fn resident(&self) -> usize {
+        self.owner.source.resident()
     }
 }
 

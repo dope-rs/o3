@@ -1,9 +1,16 @@
-use std::num::NonZero;
-
-use crate::depot::{self, queue::links};
+use crate::depot::queue::{links, tagged};
 
 mod hook;
 pub use hook::Hook;
+
+// SAFETY: Domain retains the immutable count consumed by its allocation.
+unsafe impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count>
+    crate::alloc::raw::Extent for tagged::Domain<H, C, L>
+{
+    fn len(&self) -> usize {
+        self.capacity().count().get()
+    }
+}
 
 /// # Safety
 /// Default is empty; every projection retains this lane's original first/last cells.
@@ -15,23 +22,6 @@ pub unsafe trait Head: Default {
     fn adjacent<const FRONT: bool>(&self) -> Option<links::Index>;
     /// Returns this lane's original Chain when it owns a tail.
     fn tail(&self) -> Option<&links::raw::Chain>;
-
-    /// # Safety
-    /// This is the represented head in the exclusively held root. Removal
-    /// retains payload destruction in that owner.
-    unsafe fn pop_front<S: depot::raw::TagStore<Head = Self>>(
-        &self,
-        store: &S,
-        endpoint: NonZero<u32>,
-    ) -> Option<links::Index>
-    where
-        Self: Sized,
-    {
-        let index = self.first()?;
-        let hook = unsafe { store.hook(index) };
-        unsafe { hook.unlink_head(store, endpoint, self, index) };
-        Some(index)
-    }
 
     /// # Safety
     /// The caller preserves this lane's reciprocal first-node relation.

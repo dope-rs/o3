@@ -1,5 +1,8 @@
-use crate::{buffer, mem::credit};
-use std::{mem, num, ops};
+use crate::{
+    buffer,
+    mem::{credit, slot},
+};
+use std::{num, ops};
 
 use storage::alloc;
 
@@ -89,31 +92,29 @@ const _: () = assert!(size_of::<Owned<()>>() == 2 * size_of::<usize>());
 
 /// Unique bytes charged to one resident domain.
 impl<'d> Owned<resident::Budget<'d>> {
-    pub fn try_copy<T: From<Self>>(
+    pub fn try_copy<'p, T: From<Self>, B>(
         source: &impl bounded::Source,
-        budget: &resident::Budget<'d>,
-        place: &mut mem::MaybeUninit<T>,
-    ) -> Result<(), alloc::Error<credit::Error>> {
+        budget: resident::Budget<'d>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, alloc::Error<credit::Error>> {
         let owner = match buffer::raw::Slices::from_source(source) {
-            Some(source) => source.try_init(*budget)?.into_owned(),
+            Some(source) => source.try_init(budget)?.into_owned(),
             None => Self::EMPTY,
         };
-        place.write(T::from(owner));
-        Ok(())
+        Ok(out.insert(T::from(owner)))
     }
 
-    pub fn try_slice<T: From<Self>>(
-        budget: &resident::Budget<'d>,
+    pub fn try_slice<'p, T: From<Self>, B>(
+        budget: resident::Budget<'d>,
         bytes: &[u8],
-        place: &mut mem::MaybeUninit<T>,
-    ) -> Result<(), resident::AllocError> {
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, resident::AllocError> {
         let owner =
             match buffer::raw::Slices::try_new([bytes]).map_err(resident::AllocError::Capacity)? {
-                Some(source) => source.try_init(*budget)?.into_owned(),
+                Some(source) => source.try_init(budget)?.into_owned(),
                 None => Self::EMPTY,
             };
-        place.write(T::from(owner));
-        Ok(())
+        Ok(out.insert(T::from(owner)))
     }
 
     pub fn try_charge(charge: resident::Charge<'d>) -> Result<Self, storage::AllocError> {
@@ -124,12 +125,12 @@ impl<'d> Owned<resident::Budget<'d>> {
     }
 
     pub fn try_allocate(
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         capacity: usize,
     ) -> Result<Self, storage::AllocError<credit::Error>> {
         let heap = admit(capacity)
             .map_err(storage::AllocError::Capacity)?
-            .map(|capacity| buffer::raw::Heap::try_new(*budget, capacity))
+            .map(|capacity| buffer::raw::Heap::try_new(budget, capacity))
             .transpose()?;
         Ok(Self {
             allocation: heap,
@@ -141,11 +142,11 @@ impl<'d> Owned<resident::Budget<'d>> {
     /// `seed` is used only without an allocation; growth retains the original domain.
     pub fn try_reserve(
         &mut self,
-        seed: &resident::Budget<'d>,
+        seed: resident::Budget<'d>,
         target: usize,
     ) -> Result<(), storage::AllocError<credit::Error>> {
         if let Some(target) = admit(target).map_err(storage::AllocError::Capacity)? {
-            grow(&mut self.allocation, *seed, target)?;
+            grow(&mut self.allocation, seed, target)?;
         }
         Ok(())
     }

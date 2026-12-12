@@ -15,79 +15,78 @@ unsafe fn grow_fresh<S, T: From<S>, L, K, const FRONT: bool>(
 ) -> Result<(), assembly::Error> {
     let current = if FRONT { counts.1 } else { counts.0 };
     let fresh = rejected.reserve::<T, K>(current.get(), total.nodes)?;
-    let output = unsafe { &*ptr::from_ref(fresh.get()) };
+    let output = unsafe { &*ptr::from_ref(&*fresh) };
+    let root = &mut target.held.root;
     let (mut first, last) = if FRONT {
         (
             unsafe { super::move_owner(output, origin, right, counts.1) },
-            unsafe { super::move_owner::<T, T, K, K>(output, target.root, &target.held, counts.0) },
+            unsafe { super::move_owner::<T, T, K, K>(output, root, &target.state, counts.0) },
         )
     } else {
         (
-            unsafe { super::move_owner::<T, T, K, K>(output, target.root, &target.held, counts.0) },
+            unsafe { super::move_owner::<T, T, K, K>(output, root, &target.state, counts.0) },
             unsafe { super::move_owner(output, origin, right, counts.1) },
         )
     };
     unsafe { first.append_chain(&output.nodes, last) };
-    *target.key = unsafe { output.publish(first, total, None) };
-    unsafe { ptr::write(target.root, fresh) };
+    target.held.key = unsafe { output.publish(first, total, None) };
+    unsafe { ptr::write(&mut target.held.root, fresh) };
     Ok(())
 }
 
 struct Chain<'a, T, L> {
-    root: &'a mut mem::raw::Owner<segments::raw::Header<T, L>>,
-    key: &'a mut segments::raw::Key,
-    held: segments::raw::Occupied,
+    held: &'a mut segments::raw::Held<T, L>,
+    state: segments::raw::Occupied,
 }
-impl<'a, T, L: Copy> Chain<'a, T, L> {
-    unsafe fn new(
-        root: &'a mut mem::raw::Owner<segments::raw::Header<T, L>>,
-        key: &'a mut segments::raw::Key,
-    ) -> Self {
-        let held = unsafe { key.occupied() };
-        Self { root, key, held }
+
+impl<'a, T, L> From<&'a mut segments::raw::Held<T, L>> for Chain<'a, T, L> {
+    fn from(held: &'a mut segments::raw::Held<T, L>) -> Self {
+        let state = held.key.decode();
+        Self { held, state }
     }
+}
+
+impl<T, L: Copy> Chain<'_, T, L> {
     unsafe fn absorb<const N: usize, const FRONT: bool>(
         &mut self,
         other: &mut Self,
         extra: [capacity::Count; N],
         total: segments::raw::Totals<L>,
     ) -> Result<(), segments::raw::Space> {
-        let pool = unsafe { &*ptr::from_ref(self.root.get()) };
+        let pool = unsafe { &*ptr::from_ref(&*self.held.root) };
         unsafe {
             super::try_existing::<_, _, _, _, N, FRONT>(
                 pool,
-                self.key,
-                other.root,
-                &self.held,
-                &other.held,
+                &mut self.held.key,
+                &mut other.held.root,
+                &self.state,
+                &other.state,
                 extra,
                 total,
             )
         }?;
         if FRONT {
-            unsafe { ptr::write(other.root, ptr::read(self.root)) };
-            *other.key = unsafe { ptr::read(self.key) };
+            unsafe { ptr::write(&mut *other.held, ptr::read(&*self.held)) };
         }
         Ok(())
     }
 }
+
 pub(in crate::buffer::segments::raw) unsafe fn grow_pair<T, L: segments::raw::Logical>(
-    lroot: &mut mem::raw::Owner<segments::raw::Header<T, L>>,
-    lk: &mut segments::raw::Key,
-    rroot: &mut mem::raw::Owner<segments::raw::Header<T, L>>,
-    rk: &mut segments::raw::Key,
+    left: &mut segments::raw::Held<T, L>,
+    right: &mut segments::raw::Held<T, L>,
 ) -> Result<(), assembly::Error>
 where
     segments::raw::Totals<L>: for<'a> From<&'a T>,
 {
-    let mut left = unsafe { Chain::new(lroot, lk) };
-    let mut right = unsafe { Chain::new(rroot, rk) };
-    let prior = unsafe { left.root.get().totals(&left.held) };
-    let added = unsafe { right.root.get().totals(&right.held) };
+    let prior = segments::raw::Bound::from(&*left).totals();
+    let added = segments::raw::Bound::from(&*right).totals();
+    let mut left = Chain::from(left);
+    let mut right = Chain::from(right);
     let total = prior.try_join(added).map_err(assembly::Error::Total)?;
     let room_l = [capacity::Count::new(added.nodes.get())];
     let room_r = [capacity::Count::new(prior.nodes.get())];
-    let result = if ptr::eq(left.root.get(), right.root.get()) {
+    let result = if ptr::eq(&*left.held.root, &*right.held.root) {
         unsafe { left.absorb::<0, false>(&mut right, [], total) }
     } else if prior.nodes < added.nodes {
         unsafe { right.absorb::<1, true>(&mut left, room_r, total) }
@@ -100,8 +99,8 @@ where
     unsafe {
         grow_fresh::<_, _, _, _, false>(
             &mut left,
-            right.root,
-            &right.held,
+            &mut right.held.root,
+            &right.state,
             (prior.nodes, added.nodes),
             total,
             rejected,
@@ -110,15 +109,14 @@ where
 }
 
 pub(in crate::buffer::segments::raw) unsafe fn grow_converted<'d, const FRONT: bool>(
-    root: &mut mem::raw::Owner<segments::raw::Ranged<'d>>,
-    target: &mut segments::raw::Key,
-    origin: &mut mem::raw::Owner<segments::raw::Plain<'d>>,
-    incoming: &segments::raw::Key,
+    target: &mut segments::raw::Held<segments::raw::Part<'d>, NonZero<u32>>,
+    origin: &mut segments::raw::Held<segments::raw::Run<'d>>,
 ) -> Result<(), assembly::Error> {
-    let mut left = unsafe { Chain::new(root, target) };
-    let right = unsafe { incoming.occupied() };
-    let prior = unsafe { left.root.get().totals(&left.held) };
-    let added = segments::raw::Totals::<NonZero<u32>>::from(unsafe { origin.get().totals(&right) });
+    let right = segments::raw::Bound::from(&*origin);
+    let added = segments::raw::Totals::<NonZero<u32>>::from(right.totals());
+    let right = right.state;
+    let prior = segments::raw::Bound::from(&*target).totals();
+    let mut left = Chain::from(target);
     let total = if FRONT {
         added.try_join(prior)
     } else {
@@ -126,13 +124,13 @@ pub(in crate::buffer::segments::raw) unsafe fn grow_converted<'d, const FRONT: b
     }
     .map_err(assembly::Error::Total)?;
     let counts = (prior.nodes, added.nodes);
-    let output = unsafe { &*ptr::from_ref(left.root.get()) };
+    let output = unsafe { &*ptr::from_ref(&*left.held.root) };
     let rejected = match unsafe {
         super::try_existing::<_, _, _, _, 1, FRONT>(
             output,
-            left.key,
-            origin,
-            &left.held,
+            &mut left.held.key,
+            &mut origin.root,
+            &left.state,
             &right,
             [capacity::Count::new(counts.1.get())],
             total,
@@ -141,7 +139,9 @@ pub(in crate::buffer::segments::raw) unsafe fn grow_converted<'d, const FRONT: b
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    unsafe { grow_fresh::<_, _, _, _, FRONT>(&mut left, origin, &right, counts, total, rejected) }
+    unsafe {
+        grow_fresh::<_, _, _, _, FRONT>(&mut left, &mut origin.root, &right, counts, total, rejected)
+    }
 }
 
 pub(in crate::buffer::segments::raw) unsafe fn grow_inline<
@@ -150,35 +150,56 @@ pub(in crate::buffer::segments::raw) unsafe fn grow_inline<
     L: segments::raw::Logical,
     const FRONT: bool,
 >(
-    root: &mut mem::raw::Owner<segments::raw::Header<T, L>>,
-    key: &mut segments::raw::Key,
+    held: &mut segments::raw::Held<T, L>,
     value: &mut S,
 ) -> Result<(), assembly::Error>
 where
     segments::raw::Totals<L>: for<'a> From<&'a T> + for<'a> From<&'a S>,
 {
-    let old = unsafe { key.occupied() };
-    let input = unsafe { &*ptr::from_ref(root.get()) };
-    let prior = unsafe { input.totals(&old) };
-    let added = segments::raw::Totals::from(&*value);
-    let total = if FRONT {
-        added.try_join(prior)
-    } else {
-        prior.try_join(added)
+    let input = unsafe { &*ptr::from_ref(&*held.root) };
+    match held.key.decode() {
+        segments::raw::Occupied::Single(index) => unsafe {
+            grow_place::<_, _, _, _, FRONT>(super::Single::new(index, input), held, value)
+        },
+        segments::raw::Occupied::Multi(index) => unsafe {
+            grow_place::<_, _, _, _, FRONT>(super::Multi::new(index, input), held, value)
+        },
     }
-    .map_err(assembly::Error::Total)?;
-    let before = prior.nodes;
-    let rejected =
-        match unsafe { super::append_one::<_, _, _, FRONT>(input, key, &old, value, total) } {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
+}
+
+unsafe fn grow_place<
+    P: super::Place<T, L>,
+    S,
+    T: From<S>,
+    L: segments::raw::Logical,
+    const FRONT: bool,
+>(
+    place: P,
+    held: &mut segments::raw::Held<T, L>,
+    value: &mut S,
+) -> Result<(), assembly::Error>
+where
+    segments::raw::Totals<L>: for<'a> From<&'a T> + for<'a> From<&'a S>,
+{
+    let old = place.state();
+    let added = segments::raw::Totals::from(&*value);
+    let super::Short {
+        space,
+        before,
+        total,
+    } = match unsafe { place.push::<S, FRONT>(&mut held.key, value, added) }
+        .map_err(assembly::Error::Total)?
+    {
+        Ok(()) => return Ok(()),
+        Err(short) => short,
+    };
     let current = if FRONT { 1 } else { before.get() };
-    let fresh = rejected.reserve::<T, L>(current, total.nodes)?;
-    let output = unsafe { &*ptr::from_ref(fresh.get()) };
-    *key =
-        unsafe { promote_inline::<T, S, T, L, L, FRONT>(output, root, &old, before, value, total) };
-    unsafe { ptr::write(root, fresh) };
+    let fresh = space.reserve::<T, L>(current, total.nodes)?;
+    let output = unsafe { &*ptr::from_ref(&*fresh) };
+    held.key = unsafe {
+        promote_inline::<T, S, T, L, L, FRONT>(output, &mut held.root, &old, before, value, total)
+    };
+    unsafe { ptr::write(&mut held.root, fresh) };
     Ok(())
 }
 
@@ -196,7 +217,7 @@ pub(in crate::buffer::segments::raw) unsafe fn promote_inline<
     count: NonZero<u32>,
     value: *mut V,
     total: segments::raw::Totals<K>,
-) -> segments::raw::Key {
+) -> segments::raw::Live {
     let (mut first, last) = if FRONT {
         (unsafe { super::insert_one(output, value) }, unsafe {
             super::move_owner(output, origin, old, count)

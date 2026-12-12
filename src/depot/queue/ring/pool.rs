@@ -21,7 +21,7 @@ impl<T> Pool<T> {
         })
     }
 
-    pub fn try_reserve(&self) -> Result<ring::Lease<'_, T>, ring::Full> {
+    pub fn try_reserve(&self) -> Result<ring::Permit<'_, T>, ring::Full> {
         let free = self.storage.free();
         let current = free.get();
         if current == 0 {
@@ -30,11 +30,11 @@ impl<T> Pool<T> {
             });
         }
         free.set(current - 1);
-        Ok(ring::Lease { pool: self })
+        Ok(ring::Permit { pool: self })
     }
 
-    pub fn take_front(&self) -> Option<(T, ring::Lease<'_, T>)> {
-        Some((ring::raw::Storage::take(self)?, ring::Lease { pool: self }))
+    pub fn take_front(&self) -> Option<(T, ring::Permit<'_, T>)> {
+        Some((ring::raw::Storage::take(self)?, ring::Permit { pool: self }))
     }
 
     pub fn len(&self) -> usize {

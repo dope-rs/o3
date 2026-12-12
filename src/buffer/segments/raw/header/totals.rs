@@ -20,33 +20,101 @@ pub(in crate::buffer::segments::raw) struct Totals<L = ()> {
     pub(in crate::buffer::segments::raw) resident: usize,
 }
 
-impl From<Totals<NonZero<u32>>> for NonZero<usize> {
-    fn from(totals: Totals<NonZero<u32>>) -> Self {
-        totals.len
+pub(in crate::buffer::segments::raw) trait Measure: buffer::Residency {
+    fn extent(&self) -> (NonZero<usize>, NonZero<u32>);
+
+    fn nodes(&self) -> NonZero<u32> {
+        NonZero::<u32>::MIN
     }
 }
 
-impl From<Totals<NonZero<u32>>> for NonZero<u32> {
-    fn from(totals: Totals<NonZero<u32>>) -> Self {
-        totals.logical
+pub(in crate::buffer::segments::raw) trait Total {
+    fn of(source: &impl Measure) -> Self;
+}
+
+impl Total for NonZero<usize> {
+    fn of(source: &impl Measure) -> Self {
+        source.extent().0
     }
 }
 
-impl From<Totals<NonZero<u32>>> for usize {
-    fn from(totals: Totals<NonZero<u32>>) -> Self {
-        totals.resident
+impl Total for NonZero<u32> {
+    fn of(source: &impl Measure) -> Self {
+        source.extent().1
     }
 }
 
-impl From<Totals<NonZero<u32>>> for (NonZero<u32>, NonZero<u32>) {
-    fn from(totals: Totals<NonZero<u32>>) -> Self {
-        (totals.logical, totals.nodes)
+impl Total for usize {
+    fn of(source: &impl Measure) -> Self {
+        source.resident()
     }
 }
 
-impl From<Totals<NonZero<u32>>> for (usize, NonZero<u32>, NonZero<u32>) {
-    fn from(totals: Totals<NonZero<u32>>) -> Self {
-        (totals.resident, totals.logical, totals.nodes)
+impl Total for (NonZero<u32>, NonZero<u32>) {
+    fn of(source: &impl Measure) -> Self {
+        (source.extent().1, source.nodes())
+    }
+}
+
+impl Total for (usize, NonZero<u32>, NonZero<u32>) {
+    fn of(source: &impl Measure) -> Self {
+        (source.resident(), source.extent().1, source.nodes())
+    }
+}
+
+impl Total for Totals<NonZero<u32>> {
+    fn of(source: &impl Measure) -> Self {
+        let (len, logical) = source.extent();
+        Self {
+            nodes: source.nodes(),
+            logical,
+            len,
+            resident: source.resident(),
+        }
+    }
+}
+
+impl<L> buffer::Residency for Totals<L> {
+    fn resident(&self) -> usize {
+        self.resident
+    }
+}
+
+impl Measure for Totals<NonZero<u32>> {
+    fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
+        (self.len, self.logical)
+    }
+
+    fn nodes(&self) -> NonZero<u32> {
+        self.nodes
+    }
+}
+
+impl Measure for Totals {
+    fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
+        (self.len, self.nodes)
+    }
+
+    fn nodes(&self) -> NonZero<u32> {
+        self.nodes
+    }
+}
+
+impl Measure for segments::raw::Run<'_> {
+    fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
+        (self.len(), NonZero::<u32>::MIN)
+    }
+}
+
+impl Measure for ranges::raw::Owned<'_> {
+    fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
+        (self.len, self.count())
+    }
+}
+
+impl<M: Measure> From<&M> for Totals<NonZero<u32>> {
+    fn from(source: &M) -> Self {
+        Total::of(source)
     }
 }
 
@@ -84,16 +152,6 @@ impl Logical for NonZero<u32> {
     unsafe fn remaining(self, removed: Self) -> Self {
         // SAFETY: at least one logical span remains in the partition.
         unsafe { NonZero::new_unchecked(self.get() - removed.get()) }
-    }
-}
-impl From<&segments::raw::Part<'_>> for Totals<NonZero<u32>> {
-    fn from(part: &segments::raw::Part<'_>) -> Self {
-        Self {
-            nodes: NonZero::<u32>::MIN,
-            logical: part.count(),
-            len: part.len(),
-            resident: part.resident(),
-        }
     }
 }
 impl From<Totals<()>> for Totals<NonZero<u32>> {
@@ -171,22 +229,5 @@ impl From<&segments::raw::Run<'_>> for Totals<()> {
             len: owner.len(),
             resident: buffer::Residency::resident(owner),
         }
-    }
-}
-
-impl From<&ranges::raw::Owned<'_>> for Totals<NonZero<u32>> {
-    fn from(owner: &ranges::raw::Owned<'_>) -> Self {
-        Self {
-            nodes: NonZero::<u32>::MIN,
-            logical: owner.count(),
-            len: owner.len,
-            resident: owner.resident(),
-        }
-    }
-}
-
-impl From<&segments::raw::Run<'_>> for Totals<NonZero<u32>> {
-    fn from(owner: &segments::raw::Run<'_>) -> Self {
-        Totals::<()>::from(owner).into()
     }
 }

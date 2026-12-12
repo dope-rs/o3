@@ -1,4 +1,5 @@
-use std::mem;
+use crate::buffer::resident;
+use std::{mem, ops::ControlFlow};
 
 /// Resident byte limit proven by an exact capacity calculation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +38,19 @@ impl Bound {
         match self.0.checked_mul(right) {
             Some(bytes) => Ok(Self(bytes)),
             None => Err(Error::Multiply { left: self, right }),
+        }
+    }
+}
+
+impl resident::Admission for Bound {
+    type Declined = ();
+
+    fn check(&self, budget: resident::Budget<'_>, extra: usize) -> ControlFlow<()> {
+        let used = budget.resident();
+        if used > self.0 || extra > self.0 - used {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 }

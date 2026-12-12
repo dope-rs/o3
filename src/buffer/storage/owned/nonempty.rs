@@ -162,6 +162,10 @@ impl<T: buffer::raw::Segment> NonEmpty<T> {
     ) -> Option<buffer::raw::Input<&mut T, ops::RangeTo<usize>>> {
         buffer::raw::strict_prefix(&mut self.0, amount)
     }
+
+    pub fn try_split(&mut self, limit: NonZero<usize>) -> Result<Option<Self>, rc::Error> {
+        T::try_split(&mut self.0, limit.get())
+    }
 }
 
 impl From<NonEmpty<storage::Shared>> for NonEmpty<storage::Shared<resident::State<'_>>> {

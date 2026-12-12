@@ -30,57 +30,49 @@ pub(super) fn headroom<'a>(framing: &'a mut borrowed::Framing<'_, '_>) -> &'a mu
 
 pub(in crate::buffer::pool) fn into_shared<K: buffer::raw::Backing, M, S>(
     span: Span<K, M, S>,
-    start: usize,
 ) -> storage::Shared<Option<owners::Edge<K, M>>> {
-    let Some(len) = NonZero::new(span.len().saturating_sub(start)) else {
+    if span.is_empty() {
         return storage::Shared::empty(None);
-    };
+    }
     // SAFETY: a nonempty suffix lies entirely within this consumed span's initialized prefix.
-    unsafe { into_nonempty(span, start, len) }
+    unsafe { into_nonempty(span) }
 }
 
 /// # Safety
-/// `start..start + len` is initialized within the consumed span's retained
-/// capacity, with no conflicting live loans. The span owns the range's slot edge.
+/// The consumed span's initialized prefix is nonempty.
 pub(in crate::buffer) unsafe fn into_nonempty<K: crate::buffer::raw::Backing, M, S>(
     span: Span<K, M, S>,
-    start: usize,
-    len: NonZero<usize>,
 ) -> storage::Shared<Option<owners::Edge<K, M>>> {
-    // SAFETY: the consumed span retains this exact nonempty in-bounds range.
-    let data = unsafe { span.slots.data(span.key).add(start) };
-    // SAFETY: pool allocation data is non-null.
-    let data = unsafe { ptr::NonNull::new_unchecked(data) };
+    let len = span.len();
+    let data = owners::raw::Ptr::data(&span);
     let edge = Some(owners::Edge::from(span));
     // SAFETY: edge retains the exact live slot containing this initialized
     // range and is installed atomically with its extent.
-    unsafe { storage::raw::Extent::new(data, len.get()).bind(edge) }
+    unsafe { storage::raw::Extent::new(data, len).bind(edge) }
 }
 
 /// # Safety
-/// The admitted, disjoint source occupies exactly `added` bytes at `start`, after an initialized prefix.
-unsafe fn write_at<K: buffer::raw::Backing, M, S, I: buffer::raw::Transfer + ?Sized>(
+/// The admitted, disjoint source occupies exactly its length at `start`, after an initialized prefix.
+unsafe fn write_at<K: buffer::raw::Backing, M, S, I: owners::Known + ?Sized>(
     span: &mut Span<K, M, S>,
     start: usize,
     src: &I,
-    added: usize,
 ) -> *mut u8 {
     // SAFETY: the admitted range belongs to this live slot.
-    let target = unsafe { span.slots.data(span.key).add(start) };
+    let target = unsafe { owners::raw::Ptr::data(span).add(start) }.as_ptr();
     // SAFETY: the unchanged source fits in the disjoint slot range.
     unsafe { src.copy_to(target) };
-    span.len = (start + added) as u32;
+    span.len = (start + src.len()) as u32;
     target
 }
 
-pub(in crate::buffer::pool) fn commit<I: buffer::raw::Transfer, L, M>(
-    append: pool::Append<'_, I, L, M>,
-) where
+pub(in crate::buffer::pool) fn commit<I: owners::Known, L, M>(append: pool::Append<'_, I, L, M>)
+where
     owners::Plain<L>: buffer::raw::Backing,
 {
     let span = append.target;
     // SAFETY: Append owns the checked destination and the measured source together.
-    unsafe { write_at(span, span.len(), append.input.input(), append.input.len()) };
+    unsafe { write_at(span, span.len(), &append.input) };
 }
 
 pub(in crate::buffer::pool) fn fill<
@@ -99,7 +91,7 @@ pub(in crate::buffer::pool) fn fill<
     // SAFETY: the static transition admits MAX bytes and every later write
     // starts strictly after this newly initialized, exclusively lent region.
     let bytes = unsafe {
-        let data = write_at(span, span.len(), src, src.len());
+        let data = write_at(span, span.len(), src);
         slice::from_raw_parts_mut(data, src.len())
     };
     (
@@ -125,7 +117,7 @@ where
         let len = cursor.len();
         let span = &mut cursor.lease;
         // SAFETY: this plain cursor exclusively owns the initialized span.
-        unsafe { move_tail(span.slots.data(span.key), &mut cursor.head, len) };
+        unsafe { move_tail(owners::raw::Ptr::data(span).as_ptr(), &mut cursor.head, len) };
         span.len = len as u32;
     }
 }
@@ -139,10 +131,10 @@ pub(in crate::buffer) unsafe fn advance_tail<const CAP: usize, const MAX: usize,
 ) -> buffer::raw::Chunk<'_, MAX> {
     const { assert!(CAP <= MAX) }
     cursor.head += used as u32;
-    let data = cursor.lease.slots.data(cursor.lease.key);
+    let data = owners::raw::Ptr::data(&cursor.lease);
     // SAFETY: the exact remaining initialized suffix stays in the original slot.
     unsafe {
-        let bytes = slice::from_raw_parts(data.add(cursor.head as usize), left.get());
+        let bytes = slice::from_raw_parts(data.add(cursor.head as usize).as_ptr(), left.get());
         buffer::raw::Chunk::new(bytes)
     }
 }
@@ -173,10 +165,10 @@ where
     }
 }
 
-pub(in crate::buffer) fn try_extend<'d, I: buffer::raw::Transfer>(
+pub(in crate::buffer) fn try_extend<'d, I: owners::Known>(
     (span, head): (&mut Span<owners::Resident<'d>>, &mut u32),
     slab: Option<&pool::Pool<state::Uninit, owners::Resident<'d>>>,
-    input: &owners::Measured<I>,
+    input: &I,
 ) -> Result<(), Cause> {
     let added = input.len();
     let cap = span.capacity().get() as usize;
@@ -184,46 +176,44 @@ pub(in crate::buffer) fn try_extend<'d, I: buffer::raw::Transfer>(
     if let Err(tail) = Error::check(added, cap - start) {
         start -= *head as usize;
         Error::check(added, cap - start).map_err(Cause::Capacity)?;
-        if !crate::mem::raw::Edge::is_unique(span.slots.slot(span.key)) {
+        if !crate::mem::raw::Edge::is_unique(owners::raw::Ptr::entry(span)) {
             let slab = slab.ok_or(Cause::Shared(tail))?;
             let next = slab.acquire().ok_or(Cause::Rotation(tail))?;
             // SAFETY: the original span retains the initialized suffix.
             let bytes = unsafe { span.as_slice().get_unchecked(*head as usize..) };
-            let next = copy_in(next, (bytes, input.input()), start + added);
+            let next = copy_in(next, (bytes, input));
             *head = 0;
             *span = next;
             return Ok(());
         }
         // SAFETY: the unique slot permits moving the live suffix over its prefix.
-        unsafe { move_tail(span.slots.data(span.key), head, start) };
+        unsafe { move_tail(owners::raw::Ptr::data(span).as_ptr(), head, start) };
     }
     // SAFETY: admission covers the available suffix after any unique compaction.
-    unsafe { write_at(span, start, input.input(), added) };
+    unsafe { write_at(span, start, input) };
     Ok(())
 }
 
-pub(in crate::buffer::pool) fn copy_in<K: buffer::raw::Backing, M, S, I: buffer::raw::Transfer>(
+pub(in crate::buffer::pool) fn copy_in<K: buffer::raw::Backing, M, S, I: owners::Known>(
     mut span: Span<K, M, S>,
     src: I,
-    len: usize,
 ) -> Span<K, M, S> {
     // SAFETY: fresh-slot admission covers the complete source.
-    unsafe { write_at(&mut span, 0, &src, len) };
+    unsafe { write_at(&mut span, 0, &src) };
     span
 }
 
 pub(in crate::buffer::pool) fn release<K: buffer::raw::Backing, M, S>(span: &mut Span<K, M, S>) {
     // SAFETY: Span::drop transfers this exact live slot edge once.
-    unsafe { owners::raw::Slot::release(span.slots.ptr(span.key), span.slots, span.key) };
+    unsafe { owners::raw::Slot::release(owners::raw::Ptr::place(span), span.slots, span.key) };
 }
 
 pub(super) fn try_groups(
     plan: pool::Layout,
     first: Option<pool::NonEmpty>,
 ) -> Result<pool::Growing, alloc::Exhausted> {
-    let groups = array::Plan::from(pool::Growing::count(plan, first))
-        .try_allocate(())?
-        .repeat_with(|| cell::Cell::new(mem::MaybeUninit::uninit()));
+    let groups = array::Plan::from(pool::Growing::count(plan, first)).try_allocate(())?;
+    let groups = array::raw::Fill::new(groups).blank();
     let pool = pool::Growing {
         groups,
         plan,

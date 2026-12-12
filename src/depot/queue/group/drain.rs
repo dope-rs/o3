@@ -1,7 +1,10 @@
 use crate::{
     depot::{
         array::Index,
-        queue::group::{self, sealed::trees},
+        queue::group::{
+            self,
+            sealed::{self, trees},
+        },
     },
     mem::slot,
 };
@@ -53,14 +56,14 @@ impl<V, const LANES: usize> Drop for Drain<'_, V, LANES> {
 
 impl<'a, V, const LANES: usize> Item<'a, '_, V, LANES> {
     pub fn get(&self) -> &V {
-        &self.entry.bind(&self.drain.ledger.entries).value
+        &self.entry.bind(&self.drain.ledger.entries).0
     }
 
     pub fn remove(self) -> slot::Occupied<'a, V> {
         let drain = self.drain;
         let mut slot = self.entry.bind(&mut drain.ledger.entries).detach();
-        let next = slot.as_mut().owner_next.take();
-        let value = group::raw::take(slot);
+        let next = slot.as_mut().1.next.take();
+        let value = sealed::take(slot);
         drain
             .ledger
             .map
@@ -71,7 +74,23 @@ impl<'a, V, const LANES: usize> Item<'a, '_, V, LANES> {
     }
 }
 
+#[must_use = "dropping a clear discards the rows it still owns"]
+pub struct Clear<'a, V>(group::Rows<'a, V>);
+
+impl<'a, V> Clear<'a, V> {
+    pub fn new(ledger: &'a mut group::Ledger<V, 1>) -> Self {
+        ledger.map.clear();
+        ledger.lane_lengths = [0];
+        Self(ledger.entries.drain(Index::at::<0>()))
+    }
+
+    pub fn next_entry(&mut self) -> Option<slot::Occupied<'_, V>> {
+        Some(self.0.next_entry()?.split().0)
+    }
+}
+
 const _: () = {
+    assert!(size_of::<Clear<'static, u64>>() == 2 * size_of::<usize>());
     assert!(size_of::<Drain<'static, u64, 2>>() == 3 * size_of::<usize>());
     assert!(size_of::<Item<'static, 'static, u64, 2>>() == 2 * size_of::<usize>());
 };

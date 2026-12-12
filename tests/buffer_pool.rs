@@ -137,7 +137,7 @@ fn grows_to_plan_limit() {
 #[test]
 fn leases_survive_pool_drop() {
     let total = Tracker::begin();
-    let pool = Growing::try_new(Layout::constant::<64, 8>()).expect("bounded pool");
+    let pool = Growing::try_new(Fixed::<64, 8>::LAYOUT).expect("bounded pool");
     let mut leases: [pool::Span; 64] =
         array::from_fn(|_| pool.try_acquire().expect("allocation").expect("slot"));
     let owner = Tracker::begin();
@@ -268,7 +268,7 @@ fn rechecks_reentry() {
 
     REENTRANT.with_borrow_mut(|owner| {
         let (growing, observed) =
-            Reentrant::on_alloc(|| pool::Growing::try_new(pool::Layout::constant::<2, 8>()));
+            Reentrant::on_alloc(|| pool::Growing::try_new(Fixed::<2, 8>::LAYOUT));
         assert!(matches!(
             observed,
             Err(common::buffer::pool::Error::Borrow(_))

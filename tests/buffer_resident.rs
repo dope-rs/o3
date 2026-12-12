@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{mem, num, pin::Pin};
+use std::{mem, num};
 
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
@@ -17,13 +17,15 @@ use o3::{
         storage,
         write::{Commit, Sink as _, SpareExt as _},
     },
+    mem::slot,
 };
 
 #[test]
 fn slices_use_one_alloc() {
     Capacity(6).scope(|budget| {
+        let budget = budget.any();
         let (exact, allocs) =
-            Tracker::measure(|| resident::Exact::try_slices(&budget, [&b"pre"[..], &[], b"tag"]));
+            Tracker::measure(|| resident::Exact::try_slices(budget, [&b"pre"[..], &[], b"tag"]));
         let exact = exact.expect("six-byte resident owner");
         assert_eq!((allocs[0], allocs[2]), (1, 0));
         assert_eq!(exact.as_ref(), b"pretag");
@@ -82,7 +84,8 @@ fn transfers_unique() {
     let (owner, built) = Tracker::measure(|| {
         Capacity(8)
             .try_scope(|budget| {
-                let mut owner = storage::Owned::try_allocate(&budget, 8).expect("resident owner");
+                let mut owner =
+                    storage::Owned::try_allocate(budget.any(), 8).expect("resident owner");
                 let mut spare = owner.spare();
                 spare.write_slice(b"body").expect("initialized prefix");
                 Commit::commit(spare);
@@ -166,7 +169,7 @@ fn rejects_resident_pool() {
         let planned = staging::Plan::new(8, 8).and_then(|plan| staging::Layout::new(1, plan, 1, 0));
         let layout = (planned).expect("valid staging capacity");
 
-        let pool = (staging::Pool::try_new(&budget, layout))
+        let pool = (staging::Pool::try_new(budget.any(), layout))
             .expect("the ownership staging pool must allocate");
         let mut window =
             (staging::Buf::try_from(&pool)).expect("the receive owner must be retained");
@@ -176,9 +179,13 @@ fn rejects_resident_pool() {
             .expect("fixture payload must fit");
         let pointer = window.as_ref().as_ptr();
         let mut shared = mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        staging::Buf::try_retain(View::new(&window), &budget, &mut shared)
-            .expect("the received bytes must retain their accounted owner");
-        let shared = unsafe { shared.assume_init() };
+        let shared = staging::Buf::try_retain(
+            View::new(&window),
+            budget,
+            slot::Vacant::new(&mut shared),
+        )
+        .expect("the received bytes must retain their accounted owner")
+        .into_inner();
 
         let (detached, count) = Tracker::count(|| shared.try_detach());
         assert_eq!(count, 0);
@@ -197,18 +204,18 @@ fn rejects_resident_pool() {
 #[test]
 fn rejects_reuse() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = (domain.try_budget(8, token.proof()))
-            .expect("a fresh domain must admit its first generation");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain
+            .try_budget(8, seed)
+            .expect("a fresh domain must admit its first generation")
+            .any();
         let charge = (budget.try_charge(8)).expect("the exact budget must be available");
         mem::forget(charge);
     });
     for capacity in [0, 4, 16] {
-        region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-            let domain = domain.get_mut();
+        region::Seed::scope(&mut domain, |seed, domain| {
             assert_eq!(
-                domain.try_budget(capacity, token.proof()).err(),
+                domain.try_budget(capacity, seed).err(),
                 Some(resident::Reuse {
                     retained: num::NonZero::<usize>::MIN.saturating_add(7),
                     previous: 8,
@@ -222,10 +229,11 @@ fn rejects_reuse() {
 #[test]
 fn rejects_growth() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = (domain.try_budget(10, token.proof()))
-            .expect("a fresh domain must admit its first generation");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain
+            .try_budget(10, seed)
+            .expect("a fresh domain must admit its first generation")
+            .any();
         {
             let mut first = (budget.try_charge(7)).expect("seven bytes must fit");
             {
@@ -240,10 +248,11 @@ fn rejects_growth() {
         }
         assert_eq!(budget.resident(), 0);
     });
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = (domain.try_budget(0, token.proof()))
-            .expect("released credit must permit a new empty generation");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain
+            .try_budget(0, seed)
+            .expect("released credit must permit a new empty generation")
+            .any();
         assert_eq!((budget.capacity(), budget.resident()), (0, 0));
     });
 }
@@ -251,10 +260,11 @@ fn rejects_growth() {
 #[test]
 fn admits_full_width() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = (domain.try_budget(usize::MAX, token.proof()))
-            .expect("a fresh domain must accept the full usize limit");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain
+            .try_budget(usize::MAX, seed)
+            .expect("a fresh domain must accept the full usize limit")
+            .any();
         assert_eq!(budget.resident(), 0);
         {
             let mut charge = (budget.try_charge(usize::MAX))
@@ -277,11 +287,10 @@ fn admits_full_width() {
 #[test]
 fn tracks_resident_owner() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = domain.try_budget(4, token.proof());
-        let budget = budget.expect("asserted empty resident domain");
-        let result = storage::Owned::try_allocate(&budget, 4);
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(4, seed);
+        let budget = budget.expect("asserted empty resident domain").any();
+        let result = storage::Owned::try_allocate(budget, 4);
         let mut bytes = result.expect("four resident bytes must fit their budget");
         let ptr = bytes.as_ref().as_ptr();
         let mut spare = bytes.spare();
@@ -298,7 +307,7 @@ fn tracks_resident_owner() {
                 assert_eq!(clone.as_ref().as_ptr(), ptr);
                 assert_eq!(budget.resident(), 4);
                 assert!(matches!(
-                    storage::Owned::try_allocate(&budget, 1),
+                    storage::Owned::try_allocate(budget, 1),
                     Err(storage::AllocError::Budget(error))
                         if error.into_parts() == (num::NonZero::<usize>::MIN, 0)
                 ));
@@ -324,9 +333,9 @@ fn response_retains_source() {
                             (staging::Layout::new(1, plan, 1, 8)).expect("valid staging capacity");
 
                         let pool = if account {
-                            staging::Pool::try_account(&budget, layout)
+                            staging::Pool::try_account(budget.any(), layout)
                         } else {
-                            staging::Pool::try_new(&budget, layout)
+                            staging::Pool::try_new(budget.any(), layout)
                         }
                         .expect("response staging pool");
                         let mut source =
@@ -337,10 +346,13 @@ fn response_retains_source() {
                         let mut retained =
                             mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
                         let (result, activity) = Tracker::activity(|| {
-                            staging::Buf::try_retain(View::new(&source), &budget, &mut retained)
+                            staging::Buf::try_retain(
+                                View::new(&source),
+                                budget,
+                                slot::Vacant::new(&mut retained),
+                            )
                         });
-                        result.expect("retain exact response source");
-                        let retained = unsafe { retained.assume_init() };
+                        let retained = result.expect("retain exact response source").into_inner();
                         activity.assert_idle();
                         assert_eq!(retained.as_ref().as_ptr(), pointer);
                         source.clear();

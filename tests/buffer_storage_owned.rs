@@ -10,7 +10,7 @@ use common::{
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
-        provided::scope::{Context, Item},
+        provided::scope::{Context, Item, Scoped as _},
     },
 };
 use o3::{
@@ -130,7 +130,8 @@ fn empty_owners_skip_alloc() {
     }
 
     Capacity(8).scope(|budget| {
-        let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(&budget, 0));
+        let budget = budget.any();
+        let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(budget, 0));
         assert_eq!(allocs, 0);
         let owner = (created).expect("the empty resident owner must initialize without allocation");
         assert_eq!(owner.capacity(), 0);
@@ -142,7 +143,8 @@ fn empty_owners_skip_alloc() {
 #[test]
 fn native_prefix() {
     Capacity(8).scope(|budget| {
-        let mut owned = storage::Owned::try_allocate(&budget, 8).expect("native storage");
+        let budget = budget.any();
+        let mut owned = storage::Owned::try_allocate(budget, 8).expect("native storage");
         // SAFETY: native writes initialize exactly this suffix before completion.
         unsafe {
             buffer::raw::Target::spare(&mut owned)[0].write(b'a');
@@ -165,8 +167,9 @@ fn native_prefix() {
 #[test]
 fn freezes_in_place() {
     Capacity(8).scope(|budget| {
+        let budget = budget.any();
         {
-            let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(&budget, 8));
+            let (created, allocs) = Tracker::count(|| storage::Owned::try_allocate(budget, 8));
             assert_eq!(allocs, 1);
             let mut owner = (created).expect("the measured resident owner must allocate once");
             let ptr = owner.as_ptr();
@@ -191,13 +194,13 @@ fn freezes_in_place() {
 
         {
             let owner =
-                storage::Owned::try_allocate(&budget, 8).expect("empty resident allocation");
+                storage::Owned::try_allocate(budget, 8).expect("empty resident allocation");
             let shared = storage::Shared::<resident::State<'_>>::from(owner);
             assert!(shared.is_empty());
             assert_eq!(budget.resident(), 0);
         }
 
-        let mut owner = (storage::Owned::try_allocate(&budget, 8))
+        let mut owner = (storage::Owned::try_allocate(budget, 8))
             .expect("the compact-failure resident owner must allocate");
         let ptr = owner.as_ptr();
         // SAFETY: this live eight-byte allocation receives a disjoint
@@ -236,16 +239,18 @@ fn fixed_scope() {
             .expect("three fixed slots must allocate")
             .initialize(Context);
     let ((), activity) = Tracker::activity(|| {
-        arena.scope(pin::Pin::new(&mut domain), |token, root, domain| {
-            let budget = (domain.get_mut().try_budget(32, token.proof()))
+        arena.scope(pin::Pin::new(&mut domain), |seed, root, domain| {
+            let budget = domain
+                .get_mut()
+                .try_budget(32, seed)
                 .expect("fresh budget must activate");
-            let other = (budget.try_charge(7)).expect("test precondition");
+            let other = budget.any().try_charge(7).expect("test precondition");
             let vacant = (root.try_vacant()).expect("test precondition");
             let item = Item(*b"data", Counted(&drops));
             // SAFETY: Context's fixed layout is exactly this item's initialized four bytes.
             let source = unsafe { buffer::raw::Fixed::insert(vacant, item) };
-            let shared = source.into_shared();
-            let first = (shared.try_account(&budget)).expect("test precondition");
+            let shared = source.bill::<provided::raw::Paid<()>>().into_shared();
+            let first = (shared.try_account(budget)).expect("test precondition");
             let second = (first.try_clone()).expect("test precondition");
             assert_eq!(budget.resident(), 11);
             let first = storage::Shared::<resident::State<'_>>::from(first);
@@ -269,9 +274,9 @@ fn fixed_scope() {
     });
     assert_eq!((activity.allocations, activity.deallocations), (0, 0));
     assert_eq!(drops.get(), Some(2));
-    region::Token::scope_pinned(pin::Pin::new(&mut domain), |token, domain| {
+    region::Seed::scope(&mut domain, |seed, domain| {
         assert!(
-            matches!(domain.get_mut().try_budget(32, token.proof()), Err(error) if error.retained.get() == 7)
+            matches!(domain.try_budget(32, seed), Err(error) if error.retained.get() == 7)
         );
     });
     let &Context = arena.context();
@@ -288,14 +293,16 @@ fn exact_scope() {
         .initialize(());
     for _ in 0..2 {
         let measured = Tracker::begin();
-        arena.scope(pin::Pin::new(&mut domain), |token, root, domain| {
-            let budget =
-                (domain.get_mut().try_budget(4, token.proof())).expect("test precondition");
+        arena.scope(pin::Pin::new(&mut domain), |seed, root, domain| {
+            let budget = domain.get_mut().try_budget(4, seed).expect("test precondition");
             {
                 let vacant = (root.vacant()).expect("test precondition");
                 let source = (vacant.try_insert(Item(*b"data", Counted(&drops)), 4))
                     .expect("buffer transition accepted");
-                let held = (source.into_shared().try_account(&budget))
+                let held = source
+                    .bill::<provided::raw::Paid<()>>()
+                    .into_shared()
+                    .try_account(budget)
                     .expect("buffer transition accepted");
                 assert_eq!(held.as_ref(), b"data");
                 assert_eq!(budget.resident(), 4);
@@ -308,8 +315,9 @@ fn exact_scope() {
                 .try_insert(item, 4)
                 .expect("buffer transition accepted");
             let held = source
+                .bill::<provided::raw::Paid<()>>()
                 .into_shared()
-                .try_account(&budget)
+                .try_account(budget)
                 .expect("buffer transition accepted");
             mem::forget(held);
         });
@@ -317,10 +325,9 @@ fn exact_scope() {
         assert_eq!((activity.allocations, activity.deallocations), (0, 0));
     }
     assert_eq!(drops.get(), Some(2));
-    region::Token::scope_pinned(pin::Pin::new(&mut domain), |token, domain| {
+    region::Seed::scope(&mut domain, |seed, domain| {
         domain
-            .get_mut()
-            .try_budget(4, token.proof())
+            .try_budget(4, seed)
             .expect("required fixture outcome");
     });
 }
@@ -337,9 +344,8 @@ fn terminal_scope() {
         .initialize(Context);
         let (result, activity) = Tracker::activity(|| {
             let mut state = (&mut arena, &mut domain);
-            let result = region::Token::scope_pinned(pin::Pin::new(&mut state), |token, state| {
-                let (arena, domain) = state.get_mut();
-                let budget = domain.try_budget(8, token.proof()).expect("fresh budget");
+            let result = region::Seed::scope(&mut state, |seed, (arena, domain)| {
+                let budget = domain.try_budget(8, seed).expect("fresh budget");
                 // SAFETY: this generation retains both the arena and its paying domain.
                 let root = unsafe { arena.enter(limit) };
                 for bytes in [*b"held", *b"live"] {
@@ -347,7 +353,10 @@ fn terminal_scope() {
                     let item = Item(bytes, Counted(&drops));
                     // SAFETY: Context projects this item's initialized four-byte extent.
                     let owner = unsafe { buffer::raw::Fixed::insert(vacant, item) };
-                    let held = owner.into_shared().try_account(&budget)?;
+                    let held = owner
+                        .bill::<provided::raw::Paid<()>>()
+                        .into_shared()
+                        .try_account(budget)?;
                     mem::forget(held);
                 }
                 Ok::<_, account::Cause>(budget.resident())
@@ -367,10 +376,9 @@ fn terminal_scope() {
             _ => assert_eq!(result.expect("all fixed slots can be accounted"), 8),
         }
         assert_eq!(drops.get(), Some((limit + 1).min(2) as usize));
-        region::Token::scope_pinned(pin::Pin::new(&mut domain), |token, domain| {
+        region::Seed::scope(&mut domain, |seed, domain| {
             domain
-                .get_mut()
-                .try_budget(8, token.proof())
+                .try_budget(8, seed)
                 .expect("every retained charge was refunded");
         });
     }
@@ -387,10 +395,9 @@ fn joined_scopes() {
         .initialize(());
     let mut state = (resident::Domain::new(), (first, second));
     for round in 1..=2 {
-        region::Token::scope_pinned(pin::Pin::new(&mut state), |token, state| {
-            let (domain, arenas) = state.get_mut();
+        region::Seed::scope(&mut state, |seed, (domain, arenas)| {
             let budget = domain
-                .try_budget(8, token.proof())
+                .try_budget(8, seed)
                 .expect("new accounting generation");
             // SAFETY: all issued roots stay in this generation; the terminal runs
             // before its original domain ends, with no remaining accessible owner.
@@ -402,8 +409,9 @@ fn joined_scopes() {
                     .try_insert(Item(*b"held", Counted(&drops)), 4)
                     .expect("buffer transition accepted");
                 let held = owner
+                    .bill::<provided::raw::Paid<()>>()
                     .into_shared()
-                    .try_account(&budget)
+                    .try_account(budget)
                     .expect("buffer transition accepted");
                 let alias = held.try_clone().expect("proved clone");
                 mem::forget(held);

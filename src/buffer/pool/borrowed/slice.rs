@@ -51,9 +51,9 @@ impl<'pool> Slice<'pool> {
     }
 
     pub fn framing(&mut self) -> borrowed::Framing<'_, 'pool> {
-        let base = self.span.slots.data(self.span.key);
+        let base = owners::raw::Ptr::data(&self.span);
         borrowed::Framing {
-            headroom: (self.data.addr() - base.addr()) as u32,
+            headroom: (self.data.addr() - base.addr().get()) as u32,
             payload: self,
         }
     }

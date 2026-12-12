@@ -60,7 +60,7 @@ fn models_root_changes() {
                 let (result, counts) = Tracker::activity(|| {
                     let batch = group::Batch::new(&mut ledger);
                     let batch = batch.expect("the prepared batch must be available");
-                    batch.bind(owners)?.insert([step; 3]);
+                    batch.bind(owners)?.insert([step; 3], [[]; 3]);
                     Ok::<(), group::Error<2>>(())
                 });
                 assert!((result).is_ok(), "required fixture outcome");

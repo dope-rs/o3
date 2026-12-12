@@ -7,11 +7,11 @@ use std::cell::Cell;
 
 use common::{
     alloc::system::Tracker,
-    buffer::scatter::{Pair, Source},
+    buffer::scatter::{Pair, Placed, Source},
 };
 use o3::buffer::{
     pool,
-    storage::{self, Owned},
+    storage::{self, Owned, inline},
     write::{self, Init as _, Sink as _, SpareExt as _, edit},
 };
 
@@ -149,11 +149,19 @@ fn initializes_slice_prefix() {
 
 #[test]
 fn admits_bounded_prefix() {
-    let mut bytes = [0; 6];
+    let mut bytes = [b'#'; 6];
     let mut out = write::raw::Slice::new(&mut bytes);
     out.write_byte(b'x').expect("prefix");
     out.bounded(Pair).expect("admitted bound");
     assert_eq!(out.into_mut(), b"xabcd");
+    assert_eq!(&bytes, b"xabcd#");
+
+    let mut inline = inline::Bytes::<6>::new();
+    inline.backing_mut().fill(b'#');
+    inline.write_byte(b'x').expect("prefix");
+    inline.bounded(Pair).expect("admitted bound");
+    assert_eq!(inline.as_ref(), b"xabcd");
+    assert_eq!(inline.backing_mut(), b"xabcd#");
 
     let mut bytes = [0; 4];
     let mut out = write::raw::Slice::new(&mut bytes);
@@ -163,6 +171,65 @@ fn admits_bounded_prefix() {
     };
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room, out.as_ref()), (5, 3, &b"x"[..]));
+}
+
+#[test]
+fn places_bounded_init() {
+    let calls = Cell::new(Some(0));
+    let placed = |body: &'static [u8], tail: &'static [u8], slack| Placed {
+        body: Source(body, &calls),
+        tail,
+        slack,
+    };
+    let mut out = write::raw::Slice::new(&mut []);
+    out.bounded(placed(b"", b"", 0)).expect("empty bound");
+    assert_eq!((out.len(), calls.replace(Some(0))), (0, Some(1)));
+    let Err(error) = out.bounded(placed(b"a", b"", 0)) else {
+        unreachable!("capacity")
+    };
+    let (required, room) = error.into_parts();
+    assert_eq!((required.get(), room, calls.get()), (1, 0, Some(0)));
+
+    let mut bytes = [0; 1];
+    let mut out = write::raw::Slice::new(&mut bytes);
+    out.bounded(placed(b"a", b"", 0)).expect("one byte");
+    assert_eq!(out.into_mut(), b"a");
+
+    for (capacity, body, tail, slack) in [
+        (6, &b"body"[..], &b"."[..], 0),
+        (6, b"bo", b"dy", 1),
+        (7, b"", b"body.", 2),
+        (9, b"body.", b"", 3),
+    ] {
+        calls.set(Some(0));
+        let mut expected = [0; 9];
+        let mut direct = write::raw::Slice::new(&mut expected);
+        direct.write_byte(b'x').expect("prefix");
+        direct.try_init(&Source(body, &calls)).expect("body");
+        direct.write_slice(tail).expect("tail");
+        let expected = direct.into_mut();
+
+        let mut bytes = [0; 9];
+        let mut out = write::raw::Slice::new(&mut bytes[..capacity]);
+        out.write_byte(b'x').expect("prefix");
+        let source = placed(body, tail, slack);
+        let short = write::raw::Bounded::limit(&source) + 1 - capacity;
+        if short == 0 {
+            out.bounded(source).expect("exact fit");
+            assert_eq!(calls.get(), Some(2));
+            assert_eq!(out.len(), 1 + body.len() + tail.len());
+            out.write_slice(&b"!!!"[..slack]).expect("slack remains");
+            assert!(out.write_byte(b'!').is_err());
+            assert_eq!(&out.into_mut()[..expected.len()], &*expected);
+        } else {
+            let Err(error) = out.bounded(source) else {
+                unreachable!("capacity")
+            };
+            let (required, room) = error.into_parts();
+            assert_eq!((required.get(), room), (capacity + short - 1, capacity - 1));
+            assert_eq!((out.as_ref(), calls.get()), (&b"x"[..], Some(1)));
+        }
+    }
 }
 
 #[test]

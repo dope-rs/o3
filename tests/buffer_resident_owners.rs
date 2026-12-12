@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{mem::MaybeUninit, num::NonZero, pin::Pin};
+use std::{mem::MaybeUninit, num::NonZero};
 
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
@@ -16,6 +16,7 @@ use o3::{
         storage,
         write::{Sink as _, consume::Consume as _},
     },
+    mem::slot,
 };
 
 #[global_allocator]
@@ -24,13 +25,11 @@ static ALLOCATOR: Tracker = Tracker;
 #[test]
 fn keeps_copy_authority() {
     let mut domains = [resident::Domain::new(), resident::Domain::new()];
-    region::Token::scope_pinned(Pin::new(&mut domains), |token, domains| {
-        let [first, second] = domains.get_mut();
-        let first = first.try_budget(4, token.proof()).expect("first authority");
-        let second = second
-            .try_budget(4, token.proof())
-            .expect("second authority");
-        let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
+    region::Seed::scope(&mut domains, |seed, [first, second]| {
+        let (seed, key) = seed.split();
+        let first = first.try_budget(4, seed).expect("first authority").any();
+        let second = second.try_budget(4, key).expect("second authority");
+        let retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
         let (empty, activity) = Tracker::activity(|| retain.try_copy(&[]));
         assert!(empty.expect("empty copy needs no authority").is_empty());
         activity.assert_idle();
@@ -38,11 +37,7 @@ fn keeps_copy_authority() {
             retain.try_copy(b"body"),
             Err(hold::CopyError::Authority(resident::BindError::Unbound))
         ));
-        Tracker::assert_idle(|| {
-            retain.try_bind(first).expect("first binding");
-            retain.try_bind(first).expect("same binding");
-            assert_eq!(retain.try_bind(second), Err(resident::BindError::Foreign));
-        });
+        let retain = Tracker::assert_idle(|| hold::Retention::bound(first));
         assert_eq!((first.resident(), second.resident()), (0, 0));
         let copy = retain
             .try_copy(b"body")
@@ -57,8 +52,8 @@ fn keeps_copy_authority() {
 #[test]
 fn preserves_copy_failure() {
     Capacity(4).scope(|budget| {
-        let mut retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
-        retain.try_bind(budget).expect("copy authority");
+        let budget = budget.any();
+        let retain = hold::Retention::bound(budget);
         let copy = retain.try_copy(b"abc").expect("initial copy");
         assert!(matches!(
             retain.try_copy(b"de"),
@@ -95,7 +90,8 @@ fn preserves_copy_failure() {
 #[test]
 fn shrinks_empty() {
     Capacity(16).scope(|budget| {
-        let result = storage::Owned::try_allocate(&budget, 16);
+        let budget = budget.any();
+        let result = storage::Owned::try_allocate(budget, 16);
         let mut empty = result.expect("the budget must admit sixteen bytes");
         assert_eq!(budget.resident(), 16);
         empty
@@ -113,6 +109,7 @@ fn narrows_owned() {
     let bytes = result.expect("the topology bytes must allocate");
     let ptr = bytes.as_ref().as_ptr();
     Capacity(0).scope(|budget| {
+        let budget = budget.any();
         let scoped = Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(bytes));
         assert_eq!(scoped.as_ref(), b"topology");
         assert_eq!(scoped.as_ref().as_ptr(), ptr);
@@ -129,6 +126,7 @@ fn narrows_borrowed_bytes() {
     let bytes = b"borrowed-scoped".to_vec();
     let ptr = bytes.as_ptr();
     Capacity(0).scope(|budget| {
+        let budget = budget.any();
         let scoped =
             Tracker::assert_idle(|| storage::Shared::<resident::State<'_>>::from(bytes.as_slice()));
         assert_eq!(scoped.as_ref(), b"borrowed-scoped");
@@ -184,7 +182,7 @@ fn grows_local_overflow() {
     let layout = (staging::Layout::new(2, plan, 1, 0)).expect("valid staging capacity");
 
     Capacity(layout.resident().get() + 64).scope(|budget| {
-        let pool = (staging::Pool::try_new(&budget, layout))
+        let pool = (staging::Pool::<()>::try_new(budget.any(), layout))
             .expect("overflow staging pool must fit its budget");
         let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
 
@@ -211,13 +209,14 @@ fn keeps_both_charges() {
     let layout = (staging::Layout::new(1, plan, 1, 0)).expect("valid staging capacity");
 
     let mut domains = [resident::Domain::new(), resident::Domain::new()];
-    region::Token::scope_pinned(Pin::new(&mut domains), |token, domains| {
-        let domains = domains.get_mut();
-        let [source, target] = domains;
-        let source = (source.try_budget(layout.resident().get() + 64, token.proof()))
-            .expect("source resident budget");
-        let target = (target.try_budget(12, token.proof())).expect("target resident budget");
-        let pool = (staging::Pool::try_account(&source, layout))
+    region::Seed::scope(&mut domains, |seed, [source, target]| {
+        let (seed, leaf) = seed.split();
+        let source = source
+            .try_budget(layout.resident().get() + 64, leaf)
+            .expect("source resident budget")
+            .any();
+        let target = target.try_budget(12, seed).expect("target resident budget");
+        let pool = (staging::Pool::try_account(source, layout))
             .expect("accounted staging pool must fit the source budget");
         let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
 
@@ -227,9 +226,13 @@ fn keeps_both_charges() {
         let ptr = buf.as_ref().as_ptr();
         {
             let mut kept = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            staging::Buf::try_retain(View::new(&buf), &target, &mut kept)
-                .expect("staged bytes must fit the target budget");
-            let kept = unsafe { kept.assume_init() };
+            let kept = staging::Buf::try_retain(
+                View::new(&buf),
+                target,
+                slot::Vacant::new(&mut kept),
+            )
+            .expect("staged bytes must fit the target budget")
+            .into_inner();
 
             assert_eq!(kept.as_ref().as_ptr(), ptr);
             assert_eq!(target.resident(), 12);
@@ -250,7 +253,8 @@ fn retains_spill_causes() {
     let layout = (staging::Layout::new(1, plan, 0, 0)).expect("valid staging capacity");
 
     Capacity(layout.resident().get()).scope(|budget| {
-        let pool = (staging::Pool::try_new(&budget, layout)).expect("pool fixture must succeed");
+        let budget = budget.any();
+        let pool = staging::Pool::<()>::try_new(budget, layout).expect("pool fixture must succeed");
         let mut buf = (staging::Buf::try_from(&pool)).expect("staging pool reference");
         buf.write_slice(b"abcdefgh").expect("warm append");
         let ptr = buf.as_ref().as_ptr();

@@ -1,4 +1,4 @@
-use std::ptr;
+use std::mem::forget;
 
 use crate::{base::marker::ThreadBound, mem};
 
@@ -13,8 +13,7 @@ pub struct Vacant<'a, T> {
 
 impl<'a, T> Vacant<'a, T> {
     pub fn insert(self, value: T) -> mem::raw::Occupied<'a, T> {
-        // SAFETY: the exclusive vacancy retains None; initializing it drops no value.
-        unsafe { ptr::write(self.source, Some(value)) };
+        forget(self.source.replace(value));
         mem::raw::Occupied {
             source: self.source,
             bound: ThreadBound::NEW,

@@ -1,16 +1,24 @@
 use crate::buffer::pool;
 
-/// A pool layout proven entirely from compile-time dimensions.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Fixed<const SLOTS: usize, const CAPACITY: usize>(pub(super) ());
+pub struct Fixed<const SLOTS: usize, const CAPACITY: usize>(());
 
 impl<const SLOTS: usize, const CAPACITY: usize> Fixed<SLOTS, CAPACITY> {
-    const VALID: () = pool::Layout::assert_valid::<SLOTS, CAPACITY>();
+    const ADMITTED: (Self, pool::Layout) = (
+        Self(()),
+        const {
+            match pool::Layout::new(SLOTS, CAPACITY) {
+                Ok(layout) => layout,
+                Err(_) => panic!("layout"),
+            }
+        },
+    );
+
+    pub const LAYOUT: pool::Layout = Self::ADMITTED.1;
 
     #[must_use]
     pub const fn new() -> Self {
-        let () = Self::VALID;
-        Self(())
+        Self::ADMITTED.0
     }
 }
 

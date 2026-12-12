@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{marker, num::NonZero};
 
 use crate::{
     buffer::{
@@ -18,59 +18,65 @@ use crate::{
 
 /// One retained edge to the staging allocation authority.
 #[repr(transparent)]
-pub struct Pool<'d> {
+pub struct Pool<'d, P> {
     inner: mem::raw::Owner<Header<'d>>,
+    payer: marker::PhantomData<P>,
 }
 
-impl<'d> Pool<'d> {
+impl<'d, P: resident::Payer> Pool<'d, P> {
     pub fn try_new(
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         layout: staging::Layout,
     ) -> Result<Self, resident::AllocError> {
         Self::build(budget, layout, Mode::Local)
     }
 
     pub fn try_account(
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         layout: staging::Layout,
     ) -> Result<Self, resident::AllocError> {
         Self::build(budget, layout, Mode::Accounted)
     }
 
     fn build(
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         layout: staging::Layout,
         mode: Mode,
     ) -> Result<Self, resident::AllocError> {
         if budget.capacity() < layout.resident().get() {
             return Err(resident::AllocError::Budget(credit::Error::new(
                 layout.resident(),
-                crate::buffer::raw::Policy::available(*budget),
+                crate::buffer::raw::Policy::available(budget),
             )));
         }
-        let warm = pool::Pool::try_account(pool::Tally::from(layout), *budget)?;
+        let warm = pool::Pool::try_account(pool::Tally::from(layout), budget)?;
         let inner = buffer::raw::staging_owner(Header {
             refs: mem::raw::Count::one(),
-            budget: *budget,
+            budget,
             warm,
             plan: layout.plan(),
             mode,
         })?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            payer: marker::PhantomData,
+        })
+    }
+}
+
+impl<'d, P> Pool<'d, P> {
+    pub(in crate::buffer) fn budget(&self) -> resident::Budget<'d> {
+        self.inner.budget
     }
 
-    pub(in crate::buffer) const fn budget(&self) -> resident::Budget<'d> {
-        self.inner.get().budget
-    }
-
-    pub(in crate::buffer::resident) const fn warm(
+    pub(in crate::buffer::resident) fn warm(
         &self,
     ) -> &pool::Pool<state::Uninit, owners::Resident<'d>> {
-        &self.inner.get().warm
+        &self.inner.warm
     }
 
-    pub(in crate::buffer::resident) const fn plan(&self) -> Plan {
-        self.inner.get().plan
+    pub(in crate::buffer::resident) fn plan(&self) -> Plan {
+        self.inner.plan
     }
 
     pub(in crate::buffer) fn growth<const GROW: bool>(
@@ -88,17 +94,18 @@ impl<'d> Pool<'d> {
             .nonzero()
     }
 
-    pub(in crate::buffer::resident) const fn mode(&self) -> Mode {
-        self.inner.get().mode
+    pub(in crate::buffer::resident) fn mode(&self) -> Mode {
+        self.inner.mode
     }
 }
 
-impl Pool<'_> {
+impl<P> Pool<'_, P> {
     pub fn try_clone(&self) -> Result<Self, rc::Error> {
         Ok(Self {
             inner: self.inner.try_clone()?,
+            payer: marker::PhantomData,
         })
     }
 }
 
-const _: () = assert!(size_of::<Pool<'static>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Pool<'_, ()>>() == size_of::<usize>());

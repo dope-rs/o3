@@ -1,13 +1,13 @@
-use std::{iter::FusedIterator, mem::MaybeUninit, num::NonZero, ops::ControlFlow};
+use std::{iter::FusedIterator, num::NonZero, ops::ControlFlow};
 
-use resident::{Admission as _, Backing as _};
+use resident::Admission as _;
 
 use crate::{
     base::marker::ThreadBound,
     buffer::{
         self, Residency,
         hold::{
-            self, Owner,
+            self, Owner, limits,
             ranges::{Error, retain},
         },
         resident,
@@ -21,6 +21,8 @@ use crate::{
 /// Preserve selected bytes for 'd: copy residency <= length, retained <= max(length, source residency).
 /// Admit budget and limits before writing place once; failure or decline preserves source and writes nothing.
 pub unsafe trait Retain<'d>: AsRef<[u8]> + Residency {
+    type Payer;
+
     /// # Safety
     /// `source` exposes this view's unchanged backing and complete selected range.
     /// Its borrow may be shortened, never extended.
@@ -34,128 +36,127 @@ pub unsafe trait Retain<'d>: AsRef<[u8]> + Residency {
         }
     }
 
-    fn try_copy<T: From<Owned<resident::Budget<'d>>>>(
+    fn try_copy<'p, T: From<Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        storage::Owned::try_slice(budget, view.as_slice(), place).map_err(hold::Error::Resident)
+        budget: resident::Budget<'d, Self::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        storage::Owned::try_slice(budget.any(), view.as_slice(), out).map_err(hold::Error::Resident)
     }
 
-    fn try_retain<T: From<Shared<Owner<'d>>> + From<Owned<resident::Budget<'d>>>>(
+    fn try_retain<'p, T: From<Shared<Owner<'d>>> + From<Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        Self::try_copy(view, budget, place)
+        budget: resident::Budget<'d, Self::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        Self::try_copy(view, budget, out)
     }
 
-    fn try_hold<'a>(
-        view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        policy: hold::Policy,
-        mut place: slot::raw::Vacant<'a, Shared<resident::State<'d>>>,
-    ) -> Result<slot::Occupied<'a, Shared<resident::State<'d>>>, hold::Error> {
-        if policy.can_share(view.len(), &view) {
-            Self::try_retain(view, budget, place.get_mut())?;
-        } else {
-            Self::try_copy(view, budget, place.get_mut())?;
-        }
-        // SAFETY: both Retain operations initialize the supplied slot once on success.
-        Ok(unsafe { place.assume_init() })
-    }
-
-    fn try_share<T: From<Shared<Owner<'d>>>>(
+    fn try_share<'p, T: From<Shared<Owner<'d>>>, B>(
         _: buffer::View<'_, Self>,
-        _: &resident::Budget<'d>,
-        _: usize,
-        _: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        Ok(false)
+        _: resident::Budget<'d, Self::Payer>,
+        _: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Probe<'p, T, B> {
+        Ok(ControlFlow::Break(out))
     }
 }
+
+type Probe<'p, T, B> = Result<
+    ControlFlow<slot::Vacant<'p, T, B>, slot::Occupied<'p, T, B>>,
+    Rejected<slot::Vacant<'p, T, B>, hold::Error>,
+>;
 
 // SAFETY: slices copy their selected immutable bytes and issue no retained source edge.
 // The original copy initializer writes place once only after allocation succeeds.
-unsafe impl<'d> Retain<'d> for [u8] {}
-unsafe impl<'d> Retain<'d> for &[u8] {}
+unsafe impl<'d> Retain<'d> for [u8] {
+    type Payer = resident::Any;
+}
+unsafe impl<'d> Retain<'d> for &[u8] {
+    type Payer = resident::Any;
+}
 
 // SAFETY: the selected range borrows this exact provided owner and registration.
 // Accounting writes this same place once after all fallible admission; decline/error writes none.
-unsafe impl<'d, L: provided::raw::Layout> Retain<'d>
-    for storage::Shared<provided::raw::Owner<'d, L>>
+unsafe impl<'d, A: provided::raw::Bill, L: provided::raw::Layout> Retain<'d>
+    for storage::Shared<provided::raw::Owner<'d, A, L>>
 where
     resident::Kind<'d>: From<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>,
 {
-    fn try_retain<T: From<Shared<Owner<'d>>> + From<Owned<resident::Budget<'d>>>>(
+    type Payer = A::Payer;
+
+    fn try_retain<'p, T: From<Shared<Owner<'d>>> + From<Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        let ControlFlow::Continue(()) = provided::raw::Slice::from_view(view)
-            .try_register::<_, Shared<Owner<'d>>, T>(*budget, (), place)
+        budget: resident::Budget<'d, A::Payer>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        let ControlFlow::Continue(owner) = provided::raw::Slice::from_view(view)
+            .try_register(budget, ())
             .map_err(hold::Error::Account)?;
-        Ok(())
+        Ok(out.insert(T::from(Shared::<Owner<'d>>::from(owner))))
     }
 
-    fn try_share<T: From<Shared<Owner<'d>>>>(
+    fn try_share<'p, T: From<Shared<Owner<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        Ok(provided::raw::Slice::from_view(view)
-            .try_register::<_, Shared<Owner<'d>>, T>(*budget, resident::Cap(limit), place)
-            .map_err(hold::Error::Account)?
-            .is_continue())
+        budget: resident::Budget<'d, A::Payer>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Probe<'p, T, B> {
+        match provided::raw::Slice::from_view(view).try_register(budget, limit) {
+            Ok(ControlFlow::Continue(owner)) => Ok(ControlFlow::Continue(
+                out.insert(T::from(Shared::<Owner<'d>>::from(owner))),
+            )),
+            Ok(ControlFlow::Break(())) => Ok(ControlFlow::Break(out)),
+            Err(cause) => Err(Rejected::new(out, hold::Error::Account(cause))),
+        }
     }
 }
 
-fn try_share<'d, O, T: From<Shared<Owner<'d>>>>(
+fn try_clone<'d, O>(
     view: buffer::View<'_, storage::Shared<Option<O>>>,
-    place: &mut MaybeUninit<T>,
-) -> Result<(), hold::Error>
+) -> Result<Shared<Owner<'d>>, hold::Error>
 where
     Option<O>: buffer::raw::Retain + Residency + resident::Backing<'d>,
 {
-    let owner = if view.is_empty() {
-        Shared::<Owner<'d>>::EMPTY
-    } else {
-        view.try_clone()
-            .map_err(resident::AllocError::Retain)?
-            .into()
-    };
-    place.write(T::from(owner));
-    Ok(())
+    if view.is_empty() {
+        return Ok(Shared::<Owner<'d>>::EMPTY);
+    }
+    Ok(view
+        .try_clone()
+        .map_err(resident::AllocError::Retain)?
+        .into())
 }
 
 // SAFETY: cloning the selected immutable range retains its original allocation edge.
 // The shared initializer writes the borrowed place once only after successful retention.
 unsafe impl<'d, O> Retain<'d> for storage::Shared<Option<O>>
 where
-    Option<O>: buffer::raw::Retain + Residency + resident::Backing<'d>,
+    Option<O>: buffer::raw::Retain + Residency + resident::Backing<'d> + resident::Apart,
 {
-    fn try_retain<T: From<Shared<Owner<'d>>> + From<Owned<resident::Budget<'d>>>>(
+    type Payer = resident::Any;
+
+    fn try_retain<'p, T: From<Shared<Owner<'d>>> + From<Owned<resident::Budget<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        _: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        try_share(view, place)
+        _: resident::Budget<'d>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        Ok(out.insert(T::from(try_clone(view)?)))
     }
 
-    fn try_share<T: From<Shared<Owner<'d>>>>(
+    fn try_share<'p, T: From<Shared<Owner<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        let resident = view.len().max(view.resident());
-        let extra = view.source.owner().additional(*budget, resident);
-        if resident::Cap(limit).check(*budget, extra).is_break() {
-            return Ok(false);
+        budget: resident::Budget<'d>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Probe<'p, T, B> {
+        let extra = view.len().max(view.resident());
+        if limit.check(budget, extra).is_break() {
+            return Ok(ControlFlow::Break(out));
         }
-        try_share(view, place)?;
-        Ok(true)
+        match try_clone(view) {
+            Ok(owner) => Ok(ControlFlow::Continue(out.insert(T::from(owner)))),
+            Err(error) => Err(Rejected::new(out, error)),
+        }
     }
 }
 
@@ -287,39 +288,28 @@ impl<N: buffer::raw::Length> Set<'_, &storage::Shared, N> {
 impl<N: buffer::raw::Length> Set<'_, buffer::View<'_, storage::Shared>, N> {
     /// Retains every validated range while preserving this plan for retry.
     pub fn try_retain<'d>(&self) -> Result<Option<segments::raw::Data<'d>>, retain::Error> {
-        match self.ranges {
-            [] => Ok(None),
-            &[(start, end)] => {
-                let mut view = self.source;
-                // SAFETY: Set admitted this nonempty subrange of the unchanged view.
-                view.proof = unsafe {
-                    view.proof
-                        .get_unchecked(start.into_usize()..end.into_usize())
-                };
-                let owner: storage::Shared<resident::State<'d>> =
-                    view.try_clone().map_err(retain::Error::Retain)?.into();
-                // SAFETY: retaining the selected range preserves its nonempty extent.
-                Ok(Some(unsafe { storage::raw::present(owner) }.into()))
-            }
-            ranges => {
-                // SAFETY: the set admits at most u32::MAX ranges, and at least two remain.
-                let count = unsafe { NonZero::new_unchecked(self.count().into_raw()) };
-                let block =
-                    ranges::raw::Header::allocate(count).map_err(retain::Error::Metadata)?;
-                let owner = self
-                    .source
-                    .try_clone()
-                    .map_err(retain::Error::Retain)?
-                    .into();
-                // SAFETY: the retained owner has the same origin used to admit all ranges.
-                Ok(Some(
-                    unsafe {
-                        ranges::raw::Owned::initialize(block, owner, ranges, count, self.len)
-                    }
-                    .into(),
-                ))
-            }
+        let Some(count) = NonZero::new(self.count().into_raw()) else {
+            return Ok(None);
+        };
+        if let &[(start, end)] = self.ranges {
+            let mut view = self.source;
+            view.proof = self.view(start, end).as_slice();
+            let owner: storage::Shared<resident::State<'d>> =
+                view.try_clone().map_err(retain::Error::Retain)?.into();
+            // SAFETY: retaining the selected range preserves its nonempty extent.
+            return Ok(Some(unsafe { storage::raw::present(owner) }.into()));
         }
+        let block = ranges::raw::Header::allocate(count).map_err(retain::Error::Metadata)?;
+        let owner = self
+            .source
+            .try_clone()
+            .map_err(retain::Error::Retain)?
+            .into();
+        // SAFETY: the retained owner has the same origin used to admit all ranges.
+        Ok(Some(
+            unsafe { ranges::raw::Owned::initialize(block, owner, self.ranges, count, self.len) }
+                .into(),
+        ))
     }
 }
 
@@ -334,9 +324,7 @@ impl<'d, N: buffer::raw::Length> Set<'_, storage::Shared<resident::State<'d>>, N
             return Ok(None);
         };
         let mut source = self.source;
-        if count.get() == 1 {
-            // SAFETY: this single admitted range belongs to the retained source.
-            let &(start, end) = unsafe { &*self.ranges.as_ptr() };
+        if let &[(start, end)] = self.ranges {
             buffer::raw::Store::project(unsafe {
                 buffer::raw::Input::from_parts(&mut source, start.into_usize()..end.into_usize())
             });
@@ -413,24 +401,17 @@ impl<'frame, N: buffer::raw::Length> Set<'_, &'frame [u8], N> {
     pub fn try_slice<T: From<storage::Shared>>(
         self,
     ) -> Result<ControlFlow<T, &'frame [u8]>, storage::AllocError> {
-        match self.count().into_raw() {
-            0 => Ok(ControlFlow::Continue(&[])),
-            1 => {
-                let (source, ranges, _) = self.into_parts();
-                // SAFETY: Set admitted this sole range against the unchanged source.
-                let &(start, end) = unsafe { ranges.get_unchecked(0) };
-                // SAFETY: the original source retains this admitted range for 'frame.
-                let bytes = unsafe { source.get_unchecked(start.into_usize()..end.into_usize()) };
-                Ok(ControlFlow::Continue(bytes))
-            }
-            _ => {
-                // SAFETY: at least two admitted nonempty ranges give a positive exact sum.
-                let len = unsafe { NonZero::new_unchecked(self.len()) };
-                // SAFETY: these same admitted ranges retain exactly len bytes.
-                let init = unsafe { storage::raw::Init::try_bytes(len, &self) }?;
-                let owner = storage::NonEmpty::from(init);
-                Ok(ControlFlow::Break(T::from(owner.into_storage())))
-            }
+        let Some(len) = NonZero::new(self.len()) else {
+            return Ok(ControlFlow::Continue(&[]));
+        };
+        if let &[(start, end)] = self.ranges {
+            // SAFETY: the original source retains this admitted range for 'frame.
+            let bytes = unsafe { self.source.get_unchecked(start.into_usize()..end.into_usize()) };
+            return Ok(ControlFlow::Continue(bytes));
         }
+        // SAFETY: these same admitted ranges retain exactly len bytes.
+        let init = unsafe { storage::raw::Init::try_bytes(len, &self) }?;
+        let owner = storage::NonEmpty::from(init);
+        Ok(ControlFlow::Break(T::from(owner.into_storage())))
     }
 }

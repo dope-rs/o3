@@ -2,14 +2,11 @@ use std::{cell, mem, ptr};
 
 use pool::state;
 
-use crate::{
-    buffer,
-    buffer::{
-        pool,
-        pool::owners,
-        resident::{self, staging},
-        storage,
-    },
+use crate::buffer::{
+    pool,
+    pool::owners,
+    resident::{self, staging},
+    storage,
 };
 
 #[repr(C, align(8))]
@@ -20,11 +17,8 @@ pub(in crate::buffer) struct Accounts<'d> {
 }
 
 impl<'d> Accounts<'d> {
-    pub(in crate::buffer) fn try_grow<I: buffer::raw::Transfer>(
-        reserve: staging::Reserve<
-            (&mut pool::Span<owners::Resident<'d>>, &mut u32),
-            &owners::Measured<I>,
-        >,
+    pub(in crate::buffer) fn try_grow<I: owners::Known>(
+        reserve: staging::Reserve<(&mut pool::Span<owners::Resident<'d>>, &mut u32), &I>,
     ) -> Result<bool, resident::AllocError> {
         let ((span, head), capacity, input) = reserve.into_parts();
         let core = span.slots;
@@ -33,7 +27,7 @@ impl<'d> Accounts<'d> {
         if capacity <= previous
             || header.slots() != 1
             || !header.is_detached()
-            || !crate::mem::raw::Edge::is_unique(span.slots.slot(span.key))
+            || !crate::mem::raw::Edge::is_unique(owners::raw::Ptr::entry(span))
         {
             return Ok(false);
         }
@@ -64,11 +58,7 @@ impl<'d> Accounts<'d> {
         let seed = unsafe { owners::raw::Seed::from_ptr(next) };
         // SAFETY: Slot retains this span's initialized suffix and admitted target.
         let bytes = unsafe { span.as_slice().get_unchecked(*head as usize..) };
-        let next = pool::raw::copy_in(
-            seed.into_span(),
-            (bytes, input.input()),
-            bytes.len() + input.len(),
-        );
+        let next = pool::raw::copy_in(seed.into_span(), (bytes, input));
         // SAFETY: the copy ended every payload borrow. The sole old edge and
         // its transferred root must not run Drop after deallocation.
         unsafe {
@@ -116,22 +106,20 @@ pub(in crate::buffer) struct Account<'d> {
 impl<'d> Account<'d> {
     pub(in crate::buffer) fn try_bind<M, A: resident::Admission>(
         span: &pool::Span<owners::Resident<'d>, M>,
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         admit: A,
     ) -> Result<Option<crate::mem::raw::Owner<Self>>, resident::AllocError> {
         use crate::mem::raw::{Edge, Owner};
 
         let table = span.slots.accounts();
-        let slot = span.slots.ptr(span.key);
-        // SAFETY: the span retains this slot and its accounted allocation throughout admission.
-        let link = unsafe { &slot.as_ref().backing.account };
+        let slot = owners::raw::Ptr::place(span);
+        let link = &owners::raw::Ptr::entry(span).backing.account;
         let index = link.get();
         if index != super::END {
             // SAFETY: this slot publishes an account index only after initializing its entry.
             let entry = unsafe { Accounts::entry(table, index) };
             let account = unsafe { entry.as_ref() };
-            if !ptr::eq(budget.core(), account.budget.core()) || admit.check(*budget, 0).is_break()
-            {
+            if admit.check(budget, 0).is_break() {
                 return Ok(None);
             }
             // SAFETY: this association retains the live account until the new edge is issued.
@@ -147,7 +135,7 @@ impl<'d> Account<'d> {
             return Ok(None);
         }
         let capacity = span.capacity().get();
-        if admit.check(*budget, capacity as usize).is_break() {
+        if admit.check(budget, capacity as usize).is_break() {
             return Ok(None);
         }
         let charge = budget

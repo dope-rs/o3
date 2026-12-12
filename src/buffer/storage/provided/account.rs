@@ -7,7 +7,6 @@ use std::mem::size_of;
 /// Exact state that prevented one provided owner from entering a domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cause {
-    Foreign,
     Exhausted { count: u32, limit: u32 },
     Budget(credit::Error),
     Retain(rc::Error),

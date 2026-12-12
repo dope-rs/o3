@@ -17,16 +17,16 @@ use crate::{
 
 /// One connection's bounded incremental receive owner.
 #[repr(C)]
-pub struct Buf<'d> {
+pub struct Buf<'d, P> {
     backing: State<'d>,
     head: u32,
-    pub(in crate::buffer::resident::staging) pool: Pool<'d>,
+    pub(in crate::buffer::resident::staging) pool: Pool<'d, P>,
 }
 
-impl<'d> TryFrom<&Pool<'d>> for Buf<'d> {
+impl<'d, P> TryFrom<&Pool<'d, P>> for Buf<'d, P> {
     type Error = rc::Error;
 
-    fn try_from(pool: &Pool<'d>) -> Result<Self, Self::Error> {
+    fn try_from(pool: &Pool<'d, P>) -> Result<Self, Self::Error> {
         Ok(Self {
             pool: pool.try_clone()?,
             backing: State::Empty,
@@ -35,12 +35,12 @@ impl<'d> TryFrom<&Pool<'d>> for Buf<'d> {
     }
 }
 
-impl<'d> Buf<'d> {
+impl<'d, P> Buf<'d, P> {
     pub(in crate::buffer) fn backing(&self) -> &State<'d> {
         &self.backing
     }
 
-    pub const fn plan(&self) -> Plan {
+    pub fn plan(&self) -> Plan {
         self.pool.plan()
     }
 
@@ -86,7 +86,7 @@ impl<'d> Buf<'d> {
         let result = Reserve {
             buf: &mut *self,
             target,
-            source: owners::Measured::slice(&[][..]),
+            source: &[][..],
         }
         .try_commit::<false>();
         if matches!(
@@ -112,7 +112,7 @@ impl<T, S> Reserve<T, S> {
     }
 }
 
-impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
+impl<P, I: owners::Known> Reserve<&mut Buf<'_, P>, I> {
     fn try_commit<const APPEND: bool>(self) -> Result<(), reserve::Error> {
         let Self {
             buf,
@@ -205,14 +205,14 @@ impl<I: buffer::raw::Transfer> Reserve<&mut Buf<'_>, owners::Measured<I>> {
     }
 }
 
-impl write::Sink for Buf<'_> {
+impl<P> write::Sink for Buf<'_, P> {
     type Error = reserve::Error;
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
         let len = self.remaining();
         consume::Error::check(bytes.len(), self.plan().ceiling().get() as usize - len)
             .map_err(reserve::Error::Capacity)?;
-        self.append(owners::Measured::slice(bytes), len)
+        self.append(bytes, len)
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
@@ -224,12 +224,8 @@ impl write::Sink for Buf<'_> {
     }
 }
 
-impl Buf<'_> {
-    fn append<I: buffer::raw::Transfer>(
-        &mut self,
-        source: owners::Measured<I>,
-        len: usize,
-    ) -> Result<(), reserve::Error> {
+impl<P> Buf<'_, P> {
+    fn append<I: owners::Known>(&mut self, source: I, len: usize) -> Result<(), reserve::Error> {
         let Some(add) = num::NonZero::new(source.len()) else {
             return Ok(());
         };
@@ -242,14 +238,14 @@ impl Buf<'_> {
     }
 }
 
-impl buffer::Residency for Buf<'_> {
+impl<P> buffer::Residency for Buf<'_, P> {
     fn resident(&self) -> usize {
         self.backing.capacity()
     }
 }
 
 // SAFETY: each backing retains its physical prefix; advance never moves the cursor past it.
-unsafe impl buffer::raw::Prefix for Buf<'_> {
+unsafe impl<P> buffer::raw::Prefix for Buf<'_, P> {
     fn prefix(&self) -> (*mut MaybeUninit<u8>, u32) {
         match &self.backing {
             State::Empty | State::Cold(_) => (ptr::NonNull::dangling().as_ptr(), 0),
@@ -263,13 +259,13 @@ unsafe impl buffer::raw::Prefix for Buf<'_> {
     }
 }
 
-impl AsRef<[u8]> for Buf<'_> {
+impl<P> AsRef<[u8]> for Buf<'_, P> {
     fn as_ref(&self) -> &[u8] {
         buffer::raw::Prefix::as_slice(self)
     }
 }
 
-impl Consume for Buf<'_> {
+impl<P> Consume for Buf<'_, P> {
     fn remaining(&self) -> usize {
         (self.backing.len() - self.head) as usize
     }
@@ -289,7 +285,7 @@ impl Consume for Buf<'_> {
     }
 }
 
-impl Buf<'_> {
+impl<P> Buf<'_, P> {
     fn advance<const MEASURED: bool>(&mut self, amount: u32, len: u32) {
         if amount == 0 {
             return;
@@ -302,7 +298,7 @@ impl Buf<'_> {
                 head == state.len()
             }
         {
-            self.backing = State::Cold(state.buf.get().seed());
+            self.backing = State::Cold(state.buf.seed());
             self.head = 0;
         } else {
             self.head = head;
@@ -311,7 +307,7 @@ impl Buf<'_> {
 }
 
 // SAFETY: Buf retains the source and cursor validated by this exclusive branded prefix.
-unsafe impl buffer::raw::Consume for Buf<'_> {
+unsafe impl<P> buffer::raw::Consume for Buf<'_, P> {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, Prefix<MAX>>) {
         let (source, prefix) = prefix.into_parts();
         source.advance::<false>(prefix.count().get(), 0);
@@ -319,15 +315,13 @@ unsafe impl buffer::raw::Consume for Buf<'_> {
 }
 
 const _: () = {
-    assert!(size_of::<Reserve<&'static mut Buf<'static>, ()>>() == size_of::<usize>() * 2);
-    assert!(size_of::<Option<Reserve<&'static mut Buf<'static>, ()>>>() == size_of::<usize>() * 2);
-    assert!(
-        size_of::<Reserve<&'static mut Buf<'static>, &'static [u8]>>() == size_of::<usize>() * 4
-    );
-    assert!(size_of::<Buf<'static>>() == size_of::<usize>() * 5);
-    assert!(size_of::<Option<Buf<'static>>>() == size_of::<Buf<'static>>());
-    assert!(std::mem::offset_of!(Buf<'static>, backing) == 0);
-    assert!(std::mem::offset_of!(Buf<'static>, pool) == 4 * size_of::<usize>());
+    assert!(size_of::<Reserve<&mut Buf<'_, ()>, ()>>() == size_of::<usize>() * 2);
+    assert!(size_of::<Option<Reserve<&mut Buf<'_, ()>, ()>>>() == size_of::<usize>() * 2);
+    assert!(size_of::<Reserve<&mut Buf<'_, ()>, &[u8]>>() == size_of::<usize>() * 4);
+    assert!(size_of::<Buf<'_, ()>>() == size_of::<usize>() * 5);
+    assert!(size_of::<Option<Buf<'_, ()>>>() == size_of::<Buf<'_, ()>>());
+    assert!(std::mem::offset_of!(Buf<'_, ()>, backing) == 0);
+    assert!(std::mem::offset_of!(Buf<'_, ()>, pool) == 4 * size_of::<usize>());
 };
 
 pub(in crate::buffer) enum State<'d> {
@@ -339,8 +333,8 @@ pub(in crate::buffer) enum State<'d> {
 }
 
 impl<'d> State<'d> {
-    fn try_fresh<I: buffer::raw::Transfer>(
-        reserve: Reserve<&Pool<'d>, (&[u8], owners::Measured<I>)>,
+    fn try_fresh<P, I: owners::Known>(
+        reserve: Reserve<&Pool<'d, P>, (&[u8], I)>,
     ) -> Result<Self, resident::AllocError> {
         match reserve.buf.mode() {
             Mode::Local => {

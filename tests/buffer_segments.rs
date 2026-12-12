@@ -10,7 +10,7 @@ use o3::buffer::{
     segments::{self, raw::Data, scatter},
     storage,
 };
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -184,29 +184,28 @@ fn returns_rejected_owner() -> Result<(), &'static str> {
 #[test]
 fn extends_live_descriptor() {
     use o3::depot::capacity::Shortage;
-    use segments::raw::{Header, Key};
+    use segments::raw::Header;
 
     let pool = Header::try_new(segments::Plan {
         segments: 6,
         chains: 1,
     })
     .expect("pool");
-    let [mut chain, mut single] = [Key::EMPTY, Key::EMPTY];
+    let mut chain = segments::raw::Lane::new(&pool);
+    let mut single = segments::raw::Lane::new(&pool);
     for (key, bytes) in [(&mut chain, b"abcd".as_slice()), (&mut single, b"e")] {
         for byte in bytes.chunks(1) {
             let owner =
                 storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(byte))
                     .expect("byte owner");
-            // SAFETY: these are separate final keys in this pool and no loan survives.
-            unsafe { key.try_insert(pool.get(), owner) }.expect("append");
+            key.try_push(owner).expect("append");
         }
     }
     let owner = storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(
         b"f".as_slice(),
     ))
     .expect("byte owner");
-    // SAFETY: single still solely owns its original node.
-    let Err(rejected) = (unsafe { single.try_insert(pool.get(), owner) }) else {
+    let Err(rejected) = single.try_push(owner) else {
         unreachable!("capacity")
     };
     let (owner, error) = rejected.into_parts();
@@ -217,41 +216,46 @@ fn extends_live_descriptor() {
             available: 0,
         })
     );
-    // SAFETY: both cuts hold the sole partition and no byte loans remain.
-    let mut data = unsafe { chain.try_take(pool.get(), 4) }
+    let mut data = chain
+        .try_take(0..4)
         .expect("take full partition")
         .expect("nonempty partition");
     let cut = unsafe { data.cut::<0>(NonZero::<usize>::MIN.saturating_add(1)) };
-    assert_eq!(cut.write(&mut MaybeUninit::uninit()), Err(error));
-    unsafe { chain.try_append::<0, _>(pool.get(), data) }.expect("restore original partition");
+    assert_eq!(
+        cut.write(Vacant::new(&mut MaybeUninit::uninit())).err(),
+        Some(error)
+    );
+    drop(data);
+    for byte in b"abcd".chunks(1) {
+        let owner = storage::NonEmpty::try_new(storage::Shared::<resident::State<'_>>::from(byte))
+            .expect("byte owner");
+        chain.try_push(owner).expect("restore original partition");
+    }
 
-    // SAFETY: chain solely owns its restored partition and no byte loans remain.
-    let mut prefix = unsafe { chain.try_take(pool.get(), 3) }
+    let mut prefix = chain
+        .try_take(0..3)
         .expect("reuse the descriptor for the prefix")
         .expect("nonempty prefix");
     let mut head = MaybeUninit::uninit();
     // SAFETY: the three-byte prefix owns its pooled partition, and two bytes form a proper cut.
-    unsafe { prefix.cut::<0>(NonZero::<usize>::MIN.saturating_add(1)) }
-        .write(&mut head)
-        .expect("reuse the descriptor for the cut");
-    let head = unsafe { head.assume_init() };
+    let head = unsafe { prefix.cut::<0>(NonZero::<usize>::MIN.saturating_add(1)) }
+        .write(Vacant::new(&mut head))
+        .expect("reuse the descriptor for the cut")
+        .into_inner();
     assert!((&head).into_iter().flatten().eq(b"ab"));
     assert_eq!(prefix.contiguous(), Some(b"c".as_slice()));
-    assert_eq!(
-        unsafe { pool.get().contiguous(&chain) },
-        Some(b"d".as_slice())
-    );
+    assert_eq!(chain.contiguous(), Some(b"d".as_slice()));
     drop(head);
-    unsafe { chain.clear(pool.get()) };
-    // SAFETY: the failed admission preserved single and its separate source owner.
-    unsafe { single.try_insert(pool.get(), owner) }.expect("retry");
-    assert_eq!(unsafe { pool.get().len(&single) }, 2);
-    let data = unsafe { single.try_take(pool.get(), 2) }
+    chain.clear();
+    single.try_push(owner).expect("retry");
+    assert_eq!(single.len(), 2);
+    let data = single
+        .try_take(0..2)
         .expect("take both runs")
         .expect("nonempty partition");
     assert!((&data).into_iter().flatten().eq(b"ef"));
     drop(data);
-    assert!(pool.get().available() == pool.get().capacity());
+    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -331,10 +335,11 @@ fn preserves_cursor() -> Result<(), &'static str> {
 fn normalizes_bounded() -> Result<(), &'static str> {
     Capacity(6)
         .try_scope(|budget| -> Result<(), &'static str> {
-            let first = resident::Exact::try_copy(&budget, b"abc")
+            let budget = budget.any();
+            let first = resident::Exact::try_copy(budget,b"abc")
                 .map_err(|_| "first")?
                 .into_shared();
-            let second = resident::Exact::try_copy(&budget, b"def")
+            let second = resident::Exact::try_copy(budget,b"def")
                 .map_err(|_| "second")?
                 .into_shared();
             let mut source: Option<Data<'_>> = Data::new(first);
@@ -377,7 +382,7 @@ fn normalizes_bounded() -> Result<(), &'static str> {
             assert_eq!(allocs, 0);
             assert_eq!(output.as_ref(), b"abcdef");
             assert_eq!(budget.resident(), 0);
-            let owner = resident::Exact::try_copy(&budget, b"_ab_cd")
+            let owner = resident::Exact::try_copy(budget,b"_ab_cd")
                 .map_err(|_| "cancel source")?
                 .into_shared();
             let spans = [(1u16, 3), (4, 6)];

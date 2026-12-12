@@ -4,7 +4,7 @@ use crate::{
 };
 use std::{
     cell,
-    mem::{MaybeUninit, align_of, size_of},
+    mem::{MaybeUninit, align_of, offset_of, size_of},
     num::NonZero,
     ptr,
 };
@@ -86,7 +86,7 @@ pub(in crate::buffer::storage::provided) enum Phase {
 
 /// An account can only exist while the slot is detached from both lists.
 pub(in crate::buffer::storage::provided) union Data<L: provided::raw::Layout> {
-    pub(super) free: Option<provided::raw::Link<L>>,
+    pub(in crate::buffer::storage::provided) free: Option<provided::raw::Link<L>>,
     pub(super) returned: provided::raw::Link<L>,
 }
 
@@ -94,23 +94,29 @@ pub(in crate::buffer::storage::provided) union Data<L: provided::raw::Layout> {
 pub(in crate::buffer::storage::provided) struct Entry<L: provided::raw::Layout = cell::Cell<u32>> {
     count: mem::raw::Count,
     pub(super) state: cell::Cell<Phase>,
+    pub(in crate::buffer::storage::provided) ordinal: L::Ordinal,
     pub(super) resident: cell::Cell<MaybeUninit<L::Slot>>,
-    pub(super) data: cell::Cell<MaybeUninit<Data<L>>>,
+    pub(in crate::buffer::storage::provided) data: cell::Cell<MaybeUninit<Data<L>>>,
     pub(in crate::buffer::storage::provided) domain: ptr::NonNull<Domain<L>>,
 }
 
 impl<L: provided::raw::Layout> Entry<L> {
     pub(in crate::buffer::storage::provided) fn new(
         domain: ptr::NonNull<Domain<L>>,
-        data: MaybeUninit<Data<L>>,
+        ordinal: L::Ordinal,
     ) -> Self {
         Self {
             count: mem::raw::Count::empty(),
             state: cell::Cell::new(Phase::Empty),
+            ordinal,
             resident: cell::Cell::new(MaybeUninit::uninit()),
-            data: cell::Cell::new(data),
+            data: cell::Cell::new(MaybeUninit::uninit()),
             domain,
         }
+    }
+
+    pub(in crate::buffer::storage::provided) fn is_issued(&self) -> bool {
+        !matches!(self.state.get(), Phase::Empty)
     }
 
     /// # Safety
@@ -162,6 +168,7 @@ const _: () = {
     assert!(size_of::<Entry>() == 4 * size_of::<usize>());
     assert!(size_of::<Entry<()>>() == 3 * size_of::<usize>());
     assert!(align_of::<Entry>() == 8);
+    assert!(offset_of!(Entry<()>, ordinal) == 6);
 };
 
 impl<L: provided::raw::Layout> Clone for Data<L> {

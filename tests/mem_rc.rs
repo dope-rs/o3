@@ -17,11 +17,11 @@ fn transfers_raw_edge() {
     assert_eq!(finished.get(), Some(0));
     // SAFETY: into_raw transferred this exact live edge without releasing it.
     let owner = unsafe { mem::raw::Owner::from_raw(pointer) };
-    assert_eq!(owner.get().value, 17);
+    assert_eq!(owner.value, 17);
     let other = owner.try_clone().expect("second edge");
     drop(owner);
     assert_eq!(finished.get(), Some(0));
-    assert_eq!(other.get().value, 17);
+    assert_eq!(other.value, 17);
     drop(other);
     assert_eq!(finished.get(), Some(1));
 }
@@ -33,7 +33,7 @@ fn forgotten_edge_retains() {
         let owner = Target::<u32>::try_owner(&finished).expect("owner allocation");
         let other = owner.try_clone().expect("second edge");
         assert_eq!(owner.as_ptr(), other.as_ptr());
-        assert_eq!(owner.get().value, 17);
+        assert_eq!(owner.value, 17);
         let pointer = other.as_ptr();
         forget(other);
         pointer
@@ -42,7 +42,7 @@ fn forgotten_edge_retains() {
     // SAFETY: the forgotten edge still owns this exact initialized allocation.
     {
         let retained = unsafe { mem::raw::Owner::from_raw(pointer) };
-        assert_eq!(retained.get().value, 17);
+        assert_eq!(retained.value, 17);
     }
     assert_eq!(finished.get(), Some(1));
 }
@@ -63,7 +63,7 @@ fn keeps_exhausted_owner() {
     for _ in 0..2 {
         let last = owner.try_clone().expect("last available edge");
         assert!(matches!(owner.try_clone(), Err(rc::Error::Exhausted)));
-        assert_eq!(owner.get().value, 23);
+        assert_eq!(owner.value, 23);
         drop(last);
         assert_eq!(finished.get(), Some(0));
     }

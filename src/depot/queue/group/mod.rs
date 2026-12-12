@@ -2,7 +2,10 @@
 
 use std::{mem, ops};
 
-pub use batch::Batch;
+pub use sealed::{
+    entry::{Batch, Entry},
+    fill::{Cursor, Fill, Full, Lent, Open, Run, Seat},
+};
 
 use crate::{
     alloc,
@@ -15,12 +18,11 @@ use crate::{
             links, tagged,
         },
     },
-    mem::{Lease, Return, lease, slot},
+    mem::{Lease, Return, lease},
 };
 
 pub mod capacity;
 pub mod drain;
-pub mod raw;
 mod sealed;
 
 use sealed::trees;
@@ -61,14 +63,6 @@ impl<const LANES: usize> Error<LANES> {
     }
 }
 
-/// Rejection retains the unqueued value and its exact cause.
-pub struct Rejected<V, const LANES: usize> {
-    pub error: Error<LANES>,
-    pub lane: Index<LANES>,
-    pub owner: u64,
-    pub value: V,
-}
-
 /// A selected record still linked in its ledger.
 #[must_use]
 pub struct Front<'a, V, const LANES: usize> {
@@ -79,14 +73,14 @@ pub struct Front<'a, V, const LANES: usize> {
 
 impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
     pub fn get(&self) -> &V {
-        &self.entry.bind(&self.ledger.entries).value
+        &self.entry.bind(&self.ledger.entries).0
     }
 
     pub fn unlink(self) -> Detached<'a, V, LANES> {
         let mut slot = self.entry.bind(&mut self.ledger.entries).detach();
-        let entry = slot.as_mut();
-        let next = entry.owner_next.take();
-        self.ledger.map.detach(&entry.owner, self.lane, next);
+        let (_, links) = slot.as_mut();
+        let next = links.next.take();
+        self.ledger.map.detach(&links.owner, self.lane, next);
         *self.lane.get_mut(&mut self.ledger.lane_lengths) -= 1;
         Detached(Lease::open(slot, ()))
     }
@@ -97,19 +91,19 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
 
     pub fn take(self) -> (V, Vacancy<'a, V, LANES>) {
         let ledger = self.ledger;
-        let (entry, slot) = self.entry.bind(&mut ledger.entries).take(self.lane);
+        let ((value, links), slot) = self.entry.bind(&mut ledger.entries).take(self.lane);
         let (_, index) = slot.into_owner();
         ledger
             .map
-            .get_mut(&entry.owner)
-            .detach(self.lane, entry.owner_next);
+            .get_mut(&links.owner)
+            .detach(self.lane, links.next);
         *self.lane.get_mut(&mut ledger.lane_lengths) -= 1;
         (
-            entry.value,
+            value,
             Vacancy {
                 ledger,
                 index,
-                owner: entry.owner,
+                owner: links.owner,
                 lane: self.lane,
             },
         )
@@ -124,17 +118,17 @@ impl<V, const LANES: usize> ops::Deref for Detached<'_, V, LANES> {
     type Target = V;
 
     fn deref(&self) -> &V {
-        &self.0.sink().as_ref().value
+        &self.0.sink().as_ref().0
     }
 }
 
 impl<V, const LANES: usize> Detached<'_, V, LANES> {
     pub fn get_mut(&mut self) -> &mut V {
-        &mut self.0.parts_mut().0.as_mut().value
+        &mut self.0.parts_mut().0.as_mut().0
     }
 
     pub fn remove(self) -> V {
-        self.0.into_parts().0.read().value
+        self.0.into_parts().0.read().0
     }
 
     /// Releases the slot without running the payload's destructor.
@@ -151,11 +145,12 @@ impl<V, const LANES: usize> Return for Record<'_, V, LANES> {
     }
 }
 
-struct Entry<V> {
+struct Links {
     owner: trees::Node<trees::Tag>,
-    value: V,
-    owner_next: Option<trees::Node<EntryTag>>,
+    next: Option<trees::Node<EntryTag>>,
 }
+
+type Stored<V> = (V, Links);
 
 /// An extracted value's slot and detached owner affiliation, retained together.
 #[must_use]
@@ -187,11 +182,7 @@ impl<V, const LANES: usize> Vacancy<'_, V, LANES> {
         let owner = trees::Node::new(self.owner.index());
         let (owner, next) = self.ledger.map.restore(owner, self.lane, slot.handle());
         *self.lane.get_mut(&mut self.ledger.lane_lengths) += 1;
-        slot.restore(Entry {
-            owner,
-            value,
-            owner_next: next,
-        });
+        slot.restore((value, Links { owner, next }));
         mem::forget(self);
     }
 }
@@ -211,7 +202,7 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
     }
 
     pub fn front(&self, lane: Index<LANES>) -> Option<&V> {
-        Some(&self.entries.front_pair(lane)?.1.value)
+        Some(&self.entries.front_pair(lane)?.1.0)
     }
 
     pub fn iter_owner(&self, owner: u64, lane: Index<LANES>) -> Iter<'_, V, LANES> {
@@ -235,9 +226,9 @@ impl<'a, V, const LANES: usize> Iterator for Iter<'a, V, LANES> {
     type Item = &'a V;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let entry = self.next?.bind(self.entries);
-        self.next = entry.owner_next.as_ref();
-        Some(&entry.value)
+        let (value, links) = self.next?.bind(self.entries);
+        self.next = links.next.as_ref();
+        Some(value)
     }
 }
 
@@ -250,7 +241,7 @@ pub struct Ledger<V, const LANES: usize> {
 
 impl<V, const LANES: usize> Ledger<V, LANES> {
     pub const fn record_bytes() -> usize {
-        mem::size_of::<Entry<V>>()
+        mem::size_of::<Stored<V>>()
             + mem::size_of::<key::Handle<EntryTag, { u32::MAX }, links::Index>>()
             + mem::size_of::<links::Hook>()
             + trees::Tree::<LANES>::record_bytes()
@@ -286,18 +277,8 @@ impl<V, const LANES: usize> Ledger<V, LANES> {
     }
 }
 
-impl<V> Ledger<V, 1> {
-    pub fn clear(&mut self, mut release: impl for<'a> FnMut(slot::Occupied<'a, V>)) {
-        while let Some(((), entry)) = self.entries.select([(Index::at::<0>(), ())]) {
-            release(raw::take(entry.detach()));
-        }
-        self.map.clear();
-        self.lane_lengths = [0];
-    }
-}
-
 const _: () = {
-    assert!(mem::size_of::<Entry<u64>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Stored<u64>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Front<'static, u64, 2>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Detached<'static, u64, 2>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Vacancy<'static, u64, 2>>() == 3 * mem::size_of::<usize>());
@@ -305,12 +286,10 @@ const _: () = {
     assert!(mem::size_of::<Option<Index<2>>>() == 1);
 };
 
-mod batch;
-
 /// One reserved slot retaining its admission or restoration phase.
 type Vacant<'a, V, const N: usize, P> = slab::raw::Vacant<
     'a,
-    Entry<V>,
+    Stored<V>,
     EntryTag,
     { u32::MAX },
     tagged::raw::Hook,
@@ -321,7 +300,7 @@ type Vacant<'a, V, const N: usize, P> = slab::raw::Vacant<
 
 type Record<'a, V, const N: usize> = slab::raw::Slot<
     'a,
-    Entry<V>,
+    Stored<V>,
     EntryTag,
     { u32::MAX },
     tagged::raw::Hook,
@@ -331,5 +310,7 @@ type Record<'a, V, const N: usize> = slab::raw::Slot<
 >;
 
 type Entries<V, const N: usize> =
-    slab::Slab<Entry<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>>;
+    slab::Slab<Stored<V>, EntryTag, { u32::MAX }, tagged::raw::Hook, N, capacity::Count<N>>;
+type Rows<'a, V> =
+    slab::raw::Drain<'a, Stored<V>, EntryTag, { u32::MAX }, 1, capacity::Count<1>>;
 type Place = (links::Index, Option<links::Index>);

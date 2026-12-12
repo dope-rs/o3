@@ -26,14 +26,7 @@ type Fields<T, const MAX: u32, H, const N: usize> = alloc::raw::Tail<
 
 impl IndexedState {
     pub(in crate::depot) const fn values<T>() -> usize {
-        const {
-            assert!(
-                mem::size_of::<Self>() as u128 <= alloc::raw::Layout::<mem::MaybeUninit<T>>::MAX,
-                "layout"
-            );
-        };
-        // SAFETY: the fixed header fits after rounding to this element alignment.
-        unsafe { alloc::raw::Layout::<mem::MaybeUninit<T>>::offset(mem::size_of::<Self>()) }
+        const { mem::size_of::<Self>().next_multiple_of(mem::align_of::<T>()) }
     }
 
     pub(in crate::depot) fn recipe<

@@ -3,15 +3,36 @@
 use std::{iter, mem, num::NonZero, slice};
 
 pub use full::Full;
-pub use lease::Lease;
 pub use pool::Pool;
 
 use crate::{alloc, depot::capacity};
 
 mod full;
-mod lease;
 mod pool;
 pub mod raw;
+
+#[must_use = "publish the reserved value or drop the permit"]
+pub struct Permit<'a, T> {
+    pool: &'a Pool<T>,
+}
+
+impl<T> Permit<'_, T> {
+    pub fn push_back(self, value: T) {
+        raw::Storage::publish(self, value);
+    }
+}
+
+impl<T> Drop for Permit<'_, T> {
+    fn drop(&mut self) {
+        let free = self.pool.storage.free();
+        free.set(free.get() + 1);
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Permit<'_, u64>>() == size_of::<usize>());
+    assert!(size_of::<Option<Permit<'_, u64>>>() == size_of::<Permit<'_, u64>>());
+};
 
 /// An exclusive FIFO with one exact, fixed backing allocation.
 pub struct Fifo<T> {
