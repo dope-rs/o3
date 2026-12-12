@@ -3,7 +3,7 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, num::NonZero, ptr};
+use std::{cell::Cell, num::NonZero, ops::ControlFlow, ptr};
 
 use common::{Counted, alloc::system::Tracker, depot::arena::linked::Tag};
 use o3::{
@@ -118,11 +118,20 @@ fn retains_links() {
     let header = first.header();
     let entries = first.as_slice();
     let mut old = owner.iter();
-    let block = tail::Plan::try_new(3)
+    let mut fill = tail::Plan::try_new(3)
         .expect("layout")
         .try_allocate()
         .expect("prepared allocation")
-        .fill(chain::Node::new(11), |node, index| node.value + index);
+        .fill(chain::Node::new(11));
+    let block = loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => {
+                let value = vacant.header().value + vacant.index();
+                vacant.insert(value)
+            }
+            ControlFlow::Break(block) => break block,
+        };
+    };
     let second = Tracker::assert_idle(|| owner.push(block));
     assert_eq!(second.as_slice(), [11, 12, 13]);
     assert_eq!(second.len(), 3);
@@ -149,16 +158,22 @@ fn interleaves_insertions() {
         .expect("layout")
         .try_allocate()
         .expect("outer allocation");
-    let block = memory.fill(chain::Node::new(7), |node, _| {
-        let value = node.value;
-        let memory = tail::Plan::try_new(1)
-            .expect("layout")
-            .try_allocate()
-            .expect("inner allocation");
-        owner.push(memory.repeat(chain::Node::new(value + 1), value + 1));
-        assert_eq!(first.as_slice(), [3]);
-        value
-    });
+    let mut fill = memory.fill(chain::Node::new(7));
+    let block = loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => {
+                let value = vacant.header().value;
+                let memory = tail::Plan::try_new(1)
+                    .expect("layout")
+                    .try_allocate()
+                    .expect("inner allocation");
+                owner.push(memory.repeat(chain::Node::new(value + 1), value + 1));
+                assert_eq!(first.as_slice(), [3]);
+                vacant.insert(value)
+            }
+            ControlFlow::Break(block) => break block,
+        };
+    };
     let outer = owner.push(block);
     assert_eq!(outer.as_slice(), [7, 7]);
     assert!(
@@ -181,11 +196,14 @@ fn frees_deep_chain() {
                 .expect("layout")
                 .try_allocate()
                 .expect("chain allocation");
-            owner.push(
-                memory.fill(chain::Node::new(Counted(&headers)), |_node, _slot| {
-                    Counted(&items)
-                }),
-            );
+            let mut fill = memory.fill(chain::Node::new(Counted(&headers)));
+            let block = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => vacant.insert(Counted(&items)),
+                    ControlFlow::Break(block) => break block,
+                };
+            };
+            owner.push(block);
         }
         let cold = build.finish();
         assert_eq!(cold.allocations, 32_768);

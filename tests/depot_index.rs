@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, mem, num::NonZero};
+use std::{cell::Cell, mem, num::NonZero, ops::ControlFlow};
 
 use common::{
     alloc::system::Tracker,
@@ -240,7 +240,21 @@ fn preserves_count_domain() {
     for len in [0, 3, 17] {
         let count = Count::new(len);
         assert_eq!(o3::alloc::raw::Extent::len(&count), len as usize);
-        assert!(o3::alloc::raw::TailExtent::indices(count).eq(0..len));
+        let mut fill = tail::Plan::<u32, u32, Count>::try_new(count)
+            .expect("layout")
+            .try_allocate()
+            .expect("tail allocation")
+            .fill(len);
+        let block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let ordinal = vacant.ordinal();
+                    vacant.insert(ordinal)
+                }
+                ControlFlow::Break(block) => break block,
+            };
+        };
+        assert!(tail::raw::View::new(&block).as_slice().iter().copied().eq(0..len));
     }
     Tracker::assert_idle(|| {
         const EMPTY: array::raw::Block<u64, Count> = array::raw::Block::empty(Empty::EMPTY, ());

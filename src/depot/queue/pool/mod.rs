@@ -3,7 +3,6 @@
 use std::mem;
 
 pub use lanes::Lanes;
-pub use missing::Missing;
 pub use sealed::{fifo::Fifo, front::Front, view::View};
 
 use crate::depot::capacity;
@@ -16,9 +15,17 @@ pub mod fair;
 pub enum Head {}
 
 mod lanes;
-mod missing;
 pub mod raw;
 mod sealed;
+
+/// A requested lane outside this pool's allocated domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Missing {
+    pub index: usize,
+    pub lanes: usize,
+}
+
+const _: () = assert!(mem::size_of::<Missing>() == 2 * mem::size_of::<usize>());
 
 /// Validated dimensions for one persistent lane pool.
 #[derive(Clone, Copy, Eq, PartialEq)]

@@ -1,4 +1,4 @@
-use std::{marker, mem};
+use std::{marker, mem, ops};
 
 use crate::{
     alloc::{self, array},
@@ -56,8 +56,17 @@ impl<Tag> Order<Tag> {
     pub(in crate::depot::queue::round::set) fn try_new(
         count: capacity::Count,
     ) -> Result<Self, alloc::Error> {
-        let storage = array::raw::Block::try_new(count, links::raw::Cycle::new())?
-            .init(|raw| links::Hook::vacant(raw as u32, links::Index::END));
+        let block = array::raw::Block::try_new(count, links::raw::Cycle::new())?;
+        let mut fill = array::raw::Fill::new(block);
+        let storage = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let hook = links::Hook::vacant(vacant.index() as u32, links::Index::END);
+                    vacant.insert(hook)
+                }
+                ops::ControlFlow::Break(storage) => break storage,
+            };
+        };
         Ok(Self {
             storage,
             confined: marker::PhantomData,

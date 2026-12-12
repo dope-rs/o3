@@ -1,11 +1,20 @@
 use std::{marker, mem, num};
 
-use crate::depot::queue::resident;
+use crate::{base::cell::region, depot::queue::resident};
 
 /// The invariant identity of one FIFO's immutable lane extent.
 pub struct Scope<'scope> {
-    pub(super) lanes: num::NonZero<usize>,
-    pub(super) brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
+    lanes: num::NonZero<usize>,
+    brand: marker::PhantomData<fn(&'scope ()) -> &'scope ()>,
+}
+
+impl<'scope> Scope<'scope> {
+    pub const fn new<N>(_: region::Seed<'scope, (), N>, lanes: num::NonZero<usize>) -> Self {
+        Self {
+            lanes,
+            brand: marker::PhantomData,
+        }
+    }
 }
 
 impl resident::Extent for Scope<'_> {

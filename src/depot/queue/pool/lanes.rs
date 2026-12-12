@@ -4,7 +4,7 @@ use pool::Missing;
 
 use crate::depot::{
     capacity,
-    queue::{links, pool},
+    queue::pool,
 };
 
 /// Owns a fixed index domain of persistent FIFO lanes.
@@ -15,18 +15,12 @@ pub struct Lanes<T, S = (), const TRACK: bool = true> {
 impl<T, S, const TRACK: bool> Lanes<T, S, TRACK> {
     pub fn try_new(plan: pool::Plan) -> Result<Self, crate::alloc::Error>
     where
-        S: Default,
+        S: crate::alloc::Blank,
     {
-        Self::try_from_fn(plan, |_lane| S::default())
-    }
-
-    /// Initializes each persistent lane's state from its exact index.
-    pub fn try_from_fn(
-        plan: pool::Plan,
-        init: impl FnMut(links::Index) -> S,
-    ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            block: crate::depot::raw::QueueBlock::try_with(plan.slots, plan.lanes, init)?,
+            block: crate::depot::raw::QueueBlock::try_with(plan.slots, plan.lanes, |_lane| {
+                S::BLANK
+            })?,
         })
     }
 

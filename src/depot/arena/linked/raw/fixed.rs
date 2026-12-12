@@ -72,9 +72,9 @@ impl<N: arena::raw::LinkedNode> Fixed<N> {
         }
         let len = inputs.len() as u16;
         state.available -= len;
-        let mut indices = [const { mem::MaybeUninit::uninit() }; C];
-        for (target, &input) in indices.iter_mut().zip(inputs.iter()) {
-            let index = if let Some(index) = state.free {
+        let mut indices = copy::Vec::new();
+        indices.replace_from(inputs, |&input| {
+            if let Some(index) = state.free {
                 // SAFETY: the free head names an initialized slot in these nodes.
                 let node = unsafe {
                     nodes
@@ -93,14 +93,11 @@ impl<N: arena::raw::LinkedNode> Fixed<N> {
                 unsafe { nodes.get_unchecked_mut(usize::from(offset)) }.write(N::new(input));
                 state.initialized = offset.wrapping_add(1);
                 unsafe { NonZero::new_unchecked(state.initialized) }
-            };
-            target.write(index);
-        }
+            }
+        });
         Some(linked::raw::Batch {
             owner: self,
-            indices,
-            len,
-            next: 0,
+            indices: indices.into_iter(),
         })
     }
 

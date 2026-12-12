@@ -43,14 +43,13 @@ impl<T> Store<T> {
 
     pub(crate) fn check(&self, count: capacity::Count) -> Result<(), capacity::Shortage> {
         let room = self.available.get();
-        if count.raw() > room {
-            return Err(capacity::Shortage {
-                // SAFETY: demand exceeding the available count is nonzero.
-                requested: unsafe { NonZero::new_unchecked(count.get()) },
+        match NonZero::new(count.get()) {
+            Some(demand) if count.raw() > room => Err(capacity::Shortage {
+                requested: demand,
                 available: room as usize,
-            });
+            }),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub(in crate::depot::arena::linked) fn debit(&self, count: capacity::Count) {
@@ -69,14 +68,10 @@ impl<T> Store<T> {
         let free = self.free.get();
         let (index, node) = if free == Self::END {
             let index = self.initialized.get();
-            let node = unsafe { self.slots.as_ptr().add(index as usize) };
-            unsafe {
-                node.write(mem::MaybeUninit::new(linked::raw::Node::vacant(
-                    next.unwrap_or(index),
-                )))
-            };
+            let node = unsafe { &mut *self.slots.as_ptr().add(index as usize) }
+                .write(linked::raw::Node::vacant(next.unwrap_or(index)));
             self.initialized.set(index + 1);
-            (index, unsafe { (&*node).assume_init_ref() })
+            (index, &*node)
         } else {
             let node = unsafe { self.slot(free) };
             self.free.set(node.next.replace(next.unwrap_or(free)));

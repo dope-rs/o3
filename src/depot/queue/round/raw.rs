@@ -5,8 +5,7 @@ use std::cell::Cell;
 use crate::{
     alloc,
     depot::queue::{
-        indexed::shared,
-        links, resident,
+        indexed, links, resident,
         round::{self, phase, values},
     },
     depot::{self, index},
@@ -118,18 +117,14 @@ impl<'p, 'a, T: Copy, const G: usize, const N: usize> Entry<'p, 'a, T, G, N> {
     pub(super) fn try_index<const LANE: bool>(
         owner: &values::Values<T, G, N>,
         index: usize,
-    ) -> Result<links::Index, shared::Bounds> {
+    ) -> Result<links::Index, indexed::Bounds> {
         let extent = owner.block.extent();
         let capacity = if LANE {
             alloc::raw::Shape::tail_len(extent)
         } else {
             alloc::raw::Shape::len(extent)
         };
-        if index >= capacity {
-            return Err(shared::Bounds { index, capacity });
-        }
-        // SAFETY: both extents were admitted as u32 counts before allocation.
-        Ok(unsafe { links::Index::new_usize(index) })
+        links::Index::within(index, capacity as u32).ok_or(indexed::Bounds { index, capacity })
     }
 
     pub(super) fn cell<const CLEAR: bool>(slot: &values::Slot<'a, T, G, N>) -> &'a Value<T> {

@@ -3,9 +3,12 @@ pub mod common;
 use std::{mem, num::NonZero};
 
 use common::alloc::system::Tracker;
-use o3::depot::{
-    queue::resident::{self, Fixed, fifo},
-    raw,
+use o3::{
+    base::cell::region,
+    depot::{
+        queue::resident::{self, Fixed, fifo},
+        raw,
+    },
 };
 
 #[global_allocator]
@@ -58,7 +61,9 @@ fn retains_owner_and_slot() {
 
 #[test]
 fn scope_retains_admission() {
-    resident::Lanes::try_with(1, NonZero::<usize>::MIN, 91, |source, fifo| {
+    region::Seed::scope(&mut 91, |seed, source| {
+        let fifo = resident::Lanes::try_new(1, fifo::Scope::new(seed, NonZero::<usize>::MIN))
+            .expect("scoped owner");
         let index = fifo.try_index(0).expect("only lane");
         assert!(fifo.try_index(1).is_err());
         let mut slot = resident::Lease::new();
@@ -66,15 +71,16 @@ fn scope_retains_admission() {
             .try_keep(&mut slot, *source)
             .expect("scoped value");
         assert!(fifo.first().take_one() == Some(*source));
-    })
-    .expect("scoped owner");
+    });
 }
 
 #[test]
 fn compacts_scoped_indices() {
     let max = usize::from(u16::MAX);
     let lanes = NonZero::new(max + 2).expect("lane extent");
-    resident::Lanes::<()>::try_with(0, lanes, (), |_, fifo| {
+    region::Seed::scope(&mut (), |seed, ()| {
+        let fifo = resident::Lanes::<(), _>::try_new(0, fifo::Scope::new(seed, lanes))
+            .expect("scoped lane extent");
         for index in [0, max + 1] {
             let index = fifo.try_index(index).expect("admitted lane");
             assert!(fifo::Compact::try_from(index).is_err());
@@ -90,8 +96,7 @@ fn compacts_scoped_indices() {
         assert_eq!(first.get(), NonZero::<u16>::MIN);
         assert_eq!(upper.get(), NonZero::new(3).expect("positive lane"));
         assert_eq!(last.get(), NonZero::<u16>::MAX);
-    })
-    .expect("scoped lane extent");
+    });
 }
 
 #[test]
@@ -172,55 +177,51 @@ fn cancel_taken_lane() {
 
 #[test]
 fn cancel_drain_rearm() {
-    resident::Lanes::try_with(
-        3,
-        NonZero::<usize>::MIN.saturating_add(1),
-        (),
-        |_, queue| {
-            let lane = queue.try_index(1).expect("second lane");
-            let mut first = resident::Lease::new();
-            let mut second = resident::Lease::new();
-            let mut peer = resident::Lease::new();
-            queue
-                .first()
-                .try_keep(&mut first, 10)
-                .expect("initial lane");
-            queue
-                .lane(lane)
-                .try_keep(&mut first, 11)
-                .expect("moved lane");
-            queue.lane(lane).try_keep(&mut second, 20).expect("second");
-            queue.first().try_keep(&mut peer, 90).expect("peer");
-            assert!(queue.lane(lane).take_one() == Some(11));
+    region::Seed::scope(&mut (), |seed, ()| {
+        let lanes = fifo::Scope::new(seed, NonZero::<usize>::MIN.saturating_add(1));
+        let queue = resident::Lanes::try_new(3, lanes).expect("scoped owner");
+        let lane = queue.try_index(1).expect("second lane");
+        let mut first = resident::Lease::new();
+        let mut second = resident::Lease::new();
+        let mut peer = resident::Lease::new();
+        queue
+            .first()
+            .try_keep(&mut first, 10)
+            .expect("initial lane");
+        queue
+            .lane(lane)
+            .try_keep(&mut first, 11)
+            .expect("moved lane");
+        queue.lane(lane).try_keep(&mut second, 20).expect("second");
+        queue.first().try_keep(&mut peer, 90).expect("peer");
+        assert!(queue.lane(lane).take_one() == Some(11));
 
-            queue.begin_drain();
-            assert_eq!(first.cancel(), None);
-            assert!(queue.drain_next() == Some(20));
-            assert_eq!(second.cancel(), None);
-            assert!(queue.drain_next() == Some(90));
-            assert!(queue.drain_next().is_none());
-            assert_eq!(peer.cancel(), None);
+        queue.begin_drain();
+        assert_eq!(first.cancel(), None);
+        assert!(queue.drain_next() == Some(20));
+        assert_eq!(second.cancel(), None);
+        assert!(queue.drain_next() == Some(90));
+        assert!(queue.drain_next().is_none());
+        assert_eq!(peer.cancel(), None);
 
-            queue
-                .lane(lane)
-                .try_keep(&mut first, 30)
-                .expect("reuse first");
-            queue
-                .lane(lane)
-                .try_keep(&mut second, 40)
-                .expect("reuse second");
-            assert!(queue.lane(lane).take_one() == Some(30));
-            queue
-                .lane(lane)
-                .try_keep(&mut first, 31)
-                .expect("rearmed first");
-            assert_eq!(first.cancel(), None);
-            assert!(queue.lane(lane).take_one() == Some(40));
-            assert_eq!(second.cancel(), None);
-            assert!(!queue.has_waiters());
-        },
-    )
-    .expect("scoped owner");
+        queue
+            .lane(lane)
+            .try_keep(&mut first, 30)
+            .expect("reuse first");
+        queue
+            .lane(lane)
+            .try_keep(&mut second, 40)
+            .expect("reuse second");
+        assert!(queue.lane(lane).take_one() == Some(30));
+        queue
+            .lane(lane)
+            .try_keep(&mut first, 31)
+            .expect("rearmed first");
+        assert_eq!(first.cancel(), None);
+        assert!(queue.lane(lane).take_one() == Some(40));
+        assert_eq!(second.cancel(), None);
+        assert!(!queue.has_waiters());
+    });
 }
 
 #[test]

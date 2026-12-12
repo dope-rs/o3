@@ -1,4 +1,4 @@
-use std::{cell::Cell, mem::MaybeUninit, ptr};
+use std::{cell::Cell, mem::MaybeUninit, ops::ControlFlow, ptr};
 
 use crate::{
     alloc::{self, tail},
@@ -19,17 +19,22 @@ impl<T> Store<T> {
     where
         T: Default,
     {
-        let mut block = tail::Plan::try_new(capacity)?.try_allocate()?.fill(
-            Header {
+        let mut fill = tail::Plan::try_new(capacity)?
+            .try_allocate()?
+            .fill(Header {
                 free: Cell::new(ptr::null_mut()),
                 first: ptr::null_mut(),
                 unissued_end: Cell::new(ptr::null_mut()),
-            },
-            |_header, _index| pool::raw::Entry {
-                value: T::default(),
-                state: Cell::new(MaybeUninit::uninit()),
-            },
-        );
+            });
+        let mut block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => vacant.insert(pool::raw::Entry {
+                    value: T::default(),
+                    state: Cell::new(MaybeUninit::uninit()),
+                }),
+                ControlFlow::Break(block) => break block,
+            };
+        };
         let (header, entries) = block.parts_mut();
         let range = entries.as_mut_ptr_range();
         header.first = range.start;

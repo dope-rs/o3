@@ -1,6 +1,6 @@
 use std::cell;
 
-use crate::depot::queue::links;
+use crate::{alloc, depot::queue::links};
 
 /// One allocation-free head-only indexed list.
 #[repr(transparent)]
@@ -10,6 +10,10 @@ impl Default for List {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl alloc::Blank for List {
+    const BLANK: Self = Self::new();
 }
 
 impl List {

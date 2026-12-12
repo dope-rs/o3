@@ -1,4 +1,4 @@
-use std::mem;
+use std::{cell, mem, num::NonZero};
 
 pub use error::Error;
 
@@ -6,6 +6,7 @@ use crate::alloc;
 
 pub mod array;
 mod error;
+pub mod plane;
 pub mod raw;
 pub mod tail;
 
@@ -16,6 +17,54 @@ pub struct Exhausted;
 /// Capacity or layout arithmetic exceeded a representable bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overflow;
+
+pub trait Blank: Sized {
+    const BLANK: Self;
+}
+
+impl Blank for () {
+    const BLANK: Self = ();
+}
+
+impl Blank for u8 {
+    const BLANK: Self = 0;
+}
+
+impl Blank for u16 {
+    const BLANK: Self = 0;
+}
+
+impl Blank for u32 {
+    const BLANK: Self = 0;
+}
+
+impl Blank for u64 {
+    const BLANK: Self = 0;
+}
+
+impl Blank for usize {
+    const BLANK: Self = 0;
+}
+
+impl<T> Blank for Option<T> {
+    const BLANK: Self = None;
+}
+
+impl<T> Blank for mem::MaybeUninit<T> {
+    const BLANK: Self = Self::uninit();
+}
+
+impl<T: Blank> Blank for cell::Cell<T> {
+    const BLANK: Self = Self::new(T::BLANK);
+}
+
+impl<T: Blank> Blank for cell::UnsafeCell<T> {
+    const BLANK: Self = Self::new(T::BLANK);
+}
+
+impl<T: Blank, const N: usize> Blank for [T; N] {
+    const BLANK: Self = [T::BLANK; N];
+}
 
 /// Fallible allocation for one boxed value.
 pub trait BoxExt<T>: Sized {
@@ -67,23 +116,24 @@ pub trait BoxSliceExt<T>: Sized {
     where
         T: Default;
 
+    fn try_blank(len: usize) -> Result<Self, Error>
+    where
+        T: Blank;
+
     /// Allocates first, then calls the generator once per element.
     fn try_init(len: usize, init: impl FnMut() -> T) -> Result<Self, Error>;
-
-    /// Allocates first, then initializes each index in ascending order.
-    fn try_from_fn(len: usize, init: impl FnMut(usize) -> T) -> Result<Self, Error>;
 }
 
 impl<T> BoxSliceExt<T> for Box<[T]> {
     fn try_uninit(len: usize) -> Result<Box<[mem::MaybeUninit<T>]>, Error> {
-        array::raw::Block::try_new(len, ()).map(array::raw::boxed)
+        array::raw::Block::try_new(len, ()).map(array::raw::Block::into_boxed)
     }
 
     fn try_copy(source: &[T]) -> Result<Self, Exhausted>
     where
         T: Copy,
     {
-        array::raw::try_copy(source).map(array::raw::boxed)
+        array::raw::try_copy(source).map(array::raw::Block::into_boxed)
     }
 
     fn try_repeat(len: usize, value: T) -> Result<Self, Error>
@@ -100,14 +150,17 @@ impl<T> BoxSliceExt<T> for Box<[T]> {
         Self::try_init(len, T::default)
     }
 
-    fn try_init(len: usize, init: impl FnMut() -> T) -> Result<Self, Error> {
+    fn try_blank(len: usize) -> Result<Self, Error>
+    where
+        T: Blank,
+    {
         let block = array::raw::Block::try_new(len, ())?;
-        Ok(array::raw::boxed(block.repeat_with(init)))
+        Ok(array::raw::Fill::new(block).blank().into_boxed())
     }
 
-    fn try_from_fn(len: usize, init: impl FnMut(usize) -> T) -> Result<Self, Error> {
+    fn try_init(len: usize, init: impl FnMut() -> T) -> Result<Self, Error> {
         let block = array::raw::Block::try_new(len, ())?;
-        Ok(array::raw::boxed(block.init(init)))
+        Ok(block.repeat_with(init).into_boxed())
     }
 }
 
@@ -121,7 +174,14 @@ pub trait VecExt<T>: Sized {
     fn try_reserve(&mut self, extra: usize) -> Result<(), Error>;
 
     /// Reserves one insertion before constructing its value.
-    fn try_vacant(&mut self) -> Result<raw::Vacant<'_, T>, Error>;
+    fn try_vacant<const GEOMETRIC: bool>(&mut self) -> Result<raw::Vacant<'_, T>, Error>;
+
+    fn try_spare<const GEOMETRIC: bool>(
+        &mut self,
+        extra: NonZero<usize>,
+    ) -> Result<raw::Vacant<'_, T>, Error>;
+
+    fn vacant(&mut self) -> Option<raw::Vacant<'_, T>>;
 }
 
 /// Fallible ownership of an already validated UTF-8 string.
@@ -136,8 +196,19 @@ impl StrExt for str {
 }
 
 impl<T> VecExt<T> for Vec<T> {
-    fn try_vacant(&mut self) -> Result<raw::Vacant<'_, T>, Error> {
-        raw::Vacant::reserve(self)
+    fn try_vacant<const GEOMETRIC: bool>(&mut self) -> Result<raw::Vacant<'_, T>, Error> {
+        raw::Vacant::reserve::<GEOMETRIC>(self, NonZero::<usize>::MIN)
+    }
+
+    fn try_spare<const GEOMETRIC: bool>(
+        &mut self,
+        extra: NonZero<usize>,
+    ) -> Result<raw::Vacant<'_, T>, Error> {
+        raw::Vacant::reserve::<GEOMETRIC>(self, extra)
+    }
+
+    fn vacant(&mut self) -> Option<raw::Vacant<'_, T>> {
+        raw::Vacant::spare(self)
     }
 
     fn try_new(cap: usize) -> Result<Self, Error> {

@@ -8,6 +8,7 @@ pub struct Index(NonZero<u32>);
 
 impl Index {
     pub(in crate::depot) const END: u32 = u32::MAX;
+    pub(in crate::depot) const ZERO: Self = Self(NonZero::<u32>::MAX);
 
     pub fn try_new(index: usize) -> Option<Self> {
         Self::within(index, Self::END)
@@ -98,9 +99,7 @@ pub struct Free(cell::Cell<Option<Index>>);
 
 impl Free {
     pub fn seeded(cap: usize) -> Self {
-        Self(cell::Cell::new(
-            (cap != 0).then_some(Index(NonZero::<u32>::MAX)),
-        ))
+        Self(cell::Cell::new((cap != 0).then_some(Index::ZERO)))
     }
 
     pub fn front(&self) -> Option<Index> {

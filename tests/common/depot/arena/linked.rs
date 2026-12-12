@@ -159,7 +159,7 @@ unsafe impl<const ID: u8> depot::raw::Link for Branded<'_, ID> {
         (self.raw < Self::NONE.raw).then_some(self)
     }
 
-    unsafe fn some(item: Self) -> Self {
+    fn some(item: Self) -> Self {
         item
     }
 }

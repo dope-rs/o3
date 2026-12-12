@@ -126,6 +126,21 @@ impl<const MIN: u32, const MAX: u32> NonZeroU32<MIN, MAX> {
         Self(NonZero::<u32>::MIN.saturating_add(VALUE - 1))
     }
 
+    pub const fn fixed<const VALUE: usize>() -> Self {
+        const {
+            assert!(
+                1 <= MIN && MIN as usize <= VALUE && VALUE <= MAX as usize,
+                "nonzero bounds"
+            )
+        };
+        Self(NonZero::<u32>::MIN.saturating_add(VALUE as u32 - 1))
+    }
+
+    pub const fn from_u16(value: NonZero<u16>) -> Self {
+        const { assert!(MIN == 1 && u16::MAX as u32 <= MAX, "nonzero bounds") };
+        Self(NonZero::<u32>::MIN.saturating_add(value.get() as u32 - 1))
+    }
+
     pub const fn from_usize(value: usize) -> Option<Self> {
         if value <= u32::MAX as usize {
             Self::new(value as u32)

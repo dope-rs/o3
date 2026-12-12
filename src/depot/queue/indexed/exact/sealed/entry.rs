@@ -1,7 +1,10 @@
 use crate::depot::queue::indexed::{Membership, exact::Admission};
 use crate::depot::{
     map,
-    queue::{indexed::fifo, links},
+    queue::{
+        indexed::fifo::{self, store},
+        links,
+    },
 };
 
 /// One admitted identity retaining exclusive access to its original FIFO.
@@ -27,7 +30,7 @@ impl<'a, T: Copy + Eq, I: crate::depot::raw::Compact> Entry<'a, T, I> {
 
     fn plane(&mut self) -> Membership<'_, T, (), 1, 0> {
         // SAFETY: this original exclusive loan retains the physical row and its current membership.
-        unsafe { self.owner.store.at(self.index).classify() }
+        unsafe { store::Entry::at(&self.owner.store, self.index).classify() }
     }
 
     pub fn schedule<const KEEP_EQUAL: bool>(&mut self, value: T) {

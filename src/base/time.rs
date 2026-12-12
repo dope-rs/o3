@@ -8,16 +8,26 @@ pub trait DurationExt: Sized {
     fn average<const N: u64>(self, sample: Self) -> Self;
 }
 
+enum Amount<const N: u64> {}
+
+impl<const N: u64> Amount<N> {
+    const POSITIVE: NonZero<u64> = {
+        assert!(N != 0);
+        NonZero::<u64>::MIN.saturating_add(N - 1)
+    };
+    const AVERAGE: NonZero<u64> = {
+        assert!(matches!(N, 2 | 4 | 8));
+        NonZero::<u64>::MIN.saturating_add(N - 1)
+    };
+}
+
 impl DurationExt for time::Duration {
     fn average<const N: u64>(self, sample: Self) -> Self {
-        let count = const {
-            assert!(N == 2 || N == 4 || N == 8);
-            NonZero::<u64>::MIN.saturating_add(N - 1)
-        };
-        let weight = const { N - 1 };
+        let count = Amount::<N>::AVERAGE;
+        let weight = count.get() - 1;
         let secs = weight * (self.as_secs() / count) + sample.as_secs() / count;
         let nanos = (weight * (self.as_secs() % count) + sample.as_secs() % count)
-            * const { 1_000_000_000 / N }
+            * (1_000_000_000 / count)
             + (weight * u64::from(self.subsec_nanos()) + u64::from(sample.subsec_nanos())) / count;
         Self::new(secs + nanos / 1_000_000_000, (nanos % 1_000_000_000) as u32)
     }
@@ -34,13 +44,11 @@ pub struct Zero;
 
 impl Positive {
     pub const fn from_secs<const N: u64>() -> Self {
-        const { assert!(N != 0) };
-        Self(time::Duration::from_secs(N))
+        Self(time::Duration::from_secs(Amount::<N>::POSITIVE.get()))
     }
 
     pub const fn from_millis<const N: u64>() -> Self {
-        const { assert!(N != 0) };
-        Self(time::Duration::from_millis(N))
+        Self(time::Duration::from_millis(Amount::<N>::POSITIVE.get()))
     }
 
     pub const fn try_new(duration: time::Duration) -> Result<Self, Zero> {
@@ -64,9 +72,6 @@ impl borrow::Borrow<time::Duration> for Positive {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Nanos;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Millis;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Seconds;
@@ -127,12 +132,6 @@ impl Unix<Nanos> {
 
     pub const fn floor_secs(self) -> Unix<Seconds> {
         Unix::new(self.0 / 1_000_000_000)
-    }
-}
-
-impl Unix<Millis> {
-    pub const fn floor_secs(self) -> Unix<Seconds> {
-        Unix::new(self.0 / 1_000)
     }
 }
 

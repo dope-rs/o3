@@ -1,32 +1,35 @@
 //! In-place initialization whose guard borrows the backing array.
 
-use std::{iter, marker, mem, ops, ptr::NonNull, slice};
+use std::{iter, marker, mem, ops, slice};
 
-use crate::depot::{array, capacity};
+use crate::{
+    base::cell::region,
+    depot::{array, capacity},
+};
 
 /// A borrowed prefix whose initialized positions retain one invariant identity.
 pub struct Prefix<'a, 'id, T, const N: usize> {
-    storage: array::raw::Drain<'a, T>,
+    pub(in crate::depot::array) storage: array::raw::Drain<'a, T>,
     brand: marker::PhantomData<*mut capacity::Domain<'id>>,
 }
 
 /// Exclusive admission to initialize one exact position in a scoped prefix.
 #[must_use = "a prefix slot must be filled or abandoned"]
 pub struct Slot<'a, 'b, 'id, T, const N: usize> {
-    prefix: &'a mut Prefix<'b, 'id, T, N>,
-    slot: array::Vacancy<N>,
+    pub(in crate::depot::array) prefix: &'a mut Prefix<'b, 'id, T, N>,
+    pub(in crate::depot::array) slot: array::Vacancy<N>,
 }
 
 /// Exclusive initialization of one caller-owned array.
 #[must_use = "dropping a guard releases its initialized prefix"]
 pub struct Guard<'a, T, const N: usize, P = ()> {
-    storage: array::raw::Drain<'a, T>,
+    pub(in crate::depot::array) storage: array::raw::Drain<'a, T>,
     phase: P,
 }
 
 pub struct Row<'loan, 'a, 'source, T, V, const N: usize> {
     source: &'source V,
-    guard: &'loan mut Guard<'a, T, N, slice::Iter<'source, V>>,
+    pub(in crate::depot::array) guard: &'loan mut Guard<'a, T, N, slice::Iter<'source, V>>,
 }
 
 /// Marks a guard with an exact next uninitialized position.
@@ -38,20 +41,16 @@ pub struct Vacant;
 pub struct Full;
 
 impl<'a, 'id, T, const N: usize> Prefix<'a, 'id, T, N> {
-    /// The operation can borrow the guard but cannot take its destruction duty.
-    pub fn with<U, R>(
-        entries: &'a mut [mem::MaybeUninit<U>; N],
-        run: impl for<'brand> FnOnce(&mut Prefix<'a, 'brand, T, N>) -> R,
-    ) -> R {
+    pub fn new<U>(_: region::Seed<'id>, entries: &'a mut [mem::MaybeUninit<U>; N]) -> Self {
         const {
             assert!(N <= u8::MAX as usize + 1);
             assert!(size_of::<T>() == size_of::<U>(), "size");
             assert!(align_of::<T>() == align_of::<U>(), "align");
         };
-        run(&mut Prefix {
+        Self {
             storage: array::raw::Drain::empty(entries),
             brand: marker::PhantomData,
-        })
+        }
     }
 
     pub fn vacancy(&mut self) -> Option<Slot<'_, 'a, 'id, T, N>> {
@@ -80,11 +79,7 @@ impl<'a, 'id, T, const N: usize> Prefix<'a, 'id, T, N> {
     }
 }
 
-impl<'b, 'id, T, const N: usize> Slot<'_, 'b, 'id, T, N> {
-    pub(in crate::depot) fn parts(self) -> (NonNull<array::raw::Drain<'b, T>>, array::Vacancy<N>) {
-        (NonNull::from_mut(&mut self.prefix.storage), self.slot)
-    }
-
+impl<'id, T, const N: usize> Slot<'_, '_, 'id, T, N> {
     /// Initializes the admitted position before issuing its retained key.
     pub fn insert(self, value: T) -> capacity::Key<'id, u8> {
         array::raw::Drain::publish(self, value)
@@ -133,10 +128,6 @@ impl<'a, 'source, T, V, const N: usize> Guard<'a, T, N, slice::Iter<'source, V>>
 }
 
 impl<'b, 'source, T, V, const N: usize> Row<'_, 'b, 'source, T, V, N> {
-    pub(in crate::depot) fn storage(self) -> NonNull<array::raw::Drain<'b, T>> {
-        NonNull::from_mut(&mut self.guard.storage)
-    }
-
     pub fn source(&self) -> &'source V {
         self.source
     }

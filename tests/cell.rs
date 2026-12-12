@@ -1,6 +1,6 @@
 use std::pin::Pin;
 
-use o3::base::cell::{brand, local};
+use o3::base::cell::brand;
 
 #[test]
 fn borrows_branded_regions() {
@@ -15,14 +15,10 @@ fn borrows_branded_regions() {
         *bytes += *count;
         *count += *bytes;
         assert_eq!((*io.borrow(&buffer), *state.borrow(&counter)), (3, 5));
-        *local::Access::new(&mut io).into_inner().borrow_mut(&buffer) += 2;
-        *local::Access::new(&mut state)
-            .into_inner()
-            .borrow_mut(&counter) += 3;
+        *io.borrow_mut(&buffer) += 2;
+        *state.borrow_mut(&counter) += 3;
         assert_eq!(*state.borrow(&counter), 8);
-        *local::Access::new(&mut state)
-            .into_inner()
-            .borrow_mut(&counter) += 1;
+        *state.borrow_mut(&counter) += 1;
         assert_eq!(buffer.into_inner(), 5);
         assert_eq!(*counter.get_mut(), 9);
     });
