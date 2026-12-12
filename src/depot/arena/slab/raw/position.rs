@@ -122,19 +122,18 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
 
     pub(in crate::depot) fn key(
         core: &'a slab::raw::Core<T, MAX, M, N, S>,
-        index: u32,
-        epoch: key::Generation<MAX>,
+        parts: key::Parts<MAX>,
     ) -> Option<Self> {
-        let live = Self::at(core, index)?;
-        (live.generation() == epoch).then_some(live)
+        let live = Self::at(core, parts.index())?;
+        (live.generation() == parts.generation()).then_some(live)
     }
 
     pub(in crate::depot) fn try_key<Tag, I: depot::raw::Compact>(
         core: &'a slab::raw::Core<T, MAX, M, N, S>,
         key: key::Handle<Tag, MAX, I>,
     ) -> slab::Lookup<Self, Tag, MAX, M, I> {
-        let index = key.index().into_raw();
-        if index >= core.slots.built() {
+        let parts = key::Parts::from(key);
+        if parts.index() >= core.slots.built() {
             return Err(Rejected::new(
                 key,
                 key::Observation::Index {
@@ -143,32 +142,38 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
             ));
         }
         // SAFETY: this lookup retained the exact key's initialized physical header.
-        unsafe { Self::try_bound(core, index, key.generation()) }
-            .map_err(|seen| Rejected::new(key, seen))
+        unsafe { Self::try_bound(core, parts) }.map_err(|seen| Rejected::new(key, seen))
     }
 
     /// # Safety
-    /// The index belongs to this core's initialized backing.
+    /// The key's index belongs to this core's initialized backing.
     pub(in crate::depot) unsafe fn try_bound<C>(
         core: &'a slab::raw::Core<T, MAX, M, N, S>,
-        index: u32,
-        epoch: key::Generation<MAX>,
+        parts: key::Parts<MAX>,
     ) -> Result<Self, Observed<MAX, M, C>> {
-        let slot = unsafe { core.slots.as_ref().get_unchecked(index as usize) };
+        let slot = unsafe { core.slots.as_ref().get_unchecked(parts.index() as usize) };
         let actual = <M::Cycle as Policy>::generation(slot.metadata.generation.get());
-        slot.metadata.state.get().classify(actual, epoch)?;
-        Ok(unsafe { Self::new(core, links::Index::new_raw(index)) })
+        slot.metadata.state.get().classify(actual, parts.generation())?;
+        Ok(unsafe { Self::new(core, links::Index::new_raw(parts.index())) })
     }
 }
 
-impl<'a, T, const MAX: u32, const RECYCLE: bool, const N: usize, S: slab::Storage>
-    Position<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S>
+impl<'a, T, const MAX: u32, const RECYCLE: bool, L: Copy + Eq, const N: usize, S: slab::Storage>
+    Position<'a, T, MAX, entries::Exclusive<RECYCLE, L>, N, S>
 where
     cycle::Mode<RECYCLE>: Policy,
 {
     pub fn read(self) -> &'a T {
         // SAFETY: the observed slot retains its exclusive owner's shared loan.
         unsafe { self.slot().value() }
+    }
+
+    pub(in crate::depot::arena::slab) fn value_at<Tag>(
+        owner: &'a slab::Store<T, Tag, MAX, N, entries::Exclusive<RECYCLE, L>>,
+        index: u32,
+    ) -> Option<&'a T> {
+        // SAFETY: the shared owner loan retains this physical slot's value when occupied.
+        unsafe { owner.core.slots.get(index)?.occupied() }
     }
 }
 
@@ -219,8 +224,7 @@ impl<'a, T, Tag, const MAX: u32>
     ) -> Result<Self, Self::Error> {
         let (owner, key) = proof.into_inner();
         // SAFETY: this eager store owns the retained key's physical header.
-        unsafe { Self::try_bound(&owner.core, key.index(), key.generation()) }
-            .map_err(|seen| (key, seen))
+        unsafe { Self::try_bound(&owner.core, key.parts()) }.map_err(|seen| (key, seen))
     }
 }
 
@@ -235,14 +239,6 @@ impl<'a, T, const MAX: u32, const N: usize> Position<'a, T, MAX, entries::Exclus
             .as_ref()
             .iter()
             .filter_map(|slot| unsafe { slot.occupied() })
-    }
-
-    pub(in crate::depot::arena::slab) fn value_at<Tag>(
-        owner: &'a slab::Store<T, Tag, MAX, N>,
-        index: u32,
-    ) -> Option<&'a T> {
-        // SAFETY: the shared owner loan retains this physical slot's value when occupied.
-        unsafe { owner.core.slots.get(index)?.occupied() }
     }
 }
 

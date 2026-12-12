@@ -73,7 +73,7 @@ pub unsafe trait Write: Read {
 /// # Safety
 /// `input` must retain the same indexed member for this operation's entire lifetime.
 pub unsafe trait Member: Remove {
-    fn input(&self) -> Value<'_, Self>;
+    fn input(&self) -> u32;
 }
 
 /// Consumes removal evidence into this source owner's next state.
@@ -96,7 +96,7 @@ pub unsafe trait Remove: Write + Source {
 /// Insertion must preserve an empty bucket; completion publishes the record exactly once.
 pub unsafe trait Insert: Write + Source {
     type Output;
-    fn input(&self) -> Value<'_, Self>;
+    fn input(&self) -> u32;
     /// # Safety
     /// The directory must have just indexed this operation's record exactly once.
     unsafe fn inserted(self) -> Self::Output;
@@ -226,7 +226,7 @@ impl<Q: compact::raw::Write> Store<Q> {
 
 impl<Q: compact::raw::Insert> Store<Q> {
     pub(in crate::depot::map::compact) fn insert(mut self) -> Q::Output {
-        let mut payload = self.owner.input().index;
+        let mut payload = RecordIndex(self.owner.input());
         let hash = Q::hash(payload.value(&self.owner));
         let mut bucket = self.bucket(hash as usize);
         let mut home = bucket;
@@ -254,7 +254,7 @@ impl<Q: compact::raw::Insert> Store<Q> {
 
 impl<Q: compact::raw::Member> Store<Q> {
     pub(in crate::depot::map::compact) fn locate(self) -> compact::Found<Q> {
-        let payload = self.owner.input().index;
+        let payload = RecordIndex(self.owner.input());
         let hash = Q::hash(payload.value(&self.owner));
         let mut bucket = self.bucket(hash as usize);
         loop {

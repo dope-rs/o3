@@ -121,8 +121,4 @@ const _: () = {
     assert!(
         mem::size_of::<Option<Min<(), (), (), ()>>>() == mem::size_of::<Option<Core<(), (), ()>>>()
     );
-    assert!(
-        mem::size_of::<crate::depot::heap::raw::Hole<'static, Core<u32, u32, u32>>>()
-            == 3 * mem::size_of::<usize>()
-    );
 };

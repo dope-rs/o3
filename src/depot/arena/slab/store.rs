@@ -2,10 +2,10 @@ use crate::{
     depot::{
         arena::slab::{self, Plane, Vacancy, entries, key, key::cycle},
         capacity,
+        queue::links,
     },
-    mem::Rejected,
 };
-use std::{convert, marker};
+use std::marker;
 
 /// Heap slots with bounded, non-wrapping generations and type-selected access.
 pub struct Store<
@@ -19,9 +19,32 @@ pub struct Store<
     tag: marker::PhantomData<fn() -> Tag>,
 }
 
-impl<T, Tag, const MAX: u32, const N: usize, M: entries::Mode<Cycle = cycle::Mode<false>>>
-    Store<T, Tag, MAX, N, M>
+impl<T, Tag, const MAX: u32, M: entries::Mode> Store<T, Tag, MAX, 1, M> {
+    pub fn next(&self) -> Option<links::Index> {
+        links::Index::decode(self.core.heads[0].get())
+    }
+}
+
+impl<T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq, const N: usize>
+    Store<T, Tag, MAX, N, entries::Exclusive<RECYCLE, L>>
+where
+    cycle::Mode<RECYCLE>: cycle::Policy,
 {
+    pub fn lodged(&self, index: u32) -> Option<slab::Lodged<&T, &T, L>> {
+        Some(match slab::raw::Parked::<T, Tag, MAX, _, N>::seen(&self.core, index)? {
+            (live, None) => slab::Lodged::Occupied(live.read()),
+            (live, Some(mark)) => slab::Lodged::Parked(live.read(), mark),
+        })
+    }
+
+    /// Borrows the current value at a physical slot through the owner's shared loan.
+    /// Checks occupancy without matching a generation.
+    pub fn value_at(&self, index: u32) -> Option<&T> {
+        slab::raw::Position::<T, MAX, _, N>::value_at(self, index)
+    }
+}
+
+impl<T, Tag, const MAX: u32, const N: usize, M: entries::Mode> Store<T, Tag, MAX, N, M> {
     /// Reserves every slot and dense index entry transactionally.
     pub fn try_new(cap: capacity::Count) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
@@ -61,7 +84,7 @@ impl<T, Tag, const MAX: u32, const N: usize, M: entries::Mode<Cycle = cycle::Mod
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PARTITIONS> {
+impl<T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PARTITIONS> {
     pub fn insert(&mut self, value: T) -> Result<key::Handle<Tag, MAX>, T> {
         let Some(pending) = self.core.free() else {
             return Err(value);
@@ -74,26 +97,21 @@ impl<'a, T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PAR
         slab::raw::Position::values(self)
     }
 
-    pub fn try_get_ptr(
+    pub fn try_position(
         &self,
         key: key::Handle<Tag, MAX>,
-    ) -> Result<
-        *mut T,
-        Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>,
+    ) -> slab::Lookup<
+        slab::raw::Position<'_, T, MAX, entries::Exclusive, PARTITIONS>,
+        Tag,
+        MAX,
+        entries::Exclusive,
     > {
-        let entry = slab::raw::Position::try_key(&self.core, key)?;
-        Ok(entry.into())
+        slab::raw::Position::try_key(&self.core, key)
     }
 
     pub fn remove(&mut self, key: key::Handle<Tag, MAX>) -> Option<T> {
-        let entry = slab::raw::Position::key(&self.core, key.index(), key.generation())?;
+        let entry = slab::raw::Position::key(&self.core, key.parts())?;
         Some(entry.take().remove())
-    }
-
-    /// Borrows the current value at a physical slot through the owner's shared loan.
-    /// Checks occupancy without matching a generation.
-    pub fn value_at(&'a self, index: u32) -> Option<&'a T> {
-        slab::raw::Position::value_at(self, index)
     }
 }
 
@@ -109,7 +127,7 @@ impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX, 1, entries::Interior> {
         &'a self,
         parts: key::Parts<MAX>,
     ) -> Option<slab::raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
-        let entry = slab::raw::Position::key(&self.core, parts.index(), parts.generation())?;
+        let entry = slab::raw::Position::key(&self.core, parts)?;
         Some(slab::raw::Occupied::new(entry.take()))
     }
 }

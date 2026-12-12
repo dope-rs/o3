@@ -8,7 +8,7 @@ use std::mem;
 
 use common::{alloc::system::Tracker, depot::index::key::Id};
 use o3::depot::{
-    capacity,
+    map::{self, keyed::exact::phase},
     queue::indexed::lanes::{self, entry},
 };
 
@@ -16,20 +16,20 @@ use o3::depot::{
 fn allocation_is_shared() {
     const LANES: usize = 3;
     let (table, counts) = Tracker::measure(|| {
-        lanes::Table::<Id<'static>, u64, LANES>::try_new(capacity::Count::new(4))
+        lanes::Table::<Id<'static>, u64, LANES>::try_new(map::Plan::fixed::<4>())
     });
     assert_eq!(counts[0], 1);
     let mut table = (table).expect("the four-entry lane table must allocate");
     assert_eq!(mem::size_of_val(&table), 5 * mem::size_of::<usize>());
     assert_eq!(
-        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, true>>(),
+        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, phase::Occupied>>(),
         3 * mem::size_of::<usize>()
     );
     assert_eq!(
-        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, false>>(),
+        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, phase::Vacant>>(),
         3 * mem::size_of::<usize>()
     );
-    type Vacancy = entry::raw::Slot<'static, Id<'static>, u64, 2, false>;
+    type Vacancy = entry::raw::Slot<'static, Id<'static>, u64, 2, phase::Vacant>;
     assert_eq!(mem::size_of::<Vacancy>(), 3 * mem::size_of::<usize>());
     assert_eq!(mem::size_of::<Option<Vacancy>>(), mem::size_of::<Vacancy>());
     let first = Id::try_new(0, 1).expect("identity components fit");
@@ -43,20 +43,20 @@ fn allocation_is_shared() {
         let entry = vacant.insert(10);
         assert!(entry.key() == first);
         assert!(entry.lane().is_none());
-        assert_eq!(*entry.into_mut(), 10);
+        assert_eq!(*entry.detach(), 10);
         table
             .try_vacant(second)
             .expect("the selected slot must be vacant")
             .insert(20)
-            .unlink::<false>();
+            .idle();
         table
             .try_vacant(third)
             .expect("the selected slot must be vacant")
             .insert(30)
-            .unlink::<false>();
+            .idle();
         for (key, lane) in [(first, ready), (second, ready), (third, wait)] {
             table
-                .entry(key)
+                .occupied(key)
                 .expect("inserted entry exists")
                 .move_to_back(lane);
         }
@@ -78,7 +78,7 @@ fn allocation_is_shared() {
 
 #[test]
 fn entries_are_atomic() {
-    let mut table = (lanes::Table::<Id<'static>, usize, 2>::try_new(capacity::Count::new(2)))
+    let mut table = (lanes::Table::<Id<'static>, usize, 2>::try_new(map::Plan::fixed::<2>()))
         .expect("the two-entry lane table must allocate");
     let old = Id::try_new(0, 1).expect("identity components fit");
     let next = Id::try_new(0, 2).expect("identity components fit");
@@ -88,25 +88,25 @@ fn entries_are_atomic() {
         .try_vacant(old)
         .expect("the selected slot must be vacant")
         .insert(7)
-        .unlink::<false>();
-    assert!(table.entry(old).map(|entry| entry.lane()) == Some(None));
+        .idle();
+    assert!(table.occupied(old).map(|entry| entry.lane()) == Some(None));
     table
-        .entry(old)
+        .occupied(old)
         .expect("inserted generation exists")
         .move_to_back(ready);
-    assert!(table.entry(old).map(|entry| entry.lane()) == Some(Some(ready)));
+    assert!(table.occupied(old).map(|entry| entry.lane()) == Some(Some(ready)));
     *table
-        .entry(old)
+        .occupied(old)
         .expect("linked generation exists")
-        .into_mut() = 8;
-    assert_eq!(table.entry(old).map(|entry| entry.remove()), Some(8));
-    assert!(table.entry(old).map(|entry| entry.lane()).is_none());
+        .detach() = 8;
+    assert_eq!(table.occupied(old).map(|entry| entry.remove()), Some(8));
+    assert!(table.occupied(old).map(|entry| entry.lane()).is_none());
 
     table
         .try_vacant(next)
         .expect("the selected slot must be vacant")
         .insert(9)
-        .unlink::<false>();
+        .idle();
     assert!(table.values().eq([&9]));
     assert_eq!(table.get(old), None);
     assert_eq!(table.get(next), Some(&9));
@@ -114,7 +114,7 @@ fn entries_are_atomic() {
 
 #[test]
 fn removes_before_drop() {
-    let mut table = (lanes::Table::<Id<'static>, Box<u64>, 1>::try_new(capacity::Count::new(2)))
+    let mut table = (lanes::Table::<Id<'static>, Box<u64>, 1>::try_new(map::Plan::fixed::<2>()))
         .expect("two occupied values must allocate");
     let first = Id::try_new(0, 1).expect("identity components fit");
     let second = Id::try_new(1, 1).expect("identity components fit");

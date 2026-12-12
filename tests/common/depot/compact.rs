@@ -2,7 +2,6 @@ use std::{cell::Cell, mem};
 
 use o3::{
     alloc::{self, BoxSliceExt as _, VecExt as _, tail},
-    depot,
     depot::map::compact,
 };
 
@@ -104,8 +103,8 @@ unsafe impl compact::raw::Write for Insert<'_> {
 
 unsafe impl compact::raw::Insert for Insert<'_> {
     type Output = usize;
-    fn input(&self) -> compact::Value<'_, Self> {
-        compact::Value::new(unsafe { depot::raw::Proof::new((self, self.index)) })
+    fn input(&self) -> u32 {
+        self.index
     }
     unsafe fn inserted(self) -> usize {
         self.index as usize

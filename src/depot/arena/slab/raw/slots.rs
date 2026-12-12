@@ -130,7 +130,6 @@ impl<T, const MAX: u32, M: entries::Mode, P: Prefix> Plane<T, MAX, M> for Slots<
                 .write(mem::MaybeUninit::new(slot))
         };
         prefix.set(index + 1);
-        // SAFETY: this index is below the allocation's u32 count, so it is not the sentinel.
-        Some(unsafe { links::Index::new_raw(index) })
+        links::Index::decode(index)
     }
 }

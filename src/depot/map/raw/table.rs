@@ -173,11 +173,16 @@ impl<P> Table<P> {
         }
     }
 
-    unsafe fn write(&mut self, bucket: &map::raw::Vacant, hash: u64, payload: P) -> &mut P {
+    unsafe fn write(
+        &mut self,
+        bucket: &map::raw::Vacant,
+        hash: u64,
+        payload: P,
+    ) -> (map::raw::Occupied, &mut P) {
         let index = bucket.index();
         let value = unsafe { (&mut *self.payloads.as_ptr().add(index)).write(payload) };
         unsafe { self.directory.publish(index, hash) };
-        value
+        (unsafe { map::raw::Occupied::new(index) }, value)
     }
 
     pub(super) unsafe fn take(&mut self, bucket: map::raw::Occupied) -> P {
@@ -187,7 +192,12 @@ impl<P> Table<P> {
     /// Publishes one bucket and returns its initialized value under the original loan.
     /// # Safety
     /// The bucket is vacant in this directory and was probed for this exact hash.
-    pub unsafe fn insert(&mut self, bucket: map::raw::Vacant, hash: u64, payload: P) -> &mut P {
+    pub unsafe fn insert(
+        &mut self,
+        bucket: map::raw::Vacant,
+        hash: u64,
+        payload: P,
+    ) -> (map::raw::Occupied, &mut P) {
         unsafe { self.write(&bucket, hash, payload) }
     }
 
@@ -201,9 +211,9 @@ impl<P> Table<P> {
     ) -> (map::raw::Occupied, &mut P) {
         let source = unsafe { self.directory.control(next.index()) };
         let payload = unsafe { self.take(*next) };
-        let value = unsafe { self.write(hole, hash, payload) };
+        let entry = unsafe { self.write(hole, hash, payload) };
         // SAFETY: source is a distinct control byte in this retained allocation.
         unsafe { source.write(EMPTY) };
-        (unsafe { map::raw::Occupied::new(hole.index()) }, value)
+        entry
     }
 }

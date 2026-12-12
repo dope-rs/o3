@@ -91,7 +91,7 @@ impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
     }
 }
 
-impl<T, G: Copy, R: Copy> SlabSlot<T, G, convert::Infallible, R> {
+impl<T, G: Copy, B: Copy, R: Copy> SlabSlot<T, G, B, R> {
     /// # Safety
     /// The exact shared store loan keeps this slot's occupied value immutable for the returned borrow.
     pub(in crate::depot) unsafe fn occupied(&self) -> Option<&T> {

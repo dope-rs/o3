@@ -199,8 +199,8 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
     }
 }
 
-impl<'a, T, const MAX: u32, const RECYCLE: bool, const N: usize, S: slab::Storage>
-    Entry<'a, T, MAX, entries::Exclusive<RECYCLE>, N, S, true, false>
+impl<'a, T, const MAX: u32, const RECYCLE: bool, L: Copy + Eq, const N: usize, S: slab::Storage>
+    Entry<'a, T, MAX, entries::Exclusive<RECYCLE, L>, N, S, true, false>
 where
     cycle::Mode<RECYCLE>: Policy,
 {

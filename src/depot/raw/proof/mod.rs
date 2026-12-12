@@ -1,12 +1,10 @@
 use std::marker;
 
 use crate::{
-    base::num,
     depot,
     depot::{
-        arena::slab::{self, external},
         array::copy,
-        capacity, index,
+        index,
         index::{bitmap, set},
     },
 };
@@ -16,20 +14,6 @@ use crate::{
 pub struct Proof<S, P: depot::Predicate> {
     value: S,
     invariant: marker::PhantomData<fn(*mut S, *mut P)>,
-}
-
-impl<'a, T, G: num::Step, Tag, const N: usize>
-    From<Proof<(&'a external::Exclusive<T, G, Tag, N>, u32), capacity::Physical>>
-    for Option<external::Key<G, Tag>>
-{
-    fn from(
-        physical: Proof<(&'a external::Exclusive<T, G, Tag, N>, u32), capacity::Physical>,
-    ) -> Self {
-        let (owner, index) = physical.into_inner();
-        // SAFETY: the physical proof covers this eager owner's initialized header.
-        let live = unsafe { slab::raw::Position::allocated(&owner.core, index) }.ok()?;
-        Some(external::Key::new(index, live.read().generation))
-    }
 }
 
 // SAFETY: the retained initialized-prefix proof names this exact borrowed vector.

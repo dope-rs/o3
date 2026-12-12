@@ -1,7 +1,11 @@
 mod capacity;
-mod hole;
 mod source;
+mod tie;
+mod tied;
+mod view;
 
 pub use capacity::Capacity;
-pub(in crate::depot) use hole::Hole;
 pub use source::Source;
+pub use tie::Tie;
+pub use tied::Tied;
+pub use view::View;

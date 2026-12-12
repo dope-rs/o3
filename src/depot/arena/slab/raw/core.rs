@@ -175,8 +175,8 @@ where
     }
 }
 
-impl<T, const MAX: u32, const RECYCLE: bool, const PARTITIONS: usize, S>
-    Core<T, MAX, Exclusive<RECYCLE>, PARTITIONS, S>
+impl<T, const MAX: u32, const RECYCLE: bool, L: Copy + Eq, const PARTITIONS: usize, S>
+    Core<T, MAX, Exclusive<RECYCLE, L>, PARTITIONS, S>
 where
     cycle::Mode<RECYCLE>: Policy,
     S: slab::Storage,
@@ -192,7 +192,7 @@ where
     pub(in crate::depot) unsafe fn project(
         &self,
         index: links::Index,
-    ) -> slab::raw::Entry<'_, T, MAX, Exclusive<RECYCLE>, PARTITIONS, S, true, false> {
+    ) -> slab::raw::Entry<'_, T, MAX, Exclusive<RECYCLE, L>, PARTITIONS, S, true, false> {
         unsafe { slab::raw::Entry::new(self, index) }
     }
 }

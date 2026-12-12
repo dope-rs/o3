@@ -1,4 +1,3 @@
-pub use hasher::Hasher;
 pub use plan::Plan;
 
 use crate::{
@@ -6,8 +5,12 @@ use crate::{
     depot::{capacity, map, queue::indexed::fifo::store},
 };
 
-mod hasher;
 mod plan;
+
+/// Equal keys retain equal, stable hashes until removal.
+pub trait Hasher<K> {
+    fn hash(&self, key: &K) -> u64;
+}
 
 /// Failure to prove a map allocation shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,7 @@ pub mod direct;
 pub mod flat;
 pub mod priority;
 pub mod raw;
+pub mod keyed;
 pub mod resident;
 
 pub enum Entry<O, V> {

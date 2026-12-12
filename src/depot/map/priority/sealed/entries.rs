@@ -1,4 +1,4 @@
-use std::mem;
+use std::{cmp, mem};
 
 use crate::depot::{
     heap,
@@ -45,10 +45,19 @@ impl<K, V, P: Ord> Occupied<'_, K, P, V> {
     pub fn set(&mut self, priority: P) {
         // SAFETY: a live slot has its final position from heap publication.
         let node = unsafe { self.core.node_mut(self.index) };
-        let position = unsafe { node.position.assume_init() } as usize;
-        let _old = mem::replace(&mut node.priority, priority);
+        let position = unsafe { node.position.assume_init() };
+        let old = mem::replace(&mut node.priority, priority);
         // SAFETY: replacement preserves the slot identity. The old priority outlives repair.
-        unsafe { heap::raw::Source::replace::<false>(self.core, position, self.index) };
+        unsafe {
+            let core = &*self.core;
+            let rank = core.order(self.index);
+            let at = match rank.0.cmp(&old) {
+                cmp::Ordering::Less => heap::raw::Source::rise(core, position, rank),
+                cmp::Ordering::Equal => return,
+                cmp::Ordering::Greater => heap::raw::Source::sink(core, position, rank),
+            };
+            core.put(at, self.index);
+        }
     }
 
     pub fn remove(self) -> V {
@@ -59,7 +68,7 @@ impl<K, V, P: Ord> Occupied<'_, K, P, V> {
         let index = self.index;
         let node = self.node();
         // SAFETY: the occupied loan retains both reverse positions until removal.
-        let position = unsafe { node.position.assume_init() } as usize;
+        let position = unsafe { node.position.assume_init() };
         let bucket = unsafe { map::raw::Occupied::new(node.bucket as usize) };
         let len = self.core.len;
         let tail = len - 1;
@@ -67,11 +76,15 @@ impl<K, V, P: Ord> Occupied<'_, K, P, V> {
         if len > self.core.retired {
             self.core.retired = len;
         }
-        if position != tail as usize {
+        if position != tail {
             // SAFETY: the former tail is initialized and leaves the heap. Exchange it for the
             // retired slot, then place the former tail's live resident in the shortened heap.
-            let last = unsafe { self.core.indices.add(tail as usize).replace(index) };
-            unsafe { heap::raw::Source::replace::<false>(self.core, position, last) };
+            unsafe {
+                let last = self.core.indices.add(tail as usize).replace(index);
+                let core = &*self.core;
+                let at = heap::raw::Source::settle(core, position, core.order(last));
+                core.put(at, last);
+            }
         }
         let hole = unsafe { self.core.table.directory.vacate(bucket) };
         unsafe { map::raw::close(self.core, hole) };
@@ -115,7 +128,10 @@ impl<K, V, P: Ord> Vacant<'_, K, P, V> {
         // Append installs its final position before publishing the key.
         unsafe {
             core.nodes.add(index as usize).write(node);
-            heap::raw::Source::append(core, index);
+            let spot = core.len;
+            core.len = spot + 1;
+            let at = heap::raw::Source::rise(&*core, spot, core.order(index));
+            core.put(at, index);
             core.table.insert(bucket, hash, index);
         }
     }
