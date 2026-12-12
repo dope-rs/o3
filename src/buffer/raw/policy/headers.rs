@@ -1,14 +1,15 @@
-use std::{mem::MaybeUninit, ptr};
+use std::{ops::ControlFlow, ptr};
 
 use crate::buffer::{
     self, hold,
+    hold::limits,
     pool::owners,
     resident,
     resident::{staging, staging::State},
     storage,
 };
 
-use crate::mem;
+use crate::mem::{self, Rejected, slot};
 
 // SAFETY: the staging count belongs to this exact boxed state.
 unsafe impl mem::raw::Edge for staging::Header<'_> {
@@ -27,56 +28,67 @@ unsafe impl mem::raw::Target for staging::Header<'_> {
 
 // SAFETY: This immutable view retains the same backing range or copies its exact bytes.
 // Successful retention writes the original place once; decline and errors leave it untouched.
-unsafe impl<'d> hold::raw::Retain<'d> for staging::Buf<'d> {
+unsafe impl<'d, P: resident::Payer> hold::raw::Retain<'d> for staging::Buf<'d, P> {
+    type Payer = P;
+
     fn try_retain<
+        'p,
         T: From<storage::Shared<hold::Owner<'d>>> + From<storage::Owned<resident::Budget<'d>>>,
+        B,
     >(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<(), hold::Error> {
-        if try_owner(&view, budget, (), place)? {
-            return Ok(());
+        budget: resident::Budget<'d, P>,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<slot::Occupied<'p, T, B>, hold::Error> {
+        match try_owner(&view, budget, ())? {
+            Some(owner) => Ok(out.insert(T::from(owner))),
+            None => Self::try_copy(view, budget, out),
         }
-        Self::try_copy(view, budget, place)
     }
 
-    fn try_share<T: From<storage::Shared<hold::Owner<'d>>>>(
+    fn try_share<'p, T: From<storage::Shared<hold::Owner<'d>>>, B>(
         view: buffer::View<'_, Self>,
-        budget: &resident::Budget<'d>,
-        limit: usize,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<bool, hold::Error> {
-        Ok(try_owner(&view, budget, resident::Cap(limit), place)?)
+        budget: resident::Budget<'d, P>,
+        limit: limits::Bound,
+        out: slot::Vacant<'p, T, B>,
+    ) -> Result<
+        ControlFlow<slot::Vacant<'p, T, B>, slot::Occupied<'p, T, B>>,
+        Rejected<slot::Vacant<'p, T, B>, hold::Error>,
+    > {
+        match try_owner(&view, budget, limit) {
+            Ok(Some(owner)) => Ok(ControlFlow::Continue(out.insert(T::from(owner)))),
+            Ok(None) => Ok(ControlFlow::Break(out)),
+            Err(error) => Err(Rejected::new(out, hold::Error::Resident(error))),
+        }
     }
 }
 
-fn try_owner<'d, A: resident::Admission, T: From<storage::Shared<hold::Owner<'d>>>>(
-    plan: &buffer::View<'_, staging::Buf<'d>>,
-    budget: &resident::Budget<'d>,
+fn try_owner<'d, P, A: resident::Admission>(
+    plan: &buffer::View<'_, staging::Buf<'d, P>>,
+    budget: resident::Budget<'d, P>,
     gate: A,
-    place: &mut MaybeUninit<T>,
-) -> Result<bool, resident::AllocError> {
+) -> Result<Option<storage::Shared<hold::Owner<'d>>>, resident::AllocError> {
     use buffer::raw::Retain as _;
-    use resident::Backing as _;
 
+    let budget = budget.any();
     let owner = match (!plan.is_empty()).then_some(plan.source.backing()) {
         None | Some(State::Empty | State::Cold(_)) => {
-            place.write(T::from(storage::Shared::<hold::Owner<'d>>::EMPTY));
-            return Ok(true);
+            return Ok(Some(storage::Shared::<hold::Owner<'d>>::EMPTY));
         }
         Some(State::Warm(cursor) | State::Accounted(cursor)) => {
             let Some(owner) = owners::Account::try_bind(cursor, budget, gate)? else {
-                return Ok(false);
+                return Ok(None);
             };
             resident::Kind::Accounted(owner)
         }
         Some(State::Local(state)) => {
-            let extra = state
-                .buf
-                .additional(*budget, state.capacity().get() as usize);
-            if gate.check(*budget, extra).is_break() {
-                return Ok(false);
+            let extra = if ptr::eq(state.buf.seed().core(), budget.core()) {
+                0
+            } else {
+                state.capacity().get() as usize
+            };
+            if gate.check(budget, extra).is_break() {
+                return Ok(None);
             }
             let owner = state
                 .buf
@@ -87,7 +99,7 @@ fn try_owner<'d, A: resident::Admission, T: From<storage::Shared<hold::Owner<'d>
     };
     let owner = hold::Owner(hold::Backing::Shared(resident::State(owner)));
     // SAFETY: the admitted owner retains this exact initialized selection.
-    let owner = unsafe { storage::raw::Extent::from_bytes(plan.as_slice()).bind(owner) };
-    place.write(T::from(owner));
-    Ok(true)
+    Ok(Some(unsafe {
+        storage::raw::Extent::from_bytes(plan.as_slice()).bind(owner)
+    }))
 }

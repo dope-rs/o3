@@ -6,9 +6,21 @@ use crate::buffer::{
     write,
 };
 
-pub struct Cursor<'a>(pub(super) *mut u8, PhantomData<&'a mut [MaybeUninit<u8>]>);
+pub struct Cursor<'a>(*mut u8, PhantomData<&'a mut [MaybeUninit<u8>]>);
 
 impl<'a> Cursor<'a> {
+    /// # Safety
+    /// The exclusive target has space for this unchanged source's limit. Returns the initialized prefix length.
+    pub unsafe fn write_bound<B: super::Bounded>(
+        source: &B,
+        target: &'a mut [MaybeUninit<u8>],
+    ) -> usize {
+        let start = target.as_mut_ptr().cast::<u8>();
+        let mut cursor = Self(start, PhantomData);
+        let Ok(()) = source.write(&mut cursor);
+        unsafe { cursor.0.offset_from_unsigned(start) }
+    }
+
     /// # Safety
     /// All writes through this cursor must fit the exclusive target.
     pub unsafe fn new(target: &'a mut [MaybeUninit<u8>]) -> Self {
@@ -55,6 +67,17 @@ impl write::Sink for Cursor<'_> {
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         for slice in slices {
             self.write_slice(slice)?;
+        }
+        Ok(())
+    }
+}
+
+impl write::Init for Cursor<'_> {
+    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
+        let len = source.len();
+        unsafe {
+            source.initialize(slice::from_raw_parts_mut(self.0.cast(), len));
+            self.0 = self.0.add(len);
         }
         Ok(())
     }

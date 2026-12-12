@@ -11,7 +11,7 @@ pub trait Owned<V, const LANES: usize> {
         lane: Index<LANES>,
         owner: u64,
         value: V,
-    ) -> Result<(), group::Rejected<V, LANES>>;
+    ) -> Result<(), group::Error<LANES>>;
 
     fn get(&self, owner: u64, lane: Index<LANES>) -> Option<&V>;
 
@@ -24,19 +24,11 @@ impl<V, const LANES: usize> Owned<V, LANES> for Ledger<V, LANES> {
         lane: Index<LANES>,
         owner: u64,
         value: V,
-    ) -> Result<(), group::Rejected<V, LANES>> {
-        match group::Batch::new(self).and_then(|slot| slot.bind([(lane, owner)])) {
-            Ok(slot) => {
-                slot.insert([value]);
-                Ok(())
-            }
-            Err(error) => Err(group::Rejected {
-                error,
-                lane,
-                owner,
-                value,
-            }),
-        }
+    ) -> Result<(), group::Error<LANES>> {
+        group::Batch::new(self)?
+            .bind([(lane, owner)])?
+            .insert([value], [[]]);
+        Ok(())
     }
 
     fn get(&self, owner: u64, lane: Index<LANES>) -> Option<&V> {

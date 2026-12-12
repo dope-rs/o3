@@ -3,7 +3,7 @@ use crate::{
         self, Accounted, bytes, resident,
         storage::{
             self,
-            provided::{self, Frozen, Mutable, account},
+            provided::{self, Frozen, Mutable, account, sealed},
         },
         write::consume,
     },
@@ -12,7 +12,7 @@ use crate::{
 use consume::scope;
 use std::{
     cell, marker,
-    mem::{MaybeUninit, size_of, take},
+    mem::{size_of, take},
     num::NonZero,
     ops, ptr,
 };
@@ -24,34 +24,32 @@ pub struct Slice<B, O> {
     owner: O,
 }
 
-impl<'d, L: provided::raw::Layout> Slice<&[u8], &'_ provided::raw::Owner<'d, L>> {
-    pub(in crate::buffer) fn try_register<A, F, T>(
+impl<'d, B, L: super::Layout> Slice<B, super::Owner<'d, super::Open, L>> {
+    pub fn bill<A: super::Bill>(self) -> Slice<B, super::Owner<'d, A, L>> {
+        Slice {
+            bytes: self.bytes,
+            owner: self.owner.bill(),
+        }
+    }
+}
+
+impl<'d, A: super::Bill, L: super::Layout> Slice<&[u8], &'_ super::Owner<'d, A, L>> {
+    pub(in crate::buffer) fn try_register<G: resident::Admission>(
         &self,
-        budget: resident::Budget<'d>,
-        admit: A,
-        place: &mut MaybeUninit<T>,
-    ) -> Result<ops::ControlFlow<A::Declined>, account::Cause>
-    where
-        A: resident::Admission,
-        F: From<Accounted<'d, L>>,
-        T: From<F>,
-    {
+        budget: resident::Budget<'d, A::Payer>,
+        admit: G,
+    ) -> Result<ops::ControlFlow<G::Declined, Accounted<'d, L>>, account::Cause> {
         if self.bytes.is_empty() {
-            place.write(T::from(F::from(Accounted::<'d, L>::new())));
-            return Ok(ops::ControlFlow::Continue(()));
+            return Ok(ops::ControlFlow::Continue(Accounted::<'d, L>::new()));
         }
         use buffer::raw::Policy as _;
         use mem::raw::Edge as _;
+        let budget = budget.any();
         let pointer = self.owner.entry;
         // SAFETY: the owner retains this scope's stable slot. Occupied
         // registrations remain shared; admission invokes no user callbacks.
         let entry: &'d provided::raw::Entry<L> = unsafe { pointer.as_ref() };
         if !entry.is_empty() {
-            // SAFETY: the live account keeps this slot detached with its original paying budget.
-            let paying = unsafe { entry.payer() };
-            if !ptr::eq(paying.core(), budget.core()) {
-                return Err(account::Cause::Foreign);
-            }
             if let ops::ControlFlow::Break(declined) = admit.check(budget, 0) {
                 return Ok(ops::ControlFlow::Break(declined));
             }
@@ -90,29 +88,31 @@ impl<'d, L: provided::raw::Layout> Slice<&[u8], &'_ provided::raw::Owner<'d, L>>
         // SAFETY: admission transfers one edge to the first field of this repr(C) entry.
         let owner = unsafe { mem::raw::Owner::from_raw(pointer.cast()) };
         // SAFETY: the counted edge retains the same slot as these admitted prefix bytes.
-        let extent = unsafe { storage::raw::Extent::from_bytes(self.bytes).bind(Some(owner)) };
-        place.write(T::from(F::from(extent)));
-        Ok(ops::ControlFlow::Continue(()))
+        Ok(ops::ControlFlow::Continue(unsafe {
+            storage::raw::Extent::from_bytes(self.bytes).bind(Some(owner))
+        }))
     }
 }
 
-impl<'d, L: provided::raw::Layout> Slice<&'d mut [u8], provided::raw::Owner<'d, L>> {
+impl<'d, L: super::Layout> Slice<&'d mut [u8], super::Owner<'d, super::Open, L>> {
     /// # Safety
     /// This initialized projection belongs to the detached entry's sole external edge.
-    pub(in crate::buffer::storage::provided) unsafe fn publish(
-        entry: &'d provided::raw::Entry<L>,
+    pub(in crate::buffer::storage::provided) unsafe fn publish<I>(
+        slot: &'d sealed::Slot<L, I>,
         bytes: &'d mut [u8],
     ) -> Self {
-        entry.state.set(provided::raw::Phase::Occupied);
+        slot.entry.state.set(provided::raw::Phase::Occupied);
         Self {
             bytes,
-            owner: provided::raw::Owner {
-                entry: ptr::NonNull::from(entry),
+            owner: super::Owner {
+                entry: ptr::NonNull::from(slot).cast(),
                 scope: marker::PhantomData,
             },
         }
     }
+}
 
+impl<'d, A, L: super::Layout> Slice<&'d mut [u8], super::Owner<'d, A, L>> {
     pub fn as_slice(&self) -> &[u8] {
         self.bytes
     }
@@ -124,27 +124,27 @@ impl<'d, L: provided::raw::Layout> Slice<&'d mut [u8], provided::raw::Owner<'d, 
     pub fn try_take(
         &mut self,
         amount: NonZero<usize>,
-    ) -> Result<Slice<&'_ mut [u8], &'_ provided::raw::Owner<'d, L>>, consume::Error> {
+    ) -> Result<Slice<&'_ mut [u8], &'_ super::Owner<'d, A, L>>, consume::Error> {
         Slice::take_from(&mut self.bytes, &self.owner, amount)
     }
 
     pub fn chunks_mut<'a>(
         &'a mut self,
         size: NonZero<usize>,
-    ) -> impl Iterator<Item = Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>> {
+    ) -> impl Iterator<Item = Slice<&'a mut [u8], &'a super::Owner<'d, A, L>>> {
         let owner = &self.owner;
         bytes::ChunksMut::new(take(&mut self.bytes), size).map(move |bytes| Slice { bytes, owner })
     }
 
-    pub fn into_shared(self) -> storage::Shared<provided::raw::Owner<'d, L>> {
+    pub fn into_shared(self) -> storage::Shared<super::Owner<'d, A, L>> {
         // SAFETY: this slice transfers the initialized slice with the external edge that retains it.
         unsafe { storage::raw::Extent::from_bytes(self.bytes).bind(self.owner) }
     }
 }
 
 // SAFETY: this slice retains the exact exclusive slice and its provided owner.
-unsafe impl<L: provided::raw::Layout> buffer::raw::Consume
-    for Slice<&'_ mut [u8], provided::raw::Owner<'_, L>>
+unsafe impl<A, L: super::Layout> buffer::raw::Consume
+    for Slice<&'_ mut [u8], super::Owner<'_, A, L>>
 {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
         let (source, proof) = prefix.into_parts();
@@ -177,7 +177,7 @@ impl<O> AsMut<[u8]> for Slice<&mut [u8], O> {
     }
 }
 
-impl<L: provided::raw::Layout> ops::Deref for Slice<&'_ mut [u8], provided::raw::Owner<'_, L>> {
+impl<A, L: super::Layout> ops::Deref for Slice<&'_ mut [u8], super::Owner<'_, A, L>> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -192,7 +192,7 @@ impl<B, O: buffer::Residency> buffer::Residency for Slice<B, O> {
 }
 
 const _: () = {
-    type Source<'d> = Slice<&'d mut [u8], provided::raw::Owner<'d>>;
+    type Source<'d> = Slice<&'d mut [u8], super::Owner<'d, super::Open>>;
     type Reject<'d> = mem::Rejected<Source<'d>, account::Cause>;
     let word = size_of::<usize>();
     assert!(size_of::<Source<'_>>() == 3 * word);
@@ -200,24 +200,21 @@ const _: () = {
     assert!(size_of::<Result<Accounted<'_, cell::Cell<u32>>, Reject<'_>>>() == 6 * word);
 };
 
-impl<'a, 'd, L: provided::raw::Layout> Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>> {
+impl<'a, 'd, A, L: super::Layout> Slice<&'a mut [u8], &'a super::Owner<'d, A, L>> {
     fn take_from<'bytes: 'a>(
         bytes: &mut &'bytes mut [u8],
-        owner: &'a provided::raw::Owner<'d, L>,
+        owner: &'a super::Owner<'d, A, L>,
         amount: NonZero<usize>,
     ) -> Result<Self, consume::Error> {
-        consume::Error::check(amount.get(), bytes.len())?;
-        let source = take(bytes);
-        // SAFETY: the check admitted this unchanged slice before its exclusive split.
-        let (head, tail) = unsafe { source.split_at_mut_unchecked(amount.get()) };
-        *bytes = tail;
-        Ok(Self { bytes: head, owner })
+        let bytes = consume::Error::take_mut(bytes, amount.get())?;
+        Ok(Self { bytes, owner })
     }
 }
 
-impl<'a, 'd, L: provided::raw::Layout> Mutable<'d>
-    for Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>
+impl<'a, 'd, A: super::Bill, L: super::Layout> Mutable<'d>
+    for Slice<&'a mut [u8], &'a super::Owner<'d, A, L>>
 {
+    type Payer = A::Payer;
     type Account = Accounted<'d, L>;
     type Prefix<'b>
         = Self
@@ -229,32 +226,33 @@ impl<'a, 'd, L: provided::raw::Layout> Mutable<'d>
     }
 }
 
-impl<'a, 'd, L: provided::raw::Layout> From<Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>>
-    for Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>
+impl<'a, 'd, A, L: super::Layout> From<Slice<&'a mut [u8], &'a super::Owner<'d, A, L>>>
+    for Slice<&'a [u8], &'a super::Owner<'d, A, L>>
 {
-    fn from(prefix: Slice<&'a mut [u8], &'a provided::raw::Owner<'d, L>>) -> Self {
+    fn from(prefix: Slice<&'a mut [u8], &'a super::Owner<'d, A, L>>) -> Self {
         let Slice { bytes, owner } = prefix;
         Self { bytes, owner }
     }
 }
 
-impl<'a, 'd, L: provided::raw::Layout> Frozen<'d>
-    for Slice<&'a [u8], &'a provided::raw::Owner<'d, L>>
+impl<'a, 'd, A: super::Bill, L: super::Layout> Frozen<'d>
+    for Slice<&'a [u8], &'a super::Owner<'d, A, L>>
 {
+    type Payer = A::Payer;
     type Account = Accounted<'d, L>;
 
-    fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause> {
-        let mut owner = MaybeUninit::<Self::Account>::uninit();
-        let ops::ControlFlow::Continue(()) =
-            self.try_register::<_, Self::Account, Self::Account>(*budget, (), &mut owner)?;
-        // SAFETY: successful accounting initialized this exact original output once.
-        Ok(unsafe { owner.assume_init() })
+    fn try_account(
+        &self,
+        budget: resident::Budget<'d, A::Payer>,
+    ) -> Result<Self::Account, account::Cause> {
+        let ops::ControlFlow::Continue(owner) = self.try_register(budget, ())?;
+        Ok(owner)
     }
 }
 
-impl<'a, 'd, L: provided::raw::Layout> Slice<&'a [u8], &'a provided::raw::Owner<'d, L>> {
+impl<'a, 'd, A, L: super::Layout> Slice<&'a [u8], &'a super::Owner<'d, A, L>> {
     pub(in crate::buffer) fn from_view(
-        view: buffer::View<'a, storage::Shared<provided::raw::Owner<'d, L>>>,
+        view: buffer::View<'a, storage::Shared<super::Owner<'d, A, L>>>,
     ) -> Self {
         Self {
             bytes: view.as_slice(),
@@ -265,19 +263,19 @@ impl<'a, 'd, L: provided::raw::Layout> Slice<&'a [u8], &'a provided::raw::Owner<
 
 const _: () = {
     assert!(
-        size_of::<Slice<&'_ mut [u8], &'_ provided::raw::Owner<'_, cell::Cell<u32>>>>()
+        size_of::<Slice<&'_ mut [u8], &'_ super::Owner<'_, super::Open, cell::Cell<u32>>>>()
             == 3 * size_of::<usize>()
     );
     assert!(
-        size_of::<Slice<&'_ [u8], &'_ provided::raw::Owner<'_, cell::Cell<u32>>>>()
+        size_of::<Slice<&'_ [u8], &'_ super::Owner<'_, super::Open, cell::Cell<u32>>>>()
             == 3 * size_of::<usize>()
     );
     assert!(
         size_of::<
             Result<
-                Slice<&'_ mut [u8], &'_ provided::raw::Owner<'_, cell::Cell<u32>>>,
+                Slice<&'_ mut [u8], &'_ super::Owner<'_, super::Open, cell::Cell<u32>>>,
                 consume::Error,
             >,
-        >() == size_of::<Slice<&'_ mut [u8], &'_ provided::raw::Owner<'_, cell::Cell<u32>>>>()
+        >() == size_of::<Slice<&'_ mut [u8], &'_ super::Owner<'_, super::Open, cell::Cell<u32>>>>()
     );
 };

@@ -191,7 +191,7 @@ fn retains_detached_owner() {
         let mut retired = retired.into_uninit();
         assert_eq!(retired.get_mut().as_ptr(), address);
         // SAFETY: retirement retained this exact initialized payload without reading it.
-        drop(unsafe { slot::raw::Vacant::new(retired.get_mut()).assume_init() });
+        drop(unsafe { slot::raw::Adopt::occupied(retired.get_mut().as_mut_ptr()) });
         assert_eq!(drops.get(), Some(1));
         drop(retired);
         assert_eq!(slab.len(), capacity::Count::EMPTY);

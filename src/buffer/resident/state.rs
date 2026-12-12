@@ -1,4 +1,3 @@
-use std::ptr;
 use storage::provided;
 
 use crate::{
@@ -33,8 +32,8 @@ impl buffer::Residency for State<'_> {
         match &self.0 {
             Kind::Slice | Kind::Static => 0,
             Kind::Owned(owner) => owner.bytes(),
-            Kind::Resident(owner) => owner.get().capacity().get() as usize,
-            Kind::Accounted(owner) => owner.get().bytes(),
+            Kind::Resident(owner) => owner.capacity().get() as usize,
+            Kind::Accounted(owner) => owner.bytes(),
             Kind::Provided(owner) => provided::raw::Registration::resident(owner),
             Kind::Fixed(owner) => provided::raw::Registration::resident(owner),
         }
@@ -70,18 +69,7 @@ impl<'d> From<crate::mem::raw::Owner<provided::raw::Registration<'d, ()>>> for K
 }
 
 /// Transfers the owner of the same initialized extent.
-pub(in crate::buffer) trait Backing<'d>: Into<Kind<'d>> {
-    fn payer(&self) -> Option<resident::Budget<'d>> {
-        None
-    }
-
-    fn additional(&self, budget: resident::Budget<'d>, bytes: usize) -> usize {
-        match self.payer() {
-            Some(payer) if ptr::eq(payer.core(), budget.core()) => 0,
-            _ => bytes,
-        }
-    }
-}
+pub(in crate::buffer) trait Backing<'d>: Into<Kind<'d>> {}
 
 impl From<Option<storage::raw::Tag>> for Kind<'_> {
     fn from(owner: Option<storage::raw::Tag>) -> Self {
@@ -97,11 +85,7 @@ impl<'d> From<crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>>
     }
 }
 
-impl<'d> Backing<'d> for crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>> {
-    fn payer(&self) -> Option<resident::Budget<'d>> {
-        Some(self.get().seed())
-    }
-}
+impl<'d> Backing<'d> for crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>> {}
 
 impl<L> From<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>>> for Kind<'_>
 where
@@ -138,7 +122,4 @@ impl<'d, L: provided::raw::Layout> Backing<'d>
 where
     Kind<'d>: From<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>,
 {
-    fn payer(&self) -> Option<resident::Budget<'d>> {
-        self.as_ref().map(provided::raw::Registration::payer)
-    }
 }

@@ -117,6 +117,10 @@ impl<T, Tag, const MAX: u32, const N: usize, C: crate::depot::raw::Count>
     pub fn front_pair(&self, lane: Index<N>) -> Option<(key::Handle<Tag, MAX, links::Index>, &T)> {
         raw::front_in(self, lane)
     }
+
+    pub fn drain(&mut self, lane: Index<N>) -> raw::Drain<'_, T, Tag, MAX, N, C> {
+        raw::Drain::take(self, lane)
+    }
 }
 
 impl<T, Tag, const MAX: u32, C: crate::depot::raw::Count> Slab<T, Tag, MAX, links::Hook, 0, C> {

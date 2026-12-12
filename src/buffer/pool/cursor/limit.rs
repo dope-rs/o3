@@ -69,17 +69,15 @@ where
         self.end as usize - self.target.len()
     }
 
-    fn append<I: crate::buffer::raw::Transfer>(
+    fn try_admit<I: owners::Known>(
         &mut self,
-        input: owners::Measured<I>,
-    ) -> Result<(), Error> {
+        input: I,
+    ) -> Result<pool::Append<'_, I, L, M>, Error> {
         Error::check(input.len(), self.remaining())?;
-        pool::Append {
+        Ok(pool::Append {
             target: &mut self.target,
             input,
-        }
-        .commit();
-        Ok(())
+        })
     }
 }
 
@@ -90,11 +88,14 @@ where
     type Error = Error;
 
     fn write_slice(&mut self, src: &[u8]) -> Result<(), Error> {
-        self.append(owners::Measured::slice(src))
+        self.try_admit(src)?.commit();
+        Ok(())
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Error> {
-        self.append(owners::Measured::try_slices(slices, usize::MAX)?)
+        let input = owners::Measured::try_slices(slices, usize::MAX)?;
+        self.try_admit(input)?.commit();
+        Ok(())
     }
 
     fn write_framed<const P: usize, const S: usize>(
@@ -103,7 +104,9 @@ where
         body: &[u8],
         suffix: &[u8; S],
     ) -> Result<(), Error> {
-        self.append(owners::Measured::framed(prefix, body, suffix))
+        self.try_admit(owners::Measured::framed(prefix, body, suffix))?
+            .commit();
+        Ok(())
     }
 }
 

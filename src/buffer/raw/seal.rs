@@ -56,7 +56,7 @@ impl<'d> Seal for storage::Shared<resident::State<'d>> {
             .as_ref()
             .ok_or(hold::CopyError::Authority(resident::BindError::Unbound))?;
         let owner = source
-            .try_copy(budget)
+            .try_copy(*budget)
             .map_err(resident::AllocError::from)
             .map_err(hold::CopyError::Resident)?
             .into_shared();

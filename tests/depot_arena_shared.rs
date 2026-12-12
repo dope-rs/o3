@@ -107,6 +107,36 @@ fn recovers_unique_owner() {
 }
 
 #[test]
+fn preserves_nonlast_edge() {
+    let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
+    let pool = result.expect("one string shared lease slot must allocate");
+    let vacancy = (pool.vacancies().vacancy()).expect("a new one-slot store has one vacancy");
+    let first = vacancy.reserve().commit(String::from("kept"));
+    let ptr = &*first as *const String;
+    let second = first.try_clone().expect("the second lease must fit");
+    let first = match first.try_unique() {
+        Ok(_) => panic!("a nonlast edge must not become unique"),
+        Err(first) => first,
+    };
+    assert_eq!(first.as_str(), "kept");
+    assert_eq!(second.as_str(), "kept");
+    let third = first.try_clone().expect("the rejected edge still retains");
+    drop(third);
+    drop(second);
+    assert!(pool.vacancies().vacancy().is_none());
+    let mut unique = match first.try_unique() {
+        Ok(unique) => unique,
+        Err(_) => panic!("the last shared edge must become unique"),
+    };
+    unique.push_str(" twice");
+    assert_eq!(ptr, &*unique as *const String);
+    let lease = unique.freeze();
+    assert_eq!(lease.as_str(), "kept twice");
+    assert!(lease.into_unique().is_some());
+    assert!(pool.vacancies().vacancy().is_some());
+}
+
+#[test]
 fn recycles_dropped_unique() {
     let drops = Rc::new(Cell::new(Some(0)));
     let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
@@ -217,19 +247,4 @@ fn recycle_is_cold() {
         assert!(released.take().is_some());
     });
     assert_eq!(freed, [0, 0, 1, bytes]);
-}
-
-#[test]
-fn reports_sole_holder() {
-    let result = recycle::Store::<shared::Resident<_>>::try_new(Count::new(1));
-    let pool = result.expect("one shared lease slot must allocate");
-    let vacancy = (pool.vacancies().vacancy()).expect("a new one-slot store has one vacancy");
-    let first = vacancy.reserve().commit(7_u64);
-    assert!(first.is_unique());
-    let second = first.try_clone().expect("the second lease must fit");
-    assert!(!first.is_unique());
-    assert!(!second.is_unique());
-    drop(second);
-    assert!(first.is_unique());
-    assert_eq!(*first, 7);
 }

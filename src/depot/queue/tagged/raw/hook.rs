@@ -43,6 +43,18 @@ impl Hook {
         }
     }
 
+    /// # Safety
+    /// This hook is the front of a run ending at this endpoint in this exclusive store.
+    pub(in crate::depot::queue) unsafe fn shift<S: depot::raw::TagStore>(
+        &self,
+        store: &S,
+        endpoint: NonZero<u32>,
+    ) -> Option<links::Index> {
+        let next = unsafe { self.next_in(endpoint) }?;
+        unsafe { store.hook(next) }.previous.set(endpoint.get());
+        Some(next)
+    }
+
     pub fn is_linked(&self, index: links::Index) -> bool {
         self.previous.get() != index.raw()
     }
@@ -194,7 +206,7 @@ unsafe impl depot::raw::IndexedHook for Hook {
         Hook::is_linked(self, index)
     }
 
-    unsafe fn next(&self) -> u32 {
+    fn next(&self) -> u32 {
         self.next.get()
     }
 }

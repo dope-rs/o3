@@ -1,4 +1,6 @@
-use std::{mem, num::NonZero, ops, ptr};
+use std::{mem, ops, ptr};
+
+pub use drain::Drain;
 
 use crate::depot::{
     self,
@@ -13,6 +15,8 @@ use crate::depot::{
         links, tagged,
     },
 };
+
+mod drain;
 
 /// An admitted slot retaining its owner and exact membership phase.
 #[must_use]
@@ -181,11 +185,6 @@ impl<'a, T, Tag, const MAX: u32, C: depot::raw::Count> Slot<'a, T, Tag, MAX, lin
     }
 }
 
-fn endpoint<const N: usize>(lane: Index<N>) -> NonZero<u32> {
-    // SAFETY: every admitted fixed lane is below u8::MAX.
-    unsafe { links::Index::new_usize(lane.index()) }.endpoint()
-}
-
 /// # Safety
 /// The first index and each remaining index own distinct initialized reservations.
 pub(in crate::depot::queue) unsafe fn publish<
@@ -202,7 +201,8 @@ pub(in crate::depot::queue) unsafe fn publish<
     rest: &[links::Index],
 ) -> links::Index {
     let hook = unsafe { depot::raw::TagStore::hook(core, first) };
-    let last = unsafe { hook.link::<FRONT, _>(core, endpoint(lane), first, rest) };
+    let endpoint = links::Index::from(lane.position()).endpoint();
+    let last = unsafe { hook.link::<FRONT, _>(core, endpoint, first, rest) };
     unsafe { core.block.state_mut() }.len += 1 + rest.len() as u32;
     last
 }
@@ -226,9 +226,10 @@ impl<'a, T, Tag, const MAX: u32, const N: usize, C: depot::raw::Count>
     pub fn move_back(self, lane: Index<N>) {
         // SAFETY: relinking immediately replaces both words in the same hook.
         let hook = unsafe { depot::raw::TagStore::hook(&*self.core, self.index) };
+        let endpoint = links::Index::from(lane.position()).endpoint();
         unsafe {
             hook.bypass(&*self.core);
-            hook.push::<false, _>(&*self.core, endpoint(lane), self.index);
+            hook.push::<false, _>(&*self.core, endpoint, self.index);
         }
     }
 
@@ -445,8 +446,7 @@ where
     let meta = unsafe { core.block.metadata.add(index as usize).as_ref() };
     let actual = meta.generation;
     if !H::is_linked(&meta.hook, at) {
-        // SAFETY: this initialized unlinked hook retains its free/retired successor.
-        return Err(if unsafe { meta.hook.next() } == index {
+        return Err(if meta.hook.next() == index {
             slab::Error::Retired { key, actual }
         } else {
             slab::Error::Free { key, actual }

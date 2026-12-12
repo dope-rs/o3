@@ -1,9 +1,9 @@
-use std::{mem::MaybeUninit, num::NonZero, slice::from_raw_parts_mut};
+use std::{mem::MaybeUninit, num::NonZero, ptr::NonNull, slice::from_raw_parts_mut};
 
 use crate::buffer::{
     self,
     pool::{self, owners, state},
-    resident, storage,
+    resident, storage, write,
 };
 
 // SAFETY: Plain pool allocations contain no resident account table.
@@ -79,6 +79,16 @@ pub(in crate::buffer) unsafe trait Exclusive: Prefix {
         // allocation, whose remaining suffix is exclusive and unpublished.
         let spare = unsafe { from_raw_parts_mut(pointer.add(used), capacity as usize - used) };
         (len, spare)
+    }
+
+    fn spare(&mut self) -> write::raw::Spare<'_> {
+        let (target, spare) = self.spare_parts();
+        write::raw::Spare {
+            capacity: spare.len() as u32,
+            pointer: NonNull::from(spare).cast(),
+            target,
+            len: 0,
+        }
     }
 
     fn fill(&mut self, byte: u8) {

@@ -15,7 +15,10 @@ use std::{
 
 use common::{
     alloc::system::Tracker,
-    buffer::{domain::Capacity, provided::Item},
+    buffer::{
+        domain::Capacity,
+        provided::{Item, scope::Scoped as _},
+    },
 };
 use o3::{
     alloc,

@@ -25,10 +25,27 @@ impl Error {
         if required <= room {
             return Ok(());
         }
-        Err(Self::new(
-            NonZero::<usize>::MIN.saturating_add(required - 1),
-            room,
-        ))
+        Err(Self::short(required, room))
+    }
+
+    pub fn take_mut<'a, T>(bytes: &mut &'a mut [T], required: usize) -> Result<&'a mut [T], Self> {
+        let room = bytes.len();
+        bytes
+            .split_off_mut(..required)
+            .ok_or_else(|| Self::short(required, room))
+    }
+
+    pub(in crate::buffer) fn take_chunk<T, const N: usize>(
+        bytes: &mut [T],
+    ) -> Result<(&mut [T; N], &mut [T]), Self> {
+        let room = bytes.len();
+        bytes
+            .split_first_chunk_mut()
+            .ok_or_else(|| Self::short(N, room))
+    }
+
+    fn short(required: usize, room: usize) -> Self {
+        Self::new(NonZero::<usize>::MIN.saturating_add(required - 1), room)
     }
 
     pub const fn into_parts(self) -> (NonZero<usize>, usize) {

@@ -79,6 +79,10 @@ impl Binding {
             origin: Origin::Existing,
         }
     }
+
+    pub(in crate::depot::queue::group) fn node(&self) -> links::Index {
+        self.owner.index()
+    }
 }
 
 impl<const LANES: usize> Tree<LANES> {

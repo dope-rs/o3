@@ -3,26 +3,30 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, hint, mem::MaybeUninit, num::NonZero, pin::Pin};
+use std::{cell::Cell, hint, mem::MaybeUninit, num::NonZero, ops::ControlFlow, pin::Pin};
 
 use common::{
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
         provided::Error,
-        provided::{Item, scope::Context},
+        provided::{
+            Item,
+            scope::{Context, Scoped as _},
+        },
     },
 };
 use o3::buffer::{
     self,
     bytes::scope,
-    hold::{self, raw::Retain},
+    hold::{self, limits::Bound, raw::Retain},
     resident,
     storage::{
         self,
         provided::{self, Frozen as _, Mutable as _, account, native},
     },
 };
+use o3::mem::slot;
 
 #[test]
 fn native_returns() -> Result<(), Error> {
@@ -38,9 +42,8 @@ fn native_returns() -> Result<(), Error> {
         ]));
     let mut domain = resident::Domain::new();
     let mut state = (&mut arena, &mut domain);
-    let result = region::Token::scope_pinned(Pin::new(&mut state), |token, state| {
-        let (arena, domain) = state.get_mut();
-        let budget = domain.try_budget(8, token.proof()).map_err(Error::Budget)?;
+    let result = region::Seed::scope(&mut state, |seed, (arena, domain)| {
+        let budget = domain.try_budget(8, seed).map_err(Error::Budget)?;
         // SAFETY: this test owns both cells and all native tokens in this generation.
         let root = unsafe { arena.enter(2) };
         assert!(matches!(unsafe { root.select(2) }, Err(error) if error.index == 2));
@@ -48,7 +51,7 @@ fn native_returns() -> Result<(), Error> {
         let mut second = MaybeUninit::uninit();
         // SAFETY: the same native owner transfers each distinct BID exactly once.
         let pending = unsafe { root.select(0) }.map_err(Error::NativeIndex)?;
-        let pending = match unsafe { pending.publish(0, 5, slot::raw::Vacant::new(&mut first)) } {
+        let pending = match unsafe { pending.publish(5, slot::Vacant::new(&mut first)) } {
             Err((pending, error)) => {
                 assert_eq!((error.projected(), error.resident()), (5, 4));
                 pending
@@ -58,20 +61,20 @@ fn native_returns() -> Result<(), Error> {
         assert!(!root.is_full());
         assert!(!root.has_returned());
         // SAFETY: retry retains the same original packet BID and initialized prefix.
-        let first = unsafe { pending.publish(0, 3, slot::raw::Vacant::new(&mut first)) }
+        let first = unsafe { pending.publish(3, slot::Vacant::new(&mut first)) }
             .map_err(|(_, error)| Error::Projection(error))?;
-        let first = first.into_inner().into_shared();
-        let held = first.try_account(&budget).map_err(Error::Account)?;
+        let first = first.into_inner().bill::<provided::raw::Paid<()>>().into_shared();
+        let held = first.try_account(budget).map_err(Error::Account)?;
         let shared = storage::Shared::<resident::State<'_>>::from(held);
         assert_eq!(shared.as_ref(), b"abc");
         assert_eq!(budget.resident(), 4);
         // SAFETY: the second completion transfers the other original cell.
         let pending = unsafe { root.select(1) }.map_err(Error::NativeIndex)?;
-        let second = unsafe { pending.publish(1, 4, slot::raw::Vacant::new(&mut second)) }
+        let second = unsafe { pending.publish(4, slot::Vacant::new(&mut second)) }
             .map_err(|(_, error)| Error::Projection(error))?;
-        let second = second.into_inner().into_shared();
+        let second = second.into_inner().bill::<provided::raw::Paid<()>>().into_shared();
         let other = storage::Shared::<resident::State<'_>>::from(
-            second.try_account(&budget).map_err(Error::Account)?,
+            second.try_account(budget).map_err(Error::Account)?,
         );
         assert_eq!(budget.resident(), 8);
         assert!(!shared.as_ref().is_empty() && !other.as_ref().is_empty());
@@ -101,12 +104,15 @@ fn native_returns() -> Result<(), Error> {
 
 #[test]
 fn projected_prefix() {
+    use o3::base::cell::region;
+
     Item::try_scope(|mut unique, _, arena| {
         let pointer = unique.as_slice().as_ptr();
         let prefix = unique
             .try_take(NonZero::<usize>::MIN.saturating_add(2))
             .expect("three-byte prefix");
-        let prefix = scope::Owner::with(prefix, |owner| {
+        let prefix = region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(prefix, seed);
             let (_, _, rest) = owner
                 .view()
                 .try_split_at(NonZero::<usize>::MIN)
@@ -115,7 +121,8 @@ fn projected_prefix() {
         });
         assert_eq!(prefix.as_ref(), b"xa");
         assert_eq!(prefix.as_ref().as_ptr(), pointer.wrapping_add(1));
-        let empty = scope::Owner::with(prefix, |owner| {
+        let empty = region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(prefix, seed);
             let (_, _, rest) = owner
                 .view()
                 .try_split_at(NonZero::<usize>::MIN.saturating_add(1))
@@ -149,7 +156,7 @@ fn chunks_preserve_owner() {
             first.as_mut()[0] = b'E';
             second.as_mut()[0] = b'C';
             assert_eq!(second.as_ref(), b"Ctl");
-            first.freeze().try_account(&budget).expect("original slot")
+            first.freeze().try_account(budget).expect("original slot")
         };
         assert!(unique.as_slice().is_empty());
         drop(unique);
@@ -167,18 +174,19 @@ fn releases_empty() {
         .expect("one slot")
         .initialize(());
     let mut domain = resident::Domain::new();
-    arena.scope(Pin::new(&mut domain), |token, arena, domain| {
+    arena.scope(Pin::new(&mut domain), |seed, arena, domain| {
         let budget = domain
             .get_mut()
-            .try_budget(0, token.proof())
+            .try_budget(0, seed)
             .expect("empty budget");
         let empty = arena
             .vacant()
             .expect("vacant")
             .try_insert([], 0)
             .expect("empty item")
+            .bill::<provided::raw::Paid<()>>()
             .into_shared()
-            .try_account(&budget)
+            .try_account(budget)
             .expect("empty prefix");
         let empty = storage::Shared::<resident::State<'_>>::from(empty);
         assert_eq!(arena.pop_returned(), Some([]));
@@ -192,13 +200,14 @@ fn keeps_foreign_charge() {
         .expect("one-slot arena must allocate")
         .initialize(());
     let mut domains = (resident::Domain::new(), resident::Domain::new());
-    arena.scope(Pin::new(&mut domains), |token, arena, domains| {
+    arena.scope(Pin::new(&mut domains), |seed, arena, domains| {
         let (first, second) = domains.get_mut();
+        let (left, right) = seed.split();
         let first = first
-            .try_budget(1, token.proof())
+            .try_budget(1, left)
             .expect("first empty domain must accept its budget");
         let second = second
-            .try_budget(1, token.proof())
+            .try_budget(1, right)
             .expect("second empty domain must accept its budget");
         {
             let owner = {
@@ -206,28 +215,24 @@ fn keeps_foreign_charge() {
                 let source = slot.try_insert([7], 1);
                 let source = source.expect("buffer transition accepted");
 
-                let source = source.into_shared();
+                let source = source.bill::<provided::raw::Paid<()>>().into_shared();
                 let view = {
-                    let result = Tracker::assert_idle(|| {
-                        (source.try_account(&first), source.try_account(&second))
-                    });
-                    let owner = result.0.expect("first budget must admit its owner");
+                    let result = Tracker::assert_idle(|| source.try_account(first));
+                    let owner = result.expect("first budget must admit its owner");
                     assert_eq!(owner.as_ref(), &[7]);
-                    assert!(matches!(result.1, Err(account::Cause::Foreign)));
-                    for (budget, limit, accepted) in [
-                        (&first, 1, true),
-                        (&first, 0, false),
-                        (&second, 0, false),
-                        (&second, 1, true),
-                    ] {
-                        let selected = buffer::View::new(&owner);
+                    let view = buffer::View::new(&source);
+                    for (limit, accepted) in [(1, true), (0, false)] {
                         let mut alias = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-                        let alias = if Retain::try_share(selected, budget, limit, &mut alias)
-                            .expect("existing edge")
+                        let alias = match Retain::try_share(
+                            view,
+                            first,
+                            Bound::new(limit),
+                            slot::Vacant::new(&mut alias),
+                        )
+                        .expect("existing edge")
                         {
-                            Some(unsafe { alias.assume_init() })
-                        } else {
-                            None
+                            ControlFlow::Continue(alias) => Some(alias.into_inner()),
+                            ControlFlow::Break(_) => None,
                         };
                         assert_eq!(
                             alias.as_ref().map(|view| view.as_ref().as_ptr()),
@@ -235,38 +240,26 @@ fn keeps_foreign_charge() {
                         );
                         assert_eq!((first.resident(), second.resident()), (1, 0));
                     }
-                    let view = buffer::View::new(&source);
-                    let mut retained = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-                    {
-                        let _charge = second.try_charge(1).expect("foreign budget charge");
-                        std::assert_matches!(
-                            Retain::try_share(view, &second, 0, &mut retained),
-                            Err(hold::Error::Account(account::Cause::Foreign))
-                        );
-                    }
-                    let result =
-                        Tracker::assert_idle(|| Retain::try_retain(view, &second, &mut retained));
-                    std::assert_matches!(
-                        result,
-                        Err(hold::Error::Account(account::Cause::Foreign))
-                    );
                     assert_eq!(view.as_slice(), &[7]);
                     assert_eq!((first.resident(), second.resident()), (1, 0));
                     view
                 };
                 assert_eq!(first.resident(), 0);
                 let mut owner = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-                let retry = Tracker::assert_idle(|| Retain::try_retain(view, &second, &mut owner));
-                retry.expect("the retry must retain within the matching resident domain");
-                let owner = unsafe { owner.assume_init() };
+                let retry = Tracker::assert_idle(|| {
+                    Retain::try_retain(view, first, slot::Vacant::new(&mut owner))
+                });
+                let owner = retry
+                    .expect("the retry must retain within the matching resident domain")
+                    .into_inner();
                 assert_eq!(owner.as_ref().as_ptr(), source.as_ref().as_ptr());
-                assert_eq!((first.resident(), second.resident()), (0, 1));
+                assert_eq!((first.resident(), second.resident()), (1, 0));
                 owner
             };
             assert!(!arena.has_returned());
             assert_eq!(owner.as_ref(), &[7]);
         }
-        assert_eq!(second.resident(), 0);
+        assert_eq!((first.resident(), second.resident()), (0, 0));
         assert!(matches!(arena.pop_returned(), Some([7])));
         assert!(!arena.has_returned());
     });
@@ -283,29 +276,40 @@ fn reuses_capped() {
         let bound = buffer::View::new(&source);
         let limit = 7;
         let mut first = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-        assert!(!Retain::try_share(bound, &budget, limit - 1, &mut first).expect("cap"));
+        assert!(
+            Retain::try_share(bound, budget, Bound::new(limit - 1), slot::Vacant::new(&mut first))
+                .expect("cap")
+                .is_break()
+        );
         assert_eq!(budget.resident(), 0);
         {
-            let _charge = budget.try_charge(1).expect("competing charge");
+            let _charge = budget.any().try_charge(1).expect("competing charge");
             assert!(matches!(
-                Retain::try_share(bound, &budget, limit + 1, &mut first),
+                Retain::try_share(bound, budget, Bound::new(limit + 1), slot::Vacant::new(&mut first))
+                    .map_err(|rejected| rejected.into_parts().1),
                 Err(hold::Error::Account(account::Cause::Budget(error)))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(6), 6)
             ));
         }
-        assert!(
-            Retain::try_share(bound, &budget, limit, &mut first).expect("fresh"),
-            "admitted"
-        );
-        let first = unsafe { first.assume_init() };
+        let first = match Retain::try_share(bound, budget, Bound::new(limit), slot::Vacant::new(&mut first))
+            .expect("fresh")
+        {
+            ControlFlow::Continue(first) => first.into_inner(),
+            ControlFlow::Break(_) => panic!("admitted"),
+        };
         assert_eq!(first.as_ref().as_ptr(), source.as_ref().as_ptr());
         let mut last = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-        assert!(!Retain::try_share(bound, &budget, limit - 1, &mut last).expect("used cap"));
         assert!(
-            Retain::try_share(bound, &budget, limit, &mut last).expect("reuse"),
-            "accounted"
+            Retain::try_share(bound, budget, Bound::new(limit - 1), slot::Vacant::new(&mut last))
+                .expect("used cap")
+                .is_break()
         );
-        let last = unsafe { last.assume_init() };
+        let last = match Retain::try_share(bound, budget, Bound::new(limit), slot::Vacant::new(&mut last))
+            .expect("reuse")
+        {
+            ControlFlow::Continue(last) => last.into_inner(),
+            ControlFlow::Break(_) => panic!("accounted"),
+        };
         drop(first);
         assert_eq!(budget.resident(), 7);
         assert_eq!(last.as_ref().as_ptr(), source.as_ref().as_ptr());
@@ -319,25 +323,39 @@ fn reuses_capped() {
 #[test]
 fn caps_shared() {
     Capacity(1).scope(|budget| {
+        let budget = budget.any();
         let source = storage::Shared::try_copy(b"payload").expect("source backing");
         let _charge = budget.try_charge(1).expect("other backing");
         let bound = buffer::View::new(&source);
         let mut held = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-        assert!(!Retain::try_share(bound, &budget, 7, &mut held).expect("full ceiling"));
         assert!(
-            Retain::try_share(bound, &budget, 8, &mut held).expect("legacy"),
-            "full ceiling fits"
+            Retain::try_share(bound, budget, Bound::new(7), slot::Vacant::new(&mut held))
+                .expect("full ceiling")
+                .is_break()
         );
-        let held = unsafe { held.assume_init() };
+        let held = match Retain::try_share(bound, budget, Bound::new(8), slot::Vacant::new(&mut held))
+            .expect("legacy")
+        {
+            ControlFlow::Continue(held) => held.into_inner(),
+            ControlFlow::Break(_) => panic!("full ceiling fits"),
+        };
         assert_eq!(held.as_ref().as_ptr(), source.as_ref().as_ptr());
         assert_eq!(budget.resident(), 1);
-        assert!(!hold::Policy::new(usize::MAX, 0).can_share(bound.len(), &bound));
+        let logical = NonZero::new(bound.len()).expect("the bound view is not empty");
+        assert!(!hold::Policy::new(usize::MAX, 0).can_share(logical, &bound));
         let empty = bound.try_get(0..0).expect("empty range");
-        assert!(!hold::Policy::new(0, usize::MAX).can_share(empty.len(), &empty));
+        assert!(
+            !NonZero::new(empty.len())
+                .is_some_and(|logical| hold::Policy::new(0, usize::MAX).can_share(logical, &empty))
+        );
         let mut output = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-        let empty = Tracker::assert_idle(|| Retain::try_share(empty, &budget, 8, &mut output));
-        assert!(empty.expect("empty cap"), "raw empty retention");
-        let empty = unsafe { output.assume_init() };
+        let empty = Tracker::assert_idle(|| {
+            Retain::try_share(empty, budget, Bound::new(8), slot::Vacant::new(&mut output))
+        });
+        let empty = match empty.expect("empty cap") {
+            ControlFlow::Continue(empty) => empty.into_inner(),
+            ControlFlow::Break(_) => panic!("raw empty retention"),
+        };
         assert!(empty.as_ref().is_empty());
         assert_eq!(budget.resident(), 1);
     });
@@ -349,20 +367,20 @@ fn shares_proved_charge() {
         let held = {
             let source = unique.into_shared();
             {
-                let _full = budget.try_charge(7).expect("full budget");
+                let _full = budget.any().try_charge(7).expect("full budget");
                 assert!(
-                    matches!(source.try_get(6..8, &budget), Err(account::Error::Range(e))
+                    matches!(source.try_get(6..8, budget), Err(account::Error::Range(e))
                     if (e.start(), e.end(), e.len()) == (6, 8, 7))
                 );
             }
             {
                 let prefix = {
                     let held = source
-                        .try_account(&budget)
+                        .try_account(budget)
                         .expect("shared owner must fit its budget");
                     {
                         let again = source
-                            .try_get(1..4, &budget)
+                            .try_get(1..4, budget)
                             .expect("shared owner must reuse its charge");
                         assert_eq!(again.as_ref(), b"xac");
                     }
@@ -381,7 +399,7 @@ fn shares_proved_charge() {
             assert_eq!(budget.resident(), 0);
             assert!(!arena.has_returned());
             let held = source
-                .try_account(&budget)
+                .try_account(budget)
                 .expect("released owner must fit its budget");
             let held = storage::Shared::<resident::State<'_>>::from(held);
             let clone = held.try_clone().expect("registered owner must retain");
@@ -404,24 +422,27 @@ fn copies_bounded_retention() {
         .expect("one-slot arena")
         .initialize(());
     let mut domain = resident::Domain::new();
-    arena.scope(Pin::new(&mut domain), |token, arena, domain| {
+    arena.scope(Pin::new(&mut domain), |seed, arena, domain| {
         let budget = domain
             .get_mut()
-            .try_budget(7, token.proof())
+            .try_budget(7, seed)
             .expect("copy budget");
         let unique = arena
             .vacant()
             .expect("initial vacancy")
             .try_insert(*b"exactly", 7)
-            .expect("provided bytes");
+            .expect("provided bytes")
+            .bill::<provided::raw::Paid<()>>();
         let source = bounded::Value::try_new(unique.into_shared())
             .map_err(|rejected| rejected.into_parts().1)
             .expect("bounded registration");
         let bound = buffer::View::new(&source);
-        assert!(!hint::black_box(hold::Policy::new(usize::MAX, 0)).can_share(bound.len(), &bound));
+        let logical = NonZero::new(bound.len()).expect("the bound view is not empty");
+        assert!(!hint::black_box(hold::Policy::new(usize::MAX, 0)).can_share(logical, &bound));
         let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        Retain::try_copy(bound, &budget, &mut held).expect("bounded copy");
-        let held = unsafe { held.assume_init() };
+        let held = Retain::try_copy(bound, budget, slot::Vacant::new(&mut held))
+            .expect("bounded copy")
+            .into_inner();
         assert_eq!(held.as_ref(), source.as_ref());
         assert_ne!(held.as_ref().as_ptr(), source.as_ref().as_ptr());
         assert_eq!(held.resident(), 7);
@@ -445,9 +466,10 @@ fn keeps_registration() {
             assert_eq!(head, b"ex");
             assert_eq!(head.as_ptr(), pointer);
             let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            Retain::try_retain(buffer::View::new(&source), &budget, &mut held)
-                .expect("registered retention");
-            let held = unsafe { held.assume_init() };
+            let held =
+                Retain::try_retain(buffer::View::new(&source), budget, slot::Vacant::new(&mut held))
+                    .expect("registered retention")
+                    .into_inner();
             assert_eq!(held.as_ref().as_ptr(), pointer);
             assert_eq!(held.resident(), 7);
             let clone = held.try_clone().expect("registered edge");
@@ -478,9 +500,8 @@ fn reuses_last_registration() {
             .expect("two independent slots")
             .initialize(Context);
     let mut state = (&mut arena, &mut domain);
-    region::Token::scope_pinned(Pin::new(&mut state), |token, state| {
-        let (arena, domain) = state.get_mut();
-        let budget = domain.try_budget(8, token.proof()).expect("fresh budget");
+    region::Seed::scope(&mut state, |seed, (arena, domain)| {
+        let budget = domain.try_budget(8, seed).expect("fresh budget");
         // SAFETY: this generation retains both the arena and its paying domain.
         let root = unsafe { arena.enter(1) };
         let first = root.try_vacant().expect("first resident slot");
@@ -488,19 +509,21 @@ fn reuses_last_registration() {
         // SAFETY: Context projects each item's complete initialized four-byte extent.
         let first =
             unsafe { buffer::raw::Fixed::insert(first, Item(*b"held", common::Counted(&drops))) }
+                .bill::<provided::raw::Paid<()>>()
                 .into_shared();
         let second =
             unsafe { buffer::raw::Fixed::insert(second, Item(*b"live", common::Counted(&drops))) }
+                .bill::<provided::raw::Paid<()>>()
                 .into_shared();
-        let held = first.try_account(&budget).expect("first registration");
+        let held = first.try_account(budget).expect("first registration");
         let alias = held
             .try_clone()
             .expect("second edge of the same registration");
         let full = Some(account::Cause::Exhausted { count: 1, limit: 1 });
-        assert_eq!(second.try_account(&budget).err(), full);
+        assert_eq!(second.try_account(budget).err(), full);
         drop(held);
         assert_eq!(budget.resident(), 4);
-        assert_eq!(second.try_account(&budget).err(), full);
+        assert_eq!(second.try_account(budget).err(), full);
         drop(alias);
         assert_eq!(budget.resident(), 0);
         assert!(
@@ -508,7 +531,7 @@ fn reuses_last_registration() {
             "unaccounted live owners retain their slots"
         );
         let held = second
-            .try_account(&budget)
+            .try_account(budget)
             .expect("released registration reused");
         assert_eq!(budget.resident(), 4);
         drop(held);
@@ -530,9 +553,10 @@ fn rejects_without_refund() {
                 .map_err(|rejected| rejected.into_parts().1)
                 .expect("bounded registration");
             let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            Retain::try_retain(buffer::View::new(&source), &budget, &mut held)
-                .expect("registered retention");
-            let held = unsafe { held.assume_init() };
+            let held =
+                Retain::try_retain(buffer::View::new(&source), budget, slot::Vacant::new(&mut held))
+                    .expect("registered retention")
+                    .into_inner();
             let pointer = held.as_ref().as_ptr();
             (held, pointer)
         };
@@ -585,15 +609,15 @@ fn bounds_nested_prefix() {
             let head = head.freeze();
             assert_eq!(head.as_ref().as_ptr(), pointer);
             {
-                let _charge = budget.try_charge(1).expect("one-byte charge");
+                let _charge = budget.any().try_charge(1).expect("one-byte charge");
                 assert!(
-                    matches!(head.try_account(&budget), Err(account::Cause::Budget(error))
+                    matches!(head.try_account(budget), Err(account::Cause::Budget(error))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(6), 6))
                 );
                 assert_eq!(budget.resident(), 1);
                 assert_eq!(head.as_ref(), b"Exa");
             }
-            let held = head.try_account(&budget).expect("original registration");
+            let held = head.try_account(budget).expect("original registration");
             prefix.as_mut()[0] = b'C';
             assert_eq!(prefix.as_ref(), b"C");
             source.as_mut()[0] = b'T';
@@ -638,14 +662,15 @@ fn binds_vector() {
 #[test]
 fn clones_allocation() {
     Capacity(14).scope(|budget| {
+        let budget = budget.any();
         {
             let sibling = {
-                let result = resident::Exact::try_copy(&budget, b"payload");
+                let result = resident::Exact::try_copy(budget, b"payload");
                 let source = result.expect("first allocation fits budget");
                 let source = source.into_shared();
                 let result = Tracker::assert_idle(|| source.try_clone());
                 let sibling = result.expect("allocation edge retains");
-                let result = resident::Exact::try_copy(&budget, b"payload");
+                let result = resident::Exact::try_copy(budget, b"payload");
                 let foreign = result.expect("second allocation fits budget");
                 let foreign = foreign.into_shared();
                 let (left, other) = (

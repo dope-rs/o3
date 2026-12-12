@@ -31,14 +31,14 @@ impl<'d> Exact<'d> {
     }
 
     pub fn try_copy(
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         bytes: &[u8],
     ) -> Result<Self, resident::AllocError> {
         Self::try_slices(budget, [bytes])
     }
 
     pub fn try_slices<const N: usize>(
-        budget: &resident::Budget<'d>,
+        budget: resident::Budget<'d>,
         slices: [&[u8]; N],
     ) -> Result<Self, resident::AllocError> {
         let Some(slices) =

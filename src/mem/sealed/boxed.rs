@@ -1,4 +1,4 @@
-use std::ptr;
+use std::{ops, ptr};
 
 use crate::{
     alloc,
@@ -32,9 +32,13 @@ impl<T, W: mem::raw::Counter> Boxed<T, W> {
             inner: self.inner.try_clone()?,
         })
     }
+}
 
-    pub const fn get(&self) -> &T {
-        &self.inner.get().value
+impl<T, W: mem::raw::Counter> ops::Deref for Boxed<T, W> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner.value
     }
 }
 

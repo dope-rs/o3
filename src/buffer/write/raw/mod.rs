@@ -25,22 +25,10 @@ pub use spare::Spare;
 
 /// # Safety
 /// The complete sequence of writes fits within `limit()` for this unchanged source.
-/// `write_bound` initializes the returned prefix of the exclusive target within that limit.
 pub unsafe trait Bounded: Sized {
     fn limit(&self) -> usize;
 
-    fn write<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error>;
-
-    /// # Safety
-    /// The exclusive target has space for this unchanged source's limit. Returns the initialized prefix length.
-    unsafe fn write_bound(&self, target: &mut [MaybeUninit<u8>]) -> usize {
-        let start = target.as_mut_ptr().cast();
-        // SAFETY: the source contract bounds all writes within this admitted target.
-        let mut cursor = unsafe { Cursor::new(target) };
-        let Ok(()) = self.write(&mut cursor);
-        // SAFETY: the bounded source advanced only within the admitted target.
-        unsafe { cursor.0.offset_from_unsigned(start) }
-    }
+    fn write<W: write::Init>(&self, out: &mut W) -> Result<(), W::Error>;
 }
 
 #[must_use = "commit the initialized header and body together"]
@@ -53,9 +41,14 @@ pub struct Header<'a, const N: usize> {
 
 impl<'a, const N: usize> Header<'a, N> {
     pub fn try_new(out: &'a mut Spare<'_>) -> Result<Self, consume::Error> {
-        consume::Error::check(N, out.remaining())?;
-        // SAFETY: the preceding admission covers the header in this same spare.
-        Ok(unsafe { Self::new(out) })
+        let (target, bytes) = buffer::raw::Exclusive::spare_parts(out);
+        let (head, body) = consume::Error::take_chunk(bytes)?;
+        Ok(Self {
+            head,
+            body,
+            target,
+            len: 0,
+        })
     }
 
     /// # Safety
@@ -160,7 +153,7 @@ impl<'a, L: BorrowMut<N>, N: buffer::raw::Length> Slice<'a, L, N> {
     }
 
     /// # Safety
-    /// Advance the count only over initialized bytes within the returned suffix.
+    /// Preserve previously initialized backing and advance the count only over initialized bytes within the returned suffix.
     pub unsafe fn spare_parts(&mut self) -> (&mut N, &mut [MaybeUninit<u8>]) {
         let len = self.len.borrow_mut();
         let used = N::into_usize(*len);
@@ -177,10 +170,21 @@ impl<'a, L: BorrowMut<N>, N: buffer::raw::Length> Slice<'a, L, N> {
     }
 
     pub fn stage(&mut self) -> Stage<'_, 'a, L, N> {
+        let room = self.remaining();
         Stage {
             parent: self,
             len: 0,
+            room,
         }
+    }
+
+    pub fn try_stage(&mut self, room: usize) -> Result<Stage<'_, 'a, L, N>, consume::Error> {
+        consume::Error::check(room, self.remaining())?;
+        Ok(Stage {
+            parent: self,
+            len: 0,
+            room,
+        })
     }
 
     /// Returns exactly the written prefix under the original exclusive borrow.
@@ -208,24 +212,6 @@ impl<'a, L: BorrowMut<N>, N: buffer::raw::Length> Slice<'a, L, N> {
         *count = N::from_usize(end);
         Some(end)
     }
-
-    /// Stages adjacent head and body regions without advancing this writer.
-    pub fn try_split(
-        &mut self,
-        head: usize,
-        body: usize,
-    ) -> Result<Split<'_, 'a, L, N>, consume::Error> {
-        let room = self.remaining();
-        consume::Error::check(head, room)?;
-        consume::Error::check(body, room - head)?;
-        Ok(Split {
-            parent: self,
-            head,
-            capacity: head + body,
-            head_len: 0,
-            body_len: 0,
-        })
-    }
 }
 
 impl<L: BorrowMut<N>, N: buffer::raw::Length> AsRef<[u8]> for Slice<'_, L, N> {
@@ -249,13 +235,14 @@ unsafe impl<L: BorrowMut<N>, N: buffer::raw::Length> Writer for Slice<'_, L, N> 
 pub struct Stage<'writer, 'target, L = usize, N = usize> {
     parent: &'writer mut Slice<'target, L, N>,
     len: usize,
+    room: usize,
 }
 
 impl<L: BorrowMut<N>, N: buffer::raw::Length> Stage<'_, '_, L, N> {
     pub fn body(&mut self) -> Slice<'_, &mut usize> {
         // SAFETY: the exclusive parent loan retains its unchanged suffix.
         let base = unsafe { self.parent.base.add(self.parent.len()) };
-        Slice::new_parts(base, &mut self.len, self.parent.remaining())
+        Slice::new_parts(base, &mut self.len, self.room)
     }
 
     pub fn commit(self) {
@@ -264,37 +251,11 @@ impl<L: BorrowMut<N>, N: buffer::raw::Length> Stage<'_, '_, L, N> {
     }
 }
 
-/// Unpublished adjacent regions retained by one parent writer.
-pub struct Split<'writer, 'target, L = usize, N = usize> {
-    parent: &'writer mut Slice<'target, L, N>,
-    head: usize,
-    capacity: usize,
-    head_len: usize,
-    body_len: usize,
-}
-
-impl<L: BorrowMut<N>, N: buffer::raw::Length> Split<'_, '_, L, N> {
-    pub fn body(&mut self) -> Slice<'_, &mut usize> {
-        // SAFETY: the admitted head separates this body's exact disjoint region.
-        let base = unsafe { self.parent.base.add(self.parent.len() + self.head) };
-        Slice::new_parts(base, &mut self.body_len, self.capacity - self.head)
-    }
-
-    /// Publishes the contiguous prefix only after the entire head is initialized.
-    pub fn try_commit(self) -> Result<(), consume::Error> {
-        consume::Error::check(self.head, self.head_len)?;
-        let len = self.parent.len.borrow_mut();
-        *len = N::from_usize(N::into_usize(*len) + self.head + self.body_len);
-        Ok(())
-    }
-}
-
 const _: () = {
     assert!(size_of::<Slice<'static>>() == 3 * size_of::<usize>());
     assert!(size_of::<Option<Slice<'static>>>() == size_of::<Slice<'static>>());
     assert!(size_of::<Slice<'static, &'static mut usize>>() == 3 * size_of::<usize>());
-    assert!(size_of::<Stage<'static, 'static>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Split<'static, 'static>>() == 5 * size_of::<usize>());
+    assert!(size_of::<Stage<'_, '_>>() == 3 * size_of::<usize>());
 };
 
 /// # Safety

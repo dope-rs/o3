@@ -13,12 +13,7 @@ pub struct Occupied<'a, T> {
 
 impl<'a, T> Occupied<'a, T> {
     pub fn clear(self) {
-        // SAFETY: this exclusive loan retains Some. Retire its value in place,
-        // then clear the stale representation without another destructor.
-        unsafe {
-            ptr::drop_in_place(self.source.as_mut_slice().as_mut_ptr());
-            drop(self.into_uninit());
-        }
+        drop(self.take().0);
     }
 
     pub fn get(&self) -> &T {

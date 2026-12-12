@@ -22,6 +22,7 @@ use o3::{
 #[test]
 fn retains_copy_charge() {
     Capacity(4).scope(|budget| {
+        let budget = budget.any();
         let source = bounded::Value::new(*b"body");
         let source = source.view();
         let count: U32<0, { bounded::MAX as u32 }> = (&source).into();
@@ -64,6 +65,7 @@ fn retains_copy_charge() {
 #[test]
 fn copy_failure() {
     Capacity(4).scope(|budget| {
+        let budget = budget.any();
         let source = bounded::Value::new(*b"body");
         let source = source.view();
         let result = Tracker::fail_after(0, || hint::black_box(budget.try_copy(&source)));
@@ -84,6 +86,7 @@ fn copy_failure() {
 #[test]
 fn empty_copy() {
     Capacity(0).scope(|budget| {
+        let budget = budget.any();
         let source = bounded::Value::new(*b"");
         let source = source.view();
         let (copied, activity) = Tracker::activity(|| budget.try_copy(&source));

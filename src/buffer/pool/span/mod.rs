@@ -38,18 +38,17 @@ impl<K: crate::buffer::raw::Backing, S> Span<K, pool::Owned, S> {
 }
 
 impl<'d> Span<owners::Resident<'d>> {
-    pub(in crate::buffer) fn try_staged<I: buffer::raw::Transfer>(
-        reserve: staging::Reserve<&staging::Pool<'d>, (&[u8], owners::Measured<I>)>,
+    pub(in crate::buffer) fn try_staged<P, I: owners::Known>(
+        reserve: staging::Reserve<&staging::Pool<'d, P>, (&[u8], I)>,
     ) -> Result<Self, AllocError> {
-        let (pool, capacity, (first, second)) = reserve.into_parts();
-        let len = first.len() + second.len();
+        let (pool, capacity, source) = reserve.into_parts();
         let layout = pool::NonEmpty::new(capacity);
         let seed = owners::raw::Block::<owners::Resident<'_>, state::Uninit>::try_seed(
             layout,
             pool.budget(),
         )?;
         let span = seed.into_span();
-        Ok(pool::raw::copy_in(span, (first, second.into_input()), len))
+        Ok(pool::raw::copy_in(span, source))
     }
 }
 
@@ -92,7 +91,7 @@ where
     pub fn freeze(
         self,
     ) -> storage::Shared<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'pool>>>> {
-        pool::raw::into_shared(self, 0)
+        pool::raw::into_shared(self)
     }
 }
 
@@ -104,8 +103,11 @@ where
         &'a mut self,
         source: &'source [u8],
     ) -> Result<pool::Append<'a, &'source [u8], L, M>, Error> {
-        let input = owners::Measured::slice(source);
-        pool::Append::try_lease(self, input)
+        Error::check(source.len(), self.capacity().get() as usize - self.len())?;
+        Ok(pool::Append {
+            target: self,
+            input: source,
+        })
     }
 }
 
@@ -168,7 +170,7 @@ where
 // shared access cannot change the prefix, including for frozen leases.
 unsafe impl<K: crate::buffer::raw::Backing, M, S> buffer::raw::Prefix for Span<K, M, S> {
     fn prefix(&self) -> (*mut mem::MaybeUninit<u8>, u32) {
-        let pointer = self.slots.data(self.key).cast();
+        let pointer = owners::raw::Ptr::data(self).as_ptr().cast();
         (pointer, self.len)
     }
 }
@@ -181,7 +183,7 @@ where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
     fn as_mut_ptr(&mut self) -> *mut mem::MaybeUninit<u8> {
-        self.slots.data(self.key).cast()
+        owners::raw::Ptr::data(self).as_ptr().cast()
     }
 
     fn len_mut(&mut self) -> &mut u32 {
@@ -205,6 +207,6 @@ where
 {
     #[must_use]
     pub fn into_shared(self) -> storage::Shared {
-        pool::raw::into_shared(self, 0).into()
+        pool::raw::into_shared(self).into()
     }
 }

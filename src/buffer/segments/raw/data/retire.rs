@@ -29,13 +29,14 @@ unsafe fn write_node<'a, 'd, R: Copy>(
 }
 
 pub(super) unsafe fn pop_plain<'d, R: Copy, const FIRST: bool, const N: usize>(
-    root: *mut mem::raw::Owner<segments::raw::Plain<'d>>,
+    held: *mut segments::raw::Held<segments::raw::Run<'d>>,
     output: *mut segments::raw::State<'d, (), R>,
     index: linked::raw::Index,
     offset: &mut usize,
     mut targets: [&mut Charge; N],
 ) -> (usize, usize) {
-    let input = unsafe { (*root).get() };
+    let root = unsafe { &raw mut (*held).root };
+    let input: &segments::raw::Plain<'d> = unsafe { &*root };
     let row = unsafe { &mut *input.rows.value_ptr(index) };
     let mut head = row.links.head_raw();
     let mut released = (0, 0);
@@ -91,7 +92,7 @@ unsafe fn retire_ranged<'d, R: Copy>(
     resident: usize,
     ranges: R,
 ) {
-    let input = unsafe { (*root).get() };
+    let input: &segments::raw::Ranged<'d> = unsafe { &*root };
     match row {
         None => {
             let original = unsafe { ptr::read(root) };
@@ -119,15 +120,15 @@ unsafe fn retire_ranged<'d, R: Copy>(
 }
 
 pub(in crate::buffer::segments::raw) unsafe fn pop_ranged<'d, R: Copy, const N: usize>(
-    root: &mut mem::raw::Owner<segments::raw::Ranged<'d>>,
-    key: &mut segments::raw::Key,
+    held: &mut segments::raw::Held<segments::raw::Part<'d>, NonZero<u32>>,
     ranges: R,
     output: *mut Option<segments::raw::Data<'d, (), R>>,
     len: usize,
     targets: &mut [&mut Charge; N],
 ) -> usize {
-    let input = unsafe { &*ptr::from_ref(root.get()) };
-    let (head, row) = match unsafe { key.occupied() } {
+    let segments::raw::Held { root, key } = held;
+    let input = unsafe { &*ptr::from_ref(&**root) };
+    let (head, row) = match key.decode() {
         segments::raw::Occupied::Single(index) => (index, None),
         segments::raw::Occupied::Multi(index) => {
             let head = unsafe { input.rows.value(index) }.links.head_raw();
@@ -144,7 +145,11 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_ranged<'d, R: Copy, const N: 
         segments::raw::Part::Ranges(owner, _) => {
             // SAFETY: the caller admitted this nonempty first span of the chain.
             if unsafe { owner.pop_front(NonZero::new_unchecked(len)) }.is_continue() {
-                let resident = if N == 0 { 0 } else { owner.resident() };
+                let resident = if N == 0 {
+                    0
+                } else {
+                    buffer::Residency::resident(owner)
+                };
                 match row {
                     None => {
                         let original = unsafe { ptr::read(root) };
@@ -166,7 +171,7 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_ranged<'d, R: Copy, const N: 
                 }
                 return 0;
             }
-            let resident = owner.resident();
+            let resident = buffer::Residency::resident(owner);
             let _owner = unsafe { ptr::read(&owner.owner) };
             unsafe { retire_ranged(root, output, row, head, len, resident, ranges) };
             resident
@@ -175,15 +180,15 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_ranged<'d, R: Copy, const N: 
 }
 
 pub(in crate::buffer::segments::raw) unsafe fn pop_first<'d, R: Copy>(
-    root: &mut mem::raw::Owner<segments::raw::Plain<'d>>,
-    key: &segments::raw::Key,
+    held: &mut segments::raw::Held<segments::raw::Run<'d>>,
     state: *mut segments::raw::State<'d, (), R>,
     output: *mut Option<segments::raw::Data<'d, (), R>>,
     mut len: usize,
 ) -> usize {
-    match unsafe { key.occupied() } {
+    match held.key.decode() {
         segments::raw::Occupied::Single(index) => {
-            let input = root.get();
+            let root = &mut held.root;
+            let input: &segments::raw::Plain<'d> = root;
             let stored = unsafe { input.nodes.value(index) };
             let resident = buffer::Residency::resident(stored);
             let _owner = unsafe { ptr::read(stored.as_inner().owner()) };
@@ -193,7 +198,7 @@ pub(in crate::buffer::segments::raw) unsafe fn pop_first<'d, R: Copy>(
             resident
         }
         segments::raw::Occupied::Multi(index) => unsafe {
-            pop_plain::<R, true, 0>(ptr::from_mut(root), state, index, &mut len, []).0
+            pop_plain::<R, true, 0>(held, state, index, &mut len, []).0
         },
     }
 }

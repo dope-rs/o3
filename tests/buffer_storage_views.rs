@@ -7,7 +7,7 @@ use std::{cell::Cell, num::NonZero, pin::Pin};
 
 use common::{
     alloc::system::Tracker,
-    buffer::provided::{Fixed, Item},
+    buffer::provided::{Fixed, Item, scope::Scoped as _},
 };
 use o3::buffer::{self, storage::provided};
 

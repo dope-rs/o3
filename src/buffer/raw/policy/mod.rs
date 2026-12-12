@@ -368,11 +368,11 @@ impl Header<resident::Budget<'_>> {
             assert!(extra <= u32::MAX as usize);
             extra as u32
         };
-        let original = owner.get().capacity();
+        let original = owner.capacity();
         let Some(capacity) = original.checked_add(EXTRA) else {
             return Err(owner);
         };
-        if !crate::mem::raw::Edge::is_unique(owner.get())
+        if !crate::mem::raw::Edge::is_unique(&*owner)
             || align_of::<Self>() != align_of::<Header<()>>()
         {
             return Err(owner);
@@ -394,7 +394,7 @@ impl<P: buffer::raw::Policy> Heap<P> {
     pub(in crate::buffer) fn try_borrow(
         owner: &mut crate::mem::raw::Owner<Header<P>>,
     ) -> Option<&mut Self> {
-        if !crate::mem::raw::Edge::is_unique(owner.get()) {
+        if !crate::mem::raw::Edge::is_unique(&**owner) {
             return None;
         }
         // SAFETY: both transparent owners store the same live header pointer.

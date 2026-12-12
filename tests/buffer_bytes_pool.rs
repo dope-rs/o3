@@ -6,11 +6,14 @@ static ALLOCATOR: Tracker = Tracker;
 use std::num::NonZero;
 
 use common::{alloc::system::Tracker, buffer::domain::Capacity};
-use o3::buffer::{
-    self,
-    bytes::{TryRetain, scope},
-    pool, resident, storage,
-    write::consume::{self, Consume as _},
+use o3::{
+    base::cell::region,
+    buffer::{
+        self,
+        bytes::{TryRetain, scope},
+        pool, resident, storage,
+        write::consume::{self, Consume as _},
+    },
 };
 
 fn is_within(outer: &[u8], inner: &[u8]) -> bool {
@@ -126,13 +129,14 @@ fn pooled_retains_in_place() {
 fn retains_live_charge() {
     for bytes in [b"bodyTRAILER".as_slice(), b"TRAILER", b"short!"] {
         Capacity(64).scope(|budget| {
-            let source = resident::Exact::try_copy(&budget, bytes)
+            let source = resident::Exact::try_copy(budget.any(), bytes)
                 .expect("source allocation")
                 .into_shared();
             let pointer = source.as_ref().as_ptr();
             let charge = budget.resident();
             let (result, count) = Tracker::count(|| {
-                scope::Owner::with(source, |owner| {
+                region::Seed::scope(&mut (), |seed, ()| {
+                    let owner = scope::Owner::new(source, seed);
                     let (tail, range) = rsplit::<7>(owner.view())?;
                     Ok::<_, consume::Error>((tail[0], owner.project(range)))
                 })
@@ -175,7 +179,7 @@ fn clamps_resident_prefix() {
     for max in [0, 1, 3, 4, usize::MAX] {
         Capacity(4).scope(|budget| {
             {
-                let source = resident::Exact::try_copy(&budget, b"body")
+                let source = resident::Exact::try_copy(budget.any(), b"body")
                     .expect("resident allocation")
                     .into_shared();
                 let pointer = source.as_ref().as_ptr();
@@ -209,7 +213,8 @@ fn keeps_empty_contracts() {
             assert!(prefix.scope().is_none());
             assert!(matches!(prefix.try_detach(), Ok(owner) if owner.is_empty()));
         }
-        scope::Owner::with(source, |owner| {
+        region::Seed::scope(&mut (), |seed, ()| {
+            let owner = scope::Owner::new(source, seed);
             Capacity(0).rejects(rsplit::<1>(owner.view()), 1);
             let (_, range) = rsplit::<0>(owner.view()).expect("empty selection fits");
             assert!(owner.project(range).is_empty());
@@ -220,7 +225,7 @@ fn keeps_empty_contracts() {
 #[test]
 fn consumes_resident_range() {
     Capacity(4).scope(|budget| {
-        let mut source = resident::Exact::try_copy(&budget, b"body")
+        let mut source = resident::Exact::try_copy(budget.any(), b"body")
             .expect("resident allocation")
             .into_shared();
         let pointer = source.as_ref().as_ptr();

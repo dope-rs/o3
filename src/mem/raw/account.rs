@@ -26,25 +26,6 @@ impl<const HELD: bool> Account<HELD> {
         self.value.get()
     }
 
-    /// Commits admission before the owner can invoke reentrant work.
-    pub(crate) fn try_acquire(
-        &self,
-        amount: num::NonZero<usize>,
-        limit: usize,
-    ) -> Result<(), credit::Error> {
-        let current = self.value.get();
-        let spare = if HELD { limit - current } else { current };
-        if amount.get() > spare {
-            return Err(credit::Error::new(amount, spare));
-        }
-        self.value.set(if HELD {
-            current + amount.get()
-        } else {
-            current - amount.get()
-        });
-        Ok(())
-    }
-
     /// The private owner consumes this exact account's outstanding debit.
     pub(crate) fn refund(&self, amount: usize) {
         let current = self.value.get();
@@ -56,7 +37,33 @@ impl<const HELD: bool> Account<HELD> {
     }
 }
 
+impl Account<true> {
+    /// Commits admission before the owner can invoke reentrant work.
+    pub(crate) fn try_acquire(
+        &self,
+        amount: num::NonZero<usize>,
+        limit: usize,
+    ) -> Result<(), credit::Error> {
+        let current = self.value.get();
+        let spare = limit - current;
+        if amount.get() > spare {
+            return Err(credit::Error::new(amount, spare));
+        }
+        self.value.set(current + amount.get());
+        Ok(())
+    }
+}
+
 impl Account {
+    pub(crate) fn try_acquire(&self, amount: num::NonZero<usize>) -> Result<(), credit::Error> {
+        let spare = self.value.get();
+        if amount.get() > spare {
+            return Err(credit::Error::new(amount, spare));
+        }
+        self.value.set(spare - amount.get());
+        Ok(())
+    }
+
     pub(crate) fn reserve(&self, amount: usize) -> Result<(), quota::Exhausted> {
         let left = self
             .value

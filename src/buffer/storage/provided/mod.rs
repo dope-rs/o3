@@ -8,14 +8,16 @@ mod sealed;
 pub(super) use sealed::Sealed;
 pub mod view;
 
-type Loan<'d, L = Cell<u32>> = raw::Slice<&'d mut [u8], raw::Owner<'d, L>>;
+type Loan<'d, L = Cell<u32>> = raw::Slice<&'d mut [u8], raw::Owner<'d, raw::Open, L>>;
 
 /// Mutable provided storage preserving its owner through splitting and freezing.
 pub trait Mutable<'d>:
-    buffer::raw::Split + buffer::raw::Freeze<Output: Frozen<'d, Account = Self::Account>>
+    buffer::raw::Split
+    + buffer::raw::Freeze<Output: Frozen<'d, Payer = Self::Payer, Account = Self::Account>>
 {
+    type Payer;
     type Account: AsRef<[u8]> + buffer::Residency;
-    type Prefix<'a>: Mutable<'d, Account = Self::Account>
+    type Prefix<'a>: Mutable<'d, Payer = Self::Payer, Account = Self::Account>
     where
         Self: 'a;
 
@@ -24,6 +26,10 @@ pub trait Mutable<'d>:
 
 /// Frozen provided storage retaining its original backing.
 pub trait Frozen<'d>: buffer::raw::Source + buffer::Residency {
+    type Payer;
     type Account: AsRef<[u8]> + buffer::Residency;
-    fn try_account(&self, budget: &resident::Budget<'d>) -> Result<Self::Account, account::Cause>;
+    fn try_account(
+        &self,
+        budget: resident::Budget<'d, Self::Payer>,
+    ) -> Result<Self::Account, account::Cause>;
 }

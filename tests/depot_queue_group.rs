@@ -1,20 +1,224 @@
 pub mod common;
 
 use core::iter;
-use std::{cell::Cell, mem, ptr};
+use std::{array, cell::Cell, mem, ops::ControlFlow, ptr};
 
-use common::{alloc::system::Tracker, depot::queue::group::Owned as _};
+use common::{Counted, alloc::system::Tracker, depot::queue::group::Owned as _};
 use o3::{
+    base::cell::region,
     depot::{
         array::Index,
         capacity::Count,
-        queue::group::{self, Ledger, capacity, drain::Drain},
+        queue::group::{
+            self, Ledger, capacity,
+            drain::{Clear, Drain},
+        },
     },
-    mem::slot::raw::Vacant,
+    mem::slot::Vacant,
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
+
+#[test]
+fn accepts_256_runs() {
+    let lane = Index::<1>::at::<0>();
+    let capacity = capacity::Count::try_from(256).expect("capacity");
+    let mut ledger = Ledger::<usize, 1>::try_new(capacity).expect("ledger");
+    group::Batch::<_, 1, 256>::new(&mut ledger)
+        .expect("credits")
+        .bind([(lane, 7); 256])
+        .expect("owners")
+        .insert(array::from_fn(|value| value), [[]; 256]);
+    assert!(ledger.iter_owner(7, lane).copied().eq(0..256));
+    for value in 0..256 {
+        assert_eq!(ledger.pop_front(lane, 7), Some(value));
+    }
+    assert_eq!(ledger.available(), 256);
+}
+
+#[test]
+fn drops_declined_once() {
+    let drops = Cell::new(Some(0));
+    let lane = Index::<1>::at::<0>();
+    let capacity = capacity::Count::try_from(1).expect("capacity");
+    let mut ledger = Ledger::<Counted<&Cell<Option<usize>>>, 1>::try_new(capacity).expect("ledger");
+    let mut place = mem::MaybeUninit::uninit();
+    let bound = group::Batch::<_, 1, 1>::new(&mut ledger)
+        .expect("credit")
+        .bind_in(Vacant::new(&mut place), [(lane, 11)])
+        .expect("owner");
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut fill = mem::MaybeUninit::uninit();
+        let runs = group::Fill::new_in(
+            bound,
+            Vacant::new(&mut fill),
+            seed.token(),
+            [((), Counted(&drops))],
+            [[]],
+        );
+        let ControlFlow::Continue((((), value), seat)) = runs.next() else {
+            panic!("one run");
+        };
+        let (place, lent) = seat.vacant();
+        drop(lent.insert(place.insert(value)));
+    });
+    assert_eq!(
+        (drops.get(), ledger.available(), ledger.lane_len(lane)),
+        (Some(1), 1, 0)
+    );
+    assert!(ledger.get(11, lane).is_none());
+    group::Batch::<_, 1, 1>::new(&mut ledger)
+        .expect("refunded credit")
+        .bind([(lane, 12)])
+        .expect("refunded owner")
+        .insert([Counted(&drops)], [[]]);
+    drop(ledger);
+    assert_eq!(drops.get(), Some(2));
+}
+
+#[test]
+fn drops_partial_fill() {
+    let drops = Cell::new(Some(0));
+    let lane = Index::<1>::at::<0>();
+    let capacity = capacity::Count::try_from(4).expect("capacity");
+    let mut ledger = Ledger::<Counted<&Cell<Option<usize>>>, 1>::try_new(capacity).expect("ledger");
+    let mut place = mem::MaybeUninit::uninit();
+    let bound = group::Batch::<_, 1, 2, 1>::new(&mut ledger)
+        .expect("credits")
+        .bind_in(Vacant::new(&mut place), [(lane, 5), (lane, 6)])
+        .expect("owners");
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut fill = mem::MaybeUninit::uninit();
+        let runs = group::Fill::new_in(
+            bound,
+            Vacant::new(&mut fill),
+            seed.token(),
+            [((), Counted(&drops)), ((), Counted(&drops))],
+            [[Counted(&drops)], [Counted(&drops)]],
+        );
+        let ControlFlow::Continue((((), head), seat)) = runs.next() else {
+            panic!("first run");
+        };
+        let (place, lent) = seat.vacant();
+        let ControlFlow::Continue((tail, seat)) = lent.insert(place.insert(head)).next() else {
+            panic!("first tail");
+        };
+        assert_eq!(drops.get(), Some(0));
+        drop(seat);
+        assert_eq!(drops.get(), Some(3));
+        drop(tail);
+    });
+    assert_eq!(
+        (drops.get(), ledger.available(), ledger.lane_len(lane)),
+        (Some(4), 4, 0)
+    );
+    assert!(ledger.get(5, lane).is_none() && ledger.get(6, lane).is_none());
+}
+
+#[test]
+fn drops_held_place() {
+    let drops = Cell::new(Some(0));
+    let lane = Index::<1>::at::<0>();
+    let capacity = capacity::Count::try_from(4).expect("capacity");
+    let mut ledger = Ledger::<Counted<&Cell<Option<usize>>>, 1>::try_new(capacity).expect("ledger");
+    let mut place = mem::MaybeUninit::uninit();
+    let bound = group::Batch::<_, 1, 2, 1>::new(&mut ledger)
+        .expect("credits")
+        .bind_in(Vacant::new(&mut place), [(lane, 5), (lane, 6)])
+        .expect("owners");
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut fill = mem::MaybeUninit::uninit();
+        let runs = group::Fill::new_in(
+            bound,
+            Vacant::new(&mut fill),
+            seed.token(),
+            [((), Counted(&drops)), ((), Counted(&drops))],
+            [[Counted(&drops)], [Counted(&drops)]],
+        );
+        let ControlFlow::Continue((((), head), seat)) = runs.next() else {
+            panic!("first run");
+        };
+        let (place, lent) = seat.vacant();
+        let held = place.insert(head);
+        drop(lent);
+        assert_eq!(drops.get(), Some(3));
+        drop(held);
+        assert_eq!(drops.get(), Some(4));
+    });
+    assert_eq!((ledger.available(), ledger.lane_len(lane)), (4, 0));
+    assert!(ledger.get(5, lane).is_none() && ledger.get(6, lane).is_none());
+    group::Batch::<_, 1, 2, 1>::new(&mut ledger)
+        .expect("refunded credits")
+        .bind([(lane, 5), (lane, 6)])
+        .expect("refunded owners")
+        .insert(
+            [Counted(&drops), Counted(&drops)],
+            [[Counted(&drops)], [Counted(&drops)]],
+        );
+    drop(ledger);
+    assert_eq!(drops.get(), Some(8));
+}
+
+#[test]
+fn drops_full_fill() {
+    let drops = Cell::new(Some(0));
+    let lane = Index::<1>::at::<0>();
+    let capacity = capacity::Count::try_from(2).expect("capacity");
+    let mut ledger = Ledger::<Counted<&Cell<Option<usize>>>, 1>::try_new(capacity).expect("ledger");
+    let mut place = mem::MaybeUninit::uninit();
+    let bound = group::Batch::<_, 1, 1, 1>::new(&mut ledger)
+        .expect("credits")
+        .bind_in(Vacant::new(&mut place), [(lane, 5)])
+        .expect("owner");
+    region::Seed::scope(&mut (), |seed, ()| {
+        let mut fill = mem::MaybeUninit::uninit();
+        let runs = group::Fill::new_in(
+            bound,
+            Vacant::new(&mut fill),
+            seed.token(),
+            [((), Counted(&drops))],
+            [[Counted(&drops)]],
+        );
+        let ControlFlow::Continue((((), head), seat)) = runs.next() else {
+            panic!("run");
+        };
+        let (place, lent) = seat.vacant();
+        let ControlFlow::Continue((tail, seat)) = lent.insert(place.insert(head)).next() else {
+            panic!("tail");
+        };
+        let (place, lent) = seat.vacant();
+        let ControlFlow::Break(runs) = lent.insert(place.insert(tail)).next() else {
+            panic!("run end");
+        };
+        let ControlFlow::Break(full) = runs.next() else {
+            panic!("full");
+        };
+        assert_eq!(drops.get(), Some(0));
+        drop(full);
+    });
+    assert_eq!(
+        (drops.get(), ledger.available(), ledger.lane_len(lane)),
+        (Some(2), 2, 0)
+    );
+}
+
+#[test]
+fn isolates_live_ledgers() {
+    let lane = Index::<1>::at::<0>();
+    let count = capacity::Count::try_from(2).expect("capacity");
+    let mut first = Ledger::<u32, 1>::try_new(count).expect("first");
+    let mut second = Ledger::<u32, 1>::try_new(count).expect("second");
+    first.push_back(lane, 7, 11).expect("first value");
+    second.push_back(lane, 7, 22).expect("second value");
+    let (value, vacancy) = first.bind_front(lane).expect("first head").take();
+    assert_eq!(second.pop_front(lane, 7), Some(22));
+    second.push_back(lane, 8, 33).expect("reuse");
+    vacancy.restore(value);
+    assert_eq!(first.pop_front(lane, 7), Some(11));
+    assert_eq!(second.pop_front(lane, 8), Some(33));
+    assert_eq!((first.available(), second.available()), (2, 2));
+}
 
 #[test]
 fn forgets_owner_vacancy() {
@@ -57,11 +261,12 @@ fn retires_detached_slots() {
 fn publishes_empty_batch() {
     let capacity = capacity::Count::new(Count::new(0));
     let mut ledger = Ledger::<usize, 1>::try_new(capacity).expect("empty ledger");
+    assert!(group::Batch::<_, 1, 0, { usize::MAX }>::new(&mut ledger).is_ok());
     group::Batch::<_, 1, 0>::new(&mut ledger)
         .expect("empty batch")
         .bind([])
         .expect("empty owners")
-        .insert([]);
+        .insert([], []);
     assert!(ledger.is_empty());
     assert_eq!(ledger.available(), 0);
 }
@@ -79,19 +284,38 @@ fn publishes_linked_batch() {
     let mut places = [None; 4];
     Tracker::assert_idle(|| {
         let mut place = mem::MaybeUninit::uninit();
-        let mut bound = group::Batch::<_, _, 4>::new(&mut ledger)
+        let bound = group::Batch::<_, _, 4>::new(&mut ledger)
             .expect("the prepared batch must be available")
             .bind_in(
                 Vacant::new(&mut place),
                 [(first, 9), (second, 2), (first, 9), (first, 3)],
             )
             .expect("the whole owner batch must bind");
-        for (index, value) in [2, 3, 4, 5].into_iter().enumerate() {
-            let slot = unsafe { bound.get_mut().value_ptr(index) };
-            unsafe { slot.write(value) };
-            places[index] = Some(slot.as_ptr().cast_const());
-        }
-        unsafe { group::raw::Entry::publish_in(bound) };
+        region::Seed::scope(&mut (), |seed, ()| {
+            let mut fill = mem::MaybeUninit::uninit();
+            let mut runs = group::Fill::new_in(
+                bound,
+                Vacant::new(&mut fill),
+                seed.token(),
+                [(0, 2), (1, 3), (2, 4), (3, 5)],
+                [[]; 4],
+            );
+            let full = loop {
+                let ((at, mut value), mut seat): ((usize, _), _) = match runs.next() {
+                    ControlFlow::Continue(run) => run,
+                    ControlFlow::Break(full) => break full,
+                };
+                runs = loop {
+                    places[at] = Some(value);
+                    let (place, lent) = seat.vacant();
+                    (value, seat) = match lent.insert(place.insert(value)).next() {
+                        ControlFlow::Continue(cell) => cell,
+                        ControlFlow::Break(runs) => break runs,
+                    };
+                };
+            };
+            full.publish();
+        });
     });
     let mut same = ledger.iter_owner(9, first);
     assert_eq!(same.next(), Some(&1));
@@ -101,7 +325,7 @@ fn publishes_linked_batch() {
         same.next(),
         ledger.get(3, first),
     ];
-    assert_eq!(places, rows.map(|slot| slot.map(ptr::from_ref)));
+    assert_eq!(places, rows.map(|slot| slot.copied()));
     assert!(ledger.pop_front(second, 2) == Some(3));
     for (owner, value) in [(9, 1), (9, 2), (9, 4), (3, 5)] {
         assert!(ledger.pop_front(first, owner) == Some(value));
@@ -118,18 +342,18 @@ fn publishes_owner_run() {
     assert!(ledger.push_back(lane, 7, 1).is_ok());
     assert!(ledger.push_back(lane, 8, 2).is_ok());
     let mut place = mem::MaybeUninit::uninit();
-    let first = group::Batch::<_, 1, 2>::new(&mut ledger).expect("two slots");
+    let first = group::Batch::<_, 1, 1, 1>::new(&mut ledger).expect("two slots");
     drop(
         first
             .bind_in(Vacant::new(&mut place), [(lane, 9)])
             .expect("new owner"),
     );
     let mut place = mem::MaybeUninit::uninit();
-    let next = group::Batch::<_, 1, 2>::new(&mut ledger).expect("returned slots");
-    let run = next
-        .bind_in(Vacant::new(&mut place), [(lane, 7)])
-        .expect("existing owner");
-    run.into_inner().insert([3, 4]);
+    let next = group::Batch::<_, 1, 1, 1>::new(&mut ledger).expect("returned slots");
+    next.bind_in(Vacant::new(&mut place), [(lane, 7)])
+        .expect("existing owner")
+        .into_inner()
+        .insert([3], [[4]]);
     assert_eq!(ledger.lane_len(lane), 4);
     assert!(ledger.iter_owner(7, lane).copied().eq([1, 3, 4]));
     for (owner, value) in [(7, 1), (8, 2), (7, 3), (7, 4)] {
@@ -155,7 +379,7 @@ fn rolls_back_batch() {
     }
     assert!(ledger.push_back(lane, 3, Box::new(3)).is_ok());
     let keys = [4, 4, 1 << 63, 5, 6];
-    let result = group::Batch::new(&mut ledger)
+    let result = group::Batch::<_, 1, 5>::new(&mut ledger)
         .expect("entry capacity")
         .bind(keys.map(|key| (lane, key)));
     let error = result.err().expect("owner capacity");
@@ -194,12 +418,13 @@ fn clears_owned_slots() {
     let pointer = ptr::from_ref(ledger.front(Index::at::<0>()).expect("first value"));
     let mut released = Vec::with_capacity(keys.len());
     Tracker::assert_idle(|| {
-        ledger.clear(|value| {
+        let mut all = Clear::new(&mut ledger);
+        while let Some(value) = all.next_entry() {
             if released.is_empty() {
                 assert_eq!(ptr::from_ref(&*value), pointer);
             }
             released.push(value.into_inner());
-        })
+        }
     });
     assert_eq!(released, keys);
     assert_eq!(ledger.lane_len(Index::at::<0>()), 0);
@@ -212,7 +437,7 @@ fn clears_owned_slots() {
         );
         assert!(ledger.pop_front(Index::at::<0>(), key) == Some(key));
     }
-    ledger.clear(|value| released.push(value.into_inner()));
+    assert!(Clear::new(&mut ledger).next_entry().is_none());
     assert_eq!(released, keys, "clearing an empty ledger releases nothing");
 }
 #[test]

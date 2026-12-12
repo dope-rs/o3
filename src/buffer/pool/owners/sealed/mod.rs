@@ -3,6 +3,7 @@ use std::cell::Cell;
 use crate::{buffer::storage, depot::queue::links};
 
 pub(super) mod account;
+pub(super) mod measured;
 
 pub(super) const END: u32 = links::Index::encode(None);
 
