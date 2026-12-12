@@ -2,11 +2,8 @@
 
 use std::mem;
 
-pub use bounds::Bounds;
-
 use crate::depot::{index::Initialized, queue::indexed::fifo};
 
-mod bounds;
 mod sealed;
 pub use sealed::entry::Entry;
 

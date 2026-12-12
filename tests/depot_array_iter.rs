@@ -3,7 +3,10 @@ pub mod common;
 use std::{cell::Cell, mem};
 
 use common::{Counted, Order, alloc::system::Tracker, depot::Fault};
-use o3::depot::array::{self, IntoIter, Len, init};
+use o3::{
+    base::cell::region,
+    depot::array::{self, IntoIter, Len, init},
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -60,7 +63,8 @@ fn prefix_reuses_backing() {
     let pointer = backing.as_ptr().cast::<()>();
     for (index, order) in orders.iter().enumerate() {
         let result = Tracker::assert_idle(|| {
-            init::Prefix::<Order<'_>, 3>::with(&mut backing, |prefix| {
+            region::Seed::scope(&mut *backing, |seed, backing| {
+                let prefix = &mut init::Prefix::<Order<'_>, 3>::new(seed, backing);
                 assert!(prefix.as_slice().is_empty());
                 let first = prefix
                     .vacancy()
@@ -101,12 +105,14 @@ fn prefix_reuses_backing() {
 #[test]
 fn scoped_prefix_capacity() {
     let mut empty: [mem::MaybeUninit<u8>; 0] = [];
-    init::Prefix::<u8, 0>::with(&mut empty, |prefix| {
+    region::Seed::scope(&mut empty, |seed, empty| {
+        let prefix = &mut init::Prefix::<u8, 0>::new(seed, empty);
         assert!(prefix.vacancy().is_none());
         assert!(prefix.as_slice().is_empty());
     });
     let mut backing = [mem::MaybeUninit::<u8>::uninit(); 256];
-    init::Prefix::<u8, 256>::with(&mut backing, |prefix| {
+    region::Seed::scope(&mut backing, |seed, backing| {
+        let prefix = &mut init::Prefix::<u8, 256>::new(seed, backing);
         for value in u8::MIN..=u8::MAX {
             let key = prefix.vacancy().expect("bounded position").insert(value);
             assert_eq!(*key.as_inner(), value);
@@ -125,7 +131,8 @@ fn mapped_prefix_reuses() {
     let mut backing = Box::<[[usize; 2]; 4]>::try_uninit().expect("reusable mapping backing");
     let pointer = backing.as_ptr().cast::<()>();
     Tracker::assert_idle(|| {
-        init::Prefix::<Cell<Option<usize>>, 4>::with(&mut input, |source| {
+        region::Seed::scope(&mut input, |seed, input| {
+            let source = &mut init::Prefix::<Cell<Option<usize>>, 4>::new(seed, input);
             for _ in 0..4 {
                 source
                     .vacancy()

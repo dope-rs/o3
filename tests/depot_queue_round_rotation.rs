@@ -91,7 +91,7 @@ fn retains_fixed_lanes() {
         }
         assert_eq!(
             queue.try_slot(2).err().expect("range"),
-            o3::depot::queue::indexed::shared::Bounds {
+            o3::depot::queue::indexed::Bounds {
                 index: 2,
                 capacity: 2
             }

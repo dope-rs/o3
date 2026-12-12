@@ -2,7 +2,7 @@ use std::{iter, marker, mem, ptr, slice};
 
 use crate::{
     depot::{
-        array::{copy, init},
+        array::{self, copy, init},
         capacity,
     },
     mem::slot::Occupied,
@@ -56,15 +56,14 @@ impl<'a, T> Drain<'a, T> {
         values: &'c [U; N],
     ) -> iter::Zip<slice::Iter<'b, T>, slice::Iter<'c, U>> {
         let prefix = guard.as_slice();
-        // SAFETY: the vacancy retains exactly this initialized prefix in capacity N.
-        let other = unsafe { values.get_unchecked(..prefix.len()) };
-        prefix.iter().zip(other)
+        let len = array::Len::<N>(prefix.len() as u32);
+        prefix.iter().zip(array::raw::prefix(len, values))
     }
 
-    fn write(&mut self, value: T) {
+    fn write(&mut self, at: usize, next: usize, value: T) {
         // SAFETY: each caller consumes a distinct vacancy before extending this prefix.
-        unsafe { self.first.add(self.len).write(value) };
-        self.len += 1;
+        unsafe { self.first.add(at).write(value) };
+        self.len = next;
     }
 
     pub(in crate::depot) fn fill_vacancy<const N: usize>(
@@ -72,7 +71,8 @@ impl<'a, T> Drain<'a, T> {
         value: T,
     ) -> Self {
         let mut storage = slot.into_iter();
-        storage.write(value);
+        let at = storage.len;
+        storage.write(at, at + 1, value);
         storage
     }
 
@@ -80,8 +80,20 @@ impl<'a, T> Drain<'a, T> {
         row: init::Row<'_, 'a, '_, T, V, N>,
         value: T,
     ) {
-        // SAFETY: the consumed row exclusively borrows its guard after one source advance.
-        unsafe { row.storage().as_mut() }.write(value);
+        let storage = &mut row.guard.storage;
+        let at = storage.len;
+        storage.write(at, at + 1, value);
+    }
+
+    pub(in crate::depot) fn publish<'id, const N: usize>(
+        slot: init::Slot<'_, 'a, 'id, T, N>,
+        value: T,
+    ) -> capacity::Key<'id, u8> {
+        let init::Slot { prefix, slot } = slot;
+        let at = slot.index();
+        prefix.storage.write(at, slot.commit().get(), value);
+        // SAFETY: the branded position is initialized and remains live until the scope ends.
+        capacity::Key::new(unsafe { crate::depot::raw::Proof::new(at as u8) })
     }
 
     pub(in crate::depot) fn take_full<const N: usize>(
@@ -114,20 +126,6 @@ impl<'a, T> Drain<'a, T> {
         }
     }
 
-    pub(in crate::depot) fn publish<'id, const N: usize>(
-        slot: init::Slot<'_, '_, 'id, T, N>,
-        value: T,
-    ) -> capacity::Key<'id, u8> {
-        let (mut storage, slot) = slot.parts();
-        // SAFETY: the consumed slot holds this prefix exclusively for the insertion.
-        let storage = unsafe { storage.as_mut() };
-        let index = slot.index() as u8;
-        // SAFETY: this vacancy retains the exact next position in the same branded array.
-        unsafe { storage.first.add(index as usize).write(value) };
-        storage.len = slot.commit().get();
-        // SAFETY: the branded position is initialized and remains live until the scope ends.
-        capacity::Key::new(unsafe { crate::depot::raw::Proof::new(index) })
-    }
     pub(in crate::depot) fn take<const N: usize>(source: &'a mut copy::Vec<T, N>) -> Self {
         let entries = source.take_entries();
         let len = entries.len();

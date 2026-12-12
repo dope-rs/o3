@@ -1,7 +1,7 @@
 use std::{cell, convert::Infallible, marker, num, ops::ControlFlow};
 
 use crate::{
-    alloc,
+    alloc::{self, plane},
     base::marker::ThreadBound,
     depot::{
         self,
@@ -28,21 +28,42 @@ impl<W, L, G, P> Lanes<W, L, G, P> {
     {
         let extent = Capacity::new(capacity, lanes)?;
         let capacity = alloc::raw::Shape::len(&extent);
-        let storage = alloc::raw::Uninit::try_from_fn(
-            extent,
-            (),
-            |index| {
-                let next = index + 1;
-                let next = if capacity > next {
-                    next as u32
-                } else {
-                    u32::MAX
-                };
-                depot::raw::Node::vacant(resident::raw::Entry::default(), index as u32, next)
-            },
-            |index| depot::raw::Node::vacant(links::raw::Chain::new(), index as u32, u32::MAX),
-        )
-        .map_err(Error::Exhausted)?;
+        let mut fill = alloc::raw::Uninit::try_new(extent)
+            .map_err(Error::Exhausted)?
+            .fill::<plane::Root>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let next = index + 1;
+                    let next = if capacity > next {
+                        next as u32
+                    } else {
+                        u32::MAX
+                    };
+                    vacant.insert(depot::raw::Node::vacant(
+                        resident::raw::Entry::default(),
+                        index as u32,
+                        next,
+                    ))
+                }
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Tail>();
+        let storage = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let index = vacant.index() as u32;
+                    vacant.insert(depot::raw::Node::vacant(
+                        links::raw::Chain::new(),
+                        index,
+                        u32::MAX,
+                    ))
+                }
+                ControlFlow::Break(memory) => break memory.finish(()),
+            };
+        };
         Ok(Self {
             storage,
             thread: marker::PhantomData,
@@ -110,21 +131,6 @@ impl<W> Lanes<W> {
             self,
             resident::raw::View::try_index(self, index)?,
         ))
-    }
-
-    /// Creates one FIFO and borrows its source under a fresh invariant scope.
-    pub fn try_with<S, R>(
-        capacity: usize,
-        lanes: num::NonZero<usize>,
-        source: S,
-        run: impl for<'scope> FnOnce(&'scope S, Lanes<W, fifo::Scope<'scope>>) -> R,
-    ) -> Result<R, Error> {
-        let scope = fifo::Scope {
-            lanes,
-            brand: marker::PhantomData,
-        };
-        let fifo = Lanes::try_new(capacity, scope)?;
-        Ok(run(&source, fifo))
     }
 }
 

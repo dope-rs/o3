@@ -15,7 +15,7 @@ impl<'a, T, P, const N: usize, C: crate::depot::raw::ChainCount, const Q: usize>
     pub(in crate::depot::queue) fn head(&self) -> Option<Entry<'a, T, P, N, C>> {
         let index = self.chain().first()?;
         // SAFETY: the live head is in this lane’s original block.
-        Some(unsafe { self.0.at(index) })
+        Some(unsafe { Entry::at(self.0, index) })
     }
 
     pub fn is_empty(&self) -> bool {

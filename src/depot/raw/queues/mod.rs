@@ -51,7 +51,7 @@ unsafe impl<'a, T: Copy, P, const N: usize> crate::depot::raw::Project<usize>
 
     unsafe fn project(self, index: usize) -> Self::Output {
         // SAFETY: this initialized row is below its owner’s u32 capacity and excludes the sentinel.
-        unsafe { self.at(links::Index::new_usize(index)) }
+        unsafe { store::Entry::at(self, links::Index::new_usize(index)) }
     }
 }
 

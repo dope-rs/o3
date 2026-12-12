@@ -11,5 +11,11 @@ documentation = "https://docs.rs/o3"
 keywords = ["bytes", "buffer", "single-threaded", "no-share", "zero-copy"]
 categories = ["data-structures", "memory-management"]
 
+[workspace.lints.clippy]
+err_expect = "allow"
+
+[lints]
+workspace = true
+
 [profile.release]
 panic = "abort"

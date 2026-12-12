@@ -2,8 +2,10 @@ use std::{alloc, marker, mem, num::NonZero, ptr, slice};
 
 pub use bundle::Bundle;
 pub use extent::Extent;
+pub(in crate::alloc) use kind::Kind;
 pub use layout::Layout;
 pub use rows::Rows;
+pub(in crate::alloc) use sealed::Sealed;
 pub use shape::Shape;
 pub use uninit::Uninit;
 
@@ -20,7 +22,9 @@ pub struct Initialized;
 
 mod bundle;
 mod extent;
+mod kind;
 mod rows;
+mod sealed;
 mod shape;
 mod uninit;
 
@@ -28,10 +32,19 @@ mod uninit;
 pub struct Vacant<'a, T>(&'a mut Vec<T>, ThreadBound);
 
 impl<'a, T> Vacant<'a, T> {
-    pub(in crate::alloc) fn reserve(values: &'a mut Vec<T>) -> Result<Self, crate::alloc::Error> {
-        crate::alloc::VecExt::try_reserve(values, 1)?;
-        // SAFETY: this same exclusive loan retains the admitted spare slot.
-        Ok(unsafe { Self::new(values) })
+    pub(in crate::alloc) fn reserve<const GEOMETRIC: bool>(
+        values: &'a mut Vec<T>,
+        extra: NonZero<usize>,
+    ) -> Result<Self, crate::alloc::Error> {
+        Layout::<T>::try_grow::<GEOMETRIC>(values, extra.get())?;
+        Ok(Self(values, ThreadBound::NEW))
+    }
+
+    pub(in crate::alloc) fn spare(values: &'a mut Vec<T>) -> Option<Self> {
+        if values.len() == values.capacity() {
+            return None;
+        }
+        Some(Self(values, ThreadBound::NEW))
     }
 
     /// Retains one previously admitted insertion.
@@ -97,64 +110,46 @@ impl<E: Extent> Empty<E> {
 /// Exact stored extent and its canonical zero-based index domain.
 ///
 /// # Safety
-/// Copies retain immutable `len`; `indices` yields `0..len` exactly once in order.
+/// Copies retain immutable `len`; `Index` represents every position below `len`.
 pub unsafe trait TailExtent: Extent {
     #[doc(hidden)]
     type Index: TailIndex;
-
-    #[doc(hidden)]
-    fn indices(self) -> impl Iterator<Item = Self::Index>;
 }
 
 // SAFETY: `0..self` yields exactly `self` ordered indices.
 unsafe impl TailExtent for usize {
     type Index = usize;
-
-    fn indices(self) -> impl Iterator<Item = Self::Index> {
-        0..self
-    }
 }
 
 // SAFETY: the nonzero count is retained; the range yields every u32 index once.
 unsafe impl TailExtent for NonZero<u32> {
     type Index = u32;
-
-    fn indices(self) -> impl Iterator<Item = Self::Index> {
-        0..self.get()
-    }
 }
 
 // SAFETY: the retained count yields every u16 index once in order.
 unsafe impl TailExtent for NonZero<u16> {
     type Index = u16;
-
-    fn indices(self) -> impl Iterator<Item = Self::Index> {
-        0..self.get()
-    }
 }
 
 /// An immutable zero-based storage offset.
-///
-/// # Safety
-/// Every copy must retain the same exact offset without truncation.
-pub unsafe trait TailIndex: Copy {
+pub trait TailIndex: Copy + Sealed {
     #[doc(hidden)]
     fn get(self) -> usize;
 }
 
-unsafe impl TailIndex for usize {
+impl TailIndex for usize {
     fn get(self) -> usize {
         self
     }
 }
 
-unsafe impl TailIndex for u16 {
+impl TailIndex for u16 {
     fn get(self) -> usize {
         usize::from(self)
     }
 }
 
-unsafe impl TailIndex for u32 {
+impl TailIndex for u32 {
     fn get(self) -> usize {
         const { assert!(usize::BITS >= u32::BITS) };
         self as usize
@@ -253,15 +248,6 @@ pub(crate) unsafe fn resize(
     ptr::NonNull::new(pointer).ok_or(Exhausted)
 }
 
-pub(in crate::alloc) fn init<T>(
-    entries: &mut [mem::MaybeUninit<T>],
-    mut make: impl FnMut(usize) -> T,
-) {
-    for (index, entry) in entries.iter_mut().enumerate() {
-        entry.write(make(index));
-    }
-}
-
 pub struct Fields<'a, S> {
     fields: &'a S,
     pointer: ptr::NonNull<u8>,
@@ -295,6 +281,53 @@ impl<S> Clone for Fields<'_, S> {
 }
 
 impl<S> Copy for Fields<'_, S> {}
+
+pub struct Lot<E: Shape> {
+    memory: ptr::NonNull<u8>,
+    extent: E,
+}
+
+impl<E: Shape> Lot<E> {
+    fn try_new(extent: E) -> Result<Self, Exhausted> {
+        Ok(Self {
+            memory: LayoutExt::try_allocate(extent.layout())?,
+            extent,
+        })
+    }
+
+    fn plane<K: Kind>(&self) -> ptr::NonNull<[K::Item<E>]> {
+        let (offset, count) = K::span(&self.extent);
+        let start = unsafe { self.memory.add(offset) };
+        ptr::NonNull::slice_from_raw_parts(start.cast(), count)
+    }
+
+    fn block<S, X, R>(self, tail: ptr::NonNull<E::Tail>, state: S, extra: X) -> Block<E, S, X, R> {
+        Block {
+            root: self.memory.cast(),
+            tail,
+            extent: self.extent,
+            state,
+            extra,
+        }
+    }
+}
+
+pub trait Done<E: Shape> {
+    fn release(lot: &Lot<E>);
+}
+
+impl<E: Shape> Done<E> for () {
+    fn release(lot: &Lot<E>) {
+        unsafe { LayoutExt::deallocate(lot.extent.layout(), lot.memory) };
+    }
+}
+
+impl<E: Shape, D: Done<E>, K: Kind> Done<E> for (D, K) {
+    fn release(lot: &Lot<E>) {
+        unsafe { ptr::drop_in_place(lot.plane::<K>().as_ptr()) };
+        D::release(lot);
+    }
+}
 
 /// One allocation retaining its plane initialization states and compact extent.
 #[derive(Debug)]
@@ -405,7 +438,7 @@ type Parts<E, S> = Block<
 impl<E: Rows, S> Parts<E, S> {
     pub fn extra(&self) -> (&[E::Extra], &[E::Last]) {
         // SAFETY: the `(NonNull<E::Extra>, NonNull<E::Last>)` state is produced
-        // only by `try_parts`, which initialized both equal-length auxiliary
+        // only by `finish`, which initialized both equal-length auxiliary
         // planes through Rows at these disjoint Shape offsets; the shared borrow
         // keeps the owning allocation and both planes live.
         unsafe {

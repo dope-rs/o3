@@ -106,6 +106,15 @@ impl<Tag> ends::Exclusive<Index<Tag>> {
     }
 
     /// # Safety
+    /// `next` is the stored successor of this live head being removed.
+    pub(crate) unsafe fn advance(&mut self, next: Index<Tag>) {
+        self.0[0] = next;
+        if next == Index::NONE {
+            self.0[1] = Index::NONE;
+        }
+    }
+
+    /// # Safety
     /// This detached live slot belongs to this store and has no successor.
     pub(crate) unsafe fn append_end<T>(
         &mut self,

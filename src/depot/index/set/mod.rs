@@ -117,25 +117,3 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N, 
 const _: () = assert!(
     std::mem::size_of::<set::State<(), u16, 2, Disjoint>>() == 2 * std::mem::size_of::<usize>()
 );
-
-// SAFETY: a shared borrow retains one immutable allocation and extent.
-unsafe impl<Tag, Raw, const N: usize, M> crate::depot::raw::SetSource<Tag, Raw, N>
-    for &set::State<Tag, Raw, N, M>
-{
-    type Mode = M;
-
-    fn planes(&self) -> &set::State<Tag, Raw, N, M> {
-        self
-    }
-}
-
-// SAFETY: an exclusive borrow retains the full owner for the selected operation.
-unsafe impl<Tag, Raw, const N: usize> crate::depot::raw::SetSource<Tag, Raw, N>
-    for &mut set::State<Tag, Raw, N>
-{
-    type Mode = set::Planar;
-
-    fn planes(&self) -> &set::State<Tag, Raw, N> {
-        self
-    }
-}

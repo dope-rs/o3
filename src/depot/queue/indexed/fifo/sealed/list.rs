@@ -5,7 +5,7 @@ use crate::depot::map::Entry;
 use crate::depot::{
     capacity,
     queue::{
-        indexed::{Live, Membership, exact, fifo::store},
+        indexed::{self, Live, Membership, exact, fifo::store},
         links,
     },
 };
@@ -22,7 +22,7 @@ impl<T> List<T> {
         let queue = Self::try_count(count)?;
         let index = links::Index::from(NonZero::<u32>::MIN);
         // SAFETY: the retained nonzero count admits this initialized vacant slot.
-        let entry = unsafe { queue.store.at(index) };
+        let entry = unsafe { store::Entry::at(&queue.store, index) };
         // SAFETY: construction leaves every plane vacant before this first publication.
         unsafe { entry.write_back::<0, false>(first) };
         Ok(queue)
@@ -34,7 +34,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         let count =
             capacity::Count::try_index(capacity, I::MAX as usize, crate::alloc::Error::Overflow)?;
         Ok(Self {
-            store: store::Store::try_count(count, |_index| ())?,
+            store: store::Store::try_count(count)?,
             index: marker::PhantomData,
         })
     }
@@ -43,7 +43,7 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
         count: C,
     ) -> Result<Self, crate::alloc::Error> {
         Ok(Self {
-            store: store::Store::try_count(count.count(), |_index| ())?,
+            store: store::Store::try_count(count.count())?,
             index: marker::PhantomData,
         })
     }
@@ -93,11 +93,11 @@ const _: () = {
 };
 
 impl<T: Copy + Eq, I: crate::depot::raw::Compact> List<T, I> {
-    pub fn try_entry(&mut self, index: I) -> Result<exact::Entry<'_, T, I>, exact::Bounds<I>> {
+    pub fn try_entry(&mut self, index: I) -> Result<exact::Entry<'_, T, I>, indexed::Bounds<I>> {
         let row = self
             .store
             .get(index.into_raw() as usize)
-            .ok_or(exact::Bounds {
+            .ok_or(indexed::Bounds {
                 index,
                 capacity: self.store.capacity(),
             })?;

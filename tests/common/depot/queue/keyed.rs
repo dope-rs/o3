@@ -1,5 +1,7 @@
+use std::ops;
+
 use o3::{
-    alloc::{self, BoxSliceExt as _},
+    alloc::{self, array},
     depot,
     depot::{
         arena::slab::key,
@@ -64,15 +66,23 @@ impl Slots {
     }
 
     pub fn try_occupied(cap: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            nodes: Box::try_from_fn(cap.get(), |index| {
-                // SAFETY: this range ends at or below the excluded sentinel.
-                let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
-                Node {
-                    key: Self::initial(index.raw()),
-                    link: Link::from(index),
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(cap.get(), ())?);
+        let nodes = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    // SAFETY: this range ends at or below the excluded sentinel.
+                    let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
+                    vacant.insert(Node {
+                        key: Self::initial(index.raw()),
+                        link: Link::from(index),
+                    })
                 }
-            })?,
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
+            };
+        };
+        Ok(Self {
+            nodes,
             fifo: Fifo::new(),
             target: Fifo::new(),
         })

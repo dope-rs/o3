@@ -24,7 +24,7 @@ impl<T, const N: usize> Vec<T, N> {
         self.len = len;
     }
 
-    pub(super) fn replace_from<'a, U: Copy>(
+    pub(in crate::depot) fn replace_from<'a, U: Copy>(
         &mut self,
         source: &'a Vec<U, N>,
         make: impl FnMut(&'a U) -> T,

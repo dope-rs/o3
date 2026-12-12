@@ -1,13 +1,13 @@
 pub mod common;
 
-use std::{array::from_fn, cell, hint, mem, num, rc::Rc};
+use std::{array::from_fn, cell, hint, mem, num, ops::ControlFlow, rc::Rc};
 
 use common::alloc::{
     AlignedZst, EmptyRows, Plan, Rows, Wrapped,
     owner::{Aligned, Owner},
     system::Tracker,
 };
-use o3::alloc::{self, raw::Shape as _};
+use o3::alloc::{self, plane, raw::Shape as _};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -32,27 +32,38 @@ fn planes_own_roots() {
     let ((), activity) = Tracker::measure(|| {
         let drops = &drops;
         let calls = &calls;
-        let block = alloc::raw::Uninit::try_from_fn(
-            plan,
-            Owner {
-                drops,
-                value: Box::new(9),
-            },
-            move |index| {
-                assert_eq!(Rc::strong_count(&owner), 1);
-                calls.set(calls.get() + 1);
-                Owner {
-                    drops,
-                    value: Box::new(index + 1),
+        let mut fill = alloc::raw::Uninit::try_new(plan)
+            .expect("two initialized planes")
+            .fill::<plane::Root>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    assert_eq!(Rc::strong_count(&owner), 1);
+                    calls.set(calls.get() + 1);
+                    let value = Box::new(vacant.index() + 1);
+                    vacant.insert(Owner { drops, value })
                 }
-            },
-            |index| {
-                assert!(weak.upgrade().is_some());
-                calls.set(calls.get() + 1);
-                index as u64 + 10
-            },
-        )
-        .expect("two initialized planes");
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Tail>();
+        let block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    assert!(weak.upgrade().is_some());
+                    calls.set(calls.get() + 1);
+                    let value = vacant.index() as u64 + 10;
+                    vacant.insert(value)
+                }
+                ControlFlow::Break(memory) => {
+                    break memory.finish(Owner {
+                        drops,
+                        value: Box::new(9),
+                    });
+                }
+            };
+        };
+        drop(owner);
         assert!(weak.upgrade().is_none());
         assert_eq!(*block.as_ref()[2].value, 3);
         assert_eq!(block.tail(), [10, 11]);
@@ -67,15 +78,88 @@ fn planes_parts() {
     let calls = cell::Cell::new(0);
     let bytes = alloc::raw::Shape::layout(&Rows).size();
     let ((), activity) = Tracker::measure(|| {
-        let block = alloc::raw::Uninit::try_parts(Rows, (), |index| {
-            calls.set(calls.get() + 1);
-            (index as u8, index as u16 + 10)
-        })
-        .expect("four-plane allocation");
+        let mut fill = alloc::raw::Uninit::try_new(Rows)
+            .expect("four-plane allocation")
+            .fill::<plane::Extra>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    calls.set(calls.get() + 1);
+                    let value = vacant.index() as u8;
+                    vacant.insert(value)
+                }
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Last>();
+        let block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let value = vacant.index() as u16 + 10;
+                    vacant.insert(value)
+                }
+                ControlFlow::Break(memory) => break memory.finish(()),
+            };
+        };
         assert_eq!(block.extra(), (&[0, 1, 2][..], &[10, 11, 12][..]));
     });
     assert_eq!(calls.get(), 3);
     assert_eq!(activity, [1, bytes, 1, bytes]);
+}
+
+#[test]
+fn planes_fused() {
+    let bytes = alloc::raw::Shape::layout(&Rows).size();
+    let ((), activity) = Tracker::measure(|| {
+        let mut fill = alloc::raw::Uninit::try_new(Rows)
+            .expect("four-plane allocation")
+            .fill::<(plane::Extra, plane::Last)>();
+        let block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    vacant.insert((index as u8, index as u16 + 10))
+                }
+                ControlFlow::Break(memory) => break memory.finish(()),
+            };
+        };
+        assert_eq!(block.extra(), (&[0, 1, 2][..], &[10, 11, 12][..]));
+    });
+    assert_eq!(activity, [1, bytes, 1, bytes]);
+}
+
+#[test]
+fn fused_drops_prefix() {
+    let drops = cell::Cell::new(Some(0));
+    let plan = Plan::<Owner<'_>, u64, Owner<'_>>::try_new(3, 2).expect("representable layout");
+    let bytes = plan.layout().size() + 4 * mem::size_of::<usize>();
+    let ((), activity) = Tracker::measure(|| {
+        let drops = &drops;
+        let mut fill = alloc::raw::Uninit::try_new(plan)
+            .expect("three-plane owner")
+            .fill::<(plane::Root, plane::Extra)>();
+        loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) if vacant.index() == 2 => break,
+                ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    vacant.insert((
+                        Owner {
+                            drops,
+                            value: Box::new(2 * index + 1),
+                        },
+                        Owner {
+                            drops,
+                            value: Box::new(2 * index + 2),
+                        },
+                    ))
+                }
+                ControlFlow::Break(_) => break,
+            };
+        }
+    });
+    assert_eq!(drops.get(), Some(1324));
+    assert_eq!(activity, [5, bytes, 5, bytes]);
 }
 
 #[test]
@@ -123,27 +207,43 @@ fn planes_own_extra() {
     let ((), activity) = Tracker::measure(|| {
         let drops = &drops;
         let calls = &calls;
-        let mut block = alloc::raw::Uninit::try_planes(
-            plan,
-            (),
-            move |index| {
-                assert_eq!(Rc::strong_count(&owner), 1);
-                calls.set(calls.get() + 1);
-                (
-                    Owner {
-                        drops,
-                        value: Box::new(index + 1),
-                    },
-                    Aligned(index as u8 + 20),
-                )
-            },
-            |index| {
-                assert!(weak.upgrade().is_some());
-                assert_eq!(calls.get(), 3);
-                index as u64 + 10
-            },
-        )
-        .expect("initialized three-plane owner");
+        let mut fill = alloc::raw::Uninit::try_new(plan)
+            .expect("initialized three-plane owner")
+            .fill::<plane::Root>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    assert_eq!(Rc::strong_count(&owner), 1);
+                    calls.set(calls.get() + 1);
+                    let value = Box::new(vacant.index() + 1);
+                    vacant.insert(Owner { drops, value })
+                }
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Extra>();
+        let memory = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let value = Aligned(vacant.index() as u8 + 20);
+                    vacant.insert(value)
+                }
+                ControlFlow::Break(memory) => break memory,
+            };
+        };
+        let mut fill = memory.fill::<plane::Tail>();
+        let mut block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    assert!(weak.upgrade().is_some());
+                    assert_eq!(calls.get(), 3);
+                    let value = vacant.index() as u64 + 10;
+                    vacant.insert(value)
+                }
+                ControlFlow::Break(memory) => break memory.finish(()),
+            };
+        };
+        drop(owner);
         assert!(weak.upgrade().is_none());
         assert_eq!(*block.as_ref()[2].value, 3);
         assert_eq!(block.tail(), [10, 11]);
@@ -171,18 +271,34 @@ fn planes_extra_failure() {
     let plan = Plan::<u8, u64, Aligned>::try_new(3, 2).expect("representable three-plane layout");
     let (result, activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
-            alloc::raw::Uninit::try_planes(
-                plan,
-                (),
-                |index| {
-                    calls.set(calls.get() + 1);
-                    (index as u8, Aligned(0))
-                },
-                |_| {
-                    calls.set(calls.get() + 1);
-                    0
-                },
-            )
+            let mut fill = alloc::raw::Uninit::try_new(plan)?.fill::<plane::Root>();
+            let memory = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => {
+                        calls.set(calls.get() + 1);
+                        let value = vacant.index() as u8;
+                        vacant.insert(value)
+                    }
+                    ControlFlow::Break(memory) => break memory,
+                };
+            };
+            let mut fill = memory.fill::<plane::Extra>();
+            let memory = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => vacant.insert(Aligned(0)),
+                    ControlFlow::Break(memory) => break memory,
+                };
+            };
+            let mut fill = memory.fill::<plane::Tail>();
+            loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => {
+                        calls.set(calls.get() + 1);
+                        vacant.insert(0)
+                    }
+                    ControlFlow::Break(memory) => return Ok(memory.finish(())),
+                };
+            }
         })
     });
     assert!(matches!(result, Err(alloc::Exhausted)));
@@ -194,8 +310,32 @@ fn planes_extra_failure() {
 fn planes_extra_empty() {
     let plan =
         Plan::<u8, u64, Aligned>::try_new(0, 2).expect("empty root with aligned auxiliary plane");
-    let block = alloc::raw::Uninit::try_planes(plan, (), |_| (0, Aligned(0)), |index| index as u64)
-        .expect("tail-only allocation");
+    let mut fill = alloc::raw::Uninit::try_new(plan)
+        .expect("tail-only allocation")
+        .fill::<plane::Root>();
+    let memory = loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => vacant.insert(0),
+            ControlFlow::Break(memory) => break memory,
+        };
+    };
+    let mut fill = memory.fill::<plane::Extra>();
+    let memory = loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => vacant.insert(Aligned(0)),
+            ControlFlow::Break(memory) => break memory,
+        };
+    };
+    let mut fill = memory.fill::<plane::Tail>();
+    let block = loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => {
+                let value = vacant.index() as u64;
+                vacant.insert(value)
+            }
+            ControlFlow::Break(memory) => break memory.finish(()),
+        };
+    };
     assert!(block.as_ref().is_empty());
     assert!(block.values().is_empty());
     assert_eq!(block.tail(), [0, 1]);
@@ -206,28 +346,48 @@ fn planes_zero_size() {
     let calls = cell::Cell::new(0);
     let ((), activity) = Tracker::activity(|| {
         Tracker::fail_after(0, || {
-            let block = alloc::raw::Uninit::try_from_fn(
-                Plan::<u64, u64>::try_new(0, 0).expect("representable plane layouts"),
-                (),
-                |_| {
-                    calls.set(calls.get() + 1);
-                    0
-                },
-                |_| {
-                    calls.set(calls.get() + 1);
-                    0
-                },
-            )
-            .expect("empty planes");
+            let plan = Plan::<u64, u64>::try_new(0, 0).expect("representable plane layouts");
+            let mut fill = alloc::raw::Uninit::try_new(plan)
+                .expect("empty planes")
+                .fill::<plane::Root>();
+            let memory = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => {
+                        calls.set(calls.get() + 1);
+                        vacant.insert(0)
+                    }
+                    ControlFlow::Break(memory) => break memory,
+                };
+            };
+            let mut fill = memory.fill::<plane::Tail>();
+            let block = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => {
+                        calls.set(calls.get() + 1);
+                        vacant.insert(0)
+                    }
+                    ControlFlow::Break(memory) => break memory.finish(()),
+                };
+            };
             assert!(block.as_ref().is_empty());
             assert!(block.tail().is_empty());
-            let block = alloc::raw::Uninit::try_from_fn(
-                Plan::<(), ()>::try_new(3, 2).expect("representable plane layouts"),
-                (),
-                |_| (),
-                |_| (),
-            )
-            .expect("zero-sized planes");
+            let plan = Plan::<(), ()>::try_new(3, 2).expect("representable plane layouts");
+            let mut fill = alloc::raw::Uninit::try_new(plan)
+                .expect("zero-sized planes")
+                .fill::<plane::Root>();
+            let memory = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => vacant.insert(()),
+                    ControlFlow::Break(memory) => break memory,
+                };
+            };
+            let mut fill = memory.fill::<plane::Tail>();
+            let block = loop {
+                fill = match fill.next() {
+                    ControlFlow::Continue(vacant) => vacant.insert(()),
+                    ControlFlow::Break(memory) => break memory.finish(()),
+                };
+            };
             assert_eq!(block.as_ref().len(), 3);
             assert_eq!(block.tail().len(), 2);
         });

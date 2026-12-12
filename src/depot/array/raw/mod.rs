@@ -66,7 +66,7 @@ pub(super) fn bit_at<I: BitIndex<N>, const N: usize>(slot: array::Vacancy<N>) ->
 }
 
 pub(super) const fn compact_position<const N: usize>(slot: array::Vacancy<N>) -> NonZero<u8> {
-    const { assert!(N <= u8::MAX as usize) };
+    let () = array::Index::<N>::VALID;
     // SAFETY: committing this vacancy gives its one-based position in 1..=N.
     unsafe { NonZero::new_unchecked(slot.commit().get() as u8) }
 }
@@ -74,7 +74,7 @@ pub(super) const fn compact_position<const N: usize>(slot: array::Vacancy<N>) ->
 pub(super) const fn position_u32<const N: usize, const MAX: u32>(
     index: array::Index<N>,
 ) -> bounded::raw::U32<0, MAX> {
-    const { assert!(N <= u8::MAX as usize && N.saturating_sub(1) <= MAX as usize) };
+    const { assert!(N.saturating_sub(1) <= MAX as usize) };
     // SAFETY: the position is below N, so its zero-based value is at most MAX.
     unsafe { bounded::raw::U32::from_proven(index.index() as u32) }
 }
@@ -148,15 +148,10 @@ pub(super) fn retain<T: Copy, const N: usize>(
 }
 
 pub(super) fn pop<T, const N: usize>(source: &mut copy::Vec<T, N>) -> Option<T> {
-    let last = NonZero::new(source.len.0)?;
-    source.len = Len(last.get() - 1);
+    let last = array::Vacancy::<N>(NonZero::new(source.len.0)?);
+    source.len = Len(last.index() as u32);
     // SAFETY: the shortened position held the initialized last value.
-    Some(unsafe {
-        source
-            .entries
-            .get_unchecked(source.len.get())
-            .assume_init_read()
-    })
+    Some(unsafe { at(&last, &source.entries).assume_init_read() })
 }
 
 pub(super) fn ordered<T: Copy + Ord, const N: usize>(

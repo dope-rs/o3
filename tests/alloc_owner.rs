@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell, mem};
+use std::{cell, mem, ops};
 
 use common::{
     Order,
@@ -35,8 +35,18 @@ fn defaults_preserve_owners() {
 fn aligned_layouts_match() {
     let (built, cold) = Tracker::measure(|| {
         let boxed: Result<Box<Aligned>, alloc::Exhausted> = alloc::BoxExt::try_new(Aligned(7));
-        let slice: Result<Box<[Aligned]>, alloc::Error> =
-            alloc::BoxSliceExt::try_from_fn(3, |index| Aligned(index as u8));
+        let slice = array::raw::Block::try_new(3_usize, ()).map(|block| {
+            let mut fill = array::raw::Fill::new(block);
+            loop {
+                fill = match fill.next() {
+                    ops::ControlFlow::Continue(vacant) => {
+                        let value = Aligned(vacant.index() as u8);
+                        vacant.insert(value)
+                    }
+                    ops::ControlFlow::Break(block) => break block.into_boxed(),
+                };
+            }
+        });
         (boxed, slice)
     });
     let bytes = 4 * mem::size_of::<Aligned>();
@@ -200,15 +210,21 @@ fn init_releases_owners() {
     let drops = cell::Cell::new(Some(0));
     let mut calls = 0;
     let ((), activity) = Tracker::measure(|| {
-        let values: Result<Box<[owner::Owner<'_>]>, _> =
-            alloc::BoxSliceExt::try_from_fn(4, |index| {
-                calls += 1;
-                owner::Owner {
-                    drops: &drops,
-                    value: Box::new(index + 1),
+        let block = array::raw::Block::try_new(4_usize, ()).expect("four initialized owners");
+        let mut fill = array::raw::Fill::new(block);
+        let values: Box<[owner::Owner<'_>]> = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    calls += 1;
+                    let value = Box::new(vacant.index() + 1);
+                    vacant.insert(owner::Owner {
+                        drops: &drops,
+                        value,
+                    })
                 }
-            });
-        let values = values.expect("four initialized owners");
+                ops::ControlFlow::Break(block) => break block.into_boxed(),
+            };
+        };
         assert_eq!(values.len(), 4);
     });
     assert_eq!(calls, 4);
@@ -221,8 +237,18 @@ fn init_releases_owners() {
 fn block_owns_elements() {
     let drops = cell::Cell::new(Some(0));
     let (block, activity) = Tracker::measure(|| {
-        array::raw::Block::try_new(3_usize, Order(&drops, 4))
-            .map(|block| block.init(|index| Order(&drops, index as u64 + 1)))
+        array::raw::Block::try_new(3_usize, Order(&drops, 4)).map(|block| {
+            let mut fill = array::raw::Fill::new(block);
+            loop {
+                fill = match fill.next() {
+                    ops::ControlFlow::Continue(vacant) => {
+                        let value = Order(&drops, vacant.index() as u64 + 1);
+                        vacant.insert(value)
+                    }
+                    ops::ControlFlow::Break(block) => break block,
+                };
+            }
+        })
     });
     let mut block = block.expect("initialized element allocation");
     let bytes = 3 * mem::size_of::<Order<'_>>();
@@ -241,21 +267,31 @@ fn block_owns_elements() {
 fn block_zero_size() {
     let mut calls = 0;
     let ((), activity) = Tracker::activity(|| {
-        let empty = array::raw::Block::try_new(0_usize, ())
-            .expect("empty allocation")
-            .init(|_| {
-                calls += 1;
-                0_u64
-            });
+        let block = array::raw::Block::try_new(0_usize, ()).expect("empty allocation");
+        let mut fill = array::raw::Fill::new(block);
+        let empty = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    calls += 1;
+                    vacant.insert(0_u64)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         assert!(empty.is_empty());
         assert_eq!(calls, 0);
-        let zst = array::raw::Block::try_new(7_usize, ())
-            .expect("zero-sized allocation")
-            .init(|index| {
-                assert_eq!(index, calls);
-                calls += 1;
-                AlignedZst
-            });
+        let block = array::raw::Block::try_new(7_usize, ()).expect("zero-sized allocation");
+        let mut fill = array::raw::Fill::new(block);
+        let zst = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    assert_eq!(vacant.index(), calls);
+                    calls += 1;
+                    vacant.insert(AlignedZst)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         assert_eq!(zst.len(), 7);
         assert_eq!(zst.as_ptr().addr() % mem::align_of::<AlignedZst>(), 0);
     });
@@ -266,9 +302,17 @@ fn block_zero_size() {
 #[test]
 fn block_vec_owners() {
     let drops = cell::Cell::new(Some(0));
-    let block = array::raw::Block::try_new(3_usize, ())
-        .expect("owner allocation")
-        .init(|index| AlignedOrder(Order(&drops, index as u64 + 1)));
+    let block = array::raw::Block::try_new(3_usize, ()).expect("owner allocation");
+    let mut fill = array::raw::Fill::new(block);
+    let block = loop {
+        fill = match fill.next() {
+            ops::ControlFlow::Continue(vacant) => {
+                let value = AlignedOrder(Order(&drops, vacant.index() as u64 + 1));
+                vacant.insert(value)
+            }
+            ops::ControlFlow::Break(block) => break block,
+        };
+    };
     let pointer = block.as_ptr();
     let values = Tracker::assert_idle(|| block.into_vec());
     assert_eq!(values.as_ptr(), pointer);
@@ -334,4 +378,33 @@ fn slice_plan() {
     assert_eq!(activity, [1, bytes, 0, 0]);
     let ((), released) = Tracker::measure(|| drop(values));
     assert_eq!(released, [0, 0, 1, bytes]);
+}
+
+#[test]
+fn writer_drops_prefix() {
+    let drops = cell::Cell::new(Some(0));
+    let ((), activity) = Tracker::measure(|| {
+        let block = array::raw::Block::try_new(3_usize, Order(&drops, 9)).expect("backing");
+        let mut fill = array::raw::Fill::new(block);
+        for value in 1..=2 {
+            let ops::ControlFlow::Continue(vacant) = fill.next() else {
+                panic!("the third position is still vacant");
+            };
+            assert_eq!(vacant.index() as u64 + 1, value);
+            fill = vacant.insert(Order(&drops, value));
+        }
+    });
+    let bytes = 3 * mem::size_of::<Order<'_>>();
+    assert_eq!(activity, [1, bytes, 1, bytes]);
+    assert_eq!(drops.get(), Some(129));
+}
+
+#[test]
+fn blank_fills_block() {
+    let block = array::raw::Block::try_new(4_usize, ()).expect("backing");
+    let block: array::raw::Block<cell::Cell<Option<u8>>, usize> =
+        array::raw::Fill::new(block).blank();
+    assert!(block.iter().all(|value| value.get().is_none()));
+    let boxed: Box<[[u16; 2]]> = alloc::BoxSliceExt::try_blank(3).expect("blank slice");
+    assert_eq!(*boxed, [[0, 0]; 3]);
 }

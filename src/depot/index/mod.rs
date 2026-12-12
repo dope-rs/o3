@@ -9,8 +9,8 @@ pub use ordinal::Ordinal;
 
 pub mod set;
 
-mod stored;
-pub use stored::Stored;
+mod sealed;
+pub use sealed::stored::Stored;
 
 /// The retained (owner, key) pair names an initialized slot in that exact owner and plane.
 /// Every ownership, lifetime, and state condition of the operation P is retained.

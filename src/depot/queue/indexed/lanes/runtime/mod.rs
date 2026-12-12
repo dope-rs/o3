@@ -2,5 +2,4 @@
 
 pub use sealed::fifo::Fifo;
 
-mod capacity;
 mod sealed;

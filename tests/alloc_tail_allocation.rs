@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, hint, mem, ptr};
+use std::{cell::Cell, hint, mem, ops::ControlFlow, ptr};
 
 use common::alloc::{
     system::Tracker,
@@ -23,13 +23,19 @@ fn initializes_exact_tail() {
             assert_eq!(cold, [1, bytes, 0, 0]);
             let memory = memory.expect("header and exact tail allocation");
             let block = Tracker::assert_idle(|| {
-                memory.fill(
-                    Header {
-                        drops: &drops,
-                        observed: &observed,
-                    },
-                    |_, index| Entry::new(index),
-                )
+                let mut fill = memory.fill(Header {
+                    drops: &drops,
+                    observed: &observed,
+                });
+                loop {
+                    fill = match fill.next() {
+                        ControlFlow::Continue(vacant) => {
+                            let entry = Entry::new(vacant.ordinal());
+                            vacant.insert(entry)
+                        }
+                        ControlFlow::Break(block) => return block,
+                    };
+                }
             });
             let values = tail::raw::View::new(&block).as_slice();
             assert_eq!(values.len(), count);
@@ -62,17 +68,23 @@ fn recovers_aligned_owner() {
     let observed = Cell::new(None);
     {
         let count = NonZero::new(3u32).expect("nonzero tail");
-        let block = tail::Plan::<Header<'_>, Entry<'_>, _>::try_new(count)
+        let mut fill = tail::Plan::<Header<'_>, Entry<'_>, _>::try_new(count)
             .expect("aligned layout")
             .try_allocate()
             .expect("tail allocation")
-            .fill(
-                Header {
-                    drops: &drops,
-                    observed: &observed,
-                },
-                |_, index| Entry::new(index as usize),
-            );
+            .fill(Header {
+                drops: &drops,
+                observed: &observed,
+            });
+        let block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    let entry = Entry::new(vacant.ordinal() as usize);
+                    vacant.insert(entry)
+                }
+                ControlFlow::Break(block) => break block,
+            };
+        };
         for index in 0..count.get() {
             // SAFETY: the loop visits each exact initialized resident once.
             let resident = unsafe { tail::raw::Resident::new(tail::raw::View::new(&block), index) };
@@ -104,7 +116,16 @@ fn preserves_header_address() {
     let memory = tail::Plan::<u64, ptr::NonNull<u64>>::fixed::<3>()
         .try_allocate()
         .expect("header with three resident pointers");
-    let block = memory.fill(23, |header, _| ptr::NonNull::from(header));
+    let mut fill = memory.fill(23);
+    let block = loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => {
+                let header = ptr::NonNull::from(vacant.header());
+                vacant.insert(header)
+            }
+            ControlFlow::Break(block) => break block,
+        };
+    };
     for pointer in tail::raw::View::new(&block).as_slice() {
         assert_eq!(
             *pointer,
@@ -121,10 +142,17 @@ fn initializes_zero_sizes() {
             .try_allocate()
             .expect("header allocation");
         let mut written = 0;
-        let block = memory.fill(4, |_, index| {
-            assert_eq!(index, written);
-            written += 1;
-        });
+        let mut fill = memory.fill(4);
+        let block = loop {
+            fill = match fill.next() {
+                ControlFlow::Continue(vacant) => {
+                    assert_eq!(vacant.ordinal(), written);
+                    written += 1;
+                    vacant.insert(())
+                }
+                ControlFlow::Break(block) => break block,
+            };
+        };
         assert_eq!(written, count);
         assert_eq!(tail::raw::View::new(&block).as_slice().len(), count);
     }
