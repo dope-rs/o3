@@ -1,6 +1,9 @@
 use std::marker;
 
-use crate::depot::capacity;
+use crate::depot::{
+    array::{self, init},
+    capacity::Domain,
+};
 
 /// An identity bounded by one invariant construction domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,15 +13,19 @@ pub struct Key<'a, K> {
     brand: marker::PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-impl<'a, K> Key<'a, K> {
-    pub(in crate::depot) fn new(proof: crate::depot::raw::Proof<K, capacity::Domain<'a>>) -> Self {
-        let key = proof.into_inner();
+impl<'id> Key<'id, u8> {
+    pub(in crate::depot) fn publish<T>(
+        position: init::Position<&mut array::Drain<'_, T>, Domain<'id>>,
+        value: T,
+    ) -> Self {
         Self {
-            key,
+            key: array::Drain::publish(position, value) as u8,
             brand: marker::PhantomData,
         }
     }
+}
 
+impl<K> Key<'_, K> {
     pub const fn as_inner(&self) -> &K {
         &self.key
     }

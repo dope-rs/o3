@@ -1,16 +1,20 @@
 use std::{convert, ops, vec};
 
-pub use owned::{Owned, exact::Exact, nonempty::NonEmpty};
-pub use str::Str;
+pub use owned::{
+    Owned,
+    exact::Exact,
+    sealed::{Columns, Line, NonEmpty, Padded, Rewrite, Str, Suffix, Tagged},
+};
 
 use crate::{
+    alloc::Exhausted,
     buffer,
     buffer::{
         bytes::{self, bounded},
         hold, pool,
         pool::owners,
         resident,
-        write::consume::{self, scope},
+        write::consume,
     },
     mem::{Rejected, rc},
 };
@@ -22,11 +26,8 @@ mod owned;
 pub mod provided;
 pub mod range;
 pub mod raw;
-mod str;
-
-/// Zero-length byte extent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Zero;
+pub(in crate::buffer) mod sealed;
+pub mod text;
 
 /// Immutable initialized bytes inseparably paired with their retaining owner.
 #[derive(Debug)]
@@ -43,14 +44,48 @@ impl<O> AsRef<[u8]> for Shared<O> {
 }
 
 impl buffer::View<'_, Shared<resident::State<'_>>> {
+    /// Retains this validated range when its existing owner is independent.
+    /// A scoped owner returns `None` without retaining or copying its bytes.
     pub fn try_own(self) -> Result<Option<Shared>, rc::Error> {
-        raw::Extent::try_own(self)
+        if self.is_empty() {
+            return Ok(Some(Shared::new()));
+        }
+        let owner = match &self.source.owner.0 {
+            resident::Kind::Owned(owner) => Some(owner.try_clone()?),
+            resident::Kind::Static => None,
+            resident::Kind::Slice
+            | resident::Kind::Resident(_)
+            | resident::Kind::Accounted(_)
+            | resident::Kind::Provided(_)
+            | resident::Kind::Fixed(_) => return Ok(None),
+        };
+        Ok(Some(Shared {
+            owner,
+            bytes: raw::Extent::from_bytes(self.proof),
+        }))
     }
 }
 
 impl<O: buffer::raw::Retain> buffer::View<'_, Shared<O>> {
     pub(in crate::buffer) fn try_clone(&self) -> Result<Shared<O>, rc::Error> {
-        raw::Extent::retain(*self)
+        Ok(Shared {
+            owner: self.source.owner.try_retain()?,
+            bytes: raw::Extent::from_bytes(self.proof),
+        })
+    }
+}
+
+impl<'d> buffer::raw::Input<&mut Shared<resident::State<'d>>, ops::Range<usize>> {
+    pub fn try_project(self) -> Result<Option<NonEmpty<Shared<resident::State<'d>>>>, rc::Error> {
+        let (source, range) = self.as_parts();
+        if range.start == range.end {
+            return Ok(None);
+        }
+        let view = buffer::View {
+            source: &**source,
+            proof: self.as_ref(),
+        };
+        Ok(Some(NonEmpty(view.try_clone()?)))
     }
 }
 
@@ -58,16 +93,18 @@ impl<O: buffer::raw::Retain> buffer::View<'_, Shared<O>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocError<E = convert::Infallible> {
     Capacity(consume::Error),
-    Exhausted(crate::alloc::Exhausted),
-    Budget(E),
+    Alloc(alloc::Error<E>),
 }
 
 impl<E> From<alloc::Error<E>> for AllocError<E> {
     fn from(error: alloc::Error<E>) -> Self {
-        match error {
-            alloc::Error::Budget(error) => Self::Budget(error),
-            alloc::Error::Allocation(error) => Self::Exhausted(error),
-        }
+        Self::Alloc(error)
+    }
+}
+
+impl<E> From<Exhausted> for AllocError<E> {
+    fn from(error: Exhausted) -> Self {
+        Self::Alloc(alloc::Error::Allocation(error))
     }
 }
 
@@ -80,10 +117,7 @@ impl From<convert::Infallible> for AllocError {
 /// Failure to construct an [`Owned`] buffer within a caller-supplied capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildError<E> {
-    /// The requested length exceeds the buffer representation.
-    Capacity(consume::Error),
-    /// The allocator could not materialize the validated capacity.
-    Exhausted(crate::alloc::Exhausted),
+    Storage(AllocError),
     /// The encoder returned an error.
     Build(E),
     /// The encoder completed without initializing the exact span.
@@ -94,10 +128,7 @@ const _: () = assert!(size_of::<BuildError<consume::Error>>() == 3 * size_of::<u
 
 impl<E> From<AllocError> for BuildError<E> {
     fn from(error: AllocError) -> Self {
-        match error {
-            AllocError::Capacity(error) => Self::Capacity(error),
-            AllocError::Exhausted(error) => Self::Exhausted(error),
-        }
+        Self::Storage(error)
     }
 }
 
@@ -111,6 +142,10 @@ impl<O> Shared<O> {
 
     pub(in crate::buffer) const fn owner(&self) -> &O {
         &self.owner
+    }
+
+    pub(in crate::buffer) fn into_owner(self) -> O {
+        self.owner
     }
 
     pub const fn len(&self) -> usize {
@@ -170,10 +205,6 @@ impl<O: range::End> Shared<O> {
 impl<O: range::Empty> Shared<O> {
     pub const fn new() -> Self {
         Self::empty(O::EMPTY)
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::new();
     }
 }
 
@@ -349,7 +380,7 @@ impl<'d, O: resident::Backing<'d>> From<Shared<O>> for Shared<resident::State<'d
 
 impl<'d> From<Owned<resident::Budget<'d>>> for Shared<resident::State<'d>> {
     fn from(owner: Owned<resident::Budget<'d>>) -> Self {
-        raw::share(owner).map(Into::into).unwrap_or_default()
+        sealed::share(owner).map(Into::into).unwrap_or_default()
     }
 }
 
@@ -413,40 +444,12 @@ impl<'d, O: resident::Backing<'d>> From<Shared<O>> for Shared<hold::Owner<'d>> {
     }
 }
 
-impl bytes::TryRetain for Shared {
-    fn try_retain(self) -> Result<Self, AllocError> {
-        Ok(self)
-    }
-}
-
-impl<L> bytes::TryRetain for Shared<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>>>
+impl<O> bytes::TryRetain for Shared<O>
 where
-    owners::Plain<L>: buffer::raw::Backing,
+    Self: bytes::Retain + Into<Shared>,
 {
     fn try_retain(self) -> Result<Shared, AllocError> {
         Ok(self.into())
-    }
-}
-
-// SAFETY: the paired owner retains the initialized extent until consumption.
-unsafe impl<O: range::End> buffer::raw::Consume for Shared<O> {
-    fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
-        buffer::raw::Store::advance(prefix);
-    }
-}
-
-// SAFETY: the sealed owner retains its exact extent; projection only narrows it.
-unsafe impl<O> buffer::raw::Segment for Shared<O>
-where
-    O: range::End + buffer::Residency + buffer::raw::Retain,
-    Self: buffer::raw::Seal,
-{
-    unsafe fn extent(&mut self) -> &mut raw::Extent {
-        &mut self.bytes
-    }
-
-    fn try_share(view: &NonEmpty<buffer::View<'_, Self>>) -> Result<Self, rc::Error> {
-        view.as_inner().try_clone()
     }
 }
 

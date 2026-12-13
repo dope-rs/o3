@@ -1,4 +1,5 @@
 mod error;
+pub mod sparse;
 
 pub use error::Error;
 

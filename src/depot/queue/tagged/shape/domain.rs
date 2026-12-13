@@ -4,47 +4,64 @@ use crate::{
     alloc::{self, array},
     depot::{
         capacity,
-        queue::{indexed::lanes, links, tagged::shape::Error},
+        queue::{
+            group::capacity::Count,
+            indexed::lanes,
+            links,
+            tagged::shape::{Error, fits},
+        },
     },
 };
 
 /// Immutable, disjoint compact node and endpoint domains.
 #[repr(C)]
-pub struct Domain<
-    H: ?Sized = [links::raw::Chain],
-    C: crate::depot::raw::Count = capacity::Count,
-    L: crate::depot::raw::Count = capacity::Count,
-> {
+pub struct Domain<H: ?Sized, C: crate::depot::raw::Count = capacity::Count, L: Copy = ()> {
     capacity: C,
     lanes: L,
     heads: marker::PhantomData<fn(&H) -> &H>,
 }
 
-impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Copy for Domain<H, C, L> {}
+impl<H: ?Sized, C: crate::depot::raw::Count, L: Copy> Copy for Domain<H, C, L> {}
 
-impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Clone
-    for Domain<H, C, L>
-{
+impl<H: ?Sized, C: crate::depot::raw::Count, L: Copy> Clone for Domain<H, C, L> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<H, C, L> {
-    fn admit(self) -> Result<Self, Error<C, L>> {
-        let Self {
-            capacity, lanes, ..
-        } = self;
-        if u64::from(capacity.count().raw()) + u64::from(lanes.count().raw())
-            > u64::from(u32::MAX) + 1
-        {
-            return Err(Error::Overlap { capacity, lanes });
+fn admit<C: crate::depot::raw::Count, L: crate::depot::raw::Count>(
+    capacity: C,
+    lanes: L,
+) -> Result<(), Error<C, L>> {
+    if !fits(capacity.count().raw(), lanes.count().raw()) {
+        return Err(Error::Overlap { capacity, lanes });
+    }
+    Ok(())
+}
+
+impl<H: ?Sized, C: crate::depot::raw::Count, L: Copy> Domain<H, C, L> {
+    const fn build(capacity: C, lanes: L) -> Self {
+        Self {
+            capacity,
+            lanes,
+            heads: marker::PhantomData,
         }
-        Ok(self)
     }
 
     pub const fn capacity(self) -> C {
         self.capacity
+    }
+}
+
+impl<H, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<[H], C, L> {
+    pub fn try_from(capacity: C, lanes: L) -> Result<Self, Error<C, L>> {
+        admit(capacity, lanes)?;
+        Ok(Self::build(capacity, lanes))
+    }
+
+    pub const fn bounded(capacity: C, lanes: L) -> Self {
+        const { assert!(fits(C::MAX, L::MAX)) };
+        Self::build(capacity, lanes)
     }
 
     pub(in crate::depot) const fn lanes(self) -> L {
@@ -52,65 +69,44 @@ impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain
     }
 }
 
-impl<H, C: crate::depot::raw::Count, L: crate::depot::raw::Count> Domain<[H], C, L> {
-    pub fn try_from(capacity: C, lanes: L) -> Result<Self, Error<C, L>> {
-        Self {
-            capacity,
-            lanes,
-            heads: marker::PhantomData,
-        }
-        .admit()
-    }
-
-    pub const fn bounded(capacity: C, lanes: L) -> Self {
-        const { assert!(C::MAX as u64 + L::MAX as u64 <= u32::MAX as u64 + 1) };
-        Self {
-            capacity,
-            lanes,
-            heads: marker::PhantomData,
-        }
-    }
-}
-
 impl<H, const N: usize, C: crate::depot::raw::Count> Domain<[H; N], C> {
     pub fn new(capacity: C) -> Self {
         const {
             assert!(N <= u32::MAX as usize);
-            assert!(C::MAX as u64 + N as u64 <= u32::MAX as u64 + 1);
+            assert!(fits(C::MAX, N as u32));
         }
-        Self {
-            capacity,
-            lanes: capacity::Count::new(N as u32),
-            heads: marker::PhantomData,
-        }
+        Self::build(capacity, ())
     }
 }
 
 impl<H, const N: usize> Domain<[H; N]> {
+    pub(in crate::depot::queue) fn group(count: Count<N>) -> Self {
+        Self::build(count.count(), ())
+    }
+
     pub fn try_from(capacity: capacity::Count) -> Result<Self, Error> {
         let lanes = capacity::Count::try_from(N).map_err(|error| Error::Lanes {
             capacity,
             lanes: error.requested(),
         })?;
-        Self {
-            capacity,
-            lanes,
-            heads: marker::PhantomData,
-        }
-        .admit()
+        admit(capacity, lanes)?;
+        Ok(Self::build(capacity, ()))
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Domain>() == 2 * mem::size_of::<u32>());
-    assert!(mem::size_of::<Domain<[links::raw::Chain; 2]>>() == mem::size_of::<Domain>());
+    assert!(mem::size_of::<Domain<[links::raw::Chain; 2]>>() == mem::size_of::<u32>());
+    assert!(
+        mem::size_of::<Domain<[links::raw::Chain], capacity::Count, capacity::Count>>()
+            == 2 * mem::size_of::<u32>()
+    );
     assert!(
         mem::size_of::<Domain<[links::raw::Chain], NonZero<u32>, NonZero<u32>>>()
-            == mem::size_of::<Domain>()
+            == 2 * mem::size_of::<u32>()
     );
     assert!(
         mem::size_of::<Option<Domain<[links::raw::Chain], NonZero<u32>, NonZero<u32>>>>()
-            == mem::size_of::<Domain>()
+            == 2 * mem::size_of::<u32>()
     );
 };
 

@@ -8,6 +8,8 @@ use crate::{
         resident,
         resident::staging,
         storage,
+        storage::sealed,
+        write,
     },
     mem::{credit, rc},
 };
@@ -28,8 +30,11 @@ impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> Window<P, MAX_CAPACITY> 
         self.cap.nonzero()
     }
 
-    fn fits(&self, added: usize) -> bool {
-        added <= (self.cap.get() - self.head) as usize
+    fn end(&self, added: usize) -> Option<usize> {
+        if added > (self.cap.get() - self.head) as usize {
+            return None;
+        }
+        Some(self.head as usize + added)
     }
 }
 
@@ -41,12 +46,16 @@ impl<'d> Window<resident::Budget<'d>, { u32::MAX as usize }> {
         src: I,
         pool: &staging::Pool<'d, P>,
     ) -> Result<(), alloc::Error<credit::Error>> {
-        if self.fits(src.len()) {
-            self.append_at(self.head, src);
-            return Ok(());
-        }
-        let target = pool.growth::<true>(required, self.cap.get());
-        self.try_full(tail, src, required.into(), target.into())
+        let end = match self.end(src.len()) {
+            Some(end) => end,
+            None => {
+                let target = pool.growth::<true>(required, self.cap.get());
+                self.try_full(tail, required.into(), target.into())?;
+                required.get() as usize
+            }
+        };
+        self.append_at(end, src);
+        Ok(())
     }
 
     pub(in crate::buffer) fn from_staged<I: owners::Known>(
@@ -54,7 +63,9 @@ impl<'d> Window<resident::Budget<'d>, { u32::MAX as usize }> {
     ) -> Result<Self, alloc::Error<credit::Error>> {
         let (budget, target, (first, second)) = reserve.into_parts();
         let capacity = Capacity::from(target);
-        Self::try_allocate(budget, capacity, capacity, first, second)
+        let mut state = Self::try_allocate(budget, capacity, capacity, first)?;
+        state.append_at(first.len() + second.len(), second);
+        Ok(state)
     }
 }
 
@@ -75,15 +86,14 @@ impl<const MAX: usize> Growth<MAX> {
             amount,
         })
     }
-    fn apply<P: buffer::raw::Policy, I: owners::Known>(
+    fn apply<P: buffer::raw::Policy>(
         self,
         state: &mut Window<P, MAX>,
         tail: &mut u32,
         ideal: Self,
-        src: I,
     ) -> Result<(), alloc::Error<P::Failure>> {
         let Some(heap) = buffer::raw::Heap::try_borrow(&mut state.buf) else {
-            return state.fresh(tail, ideal.capacity, self.capacity, src);
+            return state.fresh(tail, ideal.capacity, self.capacity);
         };
         let mut growth = if ideal.amount.get() as usize <= heap.seed().available() {
             ideal
@@ -91,19 +101,12 @@ impl<const MAX: usize> Growth<MAX> {
             self
         };
         loop {
-            // SAFETY: both growth choices carry the exact delta for this exclusive
-            // allocation and admit the initialized suffix followed by src.
             match unsafe {
-                heap.try_grow(
-                    growth.capacity.nonzero(),
-                    growth.amount,
-                    *tail..state.head,
-                    &src,
-                )
+                heap.try_grow(growth.capacity.nonzero(), growth.amount, *tail..state.head)
             } {
                 Ok(()) => {
                     state.cap = growth.capacity;
-                    state.head = state.head - *tail + src.len() as u32;
+                    state.head -= *tail;
                     *tail = 0;
                     return Ok(());
                 }
@@ -122,48 +125,46 @@ const _: () = {
 };
 
 impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> Window<P, MAX_CAPACITY> {
-    fn append_at<I: owners::Known>(&mut self, start: u32, src: I) {
-        let target = buffer::raw::Header::data(self.buf.as_ptr()).as_ptr();
-        unsafe { src.copy_to(target.add(start as usize)) };
-        self.head = start + src.len() as u32;
+    fn append_at<I: owners::Known>(&mut self, end: usize, src: I) {
+        let data = buffer::raw::Header::data(self.buf.as_ptr()).as_ptr();
+        let target = data.wrapping_add(self.head as usize);
+        unsafe { write::raw::publish((&mut self.head, target), &src, end) };
     }
 
-    fn try_full<I: owners::Known>(
+    fn try_full(
         &mut self,
         tail: &mut u32,
-        src: I,
         required: Capacity<MAX_CAPACITY>,
         ideal: Capacity<MAX_CAPACITY>,
     ) -> Result<(), alloc::Error<P::Failure>> {
         let Some(growth) = Growth::new(self.cap, required) else {
             let Some(heap) = buffer::raw::Heap::try_borrow(&mut self.buf) else {
-                return self.fresh(tail, self.cap, required, src);
+                return self.fresh(tail, self.cap, required);
             };
             let start = *tail;
             let len = self.head - start;
             if start != 0 && len != 0 {
                 let pointer = heap.as_mut_ptr().cast::<u8>();
                 // SAFETY: this is the sole owner of the initialized suffix.
-                unsafe { ptr::copy(pointer.add(start as usize), pointer, len as usize) };
+                unsafe { sealed::compact(pointer, start as usize, len as usize) };
             }
-            self.append_at(len, src);
+            self.head = len;
             *tail = 0;
             return Ok(());
         };
         let ideal = Growth::new(self.cap, ideal).unwrap_or(growth);
-        growth.apply(self, tail, ideal, src)
+        growth.apply(self, tail, ideal)
     }
 
-    fn fresh<I: owners::Known>(
+    fn fresh(
         &mut self,
         tail: &mut u32,
         ideal: Capacity<MAX_CAPACITY>,
         required: Capacity<MAX_CAPACITY>,
-        src: I,
     ) -> Result<(), alloc::Error<P::Failure>> {
         // SAFETY: the owner's cursor lies within this unchanged initialized prefix.
         let first = unsafe { buffer::raw::Prefix::as_slice(self).get_unchecked(*tail as usize..) };
-        *self = Self::try_allocate(self.buf.seed(), ideal, required, first, src)?;
+        *self = Self::try_allocate(self.buf.seed(), ideal, required, first)?;
         *tail = 0;
         Ok(())
     }
@@ -179,17 +180,16 @@ impl Window<resident::Budget<'_>, { u32::MAX as usize }> {
             capacity: target.into(),
             amount: num::NonZero::<u32>::MIN.saturating_add(target.get() - state.cap.get() - 1),
         };
-        growth.apply(state, tail, growth, &[][..])
+        growth.apply(state, tail, growth)
     }
 }
 
 impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> Window<P, MAX_CAPACITY> {
-    fn try_allocate<I: owners::Known>(
+    fn try_allocate(
         seed: P,
         ideal: Capacity<MAX_CAPACITY>,
         need: Capacity<MAX_CAPACITY>,
         prefix: &[u8],
-        src: I,
     ) -> Result<Self, alloc::Error<P::Failure>> {
         let target = if ideal.get() as usize <= P::available(seed) {
             ideal
@@ -203,11 +203,11 @@ impl<P: buffer::raw::Policy, const MAX_CAPACITY: usize> Window<P, MAX_CAPACITY> 
             }
             Err(error) => return Err(error),
         };
-        unsafe { buffer::raw::Transfer::copy_to(&(prefix, &src), heap.as_mut_ptr().cast()) };
+        unsafe { buffer::raw::Transfer::copy_to(prefix, heap.as_mut_ptr().cast()) };
         Ok(Self {
             buf: heap.into_shared(),
             cap,
-            head: (prefix.len() + src.len()) as u32,
+            head: prefix.len() as u32,
         })
     }
 }
@@ -260,21 +260,13 @@ impl<const MAX: usize> Window<(), MAX> {
         capacity: num::NonZero<usize>,
     ) -> Result<Snapshot<MAX>, storage::AllocError> {
         let initial = Capacity::try_new(capacity).map_err(storage::AllocError::Capacity)?;
-        let need = if src.len() > initial.get() as usize {
-            let capacity = num::NonZero::<usize>::MIN.saturating_add(src.len() - 1);
-            Capacity::try_new(capacity).map_err(storage::AllocError::Capacity)?
-        } else {
-            initial
+        let need = match num::NonZero::new(src.len()) {
+            Some(n) if n > capacity => {
+                Capacity::try_new(n).map_err(storage::AllocError::Capacity)?
+            }
+            _ => initial,
         };
-        let state = Window::try_allocate(
-            (),
-            initial.grow(need),
-            need,
-            &[],
-            src,
-        )
-        .map_err(alloc::Error::into_alloc)
-        .map_err(storage::AllocError::Exhausted)?;
+        let state = Window::try_allocate((), initial.grow(need), need, src)?;
         Ok(Snapshot {
             state: Some(state),
             tail: 0,
@@ -294,15 +286,12 @@ impl<const MAX: usize> Window<(), MAX> {
             return Ok(&mut []);
         }
         if !crate::mem::raw::Edge::is_unique(&*state.buf) {
-            state
-                .fresh(tail, state.cap, state.cap, &[][..])
-                .map_err(alloc::Error::into_alloc)
-                .map_err(storage::AllocError::Exhausted)?;
+            state.fresh(tail, state.cap, state.cap)?;
         }
         // SAFETY: uniqueness admission or fresh replacement retains this exact
         // initialized suffix exclusively for the original mutable owner loan.
         Ok(unsafe {
-            buffer::raw::range_mut(
+            sealed::range_mut(
                 buffer::raw::Header::data(state.buf.as_ptr()).as_ptr(),
                 *tail as usize,
                 len as usize,
@@ -319,9 +308,9 @@ impl<const MAX: usize> Window<(), MAX> {
                 return Ok(());
             }
             if let Some(state) = &mut snapshot.state
-                && state.fits(bytes.len())
+                && let Some(end) = state.end(bytes.len())
             {
-                state.append_at(state.head, bytes);
+                state.append_at(end, bytes);
                 return Ok(());
             }
             let required = Capacity::try_append(snapshot, bytes.len())
@@ -338,36 +327,26 @@ impl<const MAX: usize> Window<(), MAX> {
         source: I,
     ) -> Result<(), storage::AllocError> {
         let added = source.len();
-        let required = match &snapshot.state {
-            Some(state) if state.fits(added) => None,
-            _ => Capacity::try_append(snapshot, added).map_err(storage::AllocError::Capacity)?,
+        let (state, end) = if let Some(state) = &mut snapshot.state
+            && let Some(end) = state.end(added)
+        {
+            (state, end as u32)
+        } else if let Some(required) =
+            Capacity::try_append(snapshot, added).map_err(storage::AllocError::Capacity)?
+        {
+            (reserve(snapshot, required)?, required.get())
+        } else {
+            unsafe { source.initialize(write::Output::from_mut(&mut [])) };
+            return Ok(());
         };
-        let empty = &[][..];
-        let state = match (&mut snapshot.state, required) {
-            (Some(state), None) => Ok(state),
-            (Some(state), Some(required)) => {
-                let ideal = state.cap.grow(required);
-                state
-                    .try_full(&mut snapshot.tail, empty, required, ideal)
-                    .map(|()| state)
-            }
-            (slot @ None, Some(required)) => {
-                Window::try_allocate((), required, required, &[], empty)
-                    .map(|state| slot.insert(state))
-            }
-            (None, None) => {
-                unsafe { source.initialize(&mut []) };
-                return Ok(());
-            }
-        }
-        .map_err(alloc::Error::into_alloc)
-        .map_err(storage::AllocError::Exhausted)?;
         let target = buffer::raw::Header::data(state.buf.as_ptr()).as_ptr();
         unsafe {
             let start = target.add(state.head as usize).cast();
-            source.initialize(slice::from_raw_parts_mut(start, added));
+            source.initialize(write::Output::from_mut(slice::from_raw_parts_mut(
+                start, added,
+            )));
         }
-        state.head += added as u32;
+        state.head = end;
         Ok(())
     }
 }
@@ -380,24 +359,30 @@ fn try_store<const CHECK_SPARE: bool, I: owners::Known, const MAX: usize>(
     let Some(required) = required else {
         return Ok(());
     };
-    match &mut snapshot.state {
-        Some(state) => {
-            if CHECK_SPARE && state.fits(src.len()) {
-                state.append_at(state.head, src);
-                return Ok(());
-            }
-            let ideal = state.cap.grow(required);
-            state.try_full(&mut snapshot.tail, src, required, ideal)
-        }
-        slot @ None => {
-            Window::try_allocate((), required, required, &[], src).map(|state| *slot = Some(state))
-        }
+    if CHECK_SPARE
+        && let Some(state) = &mut snapshot.state
+        && let Some(end) = state.end(src.len())
+    {
+        state.append_at(end, src);
+    } else {
+        reserve(snapshot, required)?.append_at(required.get() as usize, src);
     }
-    .map_err(alloc::Error::into_alloc)
-    .map_err(storage::AllocError::Exhausted)
+    Ok(())
 }
 
-// SAFETY: snapshots hold the physical allocation and their consumed offset never exceeds its initialized end.
+fn reserve<const MAX: usize>(
+    snapshot: &mut Snapshot<MAX>,
+    required: Capacity<MAX>,
+) -> Result<&mut Window<(), MAX>, storage::AllocError> {
+    match &mut snapshot.state {
+        Some(state) => {
+            state.try_full(&mut snapshot.tail, required, state.cap.grow(required))?;
+            Ok(state)
+        }
+        slot @ None => Ok(slot.insert(Window::try_allocate((), required, required, &[])?)),
+    }
+}
+
 unsafe impl<const MAX: usize> buffer::raw::Prefix for Snapshot<MAX> {
     fn prefix(&self) -> (*mut mem::MaybeUninit<u8>, u32) {
         match &self.state {

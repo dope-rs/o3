@@ -37,14 +37,7 @@ pub struct Measurement([usize; 4], ThreadBound);
 impl Measurement {
     #[track_caller]
     pub fn assert_freed(self, count: usize, bytes: usize) {
-        assert_eq!(
-            self.finish(),
-            Activity {
-                deallocations: count,
-                deallocated_bytes: bytes,
-                ..Activity::default()
-            }
-        );
+        assert_eq!(self.delta(), [0, 0, count, bytes]);
     }
 
     pub fn finish(self) -> Activity {
@@ -58,14 +51,14 @@ impl Measurement {
     }
 
     fn delta(self) -> [usize; 4] {
-        COUNTS
-            .with(|counts| array::from_fn(|index| counts.get()[index].wrapping_sub(self.0[index])))
+        let counts = COUNTS.get();
+        array::from_fn(|index| counts[index].wrapping_sub(self.0[index]))
     }
 }
 
 impl Tracker {
     pub fn begin() -> Measurement {
-        Measurement(COUNTS.with(Cell::get), ThreadBound::NEW)
+        Measurement(COUNTS.get(), ThreadBound::NEW)
     }
 
     pub fn measure<T>(run: impl FnOnce() -> T) -> (T, [usize; 4]) {
@@ -101,30 +94,25 @@ impl Tracker {
     }
 
     pub fn resizes<T>(run: impl FnOnce() -> T) -> (T, usize) {
-        let before = REALLOCATIONS.with(Cell::get);
+        let before = REALLOCATIONS.get();
         let value = run();
-        let count = REALLOCATIONS.with(Cell::get).wrapping_sub(before);
-        (value, count)
+        (value, REALLOCATIONS.get().wrapping_sub(before))
     }
 
     pub fn fail_after<T>(allowed: usize, run: impl FnOnce() -> T) -> T {
-        let previous = FAIL.with(|fail| fail.replace(Some(allowed)));
+        let previous = FAIL.replace(Some(allowed));
         let value = run();
-        FAIL.with(|fail| fail.set(previous));
+        FAIL.set(previous);
         value
     }
 
     fn is_rejected() -> bool {
-        FAIL.with(|fail| match fail.get() {
-            Some(0) => {
-                fail.set(None);
-                true
-            }
-            Some(left) => {
-                fail.set(Some(left - 1));
-                false
-            }
-            None => false,
+        FAIL.with(|fail| {
+            let Some(left) = fail.get() else {
+                return false;
+            };
+            fail.set(left.checked_sub(1));
+            left == 0
         })
     }
 

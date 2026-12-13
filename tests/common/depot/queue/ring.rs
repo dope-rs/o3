@@ -1,17 +1,13 @@
 use o3::depot::queue::ring;
 
-pub trait PushBack<T> {
-    fn push_back(&mut self, value: T) -> Result<(), T>;
+pub trait Fill<T> {
+    fn fill(&mut self, items: impl IntoIterator<Item = T>);
 }
 
-impl<T> PushBack<T> for ring::Fifo<T> {
-    fn push_back(&mut self, value: T) -> Result<(), T> {
-        match self.vacant() {
-            Some(vacant) => {
-                vacant.push_back(value);
-                Ok(())
-            }
-            None => Err(value),
+impl<T> Fill<T> for ring::Fifo<T> {
+    fn fill(&mut self, items: impl IntoIterator<Item = T>) {
+        for value in items {
+            assert!(self.vacant().map(|slot| slot.push_back(value)).is_some());
         }
     }
 }

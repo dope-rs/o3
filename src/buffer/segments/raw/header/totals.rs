@@ -1,6 +1,6 @@
 use crate::{
     buffer::{
-        self,
+        Residency,
         segments::{
             self, Count,
             assembly::{self, total},
@@ -20,7 +20,9 @@ pub(in crate::buffer::segments::raw) struct Totals<L = ()> {
     pub(in crate::buffer::segments::raw) resident: usize,
 }
 
-pub(in crate::buffer::segments::raw) trait Measure: buffer::Residency {
+pub(in crate::buffer::segments::raw) trait Measure:
+    Residency
+{
     fn extent(&self) -> (NonZero<usize>, NonZero<u32>);
 
     fn nodes(&self) -> NonZero<u32> {
@@ -74,25 +76,15 @@ impl Total for Totals<NonZero<u32>> {
     }
 }
 
-impl<L> buffer::Residency for Totals<L> {
+impl<L> Residency for Totals<L> {
     fn resident(&self) -> usize {
         self.resident
     }
 }
 
-impl Measure for Totals<NonZero<u32>> {
+impl<L: Logical> Measure for Totals<L> {
     fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
-        (self.len, self.logical)
-    }
-
-    fn nodes(&self) -> NonZero<u32> {
-        self.nodes
-    }
-}
-
-impl Measure for Totals {
-    fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
-        (self.len, self.nodes)
+        (self.len, L::count(self))
     }
 
     fn nodes(&self) -> NonZero<u32> {
@@ -106,7 +98,7 @@ impl Measure for segments::raw::Run<'_> {
     }
 }
 
-impl Measure for ranges::raw::Owned<'_> {
+impl Measure for ranges::Owned<'_> {
     fn extent(&self) -> (NonZero<usize>, NonZero<u32>) {
         (self.len, self.count())
     }
@@ -119,6 +111,10 @@ impl<M: Measure> From<&M> for Totals<NonZero<u32>> {
 }
 
 pub(in crate::buffer::segments::raw) trait Logical: Copy {
+    fn count(totals: &Totals<Self>) -> NonZero<u32> {
+        totals.nodes
+    }
+
     fn counts(
         left: &Totals<Self>,
         right: &Totals<Self>,
@@ -139,6 +135,10 @@ impl Logical for () {
     }
 }
 impl Logical for NonZero<u32> {
+    fn count(totals: &Totals<Self>) -> NonZero<u32> {
+        totals.logical
+    }
+
     fn counts(
         left: &Totals<Self>,
         right: &Totals<Self>,
@@ -171,21 +171,53 @@ pub(in crate::buffer::segments::raw) struct Descriptor<L = ()> {
     pub(in crate::buffer::segments::raw) totals: Totals<L>,
 }
 
-impl<L> Descriptor<L> {
-    /// # Safety
-    /// next is this original partition's first rest node, followed by a
-    /// live tail. len and resident are the removed head's admitted totals.
-    pub(in crate::buffer::segments::raw) unsafe fn remove_front(
-        &mut self,
+pub(in crate::buffer::segments::raw) struct Suffix<'a, L>(
+    &'a mut Descriptor<L>,
+    linked::raw::Index,
+);
+
+pub(in crate::buffer::segments::raw) struct Removed<'a, L> {
+    rest: Suffix<'a, L>,
+    logical: NonZero<u32>,
+    len: usize,
+    resident: usize,
+}
+
+impl<'a, L> Suffix<'a, L> {
+    pub(in crate::buffer::segments::raw) unsafe fn new(
+        row: &'a mut Descriptor<L>,
         next: linked::raw::Index,
+    ) -> Self {
+        Self(row, next)
+    }
+
+    pub(in crate::buffer::segments::raw) fn install(self) {
+        self.0.links = unsafe { ends::Exclusive::from_ends(self.1, self.0.links.tail_raw()) };
+    }
+
+    pub(in crate::buffer::segments::raw) unsafe fn removed(
+        self,
+        logical: NonZero<u32>,
         len: usize,
         resident: usize,
-    ) {
-        // SAFETY: this detached head has a live successor in the same partition.
-        self.totals.nodes = unsafe { NonZero::new_unchecked(self.totals.nodes.get() - 1) };
-        self.totals.len = unsafe { NonZero::new_unchecked(self.totals.len.get() - len) };
-        self.totals.resident -= resident;
-        self.links = unsafe { ends::Exclusive::from_ends(next, self.links.tail_raw()) };
+    ) -> Removed<'a, L> {
+        Removed {
+            rest: self,
+            logical,
+            len,
+            resident,
+        }
+    }
+}
+
+impl<L: Logical> Removed<'_, L> {
+    pub(in crate::buffer::segments::raw) fn advance(self) {
+        let totals = &mut self.rest.0.totals;
+        totals.logical = unsafe { totals.logical.remaining(self.logical) };
+        totals.nodes = unsafe { NonZero::new_unchecked(totals.nodes.get() - 1) };
+        totals.len = unsafe { NonZero::new_unchecked(totals.len.get() - self.len) };
+        totals.resident -= self.resident;
+        self.rest.install();
     }
 }
 
@@ -199,6 +231,17 @@ fn checked_count(first: NonZero<u32>, second: NonZero<u32>) -> Result<NonZero<u3
 }
 
 impl<L: Logical> Totals<L> {
+    pub(in crate::buffer::segments::raw) fn try_ordered<const FRONT: bool>(
+        self,
+        added: Self,
+    ) -> Result<Self, total::Error> {
+        if FRONT {
+            added.try_join(self)
+        } else {
+            self.try_join(added)
+        }
+    }
+
     pub(in crate::buffer::segments::raw) fn try_join(
         self,
         added: Self,
@@ -227,7 +270,7 @@ impl From<&segments::raw::Run<'_>> for Totals<()> {
             nodes: NonZero::<u32>::MIN,
             logical: (),
             len: owner.len(),
-            resident: buffer::Residency::resident(owner),
+            resident: owner.resident(),
         }
     }
 }

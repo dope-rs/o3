@@ -1,25 +1,47 @@
 //! Owner-bound hierarchical occupancy bits.
 
-pub use error::Error;
+use std::num::NonZero;
+
+use crate::alloc;
+
 pub use fill::Fill;
 pub use shape::Shape;
 mod width;
 pub use width::Width;
 
-mod error;
 mod fill;
 pub mod raw;
 mod word;
 pub use word::Word;
 
+mod sealed;
+pub use sealed::paired::{Entry, Paired, Side};
 mod shape;
 
-use std::num::NonZero;
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Pair(Shape<NonZero<u32>>);
 
-use std::marker;
+impl Pair {
+    pub const fn new(entries: NonZero<u32>) -> Self {
+        let base = NonZero::<u32>::MIN.saturating_add((entries.get() - 1) / (usize::BITS / 2));
+        Self(Shape::<NonZero<u32>>::new(base))
+    }
+
+    pub const fn shape(self) -> Shape<NonZero<u32>> {
+        self.0
+    }
+}
+
+// SAFETY: every copy retains the same packed base and two complete summaries.
+unsafe impl alloc::raw::Extent for Pair {
+    fn len(&self) -> usize {
+        self.0.bits() + 2 * self.0.words()
+    }
+}
 
 /// Safe traversal of a retained, proven bitmap hierarchy.
-pub trait Access<W: Width = usize>: crate::depot::raw::Words<W> {
+pub trait Access<W: Width = usize>: raw::Words<W> {
     fn is_empty(&self, plane: Self::Plane) -> bool {
         self.words(plane)
             .last()
@@ -30,14 +52,7 @@ pub trait Access<W: Width = usize>: crate::depot::raw::Words<W> {
     where
         Self: Sized,
     {
-        let level = raw::Level::new(&self, plane);
-        let index = level.find(start)?.0;
-        Some(raw::Row {
-            source: self,
-            index,
-            plane: (),
-            phase: marker::PhantomData,
-        })
+        raw::Row::find(self, plane, start)
     }
 
     fn pop_from(
@@ -48,9 +63,8 @@ pub trait Access<W: Width = usize>: crate::depot::raw::Words<W> {
     where
         Self: Sized,
     {
-        let capacity = NonZero::new(self.shape().bits())?;
-        raw::pop_from(self, plane, start % capacity)
+        raw::Row::pop_from(self, plane, start)
     }
 }
 
-impl<W: Width, S: crate::depot::raw::Words<W> + ?Sized> Access<W> for S {}
+impl<W: Width, S: raw::Words<W> + ?Sized> Access<W> for S {}

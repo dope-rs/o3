@@ -1,27 +1,36 @@
 pub mod common;
 
-use common::depot::map::{Aligned, AlignedSeed};
-use o3::depot::map::{
-    Entry,
-    priority::{Min, Plan, errors::Full},
+use common::depot::map::{Aligned, Query, Select as _};
+use o3::depot::{
+    capacity::Full,
+    map::{
+        Plan,
+        keyed::{Ranked, linked},
+    },
 };
 
 #[test]
 fn retains_owned_key() {
-    let plan = Plan::<Aligned, u32, u32>::new(1).expect("plan");
-    let mut map = Min::try_new(plan, AlignedSeed).expect("map");
-    let vacant = match map.try_entry(Aligned(17)) {
-        Ok(Entry::Vacant(entry)) => Some(entry),
-        _ => None,
-    }
-    .expect("vacant");
-    vacant.insert(3, 5);
-    assert_eq!(
-        map.occupied(&Aligned(17)).map(|entry| *entry.get()),
-        Some(5)
-    );
-
-    let (key, cause) = map.try_entry(Aligned(23)).err().expect("full").into_parts();
+    let mut map = linked::Table::<Ranked<Aligned, u32, u32>, Box<[_]>>::try_new(Plan::fixed::<1>())
+        .expect("map");
+    let key = Query::collision(Aligned(17));
+    map.entry(key)
+        .expect("space")
+        .vacant()
+        .expect("vacant")
+        .insert((3, 5));
+    assert_eq!(map.occupied(key).map(|entry| *entry.get().value()), Some(5));
+    let key = Box::new(Aligned(23));
+    let (key, cause) = map
+        .entry(Query::collision(*key))
+        .map_err(|cause| (key, cause))
+        .err()
+        .expect("full");
     assert_eq!(key.0, 23);
     assert_eq!(cause, Full);
+    assert!(map.occupied(Query::collision(*key)).is_none());
+    assert_eq!(
+        map.peek().map(|node| (node.key().0, *node.value())),
+        Some((17, 5))
+    );
 }

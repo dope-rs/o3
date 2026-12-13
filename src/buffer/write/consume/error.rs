@@ -1,11 +1,30 @@
 use std::{convert::Infallible, num::NonZero};
 
-use crate::buffer::write::spans;
+use crate::buffer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Error {
-    required: NonZero<usize>,
-    available: usize,
+#[repr(C)]
+pub struct Error<L: buffer::raw::Length = usize> {
+    required: L::Positive,
+    available: L,
+}
+
+impl<L: buffer::raw::Length + Ord> Error<L> {
+    pub fn check(required: L, room: L) -> Result<(), Self> {
+        if let Ok(need) = L::Positive::try_from(required)
+            && required > room
+        {
+            return Err(Self {
+                required: need,
+                available: room,
+            });
+        }
+        Ok(())
+    }
+
+    pub const fn into_parts(self) -> (L::Positive, L) {
+        (self.required, self.available)
+    }
 }
 
 impl Error {
@@ -19,13 +38,6 @@ impl Error {
             required,
             available: room,
         }
-    }
-
-    pub fn check(required: usize, room: usize) -> Result<(), Self> {
-        if required <= room {
-            return Ok(());
-        }
-        Err(Self::short(required, room))
     }
 
     pub fn take_mut<'a, T>(bytes: &mut &'a mut [T], required: usize) -> Result<&'a mut [T], Self> {
@@ -44,12 +56,8 @@ impl Error {
             .ok_or_else(|| Self::short(N, room))
     }
 
-    fn short(required: usize, room: usize) -> Self {
+    pub(in crate::buffer::write) fn short(required: usize, room: usize) -> Self {
         Self::new(NonZero::<usize>::MIN.saturating_add(required - 1), room)
-    }
-
-    pub const fn into_parts(self) -> (NonZero<usize>, usize) {
-        (self.required, self.available)
     }
 
     pub fn shortfall<const N: usize>(self, groups: [usize; N]) -> Self {
@@ -76,13 +84,9 @@ impl Error {
     }
 }
 
-impl From<spans::Gap> for Error {
-    fn from(gap: spans::Gap) -> Self {
-        let (expected, actual) = gap.into_parts();
-        Self::new(
-            NonZero::<usize>::MIN.saturating_add(expected.get() as usize - 1),
-            actual as usize,
-        )
+impl From<Error<u32>> for Error {
+    fn from(gap: Error<u32>) -> Self {
+        Self::short(gap.required.get() as usize, gap.available as usize)
     }
 }
 
@@ -93,3 +97,6 @@ impl From<Infallible> for Error {
 }
 
 const _: () = assert!(size_of::<Error>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Error<u32>>() == size_of::<u64>());
+const _: () = assert!(size_of::<Option<Error<u32>>>() == size_of::<u64>());
+const _: () = assert!(size_of::<Result<(), Error<u32>>>() == size_of::<u64>());

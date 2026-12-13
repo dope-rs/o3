@@ -2,7 +2,8 @@ use std::mem;
 
 use assembly::total;
 
-use crate::{buffer::write::consume, depot::capacity, mem::rc};
+use crate::buffer::write::consume;
+use crate::mem::{credit, rc};
 
 pub mod assembly;
 pub mod queue;
@@ -16,9 +17,9 @@ pub mod scatter;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// No segment slot is available.
-    SegmentCapacity(capacity::Shortage),
+    SegmentCap(credit::Error),
     /// No multi-chain descriptor is available.
-    ChainCapacity(capacity::Shortage),
+    ChainCap(credit::Error),
     /// Segment cardinality exceeded the metadata index domain.
     Count(assembly::Overflow<Count>),
     /// Logical byte length exceeded the address domain.
@@ -61,7 +62,6 @@ pub struct Count(u32);
 impl Count {
     pub const EMPTY: Self = Self(0);
     pub const ONE: Self = Self(1);
-    pub const TWO: Self = Self(2);
 
     #[must_use]
     pub const fn new(count: u32) -> Self {
@@ -111,8 +111,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Iterator for Chunks<'a, I> {
 impl From<raw::Space> for Error {
     fn from(error: raw::Space) -> Self {
         match error {
-            raw::Space::Nodes(shortage) => Self::SegmentCapacity(shortage),
-            raw::Space::Descriptors(shortage) => Self::ChainCapacity(shortage),
+            raw::Space::Nodes(shortage) => Self::SegmentCap(shortage),
+            raw::Space::Descriptors(shortage) => Self::ChainCap(shortage),
         }
     }
 }

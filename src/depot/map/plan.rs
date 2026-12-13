@@ -48,12 +48,30 @@ impl Plan {
         self.capacity
     }
 
+    pub const fn counts<const N: usize, const MAX: u32>(
+        lanes: [bounded::raw::U32<0, MAX>; N],
+    ) -> Self {
+        const { assert!(N as u128 * MAX as u128 <= Self::MAX.get() as u128) }
+        let mut records = 0;
+        let mut rest = lanes.as_slice();
+        while let [head, tail @ ..] = rest {
+            records += head.get();
+            rest = tail;
+        }
+        Self {
+            capacity: capacity::Count::new(records),
+        }
+    }
+
+    pub(in crate::depot::map) const fn cells(self) -> usize {
+        (self.capacity.get() * 2).next_power_of_two()
+    }
+
     pub const fn buckets(self) -> usize {
-        let capacity = self.capacity.get();
-        if capacity == 0 {
+        if self.capacity.get() == 0 {
             0
         } else {
-            (capacity * 2).next_power_of_two()
+            self.cells()
         }
     }
 }

@@ -1,10 +1,7 @@
 use crate::{
     buffer::{self, segments, write::consume},
-    depot::{
-        arena::linked::{self, fifo::ends},
-        capacity,
-    },
-    mem::{self, Rejected},
+    depot::arena::linked::{self, fifo::ends},
+    mem::{self, Rejected, credit, slot},
 };
 use std::{
     convert::Infallible,
@@ -15,23 +12,89 @@ use std::{
 };
 
 mod chain;
+mod import;
 mod links;
 mod occupied;
 mod retire;
 mod state;
 use chain::{grow_converted, grow_inline, grow_pair, promote_inline};
+pub(in crate::buffer::segments::raw) use import::Import;
 use links::{
-    Multi, Place, Short, Single, append_input, append_links, append_one, clear, fresh, initial_pair, insert_node, insert_one,
-    move_owner, transfer, try_existing,
+    Multi, Place, Short, Single, absorb, append_links, append_one, clear, fresh, initial_pair,
+    insert_one, join_same, move_owner, publish, try_existing,
 };
-pub(super) use occupied::{Bound, Occupied};
-pub(super) use retire::Retirement;
-pub(super) use state::State;
+pub(in crate::buffer::segments::raw) use occupied::{Bound, Occupied};
+pub(in crate::buffer::segments::raw) use retire::Retirement;
+pub(in crate::buffer::segments::raw) use state::State;
+
+#[derive(Debug)]
+#[repr(transparent)]
+pub(super) struct Live(pub(super) NonZero<usize>);
+
+impl Live {
+    const SINGLE: NonZero<usize> = NonZero::<isize>::MIN.cast_unsigned();
+    const MULTI: usize = 1usize << (usize::BITS - 2);
+
+    const fn index(&self) -> linked::raw::Index {
+        linked::raw::Index::new(self.0.get() as u32)
+    }
+
+    pub(super) const fn decode(&self) -> Occupied {
+        let index = self.index();
+        if self.0.get() & Self::MULTI == 0 {
+            Occupied::Single(index)
+        } else {
+            Occupied::Multi(index)
+        }
+    }
+
+    /// # Safety
+    /// Immediately install the grant in the partition retaining its store.
+    pub(super) unsafe fn slot<T: super::Published>(
+        node: linked::raw::Live<T, &linked::raw::Store<T>>,
+    ) -> Self {
+        let index = unsafe { node.into_index() };
+        let tag = if T::ROW { Self::MULTI } else { 0 };
+        Self(Self::SINGLE | tag | index.raw() as usize)
+    }
+
+    /// # Safety
+    /// These exclusive ends own one initialized node in this partition.
+    pub(super) unsafe fn sole(links: ends::Exclusive<linked::raw::Index>) -> Self {
+        Self(Self::SINGLE | links.head_raw().raw() as usize)
+    }
+
+    pub(super) fn tail<L>(row: &super::Descriptor<L>) -> Self {
+        Self(Self::SINGLE | row.links.tail_raw().raw() as usize)
+    }
+
+    pub(super) fn suffix(prefix: &super::Prefix) -> Self {
+        Self(Self::SINGLE | prefix.successor().raw() as usize)
+    }
+}
+
+pub(in crate::buffer::segments::raw) unsafe fn join_plain<'d>(
+    target: &mut super::Held<super::Run<'d>>,
+    source: slot::Occupied<'_, super::Held<super::Run<'d>>>,
+) -> Result<(), segments::Error> {
+    let left = Bound::from(&*target);
+    let right = Bound::from(&*source);
+    let total = match left.totals().try_join(right.totals()) {
+        Ok(total) => total,
+        Err(error) => {
+            source.detach();
+            return Err(error.into());
+        }
+    };
+    let (left, right) = (left.state, right.state);
+    unsafe { join_same(target, &left, source, &right, total) }?;
+    Ok(())
+}
 
 pub struct Lane<'d, H: Deref<Target = segments::raw::Plain<'d>>, const IMPORT: bool = false> {
-    pub(super) root: H,
-    pub(super) live: Option<Live>,
-    pub(super) life: PhantomData<&'d ()>,
+    pub(in crate::buffer::segments::raw) root: H,
+    pub(in crate::buffer::segments::raw) live: Option<super::Live>,
+    pub(in crate::buffer::segments::raw) life: PhantomData<&'d ()>,
 }
 
 type Owned<'d> = mem::raw::Owner<segments::raw::Plain<'d>>;
@@ -40,32 +103,6 @@ const _: () = {
     assert!(size_of::<Lane<'static, &segments::raw::Plain<'static>>>() == 2 * size_of::<usize>());
     assert!(size_of::<Lane<'static, Owned<'static>, true>>() == 2 * size_of::<usize>());
 };
-
-#[derive(Debug)]
-#[repr(transparent)]
-pub(super) struct Live(NonZero<usize>);
-
-impl Live {
-    const SINGLE: NonZero<usize> = NonZero::<isize>::MIN.cast_unsigned();
-    const MULTI: usize = 1usize << (usize::BITS - 2);
-
-    pub(super) const fn decode(&self) -> Occupied {
-        let index = linked::raw::Index::new(self.0.get() as u32);
-        if self.0.get() & Self::MULTI == 0 {
-            Occupied::Single(index)
-        } else {
-            Occupied::Multi(index)
-        }
-    }
-
-    pub(super) fn single(index: linked::raw::Index) -> Self {
-        Self(Self::SINGLE | index.raw() as usize)
-    }
-
-    pub(super) fn multi(index: linked::raw::Index) -> Self {
-        Self(Self::single(index).0 | Self::MULTI)
-    }
-}
 
 impl<'p, 'd> Lane<'d, &'p segments::raw::Plain<'d>> {
     pub fn new(root: &'p segments::raw::Plain<'d>) -> Self {
@@ -109,7 +146,13 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>> Lane<'d, H> {
             if start == amount {
                 return Ok(None);
             }
-            unsafe { data.cut::<0>(start).discard() };
+            unsafe {
+                segments::raw::Cut::<0>::new(segments::raw::Proper {
+                    source: &mut data,
+                    amount: start,
+                })
+            }
+            .discard();
         }
         Ok(Some(data))
     }
@@ -120,12 +163,24 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>> Lane<'d, H, true> {
         &mut self,
         input: segments::raw::Data<'d, I, Infallible>,
     ) -> Result<(), Rejected<segments::raw::Data<'d, I, Infallible>, segments::Error>> {
-        let left = self.live.as_ref().map(Live::decode);
-        let mut input = ManuallyDrop::new(input);
-        match unsafe { append_input::<1, I>(&self.root, &mut self.live, left, &mut input) } {
-            Ok(()) => Ok(()),
-            Err(error) => Err(Rejected::new(ManuallyDrop::into_inner(input), error)),
-        }
+        let (state, cause) = match input.state {
+            State::Contiguous { owner, inline } => {
+                let Err(error) = self.lent().try_push(owner) else {
+                    return Ok(());
+                };
+                let (owner, cause) = error.into_parts();
+                (State::Contiguous { owner, inline }, cause)
+            }
+            State::Plain(held) => {
+                let Err(error) = occupied::import(self, held) else {
+                    return Ok(());
+                };
+                let (held, cause) = error.into_parts();
+                (State::Plain(held), cause)
+            }
+            State::Ranges { ranges, .. } | State::Ranged(_, ranges) => match ranges {},
+        };
+        Err(Rejected::new(segments::raw::Data { state }, cause))
     }
 }
 
@@ -149,17 +204,11 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>, const IMPORT: bool> Lane<'
     }
 
     pub fn len(&self) -> usize {
-        match self.bound() {
-            Some(bound) => bound.len().get(),
-            None => 0,
-        }
+        super::length(self.bound())
     }
 
     pub fn count(&self) -> segments::Count {
-        match self.bound() {
-            Some(bound) => bound.count(),
-            None => segments::Count::EMPTY,
-        }
+        super::counts(self.bound()).0
     }
 
     pub fn contiguous(&self) -> Option<&[u8]> {
@@ -177,10 +226,7 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>, const IMPORT: bool> Lane<'
     }
 
     pub fn chunks(&self) -> segments::raw::Cursor<'_, 'd, Infallible> {
-        match self.bound() {
-            Some(bound) => segments::raw::Cursor::plain(bound),
-            None => segments::raw::Cursor::empty(),
-        }
+        super::chunks(self.bound())
     }
 
     pub fn try_push(
@@ -194,6 +240,10 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>, const IMPORT: bool> Lane<'
         &mut self,
         owner: Option<segments::raw::Run<'d>>,
     ) -> Result<(), Rejected<segments::raw::Run<'d>, segments::Error>> {
+        let Some(owner) = owner else {
+            self.clear();
+            return Ok(());
+        };
         self.lent().try_replace(owner)
     }
 
@@ -216,9 +266,9 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>, const IMPORT: bool> Lane<'
     }
 }
 
-pub(super) struct Lent<'a, 'd> {
+pub(in crate::buffer::segments::raw) struct Lent<'a, 'd> {
     pool: &'a segments::raw::Plain<'d>,
-    live: &'a mut Option<Live>,
+    live: &'a mut Option<super::Live>,
 }
 
 const _: () = assert!(size_of::<Lent<'static, 'static>>() == 2 * size_of::<usize>());
@@ -228,48 +278,58 @@ impl<'d> Lent<'_, 'd> {
         self,
         owner: segments::raw::Run<'d>,
     ) -> Result<(), Rejected<segments::raw::Run<'d>, segments::Error>> {
-        let left = self.live.as_ref().map(Live::decode);
+        let Some(old) = self.live.as_ref().map(super::Live::decode) else {
+            let Some(node) = linked::raw::Vacant::try_new(&self.pool.nodes) else {
+                return Err(Rejected::new(
+                    owner,
+                    segments::Error::SegmentCap(credit::Error::ONE),
+                ));
+            };
+            *self.live = Some(unsafe { super::Live::slot(node.insert(owner)) });
+            return Ok(());
+        };
+        let added = segments::raw::Totals::from(&owner);
         let mut owner = ManuallyDrop::new(owner);
-        match unsafe { insert_node(self.pool, self.live, left, &mut owner) } {
-            Ok(()) => Ok(()),
-            Err(error) => Err(Rejected::new(ManuallyDrop::into_inner(owner), error)),
-        }
+        let value = unsafe { slot::raw::Guard::occupied(&mut *owner) };
+        let bound = Bound {
+            root: self.pool,
+            state: old,
+        };
+        let cause = match unsafe { append_one::<_, _, _, false>(bound, self.live, value, added) } {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(short)) => short.space.into(),
+            Err(error) => error.into(),
+        };
+        Err(Rejected::new(ManuallyDrop::into_inner(owner), cause))
     }
 
     fn try_replace(
         self,
-        owner: Option<segments::raw::Run<'d>>,
+        owner: segments::raw::Run<'d>,
     ) -> Result<(), Rejected<segments::raw::Run<'d>, segments::Error>> {
         let pool = self.pool;
-        let old = self.live.as_ref().map(Live::decode);
-        let Some(owner) = owner else {
-            if let Some(old) = old {
-                *self.live = None;
-                unsafe { old.clear(pool) };
-            }
-            return Ok(());
-        };
-        match old {
+        match self.live.as_ref().map(super::Live::decode) {
             None => return self.try_push(owner),
-            Some(Occupied::Single(index)) => unsafe { *pool.nodes.value_ptr(index) = owner },
+            Some(Occupied::Single(index)) => *super::Claim(&pool.nodes, index).borrow() = owner,
             Some(Occupied::Multi(index)) => {
-                let row = unsafe { linked::raw::Live::detached(&pool.rows, index) };
+                let row = super::Claim(&pool.rows, index).live();
                 let mut head = row.get().links.head_raw();
-                let tail = row.get().links.tail_raw();
+                let survivor = super::Live::tail(row.get());
+                let tail = survivor.index();
                 while head != tail {
-                    let node = unsafe { linked::raw::Live::detached(&pool.nodes, head) };
-                    head = unsafe { pool.nodes.next(head) };
-                    drop(node);
+                    let member = super::Claim(&pool.nodes, head);
+                    head = member.next();
+                    drop(member.live());
                 }
-                unsafe { *pool.nodes.value_ptr(tail) = owner };
-                *self.live = Some(Live::single(tail));
+                *super::Claim(&pool.nodes, tail).borrow() = owner;
+                *self.live = Some(survivor);
             }
         }
         Ok(())
     }
 
     fn pop(self) -> Option<segments::raw::Run<'d>> {
-        let old = self.live.as_ref().map(Live::decode)?;
+        let old = self.live.as_ref().map(super::Live::decode)?;
         let (live, pool) = (self.live, self.pool);
         let head = match old {
             Occupied::Single(index) => {
@@ -277,25 +337,29 @@ impl<'d> Lent<'_, 'd> {
                 index
             }
             Occupied::Multi(index) => {
-                let row = unsafe { &mut *pool.rows.value_ptr(index) };
+                let row = super::Claim(&pool.rows, index).borrow();
                 let head = row.links.head_raw();
                 if row.totals.nodes.get() == 2 {
-                    *live = Some(Live::single(row.links.tail_raw()));
-                    drop(unsafe { linked::raw::Live::detached(&pool.rows, index) });
+                    *live = Some(super::Live::tail(row));
+                    drop(super::Claim(&pool.rows, index).live());
                 } else {
-                    let owner = unsafe { pool.nodes.value(head) };
-                    unsafe {
-                        row.remove_front(
-                            pool.nodes.next(head),
+                    let mut member = super::Claim(&pool.nodes, head);
+                    let next = member.next();
+                    let owner = member.get_mut();
+                    let removed = unsafe {
+                        super::Suffix::new(row, next).removed(
+                            NonZero::<u32>::MIN,
                             owner.len().get(),
-                            buffer::Residency::resident(owner),
+                            buffer::Residency::resident(&*owner),
                         )
                     };
+                    removed.advance();
+                    return Some(member.take());
                 }
                 head
             }
         };
-        Some(unsafe { pool.nodes.take::<_, true>(head) })
+        Some(super::Claim(&pool.nodes, head).take())
     }
 }
 
@@ -303,151 +367,8 @@ impl<'d, H: Deref<Target = segments::raw::Plain<'d>>, const IMPORT: bool> Drop
     for Lane<'d, H, IMPORT>
 {
     fn drop(&mut self) {
-        if let Some(old) = &self.live {
-            unsafe { old.decode().clear(&*self.root) };
+        if let Some(bound) = self.bound() {
+            unsafe { bound.state.clear(bound.root) };
         }
     }
-}
-
-pub(super) trait Destination<'a, 'd: 'a> {
-    type Edge;
-    type Output;
-
-    fn pool(&self) -> &'a super::Plain<'d>;
-
-    fn left(&self) -> Option<&Bound<'a, super::Run<'d>>>;
-
-    fn hold(pool: &super::Plain<'d>) -> Result<Self::Edge, segments::Error>;
-
-    unsafe fn install(
-        self,
-        edge: Self::Edge,
-        incoming: ends::Exclusive<linked::raw::Index>,
-        total: super::Totals<()>,
-        row: Option<linked::raw::Index>,
-    ) -> Self::Output;
-}
-
-pub(super) struct Existing<'a, 'd> {
-    key: &'a mut Live,
-    old: Bound<'a, super::Run<'d>>,
-}
-
-impl<'a, 'd> From<&'a mut super::Held<super::Run<'d>>> for Existing<'a, 'd> {
-    fn from(held: &'a mut super::Held<super::Run<'d>>) -> Self {
-        let old = Bound {
-            root: &*held.root,
-            state: held.key.decode(),
-        };
-        Self {
-            key: &mut held.key,
-            old,
-        }
-    }
-}
-
-impl<'a, 'd: 'a> Destination<'a, 'd> for Existing<'a, 'd> {
-    type Edge = ();
-    type Output = ();
-
-    fn pool(&self) -> &'a super::Plain<'d> {
-        self.old.root
-    }
-
-    fn left(&self) -> Option<&Bound<'a, super::Run<'d>>> {
-        Some(&self.old)
-    }
-
-    fn hold(_: &super::Plain<'d>) -> Result<(), segments::Error> {
-        Ok(())
-    }
-
-    unsafe fn install(
-        self,
-        (): (),
-        incoming: ends::Exclusive<linked::raw::Index>,
-        total: super::Totals<()>,
-        row: Option<linked::raw::Index>,
-    ) {
-        let Bound { root, state } = self.old;
-        unsafe { links::append_links::<_, _, false>(root, self.key, &state, incoming, total, row) }
-    }
-}
-
-pub(super) struct Fresh<'a, 'd>(pub(super) &'a super::Plain<'d>);
-
-impl<'a, 'd: 'a> Destination<'a, 'd> for Fresh<'a, 'd> {
-    type Edge = mem::raw::Owner<super::Plain<'d>>;
-    type Output = (Self::Edge, Live);
-
-    fn pool(&self) -> &'a super::Plain<'d> {
-        self.0
-    }
-
-    fn left(&self) -> Option<&Bound<'a, super::Run<'d>>> {
-        None
-    }
-
-    fn hold(pool: &super::Plain<'d>) -> Result<Self::Edge, segments::Error> {
-        pool.try_hold().map_err(segments::Error::Retain)
-    }
-
-    unsafe fn install(
-        self,
-        edge: Self::Edge,
-        incoming: ends::Exclusive<linked::raw::Index>,
-        total: super::Totals<()>,
-        row: Option<linked::raw::Index>,
-    ) -> Self::Output {
-        (edge, unsafe { links::fresh(self.0, incoming, total, row) })
-    }
-}
-
-/// # Safety
-/// The occupied source and sole keys match distinct roots. A supplied prefix is proper.
-pub(super) unsafe fn try_move<'a, 'd: 'a, D: Destination<'a, 'd>>(
-    target: D,
-    origin: &mut super::Held<super::Run<'d>>,
-    prefix: Option<NonZero<usize>>,
-) -> Result<D::Output, segments::Error> {
-    let pool = target.pool();
-    let left = target.left();
-    let row = left.and_then(|left| left.state.row());
-    let right = Bound {
-        root: &*origin.root,
-        state: origin.key.decode(),
-    };
-    let (input, source) = (right.root, &mut origin.key);
-    let (edge, incoming, total) = match prefix {
-        None => {
-            let added = right.totals();
-            let total = match left {
-                None => added,
-                Some(left) => left.totals().try_join(added)?,
-            };
-            let nodes = capacity::Count::new(added.nodes.get());
-            pool.admit(nodes, row.is_none() && total.nodes.get() > 1)?;
-            let edge = D::hold(pool)?;
-            let moved =
-                unsafe { links::transfer::<_, _, _, _, 1>(pool, input, &right.state, nodes, row) };
-            (edge, moved, total)
-        }
-        Some(amount) => {
-            let (selected, []) = unsafe { super::Selection::new::<0>(right, amount) };
-            let cut = selected.boundary.map(super::Boundary::retain).transpose()?;
-            let total = match left {
-                None => selected.prefix.total,
-                Some(left) => left.totals().try_join(selected.prefix.total)?,
-            };
-            pool.admit(
-                capacity::Count::new(selected.prefix.total.nodes.get()),
-                row.is_none() && total.nodes.get() > 1,
-            )?;
-            let edge = D::hold(pool)?;
-            let split = unsafe { super::Split::insert(cut, pool) };
-            let moved = unsafe { selected.prefix.transfer(input, source, pool, split) };
-            (edge, moved, total)
-        }
-    };
-    Ok(unsafe { target.install(edge, incoming, total, row) })
 }

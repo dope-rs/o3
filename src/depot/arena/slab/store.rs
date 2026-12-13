@@ -1,9 +1,7 @@
-use crate::{
-    depot::{
-        arena::slab::{self, Plane, Vacancy, entries, key, key::cycle},
-        capacity,
-        queue::links,
-    },
+use crate::depot::{
+    arena::slab::{self, Plane, Vacancy, entries, key, key::cycle},
+    capacity,
+    queue::links,
 };
 use std::marker;
 
@@ -31,16 +29,18 @@ where
     cycle::Mode<RECYCLE>: cycle::Policy,
 {
     pub fn lodged(&self, index: u32) -> Option<slab::Lodged<&T, &T, L>> {
-        Some(match slab::raw::Parked::<T, Tag, MAX, _, N>::seen(&self.core, index)? {
-            (live, None) => slab::Lodged::Occupied(live.read()),
-            (live, Some(mark)) => slab::Lodged::Parked(live.read(), mark),
+        let (live, mark) = slab::raw::Parked::<T, Tag, MAX, _, N>::seen(&self.core, index)?;
+        let value = live.read();
+        Some(match mark {
+            None => slab::Lodged::Occupied(value),
+            Some(mark) => slab::Lodged::Parked(value, mark),
         })
     }
 
     /// Borrows the current value at a physical slot through the owner's shared loan.
     /// Checks occupancy without matching a generation.
     pub fn value_at(&self, index: u32) -> Option<&T> {
-        slab::raw::Position::<T, MAX, _, N>::value_at(self, index)
+        slab::raw::Slots::value_at(self, index)
     }
 }
 
@@ -94,7 +94,7 @@ impl<T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PARTITI
 
     /// Borrows occupied values in physical slot order from this exact shared owner.
     pub fn values(&self) -> impl Iterator<Item = &T> {
-        slab::raw::Position::values(self)
+        slab::raw::Slots::values(self)
     }
 
     pub fn try_position(
@@ -128,6 +128,6 @@ impl<'a, T, Tag, const MAX: u32> Store<T, Tag, MAX, 1, entries::Interior> {
         parts: key::Parts<MAX>,
     ) -> Option<slab::raw::Occupied<'a, T, Tag, MAX, entries::Interior>> {
         let entry = slab::raw::Position::key(&self.core, parts)?;
-        Some(slab::raw::Occupied::new(entry.take()))
+        Some(slab::raw::Occupied::new(entry))
     }
 }

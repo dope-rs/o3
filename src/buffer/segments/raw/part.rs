@@ -1,18 +1,13 @@
-use crate::{
-    alloc, base,
-    buffer::{self, hold::Charge, resident, segments::ranges, storage},
-    depot::arena::linked,
-};
+use crate::buffer::{self, hold::Charge, segments::ranges, storage};
 use std::{
-    mem::{forget, take},
+    mem::{MaybeUninit, forget},
     num::NonZero,
-    ptr,
 };
 
 #[derive(Debug)]
 pub enum Part<'d, R: Copy = ()> {
     Contiguous(super::Run<'d>),
-    Ranges(ranges::raw::Owned<'d>, R),
+    Ranges(ranges::Owned<'d>, R),
 }
 
 impl<'d> From<super::Run<'d>> for Part<'d> {
@@ -40,195 +35,124 @@ impl<R: Copy> super::Measure for Part<'_, R> {
 }
 
 impl<R: Copy> Part<'_, R> {
-    pub(super) fn first(&self) -> &[u8] {
+    pub(in crate::buffer::segments::raw) fn first(&self) -> storage::NonEmpty<&[u8]> {
         match self {
-            Self::Contiguous(owner) => owner.as_ref(),
-            Self::Ranges(owner, _) => owner.first(),
+            Self::Contiguous(owner) => storage::NonEmpty::from_run(owner),
+            Self::Ranges(owner, _) => storage::NonEmpty::from_range(owner),
         }
     }
 }
 
-impl<'d> From<ranges::raw::Owned<'d>> for Part<'d> {
-    fn from(owner: ranges::raw::Owned<'d>) -> Self {
+impl<'d> From<ranges::Owned<'d>> for Part<'d> {
+    fn from(owner: ranges::Owned<'d>) -> Self {
         Self::Ranges(owner, ())
     }
 }
 
-pub(super) enum Group<'a, 'd, R: Copy = ()> {
-    Contiguous(&'a super::Run<'d>),
-    Ranges(&'a ranges::raw::Owned<'d>, R),
-}
-
-impl<'a, 'd> From<&'a Part<'d>> for Group<'a, 'd> {
-    fn from(part: &'a Part<'d>) -> Self {
-        match part {
-            Part::Contiguous(owner) => Self::Contiguous(owner),
-            Part::Ranges(owner, _) => Self::Ranges(owner, ()),
-        }
+pub(super) fn charge(owner: &impl super::Measure, total: &mut Charge) {
+    let resident = owner.resident();
+    if resident != 0 {
+        add_charge(total, owner.extent().0.get(), resident, 1);
     }
 }
 
-impl<'a, 'd> From<&'a super::Run<'d>> for Group<'a, 'd> {
-    fn from(owner: &'a super::Run<'d>) -> Self {
-        Self::Contiguous(owner)
-    }
-}
-
-impl<R: Copy> Group<'_, '_, R> {
-    pub(super) fn extent(self) -> (usize, usize) {
-        match self {
-            Self::Contiguous(owner) => (owner.len().get(), buffer::Residency::resident(owner)),
-            Self::Ranges(owner, _) => (owner.len.get(), buffer::Residency::resident(owner)),
-        }
-    }
-
-    pub(super) fn charge(self, total: &mut Charge) {
-        let (logical, resident) = self.extent();
-        if resident != 0 {
-            add_charge(total, logical, resident, 1);
-        }
-    }
-}
-
-pub(super) fn add_charge(total: &mut Charge, logical: usize, resident: usize, owners: usize) {
-    total.logical_bytes += logical;
-    total.resident_bytes += resident;
+pub(in crate::buffer::segments::raw) fn add_charge(
+    total: &mut Charge,
+    logical: usize,
+    resident: usize,
+    owners: usize,
+) {
+    total.logical += logical;
+    total.resident += resident;
     total.owners += owners;
 }
 
-fn reclaim<'d, T>(mut nodes: linked::raw::Drain<'_, T>, total: &mut Charge)
-where
-    for<'a> Group<'a, 'd>: From<&'a T>,
-{
-    for node in nodes.by_ref() {
-        Group::from(node.get()).charge(total);
+pub(super) fn charge_key<'a, T: super::Measure, L>(
+    held: &super::Held<T, L>,
+    out: &'a mut MaybeUninit<Charge>,
+) -> &'a mut Charge {
+    let total = out.write(Charge::default());
+    for owner in held.nodes() {
+        charge(owner, total);
     }
-    forget(nodes);
+    total
 }
 
-pub(super) fn charge_key<'d, T, L>(held: &super::Held<T, L>, total: &mut Charge)
-where
-    for<'a> Group<'a, 'd>: From<&'a T>,
-{
-    let nodes = unsafe { linked::Iter::new(&held.root.nodes, super::Bound::from(held).head()) };
-    for owner in nodes {
-        Group::from(owner).charge(total);
-    }
-}
-
-pub(super) unsafe fn release_key<'d, T, L>(held: &mut super::Held<T, L>, total: &mut Charge)
-where
-    for<'a> Group<'a, 'd>: From<&'a T>,
-{
-    let super::Held { root, key } = held;
-    let input: &super::Header<T, L> = root;
+pub(super) fn release_key<T: super::Measure, L>(held: super::Held<T, L>, total: &mut Charge) {
+    let (root, key) = held.into_parts();
+    let input = &*root;
     match key.decode() {
-        super::Occupied::Single(index) => reclaim(
-            unsafe { linked::raw::Drain::new(&input.nodes, index) },
-            total,
-        ),
+        super::Occupied::Single(index) => {
+            let node = super::Claim(&input.nodes, index).live();
+            charge(node.get(), total);
+        }
         super::Occupied::Multi(index) => {
-            let row = unsafe { linked::raw::Live::detached(&input.rows, index) };
-            reclaim(
-                unsafe { linked::raw::Drain::new(&input.nodes, row.get().links.head_raw()) },
-                total,
-            );
-            drop(row);
+            let row = super::Claim(&input.rows, index).live();
+            let mut nodes = super::Detached(&input.nodes, row.get().links.head_raw()).drain();
+            for node in nodes.by_ref() {
+                charge(node.get(), total);
+            }
+            forget(nodes);
         }
     }
-    unsafe { ptr::drop_in_place(root) };
 }
 
 impl<'d, R: Copy> Part<'d, R> {
     pub fn next<I: Copy>(input: &mut Option<super::Data<'d, I, R>>) -> Option<Part<'d, R>> {
-        let source = ptr::from_mut(input);
-        let input = input.as_mut()?;
-        let part = match &mut input.state {
-            super::State::Contiguous { owner, .. } => Part::Contiguous(unsafe { ptr::read(owner) }),
-            super::State::Ranges { owner, ranges } => {
-                Part::Ranges(unsafe { ptr::read(owner) }, *ranges)
-            }
+        Some(match input.take()?.state {
+            super::State::Contiguous { owner, .. } => Part::Contiguous(owner),
+            super::State::Ranges { owner, ranges } => Part::Ranges(owner, ranges),
             super::State::Plain(held) => {
-                return Some(Part::Contiguous(unsafe { take_node(source, held) }));
+                let (owner, tail) = unsafe { take_node(held) };
+                *input = tail.map(|held| super::Data {
+                    state: super::State::Plain(held),
+                });
+                Part::Contiguous(owner)
             }
             super::State::Ranged(held, ranges) => {
-                let proof = *ranges;
-                return Some(match unsafe { take_node(source, held) } {
-                    Part::Contiguous(owner) => Part::Contiguous(owner),
-                    Part::Ranges(owner, ()) => Part::Ranges(owner, proof),
+                let (part, tail) = unsafe { take_node(held) };
+                *input = tail.map(|held| super::Data {
+                    state: super::State::Ranged(held, ranges),
                 });
+                match part {
+                    Part::Contiguous(owner) => Part::Contiguous(owner),
+                    Part::Ranges(owner, ()) => Part::Ranges(owner, ranges),
+                }
             }
-        };
-        unsafe { ptr::write(source, None) };
-        Some(part)
+        })
     }
 }
 
 /// # Safety
 /// The source owns this nonempty key and root. The last node consumes both fields.
-unsafe fn take_node<'d, T, L: super::Logical>(
-    source: *mut Option<super::Data<'d, impl Copy, impl Copy>>,
-    held: *mut super::Held<T, L>,
-) -> T
-where
-    for<'a> Group<'a, 'd>: From<&'a T>,
-{
-    let root = unsafe { &raw const (*held).root };
-    let key = unsafe { &raw mut (*held).key };
-    let pool: &super::Header<T, L> = unsafe { &*root };
-    match unsafe { (*key).decode() } {
+unsafe fn take_node<T: super::Measure, L: super::Logical>(
+    mut held: super::Held<T, L>,
+) -> (T, Option<super::Held<T, L>>) {
+    let pool = &*held.root;
+    match held.key.decode() {
         super::Occupied::Single(index) => {
-            let owner = unsafe { pool.nodes.take::<_, true>(index) };
-            let original = unsafe { ptr::read(root) };
-            unsafe { ptr::write(source, None) };
-            drop(original);
-            owner
+            let owner = super::Claim(&pool.nodes, index).take();
+            drop(held.into_parts());
+            (owner, None)
         }
         super::Occupied::Multi(index) => {
-            let row = unsafe { &mut *pool.rows.value_ptr(index) };
+            let row = super::Claim(&pool.rows, index).borrow();
             let head = row.links.head_raw();
-            let next = unsafe { pool.nodes.next(head) };
-            let owner = unsafe { pool.nodes.take::<_, true>(head) };
-            if row.totals.nodes.get() == 2 {
-                drop(unsafe { linked::raw::Live::detached(&pool.rows, index) });
-                unsafe { *key = super::Live::single(next) };
+            let member = super::Claim(&pool.nodes, head);
+            let owner = if let Some(next) = member.successor(row) {
+                let owner = member.take();
+                let (len, count) = owner.extent();
+                unsafe {
+                    super::Suffix::new(row, next).removed(count, len.get(), owner.resident())
+                }
+                .advance();
+                owner
             } else {
-                let (count, len, resident) = match Group::from(&owner) {
-                    Group::Contiguous(owner) => (
-                        NonZero::<u32>::MIN,
-                        owner.len(),
-                        buffer::Residency::resident(owner),
-                    ),
-                    Group::Ranges(owner, ()) => {
-                        (owner.count(), owner.len, buffer::Residency::resident(owner))
-                    }
-                };
-                row.totals.logical = unsafe { row.totals.logical.remaining(count) };
-                unsafe { row.remove_front(next, len.get(), resident) };
-            }
-            owner
+                held.key = super::Live::tail(row);
+                drop(super::Claim(&pool.rows, index).live());
+                member.take()
+            };
+            (owner, Some(held))
         }
-    }
-}
-
-impl<'d> Part<'d> {
-    pub(super) unsafe fn freeze<'a, N: buffer::raw::Length>(
-        page: &mut storage::Owned,
-        spans: &'a [(N, N)],
-        logical: NonZero<u32>,
-    ) -> Result<super::Frozen<'a, 'd, N>, alloc::Error> {
-        Ok(if logical.get() == 1 {
-            // SAFETY: the Set admitted this sole nonempty range.
-            let &(start, end) = unsafe { &*spans.as_ptr() };
-            let mut owner = storage::Shared::<resident::State<'_>>::from(take(page).freeze());
-            buffer::raw::Store::project(unsafe {
-                buffer::raw::Input::from_parts(&mut owner, start.into_usize()..end.into_usize())
-            });
-            base::Either::Left(unsafe { storage::raw::present(owner) })
-        } else {
-            let owner = ranges::raw::Header::try_freeze(page)?;
-            // SAFETY: freezing preserves this Set's origin and every admitted range.
-            base::Either::Right(unsafe { buffer::raw::Input::from_parts(owner, spans) })
-        })
     }
 }

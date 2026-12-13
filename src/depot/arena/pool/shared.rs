@@ -44,6 +44,8 @@ const _: () = {
         mem::size_of::<Option<pool::raw::Unique<'static, Resident<()>, Initialized>>>()
             == mem::size_of::<usize>()
     );
+    assert!(mem::size_of::<pool::raw::Detached<()>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<pool::raw::Detached<()>>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<pool::raw::Shared<'static, ()>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Option<pool::raw::Shared<'static, ()>>>() == mem::size_of::<usize>());
     assert!(

@@ -1,4 +1,7 @@
-use crate::depot::capacity;
+use crate::depot::{
+    capacity,
+    queue::{group, tagged::shape},
+};
 
 /// A requested count outside this tagged-lane index domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,14 +34,13 @@ impl<const LANES: usize> Count<LANES> {
     pub const fn get(self) -> usize {
         self.0.get()
     }
-}
 
-// SAFETY: every copy retains the immutable count and its original tagged-lane bound.
-unsafe impl<const LANES: usize> crate::depot::raw::Count for Count<LANES> {
-    const MAX: u32 = u32::MAX.saturating_sub(LANES.saturating_sub(1) as u32);
-
-    fn count(self) -> capacity::Count {
+    pub(in crate::depot::queue) const fn count(self) -> capacity::Count {
         self.0
+    }
+
+    pub(super) fn of<V>(entries: &group::Entries<V, LANES>) -> Self {
+        Self(entries.capacity())
     }
 }
 
@@ -55,11 +57,10 @@ impl<const LANES: usize> TryFrom<capacity::Count> for Count<LANES> {
     type Error = Error<LANES>;
 
     fn try_from(count: capacity::Count) -> Result<Self, Self::Error> {
-        let value = count.get();
-        if LANES > u8::MAX as usize
-            || u64::from(count.raw()) + LANES as u64 > u64::from(u32::MAX) + 1
-        {
-            return Err(Self::Error::Tagged { requested: value });
+        if LANES > u8::MAX as usize || !shape::fits(count.raw(), LANES as u32) {
+            return Err(Self::Error::Tagged {
+                requested: count.get(),
+            });
         }
         Ok(Self(count))
     }

@@ -9,6 +9,14 @@ pub struct Error {
 }
 
 impl Error {
+    pub(in crate::buffer) fn check(range: &ops::Range<usize>, len: usize) -> Result<(), Self> {
+        if range.start <= range.end && range.end <= len {
+            Ok(())
+        } else {
+            Err(Self::new(range.clone(), len))
+        }
+    }
+
     pub const fn new(range: ops::Range<usize>, len: usize) -> Self {
         Self {
             start: range.start,

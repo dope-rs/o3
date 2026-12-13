@@ -22,10 +22,6 @@ impl<'id> Range<'id> {
 }
 
 impl Range<'_> {
-    pub(in crate::buffer) fn into_inner(self) -> ops::Range<usize> {
-        self.bounds
-    }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

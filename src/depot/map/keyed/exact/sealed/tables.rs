@@ -9,11 +9,12 @@ use crate::{
     alloc::{self, array},
     base::marker::ThreadBound,
     depot::{
-        capacity, index,
+        self, capacity, index,
         map::{
             Entry, Plan,
             keyed::exact::{Index, Refusal, phase},
         },
+        queue::links,
     },
 };
 
@@ -37,16 +38,29 @@ pub struct Table<K, V, H = ()> {
     pair: PhantomData<(K, V, ThreadBound)>,
 }
 
-pub struct Seat<'a, K, V, H, P> {
+pub struct Slot<'a, K, V, H, P> {
     root: &'a Table<K, V, H>,
-    row: &'a Row<K, V>,
+    index: usize,
     key: K,
     phase: PhantomData<P>,
 }
 
-type Occupied<'a, K, V, H> = Seat<'a, K, V, H, phase::Occupied>;
+impl<'a, K, V, H, P> Slot<'a, K, V, H, P> {
+    fn new(root: &'a Table<K, V, H>, index: usize, key: K) -> Self {
+        Self {
+            root,
+            index,
+            key,
+            phase: PhantomData,
+        }
+    }
+}
 
-type Vacant<'a, K, V, H> = Seat<'a, K, V, H, phase::Vacant>;
+type Occupied<'a, K, V, H> = Slot<'a, K, V, H, phase::Occupied>;
+
+type Vacant<'a, K, V, H> = Slot<'a, K, V, H, phase::Vacant>;
+
+struct Written<S>(S);
 
 pub struct Peer<'a, K, V> {
     row: &'a Row<K, V>,
@@ -62,12 +76,6 @@ impl<K> Stored<K> {
 
     pub const fn index(self) -> usize {
         self.index
-    }
-}
-
-impl<K: crate::depot::raw::Key<Raw = u64>> Stored<K> {
-    pub(in crate::depot::map::keyed::exact) fn raw(self) -> index::Stored<K> {
-        unsafe { index::Stored::new(self.word.get()) }
     }
 }
 
@@ -112,10 +120,10 @@ impl<K: Index, V> Row<K, V> {
         }
     }
 
-    pub(in crate::depot::map::keyed::exact) unsafe fn peer(
-        rows: &[Self],
-        index: usize,
+    pub fn peer(
+        live: depot::raw::Proof<(&[Self], usize), index::Initialized<phase::Occupied>>,
     ) -> Peer<'_, K, V> {
+        let (rows, index) = live.into_inner();
         Peer {
             row: unsafe { rows.get_unchecked(index) },
             index,
@@ -178,28 +186,24 @@ impl<K: Index, V, H> Table<K, V, H> {
         &mut self.head
     }
 
-    pub fn at(&mut self, index: usize) -> Option<Occupied<'_, K, V, H>> {
+    pub fn scan(&mut self, indices: impl Iterator<Item = usize>) -> Option<Occupied<'_, K, V, H>> {
         let root = &*self;
-        let row = root.rows.get(index)?;
-        let key = K::key(row.stored(index)?);
-        Some(Seat {
-            root,
-            row,
-            key,
-            phase: PhantomData,
-        })
+        for index in indices {
+            if let Some(row) = root.rows.get(index)
+                && let Some(word) = row.stored(index)
+            {
+                return Some(Slot::new(root, index, K::key(word)));
+            }
+        }
+        None
     }
 
     pub fn occupied(&mut self, key: K) -> Option<Occupied<'_, K, V, H>> {
         let root = &*self;
-        let row = root.rows.get(key.index())?;
+        let index = key.index();
+        let row = root.rows.get(index)?;
         if row.word.get() == key.word().get() {
-            Some(Seat {
-                root,
-                row,
-                key,
-                phase: PhantomData,
-            })
+            Some(Slot::new(root, index, key))
         } else {
             None
         }
@@ -220,40 +224,31 @@ impl<K: Index, V, H> Table<K, V, H> {
             let limit = rows.len();
             return Err(Refusal::Outside { key, index, limit });
         };
-        if row.word.get() == key.word().get() {
-            return Ok(Entry::Occupied(Seat {
-                root,
-                row,
+        let stored = row.stored(index);
+        let wanted = key.word();
+        match stored {
+            Some(word) if word.get() == wanted => Ok(Entry::Occupied(Slot::new(root, index, key))),
+            None => Ok(Entry::Vacant(Slot::new(root, index, key))),
+            Some(word) => Err(Refusal::Held {
                 key,
-                phase: PhantomData,
-            }));
-        }
-        match row.stored(index) {
-            None => Ok(Entry::Vacant(Seat {
-                root,
-                row,
-                key,
-                phase: PhantomData,
-            })),
-            Some(stored) => Err(Refusal::Held {
-                key,
-                stored: K::key(stored),
+                stored: K::key(word),
             }),
         }
     }
 
-    pub(in crate::depot::map::keyed::exact) unsafe fn adopt(
-        &mut self,
-        index: usize,
+    pub(in crate::depot) fn resume(
+        live: depot::raw::Proof<(&mut Self, usize, K), index::Initialized<phase::Occupied>>,
     ) -> Occupied<'_, K, V, H> {
-        let root = &*self;
-        let peer = unsafe { Row::peer(&root.rows, index) };
-        Seat {
-            root,
-            row: peer.row,
-            key: peer.key(),
-            phase: PhantomData,
-        }
+        let (root, index, key) = live.into_inner();
+        Slot::new(root, index, key)
+    }
+
+    pub fn adopt(
+        live: depot::raw::Proof<(&mut Self, usize), index::Initialized<phase::Occupied>>,
+    ) -> Occupied<'_, K, V, H> {
+        let (root, index) = live.into_inner();
+        let peer = Row::peer(unsafe { depot::raw::Proof::initialized((&root.rows, index)) });
+        Slot::new(root, index, peer.key())
     }
 }
 
@@ -271,7 +266,15 @@ impl<K: Index, V> Peer<'_, K, V> {
     }
 }
 
-impl<'a, K: Index, V, H, P> Seat<'a, K, V, H, P> {
+impl<'a, K: Index, V, H, P> Slot<'a, K, V, H, P> {
+    const fn row(&self) -> &Row<K, V> {
+        unsafe { &*self.root.rows.as_ptr().add(self.index) }
+    }
+
+    pub(in crate::depot) const fn position(&self) -> links::Index {
+        unsafe { links::Index::new_usize(self.index) }
+    }
+
     pub const fn key(&self) -> K {
         self.key
     }
@@ -281,11 +284,11 @@ impl<'a, K: Index, V, H, P> Seat<'a, K, V, H, P> {
     }
 
     pub const fn as_ptr(&self) -> *mut V {
-        self.row.value.get().cast()
+        self.row().value.get().cast()
     }
 }
 
-impl<'a, K: Index, V, H> Seat<'a, K, V, H, phase::Occupied> {
+impl<'a, K: Index, V, H> Slot<'a, K, V, H, phase::Occupied> {
     pub const fn get(&self) -> &V {
         unsafe { &*self.as_ptr() }
     }
@@ -306,36 +309,32 @@ impl<'a, K: Index, V, H> Seat<'a, K, V, H, phase::Occupied> {
 
     pub fn into_uninit(self) -> Vacant<'a, K, V, H> {
         let len = self.root.rows.state();
-        self.row.word.set(0);
+        self.row().word.set(0);
         len.set(len.get() - 1);
-        Seat {
-            root: self.root,
-            row: self.row,
-            key: self.key,
-            phase: PhantomData,
-        }
+        Slot::new(self.root, self.index, self.key)
     }
 }
 
-impl<'a, K: Index, V, H> Seat<'a, K, V, H, phase::Vacant> {
+impl<'a, K: Index, V, H> Slot<'a, K, V, H, phase::Vacant> {
     pub const fn get_mut(&mut self) -> &mut MaybeUninit<V> {
-        unsafe { &mut *self.row.value.get() }
+        unsafe { &mut *self.row().value.get() }
     }
 
     pub fn insert(mut self, value: V) -> Occupied<'a, K, V, H> {
         self.get_mut().write(value);
-        unsafe { self.publish() }
+        Self::publish(Written(self))
     }
 
-    pub(in crate::depot::map::keyed::exact) unsafe fn publish(self) -> Occupied<'a, K, V, H> {
-        let len = self.root.rows.state();
-        self.row.word.set(self.key.word().get());
+    pub fn assume_init(
+        slot: depot::raw::Proof<Self, index::Initialized<()>>,
+    ) -> Occupied<'a, K, V, H> {
+        Self::publish(Written(slot.into_inner()))
+    }
+
+    fn publish(Written(slot): Written<Self>) -> Occupied<'a, K, V, H> {
+        let len = slot.root.rows.state();
+        slot.row().word.set(slot.key.word().get());
         len.set(len.get() + 1);
-        Seat {
-            root: self.root,
-            row: self.row,
-            key: self.key,
-            phase: PhantomData,
-        }
+        Slot::new(slot.root, slot.index, slot.key)
     }
 }

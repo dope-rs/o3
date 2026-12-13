@@ -1,5 +1,10 @@
 use std::marker;
 
+use crate::depot::{
+    arena::slab::{self, key::Handle},
+    map::keyed::exact,
+};
+
 /// A raw identity proven emitted by a live key in this exact key domain.
 #[repr(transparent)]
 pub struct Stored<K: crate::depot::raw::Key> {
@@ -9,17 +14,28 @@ pub struct Stored<K: crate::depot::raw::Key> {
 
 type KeyDomain<K> = marker::PhantomData<(K, fn(K) -> K)>;
 
-impl<K: crate::depot::raw::Key> Stored<K> {
-    /// # Safety
-    /// `raw` must equal [`K::into_raw`] for a live key in this exact `K` domain.
-    pub(in crate::depot) const unsafe fn new(raw: K::Raw) -> Self {
+impl<Tag, const MAX: u32> Stored<Handle<Tag, MAX>> {
+    pub(in crate::depot) const fn exact(word: exact::Stored<Handle<Tag, MAX>>) -> Self {
         Self {
-            raw,
+            raw: word.get().get(),
             marker: marker::PhantomData,
         }
     }
+}
 
+impl<K: crate::depot::raw::Key> Stored<K> {
     pub fn into_raw(self) -> K::Raw {
         self.raw
+    }
+}
+
+impl<I: Copy + Eq, D: Copy + Eq> From<exact::Stored<slab::raw::Packed<I, D>>>
+    for Stored<slab::raw::Packed<I, D>>
+{
+    fn from(word: exact::Stored<slab::raw::Packed<I, D>>) -> Self {
+        Self {
+            raw: word.get().get(),
+            marker: marker::PhantomData,
+        }
     }
 }

@@ -11,7 +11,8 @@ use crate::{
 };
 
 mod sealed;
-use sealed::order::Order;
+pub use sealed::packed::{Head, Membership, Packed, Ticket};
+use sealed::slots::Order;
 pub use sealed::slots::{Entry, Idle, Occupied, Ready, State, Vacant};
 
 type Physical<S, Tag, const MAX: u32> =

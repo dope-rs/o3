@@ -3,6 +3,7 @@ use std::{mem, num::NonZero};
 use crate::base::marker::ThreadBound;
 
 pub mod bounded;
+pub mod raw;
 pub(crate) mod sealed;
 
 /// A closed non-wrapping logical generation; `None` permanently exhausts identity.

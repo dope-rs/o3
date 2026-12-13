@@ -1,35 +1,17 @@
-use std::{mem::MaybeUninit, num::NonZero, ptr::NonNull, slice::from_raw_parts_mut};
+use std::{mem::MaybeUninit, num::NonZero, slice::from_raw_parts_mut};
 
-use crate::buffer::{
-    self,
-    pool::{self, owners, state},
-    resident, storage, write,
+use crate::{
+    base::{Zero, num::bounded},
+    buffer::{
+        self,
+        bytes::bounded::{MAX, Value},
+        pool::{self, owners, state},
+        resident, storage,
+        storage::sealed,
+        write::{self, edit},
+    },
+    mem::{Lease, Rejected, Return, credit, lease::Open},
 };
-
-// SAFETY: Plain pool allocations contain no resident account table.
-unsafe impl buffer::raw::Backing for owners::Plain {}
-
-// SAFETY: Fixed admission binds both dimensions to this plain allocation.
-unsafe impl<const SLOTS: usize, const CAPACITY: usize> buffer::raw::Backing
-    for owners::Plain<pool::Fixed<SLOTS, CAPACITY>>
-{
-    const SLOTS: Option<u32> = Some(SLOTS as u32);
-    const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
-}
-
-// SAFETY: Width admission binds this capacity to every plain allocation it issues.
-unsafe impl<const CAPACITY: usize> buffer::raw::Backing for owners::Plain<pool::Width<CAPACITY>> {
-    const CAPACITY: Option<NonZero<u32>> = NonZero::new(CAPACITY as u32);
-}
-// SAFETY: Resident preserves the lifetime-bound form of an accounted pool.
-unsafe impl buffer::raw::Backing for owners::Resident<'_> {
-    const COUNTED: bool = true;
-
-    unsafe fn release<S>(core: owners::raw::Ptr<Self, S>) {
-        // SAFETY: the terminal edge transfers the allocation and its resident debit together.
-        unsafe { owners::Accounts::release(core) };
-    }
-}
 
 /// # Safety
 /// The nonnull initialized prefix stays immutable during shared access and satisfies all slice rules.
@@ -45,21 +27,24 @@ pub(in crate::buffer) unsafe trait Prefix {
         let (pointer, end) = self.prefix();
         let start = self.start();
         // SAFETY: the backend retains this exact initialized prefix for this borrow.
-        unsafe { buffer::raw::range(pointer.cast(), start as usize, (end - start) as usize) }
+        unsafe { sealed::range(pointer.cast(), start as usize, (end - start) as usize) }
     }
 }
 
 /// # Safety
-/// The exact Prefix fits capacity, a disjoint valid slice span retained exclusively through each mutable loan.
+/// The initialized bytes fit the exclusive allocation, disjoint from its length word.
 /// Pure projections preserve provenance, owner, length and capacity; writes and growth preserve these proofs.
-pub(in crate::buffer) unsafe trait Exclusive: Prefix {
+pub(in crate::buffer) unsafe trait Exclusive {
     fn as_mut_ptr(&mut self) -> *mut MaybeUninit<u8>;
 
     fn len_mut(&mut self) -> &mut u32;
 
     fn capacity(&self) -> u32;
 
-    fn remaining(&self) -> usize {
+    fn remaining(&self) -> usize
+    where
+        Self: Prefix,
+    {
         (self.capacity() - self.prefix().1) as usize
     }
 
@@ -67,28 +52,17 @@ pub(in crate::buffer) unsafe trait Exclusive: Prefix {
         let pointer = self.as_mut_ptr();
         let len = self.len_mut();
         // SAFETY: this exclusive owner retains its exact initialized prefix.
-        unsafe { buffer::raw::range_mut(pointer.cast(), 0, *len as usize) }
+        unsafe { sealed::range_mut(pointer.cast(), 0, *len as usize) }
     }
 
-    fn spare_parts(&mut self) -> (&mut u32, &mut [MaybeUninit<u8>]) {
-        let capacity = self.capacity();
-        let pointer = self.as_mut_ptr();
-        let len = self.len_mut();
-        let used = *len as usize;
-        // SAFETY: the backend pairs this length word with its disjoint live
-        // allocation, whose remaining suffix is exclusive and unpublished.
-        let spare = unsafe { from_raw_parts_mut(pointer.add(used), capacity as usize - used) };
-        (len, spare)
+    fn spare_parts(&mut self) -> Parts<'_> {
+        split(self).1
     }
 
-    fn spare(&mut self) -> write::raw::Spare<'_> {
-        let (target, spare) = self.spare_parts();
-        write::raw::Spare {
-            capacity: spare.len() as u32,
-            pointer: NonNull::from(spare).cast(),
-            target,
-            len: 0,
-        }
+    unsafe fn edit<const N: usize>(&mut self, offset: usize) -> edit::Edit<'_, N> {
+        let (pointer, spare) = split(self);
+        let prefix = unsafe { &mut *pointer.add(offset).cast::<[u8; N]>() };
+        edit::Edit::new(prefix, write::raw::spare(spare))
     }
 
     fn fill(&mut self, byte: u8) {
@@ -100,15 +74,25 @@ pub(in crate::buffer) unsafe trait Exclusive: Prefix {
     }
 }
 
+type Parts<'a> = (&'a mut u32, &'a mut [MaybeUninit<u8>]);
+
+fn split<T: Exclusive + ?Sized>(owner: &mut T) -> (*mut MaybeUninit<u8>, Parts<'_>) {
+    let capacity = owner.capacity();
+    let pointer = owner.as_mut_ptr();
+    let len = owner.len_mut();
+    let used = *len as usize;
+    // SAFETY: the backend pairs this length word with its disjoint live
+    // allocation, whose remaining suffix is exclusive and unpublished.
+    let spare = unsafe { from_raw_parts_mut(pointer.add(used), capacity as usize - used) };
+    (pointer, (len, spare))
+}
+
 /// # Safety
 /// Moving the owner preserves the exclusive allocation and its capacity.
 unsafe trait Stable: Exclusive + AsRef<[u8]> {}
 
 // SAFETY: moving the owned allocation preserves its backing and capacity.
-unsafe impl Stable for storage::Owned {}
-
-// SAFETY: moving the charged owner does not move or resize its heap.
-unsafe impl Stable for storage::Owned<resident::Budget<'_>> {}
+unsafe impl<P: buffer::raw::Policy> Stable for storage::Owned<P> {}
 
 // SAFETY: Span retains stable slot storage; Exclusive excludes live prefix aliases.
 unsafe impl<K: buffer::raw::Backing, S: state::State> Stable for pool::Span<K, pool::Owned, S> where
@@ -139,25 +123,23 @@ unsafe impl<T: Stable> buffer::raw::Target for T {
     }
 }
 
-/// Exclusive initialized suffix retained through its output operation.
-pub struct Output<'a, L = pool::Layout>
-where
-    owners::Plain<L>: buffer::raw::Backing,
-{
-    target: &'a mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>,
+pub struct Output<B> {
+    target: B,
 }
 
-impl<'a, L> From<&'a mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>>
-    for Output<'a, L>
+type Initialized<L = pool::Layout> = pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>;
+
+impl<'a, L> From<&'a mut Initialized<L>> for Output<&'a mut Initialized<L>>
 where
     owners::Plain<L>: buffer::raw::Backing,
 {
-    fn from(target: &'a mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>) -> Self {
+    fn from(target: &'a mut Initialized<L>) -> Self {
         Self { target }
     }
 }
 
-impl<L> Output<'_, L>
+/// Exclusive initialized suffix retained through its output operation.
+impl<L> Output<&mut Initialized<L>>
 where
     owners::Plain<L>: buffer::raw::Backing,
 {
@@ -182,4 +164,73 @@ where
     }
 }
 
-const _: () = assert!(size_of::<Output<'_>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Output<&mut Initialized>>() == size_of::<usize>());
+
+impl<R: Return<Item: buffer::raw::Target>> Output<(Lease<R, Open>, u32)> {
+    pub fn try_new(
+        lease: Lease<R, Open>,
+    ) -> Result<Self, Rejected<Lease<R, Open>, buffer::raw::SizeError>> {
+        let Some(size) = NonZero::new(buffer::raw::Target::capacity(lease.item())) else {
+            return Err(Rejected::new(lease, buffer::raw::SizeError::Empty));
+        };
+        if let Err(error) = bounded::raw::NonZeroU32::<1, { MAX as u32 }>::try_usize(size) {
+            return Err(Rejected::new(
+                lease,
+                buffer::raw::SizeError::Overflow(error),
+            ));
+        }
+        Ok(Self { target: (lease, 0) })
+    }
+
+    pub fn try_append(&mut self) -> Result<(), Zero> {
+        let item = self.target.0.item();
+        let start = item.as_ref().len();
+        if start == buffer::raw::Target::capacity(item) {
+            return Err(Zero);
+        }
+        self.target.1 = start as u32;
+        Ok(())
+    }
+
+    pub fn truncate(&mut self) {
+        buffer::raw::Target::truncate(self.target.0.item_mut(), self.target.1 as usize);
+    }
+
+    pub fn reset(&mut self) {
+        self.target.1 = 0;
+        self.truncate();
+    }
+
+    pub fn initialized(&self) -> Value<&[u8]> {
+        Value(self.target.0.item().as_ref())
+    }
+
+    pub fn suffix(&mut self) -> Value<&mut write::Output> {
+        Value(write::Output::from_mut(unsafe {
+            buffer::raw::Target::spare(self.target.0.item_mut())
+        }))
+    }
+
+    /// # Safety
+    /// Consume the matching terminal receipt for this unchanged suffix initialized through `amount`.
+    pub unsafe fn complete(&mut self, amount: NonZero<usize>) {
+        unsafe { buffer::raw::Target::complete(self.target.0.item_mut(), amount.get()) };
+    }
+
+    pub fn into_lease(self) -> Lease<R, Open> {
+        self.target.0
+    }
+}
+
+impl<'d, R: Return<Item = storage::Owned<resident::Budget<'d>>>> Output<(Lease<R, Open>, u32)> {
+    pub fn try_allocate(
+        sink: R,
+        budget: resident::Budget<'d>,
+        size: bounded::raw::NonZeroU32<1, { MAX as u32 }>,
+    ) -> Result<Self, storage::AllocError<credit::Error>> {
+        let item = storage::Owned::try_admitted(budget, Some(size.nonzero()))?;
+        Ok(Self {
+            target: (Lease::open(sink, item), 0),
+        })
+    }
+}

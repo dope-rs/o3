@@ -7,42 +7,39 @@ use common::alloc::system::Tracker;
 use o3::buffer::{
     self,
     bytes::window::Snapshot,
-    storage,
+    storage::{self, alloc::Error::Allocation},
     write::{Sink as _, consume::Consume as _},
 };
 
 #[test]
-fn lazy_unique_suffix() {
-    let mut window = Tracker::assert_idle(Snapshot::<8>::new);
-    window.write_slice(b"abcdef").expect("first allocation");
-    let pointer = window.as_ref()[2..].as_ptr();
-    window.try_consume(2).expect("prefix");
-    let (edited, hot) = Tracker::activity(|| window.try_as_mut().map(|bytes| bytes[0] = b'C'));
-    edited.expect("unique suffix");
-    hot.assert_idle();
-    assert_eq!(window.as_ref().as_ptr(), pointer);
-    assert_eq!(window.as_ref(), b"Cdef");
-}
-
-#[test]
 fn mutation_isolates() {
-    let mut window = Snapshot::<8>::new();
-    window.write_slice(b"abcdef").expect("initial prefix");
-    window.try_consume(2).expect("prefix");
-    let retained = buffer::View::new(&window).try_retain().expect("retain");
-    assert!(matches!(
-        Tracker::fail_after(0, || window.try_as_mut().map(|_| ())),
-        Err(storage::AllocError::Exhausted(o3::alloc::Exhausted))
-    ));
-    assert_eq!(window.as_ref().as_ptr(), retained.as_ref().as_ptr());
-    assert_eq!(window.as_ref(), b"cdef");
+    for shared in [false, true] {
+        let mut window = Tracker::assert_idle(Snapshot::<8>::new);
+        window.write_slice(b"abcdef").expect("first allocation");
+        let pointer = window.as_ref()[2..].as_ptr();
+        window.try_consume(2).expect("prefix");
+        if !shared {
+            Tracker::assert_idle(|| window.try_as_mut().expect("unique suffix")[0] = b'C');
+            assert_eq!(window.as_ref().as_ptr(), pointer);
+            assert_eq!(window.as_ref(), b"Cdef");
+            continue;
+        }
 
-    window.try_as_mut().expect("copy on write")[0] = b'C';
-    assert_eq!(retained.as_ref(), b"cdef");
-    assert_eq!(window.as_ref(), b"Cdef");
-    let retained = buffer::View::new(&window).try_retain().expect("retain");
-    window.clear();
-    window.write_slice(b"new").expect("append after clear");
-    assert_eq!(retained.as_ref(), b"Cdef");
-    assert_eq!(window.as_ref(), b"new");
+        let retained = buffer::View::new(&window).try_retain().expect("retain");
+        assert!(matches!(
+            Tracker::fail_after(0, || window.try_as_mut().map(|_| ())),
+            Err(storage::AllocError::Alloc(Allocation(o3::alloc::Exhausted)))
+        ));
+        assert_eq!(window.as_ref().as_ptr(), retained.as_ref().as_ptr());
+        assert_eq!(window.as_ref(), b"cdef");
+
+        window.try_as_mut().expect("copy on write")[0] = b'C';
+        assert_eq!(retained.as_ref(), b"cdef");
+        assert_eq!(window.as_ref(), b"Cdef");
+        let retained = buffer::View::new(&window).try_retain().expect("retain");
+        window.clear();
+        window.write_slice(b"new").expect("append after clear");
+        assert_eq!(retained.as_ref(), b"Cdef");
+        assert_eq!(window.as_ref(), b"new");
+    }
 }

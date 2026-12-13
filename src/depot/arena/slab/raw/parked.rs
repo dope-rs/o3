@@ -1,5 +1,3 @@
-use std::marker;
-
 use crate::depot::{
     arena::slab::{
         self, Plane, entries,
@@ -21,58 +19,64 @@ pub struct Parked<
     M: entries::Mode = entries::Exclusive<false, ()>,
     const N: usize = 1,
     const ROOT: bool = true,
-> {
-    entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, true, false>,
-    tag: marker::PhantomData<fn() -> Tag>,
-}
+>(pub(in crate::depot::arena::slab) slab::raw::Occupied<'a, T, Tag, MAX, M, N, ROOT>);
 
 impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
     Parked<'a, T, Tag, MAX, M, N, ROOT>
 {
-    pub(in crate::depot::arena::slab) fn new(
-        entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, true, false>,
-    ) -> Self {
-        Self {
-            entry,
-            tag: marker::PhantomData,
-        }
-    }
-
     pub fn get(&self) -> &T {
-        self.entry.value()
+        self.0.get()
     }
 
     pub fn get_mut(&mut self) -> &mut T {
-        self.entry.value_mut()
+        self.0.get_mut()
     }
 
     pub fn remove(self) -> T {
-        self.entry.remove()
+        self.0.remove()
     }
 
     pub fn discard(self) {
-        self.entry.issue();
+        self.0.discard();
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq, const N: usize, const ROOT: bool>
-    Parked<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>, N, ROOT>
+impl<
+    'a,
+    T,
+    Tag,
+    const MAX: u32,
+    const RECYCLE: bool,
+    L: Copy + Eq,
+    const N: usize,
+    const ROOT: bool,
+> Parked<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>, N, ROOT>
 where
     cycle::Mode<RECYCLE>: Policy,
 {
     pub fn into_mut(self) -> &'a mut T {
-        self.entry.into_mut()
+        self.0.into_mut()
     }
 
     pub fn set(&mut self, mark: L) {
-        self.entry.slot().metadata.state.set(slab::State::Busy(mark));
+        self.0
+            .entry
+            .slot()
+            .metadata
+            .state
+            .set(slab::State::Busy(mark));
     }
 
     pub fn list(
         self,
     ) -> slab::raw::Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>, N, ROOT> {
-        self.entry.slot().metadata.state.set(slab::State::Occupied);
-        slab::raw::Occupied::new(self.entry)
+        self.0
+            .entry
+            .slot()
+            .metadata
+            .state
+            .set(slab::State::Occupied);
+        self.0
     }
 }
 
@@ -84,7 +88,7 @@ where
     pub fn from_live<P>(
         live: slab::raw::Live<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>, N, P>,
     ) -> Self {
-        Self::new(slab::raw::Occupied::from_live(live).entry)
+        Self(slab::raw::Occupied::from_live(live))
     }
 
     pub(in crate::depot::arena::slab) fn seen(

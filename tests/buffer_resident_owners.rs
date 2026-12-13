@@ -1,8 +1,11 @@
 pub mod common;
 
-use std::{mem::MaybeUninit, num::NonZero};
+use std::{cell::Cell, mem::MaybeUninit, num::NonZero};
 
-use common::{alloc::system::Tracker, buffer::domain::Capacity};
+use common::{
+    alloc::system::Tracker,
+    buffer::{Counted, domain::Capacity},
+};
 use o3::{
     base::cell::region,
     buffer::{
@@ -13,7 +16,7 @@ use o3::{
             staging::{self, reserve},
             write,
         },
-        storage,
+        storage::{self, alloc::Error::Allocation},
         write::{Sink as _, consume::Consume as _},
     },
     mem::slot,
@@ -30,6 +33,7 @@ fn keeps_copy_authority() {
         let first = first.try_budget(4, seed).expect("first authority").any();
         let second = second.try_budget(4, key).expect("second authority");
         let retain = hold::Retention::<storage::Shared<resident::State<'_>>>::default();
+        assert!(matches!(retain.budget(), Err(resident::BindError::Unbound)));
         let (empty, activity) = Tracker::activity(|| retain.try_copy(&[]));
         assert!(empty.expect("empty copy needs no authority").is_empty());
         activity.assert_idle();
@@ -46,6 +50,63 @@ fn keeps_copy_authority() {
         assert_eq!((first.resident(), second.resident()), (4, 0));
         drop(copy);
         assert_eq!(first.resident(), 0);
+
+        let mut source = Counted {
+            bytes: *b"abc",
+            reads: Cell::new(Some(0)),
+        };
+        let mut place = MaybeUninit::uninit();
+        let copied = View::new(&source)
+            .try_get(1..3)
+            .expect("selected bytes")
+            .try_hold(
+                retain.budget().expect("bound authority"),
+                hold::Policy::new(1, 2),
+                slot::Vacant::new(&mut place),
+            )
+            .expect("copy from observed source")
+            .into_inner();
+        source.bytes.fill(0);
+        assert_eq!(source.reads.get(), Some(1));
+        assert_eq!(copied.as_ref(), b"bc");
+        assert_eq!((first.resident(), second.resident()), (2, 0));
+        drop(copied);
+        assert_eq!(first.resident(), 0);
+    });
+}
+
+#[test]
+fn rejects_short_selection() {
+    Capacity(2).scope(|budget| {
+        let budget = budget.any();
+        let source = Counted {
+            bytes: *b"abc",
+            reads: Cell::new(Some(0)),
+        };
+        let view = View::new(&source);
+        let mut place = MaybeUninit::<storage::Owned<resident::Budget<'_>>>::uninit();
+        let activity = Tracker::begin();
+        let cause = Counted::try_copy(
+            view.try_get(1..2).expect("one byte"),
+            budget,
+            slot::Vacant::new(&mut place),
+        )
+        .err()
+        .expect("short selection");
+        activity.finish().assert_idle();
+        assert!(
+            matches!(cause, hold::Error::Range(e) if (e.start(), e.end(), e.len()) == (0, 2, 1))
+        );
+        assert_eq!(budget.resident(), 0);
+        let copy = Counted::try_copy(
+            view.try_get(0..2).expect("two bytes"),
+            budget,
+            slot::Vacant::new(&mut place),
+        )
+        .expect("same destination")
+        .into_inner();
+        assert_eq!(copy.as_ref(), b"ab");
+        assert_eq!(source.reads.get(), Some(1));
     });
 }
 
@@ -77,8 +138,8 @@ fn preserves_copy_failure() {
     let failed = Tracker::fail_after(0, || retain.try_copy(b"body"));
     assert!(matches!(
         failed,
-        Err(hold::CopyError::Storage(storage::AllocError::Exhausted(
-            o3::alloc::Exhausted
+        Err(hold::CopyError::Storage(storage::AllocError::Alloc(
+            Allocation(o3::alloc::Exhausted)
         )))
     ));
     let mut source = *b"body";
@@ -156,11 +217,11 @@ fn rejects_invalid_domains() {
     let plan = (staging::Plan::new(1, 1)).expect("valid staging capacity");
     assert!(staging::Layout::new(0, plan, 0, 0) == Err(staging::Error::ZeroBuffers));
     assert!(
-        matches!(staging::Layout::new(1, plan, usize::MAX, 0), Err(staging::Error::SlotsOverflow { buffers, shared }) if buffers.get() == 1 && shared == usize::MAX)
+        matches!(staging::Layout::new(1, plan, usize::MAX, 0), Err(staging::Error::SlotsAdd { buffers, shared }) if buffers.get() == 1 && shared == usize::MAX)
     );
     if usize::BITS > u32::BITS {
         assert!(
-            matches!(staging::Layout::new(1, plan, u32::MAX as usize, 0), Err(staging::Error::SlotsTooLarge { buffers, shared, .. }) if buffers.get() == 1 && shared == u32::MAX as usize)
+            matches!(staging::Layout::new(1, plan, u32::MAX as usize, 0), Err(staging::Error::SlotsTooWide { buffers, shared, .. }) if buffers.get() == 1 && shared == u32::MAX as usize)
         );
     }
 }
@@ -226,13 +287,10 @@ fn keeps_both_charges() {
         let ptr = buf.as_ref().as_ptr();
         {
             let mut kept = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            let kept = staging::Buf::try_retain(
-                View::new(&buf),
-                target,
-                slot::Vacant::new(&mut kept),
-            )
-            .expect("staged bytes must fit the target budget")
-            .into_inner();
+            let kept =
+                staging::Buf::try_retain(View::new(&buf), target, slot::Vacant::new(&mut kept))
+                    .expect("staged bytes must fit the target budget")
+                    .into_inner();
 
             assert_eq!(kept.as_ref().as_ptr(), ptr);
             assert_eq!(target.resident(), 12);

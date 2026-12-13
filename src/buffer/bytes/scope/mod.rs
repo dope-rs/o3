@@ -2,13 +2,17 @@
 
 use std::convert::Infallible;
 
-pub use owner::Owner;
 pub use range::Range;
+pub use sealed::{
+    owner::Owner,
+    segments::{Count, Iter, Publish, Reserve, Segment, Segments},
+    select::{Fixed, Selection},
+    window::{Draft, Filled, Output, Window},
+};
 pub use view::View;
 
-mod owner;
 mod range;
-pub mod raw;
+mod sealed;
 mod view;
 
 /// Selects a byte range while preserving its source's ownership proof.

@@ -1,12 +1,22 @@
+use std::num::NonZero;
+
 use o3::{
-    base::cell::region,
-    buffer::{resident, write::consume},
+    alloc,
+    base::{Either, cell::region},
+    buffer::{bytes::window::reserve, resident, write::consume},
 };
 
 /// Capacity of a scoped resident test domain.
 pub struct Capacity(pub usize);
 
 impl Capacity {
+    pub fn try_ring<const N: usize>(
+        size: NonZero<usize>,
+    ) -> Result<reserve::Ring<N>, Either<reserve::Error, alloc::Exhausted>> {
+        let plan = reserve::Plan::new(size).map_err(Either::Left)?;
+        reserve::Ring::try_new(plan).map_err(Either::Right)
+    }
+
     #[track_caller]
     pub fn rejects<T>(self, result: Result<T, consume::Error>, need: usize) {
         let actual = result.err().map(|error| {

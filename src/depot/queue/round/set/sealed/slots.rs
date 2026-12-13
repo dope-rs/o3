@@ -1,11 +1,67 @@
-use crate::depot::queue::round::set::Set;
-use crate::depot::queue::round::set::sealed::order::Order;
-use crate::depot::{
-    self,
-    arena::slab::{self, entries, key},
-    index::Initialized,
-    queue::links,
+use std::marker;
+
+use crate::{
+    alloc::{self, array},
+    base::marker::ThreadBound,
+    depot::{
+        self,
+        arena::slab::{self, entries, key},
+        capacity,
+        index::Initialized,
+        queue::{
+            At, Attach, Ring, links, resident,
+            round::set::{Physical, Set},
+        },
+    },
 };
+
+type Head<'a, T, Tag, const MAX: u32> =
+    depot::raw::Proof<(&'a mut slab::Store<T, Tag, MAX>, links::Index), Initialized<Ready<true>>>;
+
+pub(in crate::depot::queue::round::set) struct Order<Tag> {
+    storage: array::raw::Block<depot::raw::Node<()>, capacity::Count, links::raw::Cycle>,
+    confined: marker::PhantomData<(ThreadBound, key::Handle<Tag>)>,
+}
+
+impl<Tag> Order<Tag> {
+    pub(in crate::depot::queue::round::set) fn physical<T, const MAX: u32>(
+        proof: Physical<&Set<T, Tag, MAX>, Tag, MAX>,
+    ) -> Physical<&slab::Store<T, Tag, MAX>, Tag, MAX> {
+        let (set, key) = proof.into_inner();
+        // SAFETY: the set's physical extent is precisely its resident store's extent.
+        unsafe { depot::raw::Proof::physical(&set.values, key) }
+    }
+
+    pub(in crate::depot::queue::round::set) fn split<T, const MAX: u32>(
+        proof: Physical<&mut Set<T, Tag, MAX>, Tag, MAX>,
+    ) -> (Physical<&mut slab::Store<T, Tag, MAX>, Tag, MAX>, &Self) {
+        let (set, key) = proof.into_inner();
+        // SAFETY: the exclusive resident store and immutable schedule are disjoint fields of this exact set.
+        (
+            unsafe { depot::raw::Proof::physical(&mut set.values, key) },
+            &set.order,
+        )
+    }
+
+    pub(in crate::depot::queue::round::set) fn first<T, const MAX: u32>(
+        set: &mut Set<T, Tag, MAX>,
+    ) -> Option<(Head<'_, T, Tag, MAX>, &Self)> {
+        let index = set.order.storage.state().first()?;
+        // SAFETY: this scheduled head is live in the original exclusively borrowed set.
+        let resident = unsafe { depot::raw::Proof::initialized((&mut set.values, index)) };
+        Some((resident, &set.order))
+    }
+
+    pub(in crate::depot::queue::round::set) fn try_new(
+        count: capacity::Count,
+    ) -> Result<Self, alloc::Error> {
+        let block = array::raw::Block::try_new(count, links::raw::Cycle::new())?;
+        Ok(Self {
+            storage: resident::seed::<false, (), _>(array::raw::Fill::new(block)),
+            confined: marker::PhantomData,
+        })
+    }
+}
 
 /// One independently borrowed physical resident.
 pub enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
@@ -39,6 +95,13 @@ pub struct Occupied<'a, T, Tag = (), P = (), const MAX: u32 = { u32::MAX }> {
     phase: P,
 }
 
+fn phase<'a, T, Tag, P, Q, const MAX: u32>(
+    slot: Occupied<'a, T, Tag, P, MAX>,
+    phase: Q,
+) -> Occupied<'a, T, Tag, Q, MAX> {
+    Occupied::from_slot(slot.entry, slot.order, phase)
+}
+
 impl<'a, T, Tag, P, const MAX: u32> Occupied<'a, T, Tag, P, MAX> {
     pub(in crate::depot::queue::round::set) fn from_slot(
         entry: slab::raw::Entry<'a, T, MAX, entries::Exclusive, 1, slab::Heap, true, false>,
@@ -52,8 +115,12 @@ impl<'a, T, Tag, P, const MAX: u32> Occupied<'a, T, Tag, P, MAX> {
         }
     }
 
-    fn phase<Q>(self, phase: Q) -> Occupied<'a, T, Tag, Q, MAX> {
-        Occupied::from_slot(self.entry, self.order, phase)
+    pub(in crate::depot) fn hook(&self) -> &links::Hook {
+        links::Index::resolve(unsafe { At::new(self.order.storage.as_ref(), self.index()) }).hook()
+    }
+
+    pub fn index(&self) -> links::Index {
+        self.entry.index()
     }
 
     pub fn key(&self) -> key::Handle<Tag, MAX> {
@@ -76,19 +143,16 @@ impl<'a, T, Tag, P, const MAX: u32> Occupied<'a, T, Tag, P, MAX> {
 impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, (), MAX> {
     pub fn try_reuse(self) -> Result<Occupied<'a, T, Tag, key::Generation<MAX>, MAX>, Self> {
         match self.entry.generation().checked_add(1) {
-            Some(next) => Ok(self.phase(next)),
+            Some(next) => Ok(phase(self, next)),
             None => Err(self),
         }
     }
 
     pub fn state(self) -> State<'a, T, Tag, MAX> {
-        // SAFETY: this resident retains its original order and in-bounds hook.
-        let index = self.entry.index();
-        let hook = unsafe { depot::raw::Hooks::hook_raw(self.order, index) };
-        if index.is_linked(hook) {
-            State::Ready(self.phase(Ready))
+        if self.index().is_linked(self.hook()) {
+            State::Ready(phase(self, Ready))
         } else {
-            State::Idle(self.phase(Idle))
+            State::Idle(phase(self, Idle))
         }
     }
 }
@@ -99,14 +163,10 @@ pub struct Idle;
 
 impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Idle, MAX> {
     pub fn insert(self) -> Occupied<'a, T, Tag, Ready, MAX> {
-        let index = self.entry.index();
-        // SAFETY: this capability exclusively owns a vacant hook in this exact order.
-        unsafe {
-            let vacant =
-                links::raw::Detached::new(depot::raw::Hooks::hook_raw(self.order, index), index);
-            self.order.storage.state().push(self.order, vacant);
-        }
-        self.phase(Ready)
+        let storage = &self.order.storage;
+        let vacant = unsafe { At::new(storage.as_ref(), self.index()) }.claim();
+        links::raw::Cycle::insert::<0>(Attach((storage.state(), storage.as_ref()), vacant));
+        phase(self, Ready)
     }
 
     pub fn discard(self) {
@@ -114,60 +174,45 @@ impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Idle, MAX> {
     }
 
     /// Consumes this exact resident's occupied, unscheduled source plane.
-    pub fn from_live<C>(live: Admission<'a, T, Tag, MAX, C, Self>) -> (Self, C) {
-        let ((source, context), key) = live.into_inner();
+    pub fn from_live(
+        live: depot::raw::Proof<(&'a mut Set<T, Tag, MAX>, links::Index), Initialized<Self>>,
+    ) -> Self {
+        let (source, index) = live.into_inner();
         // SAFETY: this proof retains the occupied, idle slot in its original exclusive set.
-        let resident = unsafe {
-            depot::raw::Proof::new((&mut source.values, links::Index::new_raw(key.index())))
-        };
+        let resident = unsafe { depot::raw::Proof::initialized((&mut source.values, index)) };
         let entry = slab::raw::Occupied::from_live::<Idle>(resident);
-        (Self::from_slot(entry.entry, &source.order, Idle), context)
+        Self::from_slot(entry.entry, &source.order, Idle)
     }
 }
-
-/// Idle admission retains both the resident identity and the unscheduled owner phase.
-type Admission<'a, T, Tag, const MAX: u32, C, P> =
-    depot::raw::Proof<((&'a mut Set<T, Tag, MAX>, C), key::Handle<Tag, MAX>), Initialized<P>>;
 
 /// An occupied resident proved present in its owner's schedule.
 #[derive(Debug)]
 pub struct Ready<const FRONT: bool = false>;
 
+fn ring<'a, T, Tag, const FRONT: bool, const MAX: u32>(
+    slot: &Occupied<'a, T, Tag, Ready<FRONT>, MAX>,
+) -> Ring<'a, [depot::raw::Node<()>], FRONT> {
+    let storage = &slot.order.storage;
+    Ring(storage.state(), storage.as_ref(), slot.index())
+}
+
 impl<'a, T, Tag, const FRONT: bool, const MAX: u32> Occupied<'a, T, Tag, Ready<FRONT>, MAX> {
     pub fn remove(self) -> Occupied<'a, T, Tag, Idle, MAX> {
-        // SAFETY: the retained exclusive resident is linked in this exact order.
-        unsafe {
-            self.order
-                .storage
-                .state()
-                .unlink::<FRONT, 0>(self.order, self.entry.index())
-        };
-        self.phase(Idle)
+        links::raw::Cycle::remove(ring(&self));
+        phase(self, Idle)
     }
 }
 
 impl<T, Tag, const MAX: u32> Occupied<'_, T, Tag, Ready, MAX> {
     pub fn requeue(self) -> Self {
-        // SAFETY: the exclusive resident retains this member in its original ring.
-        unsafe {
-            self.order
-                .storage
-                .state()
-                .requeue::<false, 0>(self.order, self.entry.index())
-        };
+        links::raw::Cycle::requeue(ring(&self));
         self
     }
 }
 
 impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Ready<true>, MAX> {
     pub fn advance(self) -> &'a mut T {
-        // SAFETY: the joint owner's head cannot change during this exclusive loan.
-        unsafe {
-            self.order
-                .storage
-                .state()
-                .advance(self.order, self.entry.index())
-        };
+        links::raw::Cycle::next(ring(&self));
         self.into_mut()
     }
 }
@@ -175,6 +220,11 @@ impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, Ready<true>, MAX> {
 impl<'a, T, Tag, const MAX: u32> Occupied<'a, T, Tag, key::Generation<MAX>, MAX> {
     pub fn replace(mut self, value: T) -> (Occupied<'a, T, Tag, (), MAX>, T) {
         let prior = self.entry.replace(self.phase, value);
-        (self.phase(()), prior)
+        (phase(self, ()), prior)
     }
 }
+
+const _: () = {
+    assert!(size_of::<depot::raw::Node<()>>() == 2 * size_of::<u32>());
+    assert!(size_of::<Order<()>>() == 2 * size_of::<usize>());
+};

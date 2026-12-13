@@ -3,12 +3,12 @@ use std::{cell, marker, ptr};
 use crate::buffer::{self, pool, storage};
 
 pub(in crate::buffer::pool) use header::Header;
-use header::Shape;
 pub(in crate::buffer) use known::Known;
-pub use sealed::measured::Measured;
 use sealed::Free;
 pub(in crate::buffer::pool) use sealed::Key;
 pub(in crate::buffer) use sealed::account::{Account, Accounts};
+pub use sealed::measured::Measured;
+use sealed::shape::Shape;
 
 mod header;
 mod known;

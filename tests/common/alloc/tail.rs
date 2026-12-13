@@ -1,3 +1,4 @@
+use o3::{alloc::tail, mem::Return};
 use std::cell::Cell;
 
 #[repr(align(128))]
@@ -35,5 +36,15 @@ impl Drop for Header<'_> {
     fn drop(&mut self) {
         self.observed.set(Some(self.drops.get()));
         crate::common::bump(self.drops);
+    }
+}
+
+pub struct Tail<'a>(pub &'a Cell<usize>);
+
+impl<'a> Return for Tail<'a> {
+    type Item = tail::raw::Portion<'a, super::Header, u16>;
+
+    fn return_item(self, item: Self::Item) {
+        self.0.set(self.0.get() + item.as_slice().len());
     }
 }

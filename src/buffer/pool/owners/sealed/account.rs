@@ -4,7 +4,7 @@ use pool::state;
 
 use crate::buffer::{
     pool,
-    pool::owners,
+    pool::{owners, owners::sealed::END, sealed::copy_in},
     resident::{self, staging},
     storage,
 };
@@ -20,14 +20,14 @@ impl<'d> Accounts<'d> {
     pub(in crate::buffer) fn try_grow<I: owners::Known>(
         reserve: staging::Reserve<(&mut pool::Span<owners::Resident<'d>>, &mut u32), &I>,
     ) -> Result<bool, resident::AllocError> {
-        let ((span, head), capacity, input) = reserve.into_parts();
-        let core = span.slots;
+        let (span, capacity, input) = reserve.current();
+        let core = &span.slots;
         let header = core.header();
-        let previous = header.capacity();
+        let previous = header.shape.capacity();
         if capacity <= previous
-            || header.slots() != 1
+            || header.shape.slots() != 1
             || !header.is_detached()
-            || !crate::mem::raw::Edge::is_unique(owners::raw::Ptr::entry(span))
+            || !crate::mem::raw::Edge::is_unique(owners::raw::Ptr::entry(span).0)
         {
             return Ok(false);
         }
@@ -49,20 +49,18 @@ impl<'d> Accounts<'d> {
                 return Err(resident::AllocError::Exhausted(error));
             }
         };
+        let bytes = crate::buffer::raw::Prefix::as_slice(&reserve);
         // SAFETY: transfer the sole root after all fallible work. The old block
         // will be deallocated without dropping this charge again.
         let root = unsafe { mem::ManuallyDrop::take(&mut accounts.root) };
         // SAFETY: the one-slot shape reserves one account and root covers its capacity.
-        let next = unsafe { block.account(root, 1) };
-        // SAFETY: the new block has a nonempty slot list with no published owner.
-        let seed = unsafe { owners::raw::Seed::from_ptr(next) };
-        // SAFETY: Slot retains this span's initialized suffix and admitted target.
-        let bytes = unsafe { span.as_slice().get_unchecked(*head as usize..) };
-        let next = pool::raw::copy_in(seed.into_span(), (bytes, input));
+        let seed = owners::raw::Seed(unsafe { block.account(root, 1) });
+        let next = copy_in(seed.into_span(), &(bytes, input));
+        let ((span, head), _, _) = reserve.into_parts();
         // SAFETY: the copy ended every payload borrow. The sole old edge and
         // its transferred root must not run Drop after deallocation.
         unsafe {
-            core.deallocate();
+            span.slots.deallocate();
             ptr::write(span, next);
         }
         *head = 0;
@@ -112,10 +110,10 @@ impl<'d> Account<'d> {
         use crate::mem::raw::{Edge, Owner};
 
         let table = span.slots.accounts();
-        let slot = owners::raw::Ptr::place(span);
-        let link = &owners::raw::Ptr::entry(span).backing.account;
+        let (active, slot) = owners::raw::Ptr::entry(span);
+        let link = &active.backing.account;
         let index = link.get();
-        if index != super::END {
+        if index != END {
             // SAFETY: this slot publishes an account index only after initializing its entry.
             let entry = unsafe { Accounts::entry(table, index) };
             let account = unsafe { entry.as_ref() };
@@ -131,7 +129,7 @@ impl<'d> Account<'d> {
         // SAFETY: the span retains the table header, disjoint from its trailing entries.
         let accounts = unsafe { table.as_ref() };
         let index = accounts.head.get();
-        if index == super::END {
+        if index == END {
             return Ok(None);
         }
         let capacity = span.capacity().get();
@@ -158,7 +156,7 @@ impl<'d> Account<'d> {
                 budget: charge.into(),
             });
             // SAFETY: the unassociated span supplies the sole slot edge for this pair.
-            Edge::start_pair(slot.as_ref());
+            Edge::start_pair(active);
             link.set(index);
             Ok(Some(Owner::from_raw(entry)))
         }
@@ -186,11 +184,11 @@ unsafe impl crate::mem::raw::Target for Account<'_> {
             let slot = account.slot;
             let (core, key) = owners::raw::Slot::locate(slot);
             account.budget.release(account.bytes());
-            let index = slot.as_ref().backing.account.replace(super::END);
+            let index = slot.as_ref().backing.account.replace(END);
             let table = core.accounts().as_ref();
             entry.cast::<u32>().write(table.head.get());
             table.head.set(index);
-            owners::raw::Slot::release(slot, core, key);
+            owners::raw::Slot::release(slot, &core, key);
         }
     }
 }

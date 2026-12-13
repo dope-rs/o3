@@ -12,12 +12,12 @@ pub struct Reserved<'a, L = usize> {
 
 impl<'a, L: buffer::raw::Length> Reserved<'a, L> {
     pub fn try_grow(out: &'a mut Vec<u8>, capacity: L) -> Result<Self, crate::alloc::Error> {
-        crate::alloc::VecExt::try_grow(out, capacity.into_usize())?;
+        crate::alloc::Global.try_grow(out, capacity.into_usize())?;
         Ok(Self { out, capacity })
     }
 
     pub fn try_reserve(out: &'a mut Vec<u8>, capacity: L) -> Result<Self, crate::alloc::Error> {
-        crate::alloc::VecExt::try_reserve(out, capacity.into_usize())?;
+        crate::alloc::Global.try_reserve(out, capacity.into_usize())?;
         Ok(Self { out, capacity })
     }
 

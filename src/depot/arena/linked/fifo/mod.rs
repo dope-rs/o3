@@ -7,6 +7,8 @@ use crate::depot::{self, arena::linked, capacity};
 pub mod ends;
 mod sealed;
 
+pub use sealed::rows::{Conflict, Resident, Residents};
+
 /// Compact counted FIFO state stored outside its linked node arena.
 #[repr(C)]
 pub struct Fifo<Tag = ()> {
@@ -36,33 +38,12 @@ impl<Tag> Fifo<Tag> {
         self.len == 0
     }
 
-    pub fn back(&self) -> Option<Back<Tag>> {
-        let index = self.links.tail_raw();
-        index.get()?;
-        Some(Back { index })
-    }
-
     pub(in crate::depot) const fn count(&self) -> capacity::Count {
         capacity::Count::new(self.len)
     }
 }
 
 const _: [(); mem::size_of::<Fifo>()] = [(); 3 * mem::size_of::<u32>()];
-
-/// One observed live FIFO tail in a linked-node domain.
-#[must_use]
-#[repr(transparent)]
-pub struct Back<Tag> {
-    index: linked::raw::Index<Tag>,
-}
-
-impl<Tag> Back<Tag> {
-    pub(in crate::depot) const fn into_index(self) -> linked::raw::Index<Tag> {
-        self.index
-    }
-}
-
-const _: [(); mem::size_of::<Back<()>>()] = [(); mem::size_of::<u32>()];
 
 /// The current front belongs to this owner. A supplied successor comes from that exact
 /// slot, after detachment and before the next endpoint or slot mutation.
@@ -82,8 +63,6 @@ type Insertion<O, I, const FRONT: bool> = depot::raw::Proof<(O, I, Option<I>), I
 /// The unchanged prior tail already links to the source head; neither chain is reentered before publication.
 #[derive(Debug)]
 pub enum Join {}
-
-type Joined<O, L> = depot::raw::Proof<(O, L, L, Option<<L as depot::raw::Link>::Item>), Join>;
 
 impl depot::raw::Sealed for Detach {}
 impl<const FRONT: bool> depot::raw::Sealed for Insert<FRONT> {}

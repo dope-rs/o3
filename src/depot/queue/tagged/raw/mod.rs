@@ -1,11 +1,12 @@
 use crate::depot::queue::{links, tagged};
 
 mod hook;
+
 pub use hook::Hook;
 
 // SAFETY: Domain retains the immutable count consumed by its allocation.
-unsafe impl<H: ?Sized, C: crate::depot::raw::Count, L: crate::depot::raw::Count>
-    crate::alloc::raw::Extent for tagged::Domain<H, C, L>
+unsafe impl<H: ?Sized, C: crate::depot::raw::Count, L: Copy> crate::alloc::raw::Extent
+    for tagged::Domain<H, C, L>
 {
     fn len(&self) -> usize {
         self.capacity().count().get()
@@ -19,7 +20,14 @@ pub unsafe trait Head: Default {
     const TAIL: bool;
 
     fn first(&self) -> Option<links::Index>;
-    fn adjacent<const FRONT: bool>(&self) -> Option<links::Index>;
+    fn adjacent<const FRONT: bool>(&self) -> Option<links::Index> {
+        direction::<FRONT, Self>();
+        if FRONT {
+            self.first()
+        } else {
+            self.tail()?.last()
+        }
+    }
     /// Returns this lane's original Chain when it owns a tail.
     fn tail(&self) -> Option<&links::raw::Chain>;
 
@@ -28,16 +36,16 @@ pub unsafe trait Head: Default {
     unsafe fn set_first(&self, index: Option<links::Index>);
 }
 
+pub(in crate::depot) const fn direction<const FRONT: bool, H: Head>() {
+    const { assert!(FRONT || H::TAIL) }
+}
+
 // SAFETY: Chain retains its original first and last cells and defaults to empty.
 unsafe impl Head for links::raw::Chain {
     const TAIL: bool = true;
 
     fn first(&self) -> Option<links::Index> {
         self.first()
-    }
-
-    fn adjacent<const FRONT: bool>(&self) -> Option<links::Index> {
-        if FRONT { self.first() } else { self.last() }
     }
 
     fn tail(&self) -> Option<&links::raw::Chain> {
@@ -54,11 +62,6 @@ unsafe impl Head for links::raw::List {
     const TAIL: bool = false;
 
     fn first(&self) -> Option<links::Index> {
-        self.first()
-    }
-
-    fn adjacent<const FRONT: bool>(&self) -> Option<links::Index> {
-        const { assert!(FRONT) };
         self.first()
     }
 

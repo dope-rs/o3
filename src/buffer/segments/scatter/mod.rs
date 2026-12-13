@@ -1,10 +1,19 @@
 //! Allocation-free traversal over immutable scattered bytes.
 
-use std::{io, marker};
+use std::marker;
 
 use crate::buffer;
 
+pub mod lanes;
 pub mod raw;
+mod sealed;
+
+pub use sealed::{
+    pair::{Member, Pair, Tail},
+    parts::{ChargedParts, Parts, PartsCursor},
+    stripes::{Backing, Stable, StripeCursor, Stripes},
+    vectors::{Prefix, Progress, Storage, Stream, VectorCursor, Vectors},
+};
 
 /// An exclusively borrowed byte-bounded view of an exact cursor.
 #[must_use = "a bounded scatter view does nothing until it is iterated"]
@@ -59,62 +68,5 @@ impl<'data, C: buffer::raw::Scatter<'data>, const MAX: usize> Iterator for Take<
         } else {
             (1, None)
         }
-    }
-}
-
-pub struct Reader<'data, I> {
-    parts: I,
-    current: &'data [u8],
-}
-
-impl<'data, I, T> Reader<'data, I>
-where
-    I: Iterator<Item = &'data T>,
-    T: AsRef<[u8]> + ?Sized + 'data,
-{
-    pub fn new(parts: I) -> Self {
-        Self {
-            parts,
-            current: &[],
-        }
-    }
-
-    fn fill(&mut self) {
-        while self.current.is_empty() {
-            let Some(part) = self.parts.next() else {
-                break;
-            };
-            self.current = part.as_ref();
-        }
-    }
-}
-
-impl<'data, I, T> io::Read for Reader<'data, I>
-where
-    I: Iterator<Item = &'data T>,
-    T: AsRef<[u8]> + ?Sized + 'data,
-{
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.fill();
-        let len = output.len().min(self.current.len());
-        output[..len].copy_from_slice(&self.current[..len]);
-        self.current = &self.current[len..];
-        Ok(len)
-    }
-}
-
-impl<'data, I, T> io::BufRead for Reader<'data, I>
-where
-    I: Iterator<Item = &'data T>,
-    T: AsRef<[u8]> + ?Sized + 'data,
-{
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.fill();
-        Ok(self.current)
-    }
-
-    fn consume(&mut self, amount: usize) {
-        let consumed = amount.min(self.current.len());
-        self.current = &self.current[consumed..];
     }
 }

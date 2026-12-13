@@ -1,14 +1,15 @@
-use std::mem;
+use std::{mem, num::NonZero};
 
+use crate::depot::capacity::Full;
 use crate::depot::map::{
     Entry,
     keyed::{
-        Cell, Cells, Full, Key, Probe, Store, Tally, inline,
-        sealed::cells::{At, Lane, Spot},
+        Cell, Cells, HasSlot, Key, Probe, Store, Tally, inline,
+        sealed::cells::{At, Lane},
     },
 };
 
-pub trait Serial<T>: Probe<T> {
+pub trait Serial: Copy {
     fn ordinal(self) -> u64;
 }
 
@@ -19,17 +20,28 @@ pub struct Ring<V, F, S: Store<Option<V>>, N = u32> {
     rest: inline::Table<V, S>,
 }
 
-pub struct Occupied<'a, V> {
-    len: &'a mut u32,
-    held: Spot<'a, V, V>,
-    lodge: Lodge,
+type Occupied<'a, V> = inline::Occupied<'a, V, Count<'a>>;
+type Vacant<'a, V, Q> = inline::Vacant<'a, V, Q, Count<'a>>;
+
+pub struct Count<'a>(&'a mut u32, Lodge);
+
+impl inline::Account for Count<'_> {
+    fn count_mut(&mut self) -> Option<&mut u32> {
+        Some(self.0)
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self.1, Lodge::Front)
+    }
 }
 
-pub struct Vacant<'a, V, Q> {
-    len: &'a mut u32,
-    free: Spot<'a, V, Option<V>>,
-    key: Q,
-    lodge: Lodge,
+impl<'a, V> From<inline::Occupied<'a, V>> for Occupied<'a, V> {
+    fn from(found: inline::Occupied<'a, V>) -> Self {
+        Self {
+            len: Count(found.len, Lodge::Rest),
+            held: found.held,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -63,7 +75,7 @@ impl<V: Cell, F: Store<Option<V>>, S: Store<Option<V>>, N: Tally> Ring<V, F, S, 
         &mut self.rest
     }
 
-    pub fn get<Q: Serial<V>>(&self, key: Q) -> Option<&V> {
+    pub fn get<Q: Serial + Probe<V>>(&self, key: Q) -> Option<&V> {
         match self.front.thin().open(key.ordinal() as usize) {
             Entry::Occupied(seen) if key.same(seen.cell).is_some() => Some(seen.cell),
             _ if self.rest.is_empty() => None,
@@ -71,9 +83,9 @@ impl<V: Cell, F: Store<Option<V>>, S: Store<Option<V>>, N: Tally> Ring<V, F, S, 
         }
     }
 
-    pub fn get_mut<Q: Serial<V>>(&mut self, key: Q) -> Option<&mut V> {
+    pub fn get_mut<Q: Serial + Probe<V>>(&mut self, key: Q) -> Option<&mut V> {
         match self.front.wide().open(key.ordinal() as usize) {
-            Entry::Occupied(held) if key.same(held.get()).is_some() => Some(held.detach()),
+            Entry::Occupied(held) if key.same(held.as_ref()).is_some() => Some(held.detach()),
             _ if self.rest.is_empty() => None,
             _ => self.rest.get_mut(key),
         }
@@ -81,12 +93,12 @@ impl<V: Cell, F: Store<Option<V>>, S: Store<Option<V>>, N: Tally> Ring<V, F, S, 
 }
 
 impl<V: Cell, F: Store<Option<V>>, S: Store<Option<V>>> Ring<V, F, S, ()> {
-    pub(in crate::depot::map::keyed) fn seek<Q: Serial<V> + Key<V>>(
+    pub(in crate::depot::map::keyed) fn seek<Q: Serial + Key<V>>(
         &mut self,
         key: Q,
     ) -> Result<Entry<&mut V, Place>, Full> {
         match self.front.wide().open(key.ordinal() as usize) {
-            Entry::Occupied(held) if key.same(held.get()).is_some() => {
+            Entry::Occupied(held) if key.same(held.as_ref()).is_some() => {
                 Ok(Entry::Occupied(held.detach()))
             }
             Entry::Occupied(_) => match self.rest.entry(key)? {
@@ -118,16 +130,22 @@ impl<V: Cell, F: Store<Option<V>>, S: Store<Option<V>>> Ring<V, F, S, ()> {
         }
     }
 
-    pub(in crate::depot::map::keyed) fn cut<Q: Serial<V>>(&mut self, key: Q) -> V {
-        match self.front.wide().open(key.ordinal() as usize) {
-            Entry::Occupied(held) if key.same(held.get()).is_some() => held.take().0,
-            _ => self.rest.locate(key).into_inner(),
+    pub(in crate::depot::map::keyed) fn cut(&mut self, slot: NonZero<u32>)
+    where
+        V: HasSlot,
+    {
+        if let Some(held) = self.front.wide().by_slot(slot) {
+            held.wipe();
+        } else if !self.rest.is_empty()
+            && let Some(held) = self.rest.by_slot(slot)
+        {
+            held.clear();
         }
     }
 
-    pub fn remove<Q: Serial<V>>(&mut self, key: Q) -> Option<V> {
+    pub fn remove<Q: Serial + Probe<V>>(&mut self, key: Q) -> Option<V> {
         match self.front.wide().open(key.ordinal() as usize) {
-            Entry::Occupied(held) if key.same(held.get()).is_some() => Some(held.take().0),
+            Entry::Occupied(held) if key.same(held.as_ref()).is_some() => Some(held.take().0),
             _ if self.rest.is_empty() => None,
             _ => self.rest.remove(key),
         }
@@ -143,116 +161,49 @@ impl<V: Cell, F: Store<Option<V>>, S: Store<Option<V>>> Ring<V, F, S> {
         self.seated == 0 && self.rest.is_empty()
     }
 
-    pub fn occupied<Q: Serial<V>>(&mut self, key: Q) -> Option<Occupied<'_, V>> {
+    pub fn occupied<Q: Serial + Probe<V>>(&mut self, key: Q) -> Option<Occupied<'_, V>> {
         match self.front.wide().open(key.ordinal() as usize) {
-            Entry::Occupied(held) if key.same(held.get()).is_some() => Some(Occupied {
-                len: &mut self.seated,
+            Entry::Occupied(held) if key.same(held.as_ref()).is_some() => Some(Occupied {
+                len: Count(&mut self.seated, Lodge::Front),
                 held,
-                lodge: Lodge::Front,
             }),
             _ if self.rest.is_empty() => None,
-            _ => {
-                let found = self.rest.occupied(key)?;
-                Some(Occupied {
-                    len: found.len,
-                    held: found.held,
-                    lodge: Lodge::Rest,
-                })
-            }
+            _ => self.rest.occupied(key).map(Into::into),
         }
     }
 
-    pub fn entry<Q: Serial<V> + Key<V>>(&mut self, key: Q) -> Result<Found<'_, V, Q>, Full> {
+    pub fn entry<Q: Serial + Key<V>>(&mut self, key: Q) -> Result<Found<'_, V, Q>, Full> {
         match self.front.wide().open(key.ordinal() as usize) {
-            Entry::Occupied(held) if key.same(held.get()).is_some() => {
+            Entry::Occupied(held) if key.same(held.as_ref()).is_some() => {
                 Ok(Entry::Occupied(Occupied {
-                    len: &mut self.seated,
+                    len: Count(&mut self.seated, Lodge::Front),
                     held,
-                    lodge: Lodge::Front,
                 }))
             }
             Entry::Occupied(_) => match self.rest.entry(key)? {
-                Entry::Occupied(found) => Ok(Entry::Occupied(Occupied {
-                    len: found.len,
-                    held: found.held,
-                    lodge: Lodge::Rest,
-                })),
+                Entry::Occupied(found) => Ok(Entry::Occupied(found.into())),
                 Entry::Vacant(place) => Ok(Entry::Vacant(Vacant {
-                    len: place.len,
+                    len: Count(place.len, Lodge::Rest),
                     free: place.free,
                     key,
-                    lodge: Lodge::Rest,
                 })),
             },
             Entry::Vacant(free) => {
                 if !self.rest.is_empty()
                     && let Some(found) = self.rest.occupied(key)
                 {
-                    return Ok(Entry::Occupied(Occupied {
-                        len: found.len,
-                        held: found.held,
-                        lodge: Lodge::Rest,
-                    }));
+                    return Ok(Entry::Occupied(found.into()));
                 }
                 Ok(Entry::Vacant(Vacant {
-                    len: &mut self.seated,
+                    len: Count(&mut self.seated, Lodge::Front),
                     free,
                     key,
-                    lodge: Lodge::Front,
                 }))
             }
         }
     }
 
-    pub fn remove<Q: Serial<V>>(&mut self, key: Q) -> Option<V> {
+    pub fn remove<Q: Serial + Probe<V>>(&mut self, key: Q) -> Option<V> {
         Some(self.occupied(key)?.into_inner())
-    }
-}
-
-impl<'a, V: Cell> Occupied<'a, V> {
-    pub fn get(&self) -> &V {
-        self.held.get()
-    }
-
-    pub fn get_mut(&mut self) -> &mut V {
-        self.held.get_mut()
-    }
-
-    pub fn detach(self) -> &'a mut V {
-        self.held.detach()
-    }
-
-    pub fn into_inner(self) -> V {
-        *self.len -= 1;
-        match self.lodge {
-            Lodge::Front => self.held.take().0,
-            Lodge::Rest => self.held.close().0,
-        }
-    }
-
-    pub fn clear(self) {
-        *self.len -= 1;
-        let (lane, hole) = self.held.wipe();
-        match self.lodge {
-            Lodge::Front => {}
-            Lodge::Rest => {
-                lane.mend(hole);
-            }
-        }
-    }
-}
-
-impl<'a, V: Cell, Q: Key<V>> Vacant<'a, V, Q> {
-    pub fn key(&self) -> Q {
-        self.key
-    }
-
-    pub fn insert(self, rest: Q::Rest) -> Occupied<'a, V> {
-        *self.len += 1;
-        Occupied {
-            len: self.len,
-            held: self.free.fill(self.key.make(rest)),
-            lodge: self.lodge,
-        }
     }
 }

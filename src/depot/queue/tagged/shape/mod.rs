@@ -9,3 +9,7 @@ pub enum Error<C = capacity::Count, L = capacity::Count> {
 
 mod domain;
 pub use domain::Domain;
+
+pub(in crate::depot::queue) const fn fits(nodes: u32, lanes: u32) -> bool {
+    nodes as u64 + lanes as u64 <= 1u64 << 32
+}

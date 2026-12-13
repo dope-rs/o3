@@ -1,11 +1,50 @@
 use std::{
     alloc::{GlobalAlloc, Layout},
     cell::{BorrowError, Cell, RefCell},
+    num::NonZero,
 };
 
-use o3::{alloc, buffer::pool};
+use o3::{
+    alloc,
+    buffer::{
+        self,
+        pool::{self, owners, state},
+        write::{
+            Sink as _,
+            consume::{self, Consume},
+        },
+    },
+};
 
 use crate::common::alloc::system::Tracker;
+
+pub struct Prefix<'a, const N: usize>(pub &'a [u8; N]);
+
+impl<const N: usize> Prefix<'_, N> {
+    pub fn try_shift(
+        self,
+        mut cursor: pool::Cursor,
+        count: usize,
+    ) -> Result<pool::Cursor, consume::Error> {
+        cursor.write_slice(self.0)?;
+        cursor.try_consume(count)?;
+        Ok(cursor)
+    }
+
+    pub fn fill<L>(self, span: &mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>)
+    where
+        owners::Plain<L>: buffer::raw::Backing,
+    {
+        use buffer::raw::Output;
+
+        let Some(count) = NonZero::new(N) else {
+            unreachable!("empty")
+        };
+        let mut output = Output::from(span);
+        output.as_mut_slice()[..N].copy_from_slice(self.0);
+        unsafe { output.complete(count) };
+    }
+}
 
 thread_local! {
     pub static REENTRANT: RefCell<Option<pool::Growing>> = const { RefCell::new(None) };

@@ -1,8 +1,5 @@
-use std::ops;
-
 use o3::{
-    alloc::{self, array},
-    depot,
+    alloc, depot,
     depot::{
         arena::slab::key,
         capacity,
@@ -15,14 +12,13 @@ use o3::{
 };
 
 struct Node {
-    key: key::Handle,
+    index: links::Index,
     link: Link<key::Handle>,
 }
 
 pub struct Slots {
-    nodes: Box<[Node]>,
-    fifo: Fifo<key::Handle>,
-    target: Fifo<key::Handle>,
+    nodes: Vec<Node>,
+    roots: [Fifo<key::Handle>; 2],
 }
 
 impl Slots {
@@ -31,15 +27,10 @@ impl Slots {
     }
 
     pub fn queues<const REVERSE: bool>(&mut self) -> Queues<'_> {
-        let (fifo, target) = if REVERSE {
-            (&mut self.target, &mut self.fifo)
-        } else {
-            (&mut self.fifo, &mut self.target)
-        };
+        let [a, b] = &mut self.roots;
         Queues {
             slots: &self.nodes,
-            fifo,
-            target,
+            roots: if REVERSE { [b, a] } else { [a, b] },
         }
     }
 
@@ -50,56 +41,47 @@ impl Slots {
         let mut queues = self.queues::<REVERSE>();
         for index in indices {
             let node = &queues.slots[index];
-            if node.link.is_linked(node.key) {
-                return Err(node.key);
+            let key = Self::initial(node.index.raw());
+            if node.link.is_linked(key) {
+                return Err(key);
             }
+            let selected = Selected {
+                owner: queues,
+                node,
+            };
             // SAFETY: the checked node is canonically detached in this exact root.
-            let vacant = keyed::Slot::<_, (), false>::from_source(unsafe {
-                depot::raw::Proof::new(Selected {
-                    owner: queues,
-                    node,
-                })
-            });
-            queues = vacant.push::<false>().release().into_inner();
+            let vacant = unsafe { selected.slot::<false>() };
+            queues = vacant.push::<false>().release().owner;
         }
         Ok(())
     }
 
     pub fn try_occupied(cap: capacity::Count) -> Result<Self, alloc::Error> {
-        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(cap.get(), ())?);
-        let nodes = loop {
-            fill = match fill.next() {
-                ops::ControlFlow::Continue(vacant) => {
-                    let index = vacant.index();
-                    // SAFETY: this range ends at or below the excluded sentinel.
-                    let index = unsafe { <links::Index as depot::raw::Word>::from_offset(index) };
-                    vacant.insert(Node {
-                        key: Self::initial(index.raw()),
-                        link: Link::from(index),
-                    })
-                }
-                ops::ControlFlow::Break(block) => break block.into_boxed(),
-            };
-        };
+        let mut nodes = alloc::Global.try_vec(cap.get())?;
+        nodes.extend(links::Index::positions(0..cap.raw()).map(|index| Node {
+            index,
+            link: Link::from(index),
+        }));
         Ok(Self {
             nodes,
-            fifo: Fifo::new(),
-            target: Fifo::new(),
+            roots: [Fifo::new(), Fifo::new()],
         })
+    }
+
+    pub fn drain_order(&mut self) -> Result<(), usize> {
+        for index in 0..self.nodes.len() {
+            let cursor = self.queues::<false>().front().ok_or(index)?;
+            assert_eq!(cursor.key(), Self::initial(index as u32));
+            cursor.remove().release();
+        }
+        assert!(self.roots[0].is_empty());
+        Ok(())
     }
 }
 
 pub struct Queues<'a> {
     slots: &'a [Node],
-    fifo: &'a mut Fifo<key::Handle>,
-    target: &'a mut Fifo<key::Handle>,
-}
-
-impl<'a> Queues<'a> {
-    unsafe fn project_node(&self, index: links::Index) -> &'a Node {
-        // SAFETY: callers retain this index's initialization in the original root.
-        unsafe { self.slots.get_unchecked(index.get()) }
-    }
+    roots: [&'a mut Fifo<key::Handle>; 2],
 }
 
 pub struct Selected<'a> {
@@ -107,26 +89,27 @@ pub struct Selected<'a> {
     node: &'a Node,
 }
 
-impl<'a> Selected<'a> {
-    pub fn into_inner(self) -> Queues<'a> {
-        self.owner
-    }
-}
-
 // SAFETY: private construction borrows both FIFOs and their nodes from one owner.
 unsafe impl depot::raw::KeySource for Queues<'_> {
     type Key = key::Handle;
 
     fn fifo(&self) -> &Fifo<key::Handle> {
-        self.fifo
+        self.roots[0]
     }
 }
 
-// SAFETY: selection retains the complete original root in its live witness.
-unsafe impl<'a> depot::raw::KeyPlane for Queues<'a> {
-    type Slot = Selected<'a>;
+impl<'a> Queues<'a> {
+    unsafe fn project_node(&self, index: links::Index) -> &'a Node {
+        // SAFETY: callers retain this index's initialization in the original root.
+        unsafe { self.slots.get_unchecked(index.get()) }
+    }
 
-    fn select(live: depot::raw::Proof<(Self, links::Index), Initialized<()>>) -> Self::Slot {
+    pub fn front(self) -> Option<keyed::Slot<Selected<'a>>> {
+        let next = Self::select(Fifo::first(self)?);
+        Some(unsafe { next.slot() })
+    }
+
+    fn select(live: depot::raw::Proof<(Self, links::Index), Initialized<()>>) -> Selected<'a> {
         let (owner, index) = live.into_inner();
         // SAFETY: the consumed proof retains this exact initialized slot and root.
         let node = unsafe { owner.project_node(index) };
@@ -138,14 +121,17 @@ unsafe impl<'a> depot::raw::KeyPlane for Queues<'a> {
 // index; only a detached Route can change the selected FIFO.
 unsafe impl depot::raw::KeyOwner for Selected<'_> {
     type Key = key::Handle;
-    type Fifo = Fifo<Self::Key>;
 
-    fn parts(&self) -> (key::Handle, &keyed::Link<key::Handle>) {
-        (self.node.key, &self.node.link)
+    fn key(&self) -> Self::Key {
+        Slots::initial(self.node.index.raw())
+    }
+
+    fn parts(&self) -> (links::Index, &keyed::Link<Self::Key>) {
+        (self.node.index, &self.node.link)
     }
 
     fn fifo(&self) -> &Fifo<key::Handle> {
-        self.owner.fifo
+        depot::raw::KeySource::fifo(&self.owner)
     }
 
     fn link(live: depot::raw::Proof<(&Self, links::Index), Initialized<()>>) -> &Link<key::Handle> {
@@ -155,28 +141,27 @@ unsafe impl depot::raw::KeyOwner for Selected<'_> {
     }
 }
 
-// SAFETY: swapping the disjoint FIFO loans retains this exact detached slot.
-unsafe impl depot::raw::KeyRoute for Selected<'_> {
-    type Target = Self;
+impl Selected<'_> {
+    unsafe fn slot<const LINKED: bool>(self) -> keyed::Slot<Self, (), LINKED> {
+        keyed::Slot::from_source(unsafe { depot::raw::Proof::membership(self) })
+    }
 
-    unsafe fn route(self) -> Self {
-        Self {
-            owner: Queues {
-                slots: self.owner.slots,
-                fifo: self.owner.target,
-                target: self.owner.fifo,
-            },
-            node: self.node,
-        }
+    pub fn unlink_step(cursor: keyed::Slot<Self>) -> Result<keyed::Slot<Self>, keyed::Slot<Self>> {
+        let (selected, index) = cursor.advance()?.into_inner();
+        // SAFETY: advance returned the current member and its live successor.
+        let owner = unsafe { selected.slot::<true>() }.remove().release().owner;
+        // SAFETY: removing that member preserves the successor in this same FIFO.
+        let next = Queues::select(unsafe { depot::raw::Proof::initialized((owner, index)) });
+        Ok(unsafe { next.slot() })
+    }
+
+    pub fn transfer(cursor: keyed::Slot<Self>) -> keyed::Slot<Self> {
+        let mut selected = cursor.remove().release();
+        selected.owner.roots.swap(0, 1);
+        unsafe { selected.slot::<false>() }.push::<false>()
     }
 }
 
 // SAFETY: the original initialized slot and exclusive root remain valid
 // in either the linked or detached membership phase.
-unsafe impl<const LINKED: bool> depot::raw::KeyFinish<LINKED> for Selected<'_> {
-    type Output = Self;
-
-    unsafe fn finish(self) -> Self::Output {
-        self
-    }
-}
+unsafe impl<const LINKED: bool> depot::raw::KeyFinish<LINKED> for Selected<'_> {}

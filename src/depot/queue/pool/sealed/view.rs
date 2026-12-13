@@ -1,6 +1,6 @@
 use std::mem;
 
-use crate::depot::{arena::linked, capacity, queue::pool};
+use crate::depot::{self, arena::linked, capacity, index::Initialized, queue::pool};
 
 /// Shared access retaining one exact FIFO lane and its original owner borrow.
 pub struct View<'a, T, S = (), const TRACK: bool = true> {
@@ -9,7 +9,7 @@ pub struct View<'a, T, S = (), const TRACK: bool = true> {
 }
 
 impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
-    pub(in crate::depot) const fn new(
+    pub(in crate::depot::queue::pool) const fn new(
         store: &'a linked::raw::Store<T>,
         slot: &'a crate::depot::raw::QueueSlot<S>,
     ) -> Self {
@@ -28,14 +28,17 @@ impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
         self.slot.queue.is_empty()
     }
 
+    fn end(self, index: Option<linked::raw::Index>) -> Option<&'a T> {
+        // SAFETY: both callers project an endpoint of this view's retained queue.
+        Some(unsafe { self.store.value(index?) })
+    }
+
     pub fn front(self) -> Option<&'a T> {
-        let index = self.slot.queue.links.head()?;
-        Some(unsafe { self.store.value(index) })
+        self.end(self.slot.queue.links.head())
     }
 
     pub fn back(self) -> Option<&'a T> {
-        let back = self.slot.queue.back()?;
-        Some(unsafe { self.store.value(back.into_index()) })
+        self.end(self.slot.queue.links.back())
     }
 
     pub fn iter(self) -> linked::Iter<'a, T> {
@@ -48,18 +51,30 @@ impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
 }
 
 /// Consumes the exclusive capability while retaining its original owner borrow.
-impl<'a, T, S, const TRACK: bool> From<pool::raw::Lane<'a, T, S, TRACK>> for View<'a, T, S, TRACK> {
-    fn from(lane: pool::raw::Lane<'a, T, S, TRACK>) -> Self {
+impl<'a, T, S, const TRACK: bool> From<pool::Lane<'a, T, S, TRACK>> for View<'a, T, S, TRACK> {
+    fn from(lane: pool::Lane<'a, T, S, TRACK>) -> Self {
         Self::new(lane.store, lane.slot)
     }
 }
 
 /// Reborrows the retained lane without consuming its exclusive capability.
-impl<'a, T, S, const TRACK: bool> From<&'a pool::raw::Lane<'_, T, S, TRACK>>
+impl<'a, T, S, const TRACK: bool> From<&'a pool::Lane<'_, T, S, TRACK>> for View<'a, T, S, TRACK> {
+    fn from(lane: &'a pool::Lane<'_, T, S, TRACK>) -> Self {
+        Self::new(lane.store, lane.slot)
+    }
+}
+
+// SAFETY: the key names a live member of this retained lane's unchanged partition.
+unsafe impl<'a, T, S, const TRACK: bool> depot::raw::Project<linked::raw::Index>
     for View<'a, T, S, TRACK>
 {
-    fn from(lane: &'a pool::raw::Lane<'_, T, S, TRACK>) -> Self {
-        Self::new(lane.store, lane.slot)
+    type Output = linked::Iter<'a, T>;
+
+    fn project(
+        live: depot::raw::Proof<(Self, linked::raw::Index), Initialized<()>>,
+    ) -> Self::Output {
+        let (view, index) = live.into_inner();
+        unsafe { linked::Iter::new(view.store, index) }
     }
 }
 

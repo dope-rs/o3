@@ -1,6 +1,9 @@
 use std::{marker, mem};
 
-use crate::depot::arena::linked::{self, fifo, fifo::ends};
+use crate::depot::{
+    self,
+    arena::linked::{self, fifo, fifo::ends, head},
+};
 
 #[repr(transparent)]
 #[derive(Debug)]
@@ -54,50 +57,6 @@ const _: () = {
     assert!(mem::align_of::<Index>() == mem::align_of::<u32>());
 };
 
-impl<Tag> Index<Tag> {
-    /// # Safety
-    /// The detached singleton and the destination FIFO belong to this store.
-    pub(in crate::depot::arena::linked) unsafe fn link<T, const FRONT: bool>(
-        self,
-        queue: &mut fifo::Fifo<Tag>,
-        store: &linked::raw::Store<T>,
-    ) {
-        if FRONT {
-            let [head, tail] = &mut queue.links.0;
-            unsafe { store.set_next(self, *head) };
-            if *head == Self::NONE {
-                *tail = self;
-            }
-            *head = self;
-        } else {
-            unsafe { queue.links.append_end(store, self) };
-        }
-        queue.len = queue.len.wrapping_add(1);
-    }
-
-    /// # Safety
-    /// This physical index is the current front in this FIFO's exact store.
-    pub(in crate::depot) unsafe fn unlink<T>(
-        self,
-        queue: &mut fifo::Fifo<Tag>,
-        store: &linked::raw::Store<T>,
-    ) {
-        unsafe { queue.links.advance(store.next(self)) };
-        queue.len = queue.len.wrapping_sub(1);
-    }
-
-    /// # Safety
-    /// This live front and TRACK both belong to the given queue and store.
-    pub(in crate::depot) unsafe fn pop<T, const TRACK: bool>(
-        self,
-        queue: &mut fifo::Fifo<Tag>,
-        store: &linked::raw::Store<T>,
-    ) -> T {
-        unsafe { self.unlink(queue, store) };
-        unsafe { store.take::<_, TRACK>(self) }
-    }
-}
-
 impl<Tag> ends::Exclusive<Index<Tag>> {
     /// # Safety
     /// Both ends delimit the same exclusive partition, or both are absent.
@@ -106,17 +65,8 @@ impl<Tag> ends::Exclusive<Index<Tag>> {
     }
 
     /// # Safety
-    /// `next` is the stored successor of this live head being removed.
-    pub(crate) unsafe fn advance(&mut self, next: Index<Tag>) {
-        self.0[0] = next;
-        if next == Index::NONE {
-            self.0[1] = Index::NONE;
-        }
-    }
-
-    /// # Safety
     /// This detached live slot belongs to this store and has no successor.
-    pub(crate) unsafe fn append_end<T>(
+    pub(super) unsafe fn append_end<T>(
         &mut self,
         store: &linked::raw::Store<T>,
         index: Index<Tag>,
@@ -138,3 +88,16 @@ impl<Tag> ends::Exclusive<Index<Tag>> {
 }
 
 const _: () = assert!(mem::size_of::<ends::Exclusive<Index>>() == 2 * mem::size_of::<u32>());
+
+impl<Tag> depot::raw::EndsPop<Index<Tag>> for &mut fifo::Fifo<Tag> {
+    unsafe fn advance(self, next: Index<Tag>) {
+        unsafe { depot::raw::EndsPop::advance(&mut self.links, next) };
+        self.len = self.len.wrapping_sub(1);
+    }
+}
+
+impl<Tag> depot::raw::EndsPop<Index<Tag>> for &mut head::List<Tag> {
+    unsafe fn advance(self, next: Index<Tag>) {
+        self.head = next;
+    }
+}

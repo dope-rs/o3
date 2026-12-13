@@ -1,22 +1,36 @@
 use std::mem;
 
 use crate::{
-    depot::{arena::linked, index::Initialized, queue::pool},
-    mem::{Lease, lease},
+    depot::{
+        self,
+        arena::linked::{self, fifo},
+        index::Initialized,
+        queue::pool,
+    },
+    mem::{Lease, lease, slot},
 };
+
+/// The retained lane owns its current initialized head until projection.
+/// Head removal, replacement, or reclamation consumes this authority.
+pub enum Head {}
 
 /// A nonempty front bound to one exclusively borrowed lane.
 pub struct Front<'a, T, S, const TRACK: bool = true> {
-    lane: pool::raw::Lane<'a, T, S, TRACK>,
+    lane: pool::Lane<'a, T, S, TRACK>,
     index: linked::raw::Index,
 }
 
 impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
+    pub fn new(lane: pool::Lane<'a, T, S, TRACK>) -> Option<Self> {
+        let index = lane.slot.queue.links.head()?;
+        Some(Self { lane, index })
+    }
+
     /// Reuses this exact lane's retained live head identity without another lookup.
     pub fn from_source(
-        source: crate::depot::raw::Proof<
-            (pool::raw::Lane<'a, T, S, TRACK>, linked::raw::Index),
-            Initialized<pool::Head>,
+        source: depot::raw::Proof<
+            (pool::Lane<'a, T, S, TRACK>, linked::raw::Index),
+            Initialized<Head>,
         >,
     ) -> Self {
         let (lane, index) = source.into_inner();
@@ -38,47 +52,40 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
         (value, &mut self.lane.slot.state)
     }
 
+    fn head(&mut self) -> depot::raw::Front<'_, 'a, T, TRACK, fifo::Fifo> {
+        unsafe { depot::raw::Front::new(self.lane.store, &mut self.lane.slot.queue, self.index) }
+    }
+
     /// Consumes this front and retains its original lane for continued processing.
-    pub fn take(self) -> (T, pool::raw::Lane<'a, T, S, TRACK>) {
-        let lane = self.lane;
-        // SAFETY: this capability retains the lane's exact initialized head.
-        let value = unsafe { self.index.pop::<_, TRACK>(&mut lane.slot.queue, lane.store) };
-        (value, lane)
+    pub fn take(mut self) -> (T, pool::Lane<'a, T, S, TRACK>) {
+        (self.head().pop(), self.lane)
     }
 
     pub fn pop(self) -> T {
-        // SAFETY: consuming this front removes the same slot and settles its lane.
-        unsafe {
-            self.index
-                .pop::<_, TRACK>(&mut self.lane.slot.queue, self.lane.store)
-        }
+        self.take().0
     }
 
     /// Removes this front without reading or destroying its payload.
-    pub fn forget(self) -> pool::raw::Lane<'a, T, S, TRACK> {
-        // SAFETY: Front retains the unchanged head and its exact accounting policy.
-        unsafe {
-            self.index
-                .unlink(&mut self.lane.slot.queue, self.lane.store)
-        };
-        // SAFETY: the payload is deliberately forgotten; the slot retains its exact refund.
-        drop(unsafe {
-            linked::raw::Vacant::detached(
-                linked::raw::Borrow::<_, TRACK>(self.lane.store),
-                self.index,
-            )
-        });
+    pub fn forget(mut self) -> pool::Lane<'a, T, S, TRACK> {
+        self.head().forget_ptr();
         self.lane
     }
 }
 
 impl<'a, T, S> Front<'a, T, S> {
+    pub fn into_payload(mut self) -> slot::Occupied<'a, T> {
+        let value = self.head().forget_ptr();
+        // SAFETY: the original exclusive pool loan prevents reuse of this refunded
+        // slot through the guard's last use. Its unpinned payload is still live.
+        unsafe { slot::raw::Guard::occupied(value) }
+    }
+
     /// Retains this exact slot while its front owner is transformed or returned.
     pub fn remove(self) -> Lease<linked::raw::Vacant<T, linked::raw::Bound<'a, T>>, lease::Open> {
         let lane = self.lane;
         // SAFETY: Front owns this initialized slot and its exact counted store and lane.
-        let owner = unsafe { linked::raw::Bound::new(&mut lane.slot.queue, lane.store) };
-        let (value, claim) = unsafe { owner.detach(self.index) }.take();
+        let front = unsafe { depot::raw::Front::new(lane.store, &mut lane.slot.queue, self.index) };
+        let (value, claim) = front.remove();
         Lease::open(claim, value)
     }
 }
@@ -90,7 +97,7 @@ const _: () = {
             == mem::size_of::<Front<'static, u64, ()>>()
     );
     assert!(
-        mem::size_of::<(u64, pool::raw::Lane<'static, u64>)>()
+        mem::size_of::<(u64, pool::Lane<'static, u64>)>()
             == mem::size_of::<Front<'static, u64, ()>>()
     );
 };

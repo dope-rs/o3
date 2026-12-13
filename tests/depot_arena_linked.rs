@@ -3,23 +3,25 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{
-    cell::{self, Cell},
-    collections::VecDeque,
-    mem,
-};
+use std::{cell::Cell, collections::VecDeque, mem};
 
 use common::{
     Counted,
     alloc::system::Tracker,
     depot::{
-        arena::linked::{Branded, Head, NONE, Node, Slots, Tag},
+        arena::{
+            Tag,
+            linked::{Branded, NONE, Slots},
+        },
         model::Random,
     },
 };
-use o3::depot::{self, arena::linked::fifo::ends, raw::Link as _};
-
-type Pool<T> = depot::raw::Arena<Node<T>, Tag>;
+use o3::depot::{
+    self,
+    arena::linked::{fifo::ends, head, raw::Cursor},
+    capacity::Count,
+    raw::{Arena, Proof},
+};
 
 #[test]
 fn keeps_affine_chains() {
@@ -38,27 +40,26 @@ fn keeps_affine_chains() {
     assert_eq!(previous, None);
     drop(first);
     unsafe {
-        ends::Cell::append(depot::raw::Proof::new((&queue, 1, 2, previous)));
+        ends::Cell::append(depot::raw::Proof::join(&queue, 1, 2, previous));
     }
 
     unsafe {
         let head = queue.head();
         links[0].set(head.unwrap_or(NONE));
-        ends::Cell::push_front(depot::raw::Proof::new((&queue, 0, head)));
+        ends::Cell::push_front(depot::raw::Proof::insert(&queue, 0, head));
         let tail = queue.back();
         links[3].set(NONE);
         links[tail.expect("existing queue tail") as usize].set(3);
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, 3, tail)));
+        ends::Cell::push_back(depot::raw::Proof::insert(&queue, 3, tail));
     }
 
-    let mut actual = Vec::new();
     let mut current = queue.front();
-    while let Some(front) = current {
-        actual.push(front.get());
+    for expected in 0..4 {
+        let front = current.expect("linked");
+        assert_eq!(front.get(), expected);
         current = unsafe { Slots(&links).advance(front) };
     }
-    assert_eq!(actual, [0, 1, 2, 3]);
-
+    assert!(current.is_none());
     assert!(queue.front().is_none());
 }
 
@@ -79,7 +80,7 @@ fn matches_fifo_churn() {
                 unsafe {
                     let head = queue.head();
                     links[index as usize].set(head.unwrap_or(NONE));
-                    ends::Cell::push_front(depot::raw::Proof::new((&queue, index, head)));
+                    ends::Cell::push_front(depot::raw::Proof::insert(&queue, index, head));
                 }
                 model.push_front(index);
             }
@@ -100,7 +101,7 @@ fn matches_fifo_churn() {
                     links[tail as usize].set(head);
                 }
                 unsafe {
-                    ends::Cell::append(depot::raw::Proof::new((&queue, head, tail, previous)));
+                    ends::Cell::append(depot::raw::Proof::join(&queue, head, tail, previous));
                 }
             }
             3 => {
@@ -132,165 +133,119 @@ fn matches_fifo_churn() {
 
 #[test]
 fn retains_appended_front() {
-    let links = [Cell::new(NONE), Cell::new(NONE)];
-    let queue = ends::Cell::empty();
-    let tail = queue.back();
-    assert_eq!(tail, None);
-    unsafe { ends::Cell::push_back(depot::raw::Proof::new((&queue, 0, tail))) };
-    let first = (queue.front()).expect("retained source");
-    let tail = queue.back();
-    assert_eq!(tail, Some(0));
-    links[0].set(1);
-    unsafe { ends::Cell::push_back(depot::raw::Proof::new((&queue, 1, tail))) };
-    assert_eq!(first.get(), 0);
-    let next = unsafe { Slots(&links).advance(first) }.expect("appended successor");
-    assert_eq!(next.get(), 1);
-    assert!(unsafe { Slots(&links).advance(next) }.is_none());
-    assert!(queue.is_empty());
+    Slots::appended(0_u32, 1);
 }
 
 #[test]
 fn keeps_branded_layout() {
     type Slot = Branded<'static, 7>;
-
-    let links = [const { Cell::new(Slot::NONE) }; 8];
-    let queue = ends::Cell::<Slot>::empty();
-    let one = Slot::try_new(1).expect("first branded slot");
-    let six = Slot::try_new(6).expect("sixth branded slot");
-
-    unsafe {
-        let tail = queue.back();
-        assert!((tail).is_none());
-        links[one.get() as usize].set(Slot::NONE);
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, one, tail)));
-        let tail = queue.back();
-        assert!((tail) == (Some(one)));
-        links[six.get() as usize].set(Slot::NONE);
-        links[one.get() as usize].set(six);
-        ends::Cell::push_back(depot::raw::Proof::new((&queue, six, tail)));
-    }
-
-    assert!((queue.head()) == (Some(one)));
-    let mut current = queue.front();
-    for expected in [one, six] {
-        let front = current.expect("branded slot");
-        assert_eq!(front.get().get(), expected.get());
-        let next = links[expected.get() as usize].replace(Slot::NONE);
-        current = ends::Front::advance(unsafe { depot::raw::Proof::new((front, next)) });
-    }
-    assert!(current.is_none());
-    assert!(queue.is_empty());
-    assert_eq!(mem::size_of::<Slot>(), mem::size_of::<u32>());
-    assert_eq!(
-        mem::size_of::<ends::Cell<Slot>>(),
-        2 * mem::size_of::<u32>()
+    assert_eq!(size_of::<Slot>(), size_of::<u32>());
+    assert_eq!(size_of::<ends::Cell<Slot>>(), 2 * size_of::<u32>());
+    Slots::appended(
+        Slot::try_new(1).expect("first"),
+        Slot::try_new(6).expect("last"),
     );
 }
 
 #[test]
 fn skips_forgotten_vacancy() {
-    let drops = cell::Cell::new(Some(0));
-    {
-        let nodes = (depot::raw::Arena::<Counted<&Cell<Option<usize>>>, Tag>::try_new(2))
-            .expect("two slots must allocate");
-        {
-            let first = nodes.vacant().map(|slot| slot.insert(Counted(&drops)));
-            assert!(first.is_some(), "first slot");
-            let second = nodes.vacant().map(|slot| slot.insert(Counted(&drops)));
-            assert!(second.is_some(), "second slot");
-        }
-        assert_eq!(drops.get(), Some(2));
-        let vacant = (nodes.vacant()).expect("recycled slot");
-        mem::forget(vacant);
-    }
+    let drops = Cell::new(Some(0));
+    let nodes = Arena::<_, Tag>::try_new(2).expect("two slots");
+    let live = [(); 2].map(|()| nodes.vacant().expect("slot").insert(Counted(&drops)));
+    drop(live);
+    assert_eq!(drops.get(), Some(2));
+    mem::forget(nodes.vacant().expect("recycled"));
+    drop(nodes);
     assert_eq!(drops.get(), Some(2));
 }
 
 #[test]
 fn allocation_is_exact() {
     const CAPACITY: usize = 257;
-    const NODE_BYTES: usize = 24;
-
-    let (result, delta) = Tracker::measure(|| Pool::<u64>::try_new(CAPACITY));
-    let pool = result.expect("the 257-node linked arena must allocate");
-    assert_eq!(delta, [1, CAPACITY * NODE_BYTES, 0, 0]);
-    let mut source = Head::default();
-
-    Tracker::assert_idle(|| {
-        for value in 0..CAPACITY as u64 {
-            assert!(unsafe { source.try_insert(&pool, value, value) }.is_ok());
+    const BYTES: usize = CAPACITY * 24;
+    let (pool, delta) = Tracker::measure(|| Arena::<(u64, u64), Tag>::try_new(CAPACITY));
+    let pool = pool.expect("linked allocation");
+    assert_eq!(delta, [1, BYTES, 0, 0]);
+    let mut head = head::List::new();
+    Tracker::assert_idle(|| unsafe {
+        let mut cursor = Arena::cursor(Proof::same(&pool, &mut head));
+        for key in 0..CAPACITY as u64 {
+            let mut reserve = pool.try_reserve(Count::new(1)).expect("one slot");
+            Cursor::insert_from(
+                Proof::same(&mut cursor, Proof::available(&mut reserve)),
+                (key, key),
+            );
         }
-        for value in 0..CAPACITY as u64 {
-            assert_eq!(unsafe { source.pop(&pool) }, Some((value, value)));
+        for key in 0..CAPACITY as u64 {
+            assert_eq!(
+                Arena::pop_front(Proof::same(&pool, &mut head)),
+                Some((key, key))
+            );
         }
-        assert!(unsafe { source.pop(&pool) }.is_none());
+        assert!(Arena::pop_front(Proof::same(&pool, &mut head)).is_none());
     });
-
     let ((), delta) = Tracker::measure(move || assert_eq!(pool.available(), CAPACITY));
-    assert_eq!(delta, [0, 0, 1, CAPACITY * NODE_BYTES]);
+    assert_eq!(delta, [0, 0, 1, BYTES]);
 }
 
 #[test]
 fn drops_live_payloads() {
-    let counts = [const { cell::Cell::new(Some(0)) }; 3];
-    {
-        let result = Pool::<Counted<_>>::try_new(3);
-        let pool = result.expect("the three-node drop arena must allocate");
-        let mut head = Head::default();
-        for (index, count) in counts.iter().enumerate() {
-            assert!(unsafe { head.try_push(&pool, index as u64, Counted(count),) }.is_ok());
+    let counts = [const { Cell::new(Some(0)) }; 3];
+    let pool = Arena::<_, Tag>::try_new(3).expect("three slots");
+    let mut head = head::List::new();
+    for (index, count) in counts.iter().enumerate() {
+        let node = pool.vacant().expect("room").insert((index, Counted(count)));
+        unsafe {
+            let mut cursor = Arena::cursor(Proof::same(&pool, &mut head));
+            Cursor::insert(Proof::same(&mut cursor, node));
         }
-        assert_eq!(pool.available(), 0);
-        assert_eq!(
-            unsafe { head.iter(&pool) }
-                .map(|(key, _)| key)
-                .collect::<Vec<_>>(),
-            [2, 1, 0]
-        );
     }
-    assert_eq!(counts.each_ref().map(cell::Cell::get), [Some(1); 3]);
+    assert_eq!(pool.available(), 0);
+    let nodes = Arena::iter(unsafe { Proof::same(&pool, &head) });
+    assert!(nodes.map(|node| node.0).eq([2, 1, 0]));
+    drop(pool);
+    assert_eq!(counts.each_ref().map(Cell::get), [Some(1); 3]);
 }
 
 #[test]
 fn reuses_sorted_slots() {
-    let result = Pool::<Box<u64>>::try_new(3);
-    let pool = result.expect("the three-node rejection arena must allocate");
-    let mut head = Head::default();
-    assert!(unsafe { head.try_insert(&pool, 10, Box::new(10u64)) }.is_ok());
-    assert!(unsafe { head.try_insert(&pool, 30, Box::new(30u64)) }.is_ok());
-    assert!(unsafe { head.try_insert(&pool, 20, Box::new(20u64)) }.is_ok());
-    assert_eq!(
-        unsafe { head.iter(&pool) }
-            .map(|(key, value)| (key, **value))
-            .collect::<Vec<_>>(),
-        [(10, 10), (20, 20), (30, 30)]
-    );
-    {
-        let (key, value) = unsafe { head.pop(&pool) }.expect("the sorted head must have a front");
-        assert_eq!(key, 10);
-        assert_eq!(*value, 10);
+    let pool = Arena::<(u64, Box<u64>), Tag>::try_new(3).expect("three slots");
+    let mut head = head::List::new();
+    for (keys, first) in [(&[10, 30, 20][..], 10), (&[5][..], 5)] {
+        for &key in keys {
+            let mut cursor = Arena::cursor(unsafe { Proof::same(&pool, &mut head) });
+            while cursor.current().is_some_and(|node| node.0 < key) {
+                cursor.advance();
+            }
+            let mut reserve = pool.try_reserve(Count::new(1)).expect("one slot");
+            let credit = unsafe { Proof::same(&mut cursor, Proof::available(&mut reserve)) };
+            Cursor::insert_from(credit, (key, Box::new(key)));
+        }
+        assert_eq!(pool.available(), 0);
+        let entries = Arena::iter(unsafe { Proof::same(&pool, &head) });
+        assert!(
+            entries
+                .map(|(id, v)| (*id, **v))
+                .eq([(first, first), (20, 20), (30, 30)])
+        );
+        if first == 10 {
+            let node = Arena::pop_front(unsafe { Proof::same(&pool, &mut head) });
+            assert_eq!(node.map(|(key, v)| (key, *v)), Some((10, 10)));
+            assert_eq!(pool.available(), 1);
+        }
     }
-    assert_eq!(pool.available(), 1);
-    assert!(unsafe { head.try_insert(&pool, 5, Box::new(5u64)) }.is_ok());
-    assert_eq!(pool.available(), 0);
-    assert_eq!(
-        unsafe { head.iter(&pool) }
-            .map(|(key, value)| (key, **value))
-            .collect::<Vec<_>>(),
-        [(5, 5), (20, 20), (30, 30)]
-    );
 }
 
 #[test]
 fn fixed_keeps_owner() {
-    use common::depot::arena::linked::FixedNode;
-    use o3::depot::{arena::linked::raw::Fixed, array::copy, capacity::Count};
+    use common::depot::arena::linked::{Counts, Data, FixedNode};
+    use o3::depot::{arena::linked::Fixed, array::copy};
 
-    let counts = Cell::new((0, 0));
-    let mut owner = Fixed::<FixedNode<'_>>::try_new(Count::new(3)).expect("three slots");
+    let counts = Counts::default();
+    let mut owner = Fixed::<FixedNode, Data>::try_new(Count::new(3)).expect("three slots");
     Tracker::assert_idle(|| {
         assert!(matches!(
-            Fixed::<FixedNode<'_>>::try_new(Count::new(1 << 16)),
+            Fixed::<FixedNode, Data>::try_new(Count::new(1 << 16)),
             Err(o3::alloc::Error::Overflow)
         ));
         assert_eq!(counts.get(), (0, 0));
@@ -299,7 +254,7 @@ fn fixed_keeps_owner() {
         let _ = inputs.pop();
         let mut batch = owner.reserve(&inputs).expect("complete reservation");
         let (first, node) = batch.take().expect("first publication");
-        assert_eq!((first.get(), node.value), (1, 1));
+        assert_eq!((first.get(), node.head.value), (1, 1));
         drop(batch);
         assert_eq!(counts.get(), (3, 0));
 
@@ -307,16 +262,23 @@ fn fixed_keeps_owner() {
         let _ = inputs.pop();
         let mut batch = owner.reserve(&inputs).expect("unused slots returned");
         let (third, node) = batch.take().expect("last refunded slot");
-        assert_eq!((third.get(), node.value), (3, 4));
+        assert_eq!((third.get(), node.head.value), (3, 4));
         let (second, node) = batch.take().expect("first refunded slot");
-        assert_eq!((second.get(), node.value), (2, 5));
+        assert_eq!((second.get(), node.head.value), (2, 5));
         assert!(batch.take().is_none());
-        assert_eq!(batch.get_mut(first).expect("retained publication").value, 1);
+        assert_eq!(
+            batch
+                .get_mut(first)
+                .expect("retained publication")
+                .head
+                .value,
+            1
+        );
         drop(batch);
         assert_eq!(counts.get(), (3, 2));
         assert!(owner.pair_mut([first, first]).is_none());
         let [left, right] = owner.pair_mut([third, first]).expect("distinct live slots");
-        assert_eq!((left.value, right.value), (4, 1));
+        assert_eq!((left.head.value, right.head.value), (4, 1));
 
         assert!(owner.remove(first).is_some());
         assert!(owner.pair_mut([third, first]).is_none());
@@ -324,25 +286,45 @@ fn fixed_keeps_owner() {
         assert!(owner.remove(first).is_none());
         assert!(
             owner
-                .reserve::<2>(&copy::Vec::from([(6, &counts); 2]))
+                .reserve::<2, _>(&copy::Vec::from([(6, &counts); 2]))
                 .is_none()
         );
         assert_eq!(counts.get(), (3, 2));
         let mut batch = owner
-            .reserve::<1>(&copy::Vec::from([(7, &counts)]))
+            .reserve::<1, _>(&copy::Vec::from([(7, &counts)]))
             .expect("failed reservation retained the free tail");
         let (index, node) = batch.take().expect("reused first");
-        assert_eq!((index, node.value), (first, 7));
+        assert_eq!((index, node.head.value), (first, 7));
         drop(batch);
         assert_eq!(counts.get(), (3, 3));
     });
 
     let one = copy::Vec::<_, 1>::from_one((0, &counts));
-    let mut empty = Fixed::<FixedNode<'_>>::try_new(Count::new(0)).expect("empty pool");
-    assert!(empty.reserve(&copy::Vec::<_, 1>::new()).is_some());
+    let mut empty = Fixed::<FixedNode, Data>::try_new(Count::new(0)).expect("empty pool");
+    assert!(
+        empty
+            .reserve(&copy::Vec::<(u32, &Counts), 1>::new())
+            .is_some()
+    );
     assert!(empty.reserve(&one).is_none());
 
-    let mut full = Fixed::<FixedNode<'_>>::try_new(Count::new(u32::from(u16::MAX)))
+    let mut mixed = Fixed::<FixedNode, Data>::try_new(Count::new(2)).expect("two slots");
+    let first = mixed
+        .reserve(&one)
+        .expect("one reservation")
+        .take()
+        .expect("first slot")
+        .0;
+    assert!(mixed.remove(first).is_some());
+    let fills = Counts::default();
+    let mut batch = mixed
+        .reserve(&copy::Vec::from([(1, &fills), (2, &fills)]))
+        .expect("recycled and fresh");
+    assert_eq!(batch.take().expect("recycled slot").0, first);
+    assert_eq!(batch.take().expect("fresh slot").0.get(), 2);
+    assert_eq!(fills.get(), (1, 1));
+
+    let mut full = Fixed::<FixedNode, Data>::try_new(Count::new(u32::from(u16::MAX)))
         .expect("full index domain");
     for _ in 1..u16::MAX {
         assert!(full.reserve(&one).expect("available slot").take().is_some());

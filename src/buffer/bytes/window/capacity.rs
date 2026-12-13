@@ -18,9 +18,13 @@ impl<const MAX: usize> Capacity<MAX> {
 
     pub(in crate::buffer) fn try_new(value: num::NonZero<usize>) -> Result<Self, consume::Error> {
         let () = Self::VALID;
-        consume::Error::check(value.get(), MAX)?;
-        let value = num::NonZero::<u32>::MIN.saturating_add(value.get() as u32 - 1);
-        Ok(Self(value))
+        if let Ok(count) = num::NonZero::<u32>::try_from(value)
+            && count.get() <= MAX as u32
+        {
+            Ok(Self(count))
+        } else {
+            Err(consume::Error::new(value, MAX))
+        }
     }
 
     pub(in crate::buffer) fn try_append(
@@ -48,9 +52,7 @@ impl<const MAX: usize> Capacity<MAX> {
     }
 
     fn appended(used: usize, added: usize) -> Option<Self> {
-        num::NonZero::new(added).map(|added| {
-            Self(num::NonZero::<u32>::MIN.saturating_add((used + added.get() - 1) as u32))
-        })
+        num::NonZero::new(added as u32).map(|added| Self(added.saturating_add(used as u32)))
     }
 
     pub(in crate::buffer) const fn get(self) -> u32 {
@@ -62,18 +64,20 @@ impl<const MAX: usize> Capacity<MAX> {
     }
 
     pub(in crate::buffer) fn grow(self, required: Self) -> Self {
-        let ceiling = Self(num::NonZero::<u32>::MIN.saturating_add(MAX as u32 - 1));
-        self.grow_to(required, ceiling)
+        let mut target = self.0;
+        while target < required.0 {
+            target = target.saturating_add(target.get());
+        }
+        if let Some(ceiling) = const { num::NonZero::new(MAX as u32) } {
+            target = target.min(ceiling);
+        }
+        Self(target)
     }
 
     /// Doubles this capacity within the owner's admitted ceiling.
     /// Both current and required capacities belong to that unchanged ceiling.
     pub(in crate::buffer) fn grow_to(self, required: Self, ceiling: Self) -> Self {
-        let mut target = self.0;
-        while target < required.0 {
-            target = target.saturating_add(target.get()).min(ceiling.0);
-        }
-        Self(target)
+        Self(self.grow(required).0.min(ceiling.0))
     }
 }
 

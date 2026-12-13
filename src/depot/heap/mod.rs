@@ -3,7 +3,10 @@ use std::{alloc::Layout, num::NonZero};
 use crate::{alloc, depot::capacity::Count};
 
 pub mod keyed;
+pub mod leased;
+pub mod packed;
 pub mod raw;
+pub(in crate::depot) mod sealed;
 
 /// The plane whose layout extension exceeded the allocation bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,6 +1,6 @@
-use std::{alloc::Layout, mem, num::NonZero};
+use std::alloc::Layout;
 
-use crate::alloc;
+use crate::alloc::{self, plane};
 
 /// # Safety
 /// Immutable members describe one representable allocation of aligned, disjoint Root/Tail/Extra/Last planes in order, starting Root at zero.
@@ -22,34 +22,18 @@ pub unsafe trait Shape {
     }
 
     fn offset(&self) -> usize {
-        let size = mem::size_of::<Self::Root>().wrapping_mul(self.len());
-        // SAFETY: the retained Shape proves this aligned plane offset fits.
-        unsafe { alloc::raw::Layout::<Self::Tail>::offset(size) }
+        <plane::Root as alloc::raw::Kind>::after::<Self, Self::Tail>(self)
     }
 
     fn extra(&self) -> usize {
-        let size = self
-            .offset()
-            .wrapping_add(mem::size_of::<Self::Tail>().wrapping_mul(self.tail_len()));
-        // SAFETY: the retained Shape proves this aligned plane offset fits.
-        unsafe { alloc::raw::Layout::<Self::Extra>::offset(size) }
+        <plane::Tail as alloc::raw::Kind>::after::<Self, Self::Extra>(self)
     }
 
     fn last(&self) -> usize {
-        let size = self
-            .extra()
-            .wrapping_add(mem::size_of::<Self::Extra>().wrapping_mul(self.len()));
-        // SAFETY: the retained Shape proves this aligned plane offset fits.
-        unsafe { alloc::raw::Layout::<Self::Last>::offset(size) }
+        <plane::Extra as alloc::raw::Kind>::after::<Self, Self::Last>(self)
     }
 
     fn layout(&self) -> Layout {
-        let align = mem::align_of::<Self::Root>()
-            .max(mem::align_of::<Self::Tail>())
-            .max(mem::align_of::<Self::Extra>());
-        let align = NonZero::<usize>::MIN.saturating_add(align - 1);
-        // SAFETY: the immutable typed extent proves this complete allocation.
-        unsafe { alloc::raw::Layout::<Self::Last>::at(self.last(), self.len(), align) }
-            .pad_to_align()
+        alloc::raw::Layout::<Self::Last>::shape(self)
     }
 }

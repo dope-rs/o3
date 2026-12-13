@@ -1,29 +1,51 @@
-use std::{marker, mem::MaybeUninit};
+use std::{
+    convert::Infallible,
+    marker,
+    mem::{self, MaybeUninit},
+    ptr,
+};
 
 use crate::{
-    base::num,
+    base::{
+        cell::region::{Identity, Seed},
+        num,
+    },
     depot::{
         self,
         arena::slab::{
             self, Plane, entries, external,
-            external::{errors, shared},
-            key::cycle,
+            external::{errors, sealed::Slot},
             lookup,
         },
         capacity,
-        index::Initialized,
         queue::links,
     },
+    mem::slot,
 };
 
-type Allocated<'a, T, G, Tag> =
-    depot::raw::Proof<(&'a shared::Storage<T, G, Tag>, u32), Initialized<entries::Allocated>>;
-type Position<'a, T, G, M, const N: usize> =
-    slab::raw::Position<'a, external::Stamped<T, G>, 1, M, N>;
-type Miss<M> = lookup::Error<
-    <M as entries::Mode>::Busy,
-    <<M as entries::Mode>::Cycle as cycle::Policy>::Retired,
->;
+type Position<'a, T, G> = slab::raw::Position<'a, Stamped<T, G>, 1, entries::Interior<true>, 1>;
+type Published<'a, T, G, Tag, const N: usize, R> =
+    (Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>, R);
+
+pub struct Stamped<T, G: num::Step> {
+    pub(in crate::depot) generation: G,
+    pub(in crate::depot) value: T,
+}
+
+impl<T, G: num::Step> Stamped<T, G> {
+    pub(in crate::depot::arena::slab::external) fn fields(
+        slot: &mut MaybeUninit<Self>,
+    ) -> (&mut MaybeUninit<T>, &mut MaybeUninit<G>) {
+        let stamp = slot.as_mut_ptr();
+        // SAFETY: both disjoint fields belong to this exclusive reservation.
+        unsafe {
+            (
+                &mut *ptr::addr_of_mut!((*stamp).value).cast(),
+                &mut *ptr::addr_of_mut!((*stamp).generation).cast(),
+            )
+        }
+    }
+}
 
 /// A physical reservation with one issued logical identity.
 pub struct Vacant<
@@ -57,20 +79,32 @@ impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Vacant<'a, T, G
     }
 
     pub fn stage(self, value: T) -> Occupied<'a, T, G, Tag, M, N, true> {
-        Occupied::new(self.entry.install(external::Stamped {
+        let stamp = Stamped {
             generation: self.generation,
             value,
-        }))
+        };
+        Occupied(self.entry.install::<true>(stamp).occupied(self.tag))
     }
 }
 
-impl<T, G: num::Step, Tag, const N: usize> Vacant<'_, T, G, Tag, entries::Exclusive<true>, N> {
-    pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
-        external::raw::fields(self.entry.uninit()).0
-    }
-
-    pub fn commit(self, value: T) {
-        self.stage(value).publish();
+impl<'a, T, G: num::Step, Tag, const N: usize> Vacant<'a, T, G, Tag, entries::Exclusive<true>, N> {
+    pub fn try_place<R, E>(
+        mut self,
+        init: impl for<'p> FnOnce(
+            slot::Vacant<'p, T, Identity<'p>>,
+            Seed<'p, ((), ())>,
+        ) -> Result<(super::Placed<'p, T, Identity<'p>>, R), E>,
+    ) -> Result<Published<'a, T, G, Tag, N, R>, E> {
+        let (value, epoch) = Stamped::fields(self.entry.uninit());
+        let result = Seed::scope(value, |seed, value| {
+            let (brand, seed) = seed.split();
+            let (filled, result) = init(slot::Vacant::new(value).brand(&brand.token()), seed)?;
+            mem::forget(filled);
+            Ok::<_, E>(result)
+        })?;
+        epoch.write(self.generation);
+        let live = slab::Written(self.entry).publish::<false>();
+        Ok((Occupied(live.occupied(self.tag)), result))
     }
 
     pub fn index(&self) -> links::Index {
@@ -78,31 +112,16 @@ impl<T, G: num::Step, Tag, const N: usize> Vacant<'_, T, G, Tag, entries::Exclus
     }
 }
 
-impl<'a, T, G: num::Step, Tag, const N: usize>
-    From<depot::raw::Proof<Vacant<'a, T, G, Tag, entries::Exclusive<true>, N>, Initialized<T>>>
-    for Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>
-{
-    fn from(
-        proof: depot::raw::Proof<
-            Vacant<'a, T, G, Tag, entries::Exclusive<true>, N>,
-            Initialized<T>,
-        >,
-    ) -> Self {
-        let mut slot = proof.into_inner();
-        external::raw::fields(slot.entry.uninit())
-            .1
-            .write(slot.generation);
-        // SAFETY: the proof transfers the full original value and the stamp has its issued generation.
-        Self::new(unsafe { slot.entry.publish() })
-    }
-}
-
 impl<'a, T, G: num::Step, Tag> Vacant<'a, T, G, Tag, entries::Interior<true>> {
-    pub fn allocated(proof: Allocated<'a, T, G, Tag>) -> Result<Self, slab::Vacancy> {
+    pub fn allocated(proof: Slot<'a, T, G, Tag>) -> Result<Self, slab::Vacancy> {
         let (owner, index) = proof.into_inner();
-        let epoch = owner.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
+        let epoch = owner.next.get().ok_or(slab::Vacancy::NoIdentity)?;
         // SAFETY: the input retains this exact allocated slot. Occupancy is checked by allocated.
-        let entry = unsafe { owner.core.allocated(index) }.ok_or(slab::Vacancy::Full)?;
+        let entry = unsafe {
+            let slot = owner.core.header(index);
+            owner.core.allocated(index, slot)
+        }
+        .ok_or(slab::Vacancy::Full)?;
         owner.next.set(epoch.next());
         Ok(Self::new(entry, epoch))
     }
@@ -114,6 +133,9 @@ impl<'a, T, G: num::Step, Tag> Vacant<'a, T, G, Tag, entries::Interior<true>> {
     }
 }
 
+type Held<'a, T, G, Tag, M, const N: usize, const STAGED: bool> =
+    slab::raw::Occupied<'a, Stamped<T, G>, Tag, 1, M, N, true, STAGED>;
+
 /// An initialized slot. Dropping an unpublished stage destroys its value and returns its slot.
 pub struct Occupied<
     'a,
@@ -123,26 +145,19 @@ pub struct Occupied<
     M: entries::Mode = entries::Exclusive<true>,
     const N: usize = 1,
     const STAGED: bool = false,
-> {
-    pub(in crate::depot::arena::slab::external) entry:
-        external::Entry<'a, T, G, M, N, true, STAGED>,
-    tag: marker::PhantomData<fn() -> Tag>,
+>(pub(in crate::depot::arena::slab::external) Held<'a, T, G, Tag, M, N, STAGED>);
+
+impl<T, G: num::Step, Tag> From<&Occupied<'_, T, G, Tag>> for links::Index {
+    fn from(held: &Occupied<'_, T, G, Tag>) -> Self {
+        held.0.entry.index()
+    }
 }
 
 impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize, const STAGED: bool>
     Occupied<'a, T, G, Tag, M, N, STAGED>
 {
-    pub(in crate::depot::arena::slab::external) fn new(
-        entry: external::Entry<'a, T, G, M, N, true, STAGED>,
-    ) -> Self {
-        Self {
-            entry,
-            tag: marker::PhantomData,
-        }
-    }
-
     pub fn get_mut(&mut self) -> &mut T {
-        &mut self.entry.value_mut().value
+        &mut self.0.get_mut().value
     }
 }
 
@@ -150,13 +165,13 @@ impl<T, G: num::Step, Tag, const N: usize, const STAGED: bool>
     Occupied<'_, T, G, Tag, entries::Exclusive<true>, N, STAGED>
 {
     pub fn get(&self) -> &T {
-        &self.entry.value().value
+        &self.0.get().value
     }
 }
 
 impl<T, G: num::Step, Tag, M: entries::Mode, const N: usize> Occupied<'_, T, G, Tag, M, N, true> {
     pub fn publish(self) {
-        self.entry.commit();
+        self.0.entry.commit();
     }
 }
 
@@ -164,26 +179,22 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
     Occupied<'a, T, G, Tag, entries::Exclusive<true>, N, true>
 {
     pub fn commit(self) -> Occupied<'a, T, G, Tag, entries::Exclusive<true>, N> {
-        Occupied::new(self.entry.commit())
-    }
-
-    pub fn reject(self) -> T {
-        self.commit().remove()
+        Occupied(self.0.commit())
     }
 }
 
 impl<T, G: num::Step, Tag, M: entries::Mode, const N: usize> Occupied<'_, T, G, Tag, M, N> {
     pub fn key(&self) -> external::Key<G, Tag> {
-        external::Key::new(self.entry.index().raw(), self.entry.value().generation)
+        external::Key::new(self.0.entry.index().raw(), self.0.get().generation)
     }
 
     pub fn remove(self) -> T {
-        self.entry.remove().value
+        self.0.remove().value
     }
 
     /// Destroys the value in place before unlinking or reusing its slot.
     pub fn discard(self) {
-        self.entry.issue();
+        self.0.entry.issue();
     }
 }
 
@@ -191,82 +202,61 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
     Occupied<'a, T, G, Tag, entries::Exclusive<true>, N>
 {
     pub fn is_full(&self) -> bool {
-        let core = self.entry.core();
+        let core = self.0.entry.core();
         core.live.get() == core.slots.count()
     }
 
     pub fn into_mut(self) -> &'a mut T {
-        &mut self.entry.into_mut().value
+        &mut self.0.into_mut().value
     }
 
-    pub fn retire(self) -> external::raw::Withdrawn<'a, T, G, N, true> {
-        external::raw::Withdrawn::new(self)
+    pub fn retire(self) -> external::Withdrawn<'a, T, G, N> {
+        external::Withdrawn::new(self)
     }
-}
 
-pub trait Owner<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize>: Sized {
-    type Phase: depot::Predicate;
-    type Miss;
-
-    fn observe(
-        proof: depot::raw::Proof<(Self, u32), Self::Phase>,
-    ) -> Result<Position<'a, T, G, M, N>, Self::Miss>;
-}
-
-impl<'a, T, G: num::Step, Tag> Owner<'a, T, G, Tag, entries::Interior<true>, 1>
-    for &'a shared::Storage<T, G, Tag>
-{
-    type Phase = Initialized<entries::Allocated>;
-    type Miss = Miss<entries::Interior<true>>;
-
-    fn observe(
-        proof: Allocated<'a, T, G, Tag>,
-    ) -> Result<Position<'a, T, G, entries::Interior<true>, 1>, Self::Miss> {
+    pub fn recover(
+        proof: depot::raw::Proof<
+            (&'a mut external::Exclusive<T, G, Tag, N>, u32),
+            capacity::Physical,
+        >,
+    ) -> Result<Self, &'a mut external::Exclusive<T, G, Tag, N>> {
         let (owner, index) = proof.into_inner();
-        // SAFETY: the proof retains this physical slot. Its current state is still dynamic.
-        unsafe { slab::raw::Position::allocated(&owner.core, index) }
-    }
-}
-
-impl<'a, T, G: num::Step, Tag, const N: usize> Owner<'a, T, G, Tag, entries::Exclusive<true>, N>
-    for &'a mut external::Exclusive<T, G, Tag, N>
-{
-    type Phase = capacity::Physical;
-    type Miss = Self;
-
-    fn observe(
-        proof: depot::raw::Proof<(Self, u32), capacity::Physical>,
-    ) -> Result<Position<'a, T, G, entries::Exclusive<true>, N>, Self> {
-        let (owner, index) = proof.into_inner();
-        let seen = unsafe { slab::raw::Position::allocated(&owner.core, index) };
-        match seen.map(|live| live.index()) {
-            Ok(index) => Ok(unsafe { slab::raw::Position::new(&owner.core, index) }),
-            Err(_) => Err(owner),
+        let slot = unsafe { owner.core.header(index) };
+        if slot.metadata.state.get() != slab::State::Occupied {
+            return Err(owner);
         }
-    }
-}
-
-impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize> Occupied<'a, T, G, Tag, M, N> {
-    pub fn allocated<O: Owner<'a, T, G, Tag, M, N>>(
-        proof: depot::raw::Proof<(O, u32), O::Phase>,
-    ) -> Result<Self, O::Miss> {
-        Ok(Self::new(O::observe(proof)?.take()))
+        Ok(external::Anchored::occupied(&owner.core, unsafe {
+            links::Index::new_raw(index)
+        }))
     }
 }
 
 impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> {
+    fn observe(
+        proof: Slot<'a, T, G, Tag>,
+    ) -> Result<Position<'a, T, G>, lookup::Error<(), Infallible>> {
+        let (owner, index) = proof.into_inner();
+        // SAFETY: the proof retains this physical slot. Its current state is still dynamic.
+        let slot = unsafe { owner.core.header(index) };
+        slot.metadata.state.get().admit(index)?;
+        Ok(unsafe { slab::raw::Position::new(&owner.core, links::Index::new_raw(index)) })
+    }
+
+    pub fn allocated(proof: Slot<'a, T, G, Tag>) -> Result<Self, lookup::Error<(), Infallible>> {
+        Ok(Self(slab::raw::Occupied::new(Self::observe(proof)?)))
+    }
+
     pub fn forget(self) {
         // SAFETY: the exclusive entry is consumed and its payload destructor is relinquished.
-        unsafe { self.entry.release() };
+        unsafe { self.0.entry.release() };
     }
 
     pub fn try_bound(
-        proof: Allocated<'a, T, G, Tag>,
+        proof: Slot<'a, T, G, Tag>,
         epoch: G,
     ) -> Result<Self, errors::Lookup<G, Tag, ()>> {
         let key = external::Key::new(*proof.key(), epoch);
-        Ok(Self::new(
-            slab::raw::Position::stamped(key, Owner::<T, G, Tag, _, 1>::observe(proof))?.take(),
-        ))
+        let live = slab::raw::Position::stamped(key, Self::observe(proof))?;
+        Ok(Self(slab::raw::Occupied::new(live)))
     }
 }

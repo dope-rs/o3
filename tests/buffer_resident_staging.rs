@@ -147,8 +147,13 @@ fn staging_accounts() {
             assert_eq!(retained.resident(), 5);
         }
         let (first, hot) = Tracker::activity(|| {
-            match staging::Buf::try_share(view, retained, Bound::new(4), slot::Vacant::new(&mut first))
-                .expect("fresh account")
+            match staging::Buf::try_share(
+                view,
+                retained,
+                Bound::new(4),
+                slot::Vacant::new(&mut first),
+            )
+            .expect("fresh account")
             {
                 ControlFlow::Continue(first) => first,
                 ControlFlow::Break(_) => panic!("admitted"),
@@ -158,8 +163,13 @@ fn staging_accounts() {
         hot.assert_idle();
         let mut reuse = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
         let (reuse, hot) = Tracker::activity(|| {
-            match staging::Buf::try_share(view, retained, Bound::new(4), slot::Vacant::new(&mut reuse))
-                .expect("same account")
+            match staging::Buf::try_share(
+                view,
+                retained,
+                Bound::new(4),
+                slot::Vacant::new(&mut reuse),
+            )
+            .expect("same account")
             {
                 ControlFlow::Continue(reuse) => reuse,
                 ControlFlow::Break(_) => panic!("reused"),
@@ -171,9 +181,14 @@ fn staging_accounts() {
         assert_eq!(reuse.as_ref().as_ptr(), source.as_ref().as_ptr());
         let mut unused = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
         assert!(
-            staging::Buf::try_share(view, retained, Bound::new(3), slot::Vacant::new(&mut unused))
-                .expect("occupied cap")
-                .is_break()
+            staging::Buf::try_share(
+                view,
+                retained,
+                Bound::new(3),
+                slot::Vacant::new(&mut unused)
+            )
+            .expect("occupied cap")
+            .is_break()
         );
         let (declined, hot) = Tracker::activity(|| {
             <[u8]>::try_share(
@@ -186,21 +201,27 @@ fn staging_accounts() {
         assert!(declined.expect("foreign account").is_break());
         hot.assert_idle();
         drop(reuse);
-        source.try_consume(4).expect("first frame consumed");
-        source.write_slice(b"efgh").expect("second backing");
+        source.try_consume(2).expect("consumed prefix");
+        source.write_slice(b"ef").expect("second backing");
+        assert_eq!(first.as_ref(), b"abcd");
         let view = View::new(&source);
         let (declined, hot) = Tracker::activity(|| {
-            staging::Buf::try_share(view, retained, Bound::new(8), slot::Vacant::new(&mut unused))
+            staging::Buf::try_share(
+                view,
+                retained,
+                Bound::new(8),
+                slot::Vacant::new(&mut unused),
+            )
         });
         assert!(declined.expect("full account table").is_break());
         hot.assert_idle();
         let mut copy = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
         let (result, allocs) = Tracker::counts(|| {
-            staging::Buf::try_retain(view, retained,slot::Vacant::new(&mut copy))
+            staging::Buf::try_retain(view, retained, slot::Vacant::new(&mut copy))
         });
         let copy = result.expect("mandatory copy fallback").into_inner();
         assert_eq!(allocs, [1, 0]);
-        assert_eq!(copy.as_ref(), b"efgh");
+        assert_eq!(copy.as_ref(), b"cdef");
         assert_ne!(copy.as_ref().as_ptr(), source.as_ref().as_ptr());
         assert_eq!(retained.resident(), 8);
         drop(copy);
@@ -239,13 +260,13 @@ fn preserves_numeric_bounds() {
     for (warm, limit) in [(1, 0), (2, 1)] {
         let rejected = staging::Plan::new(warm, limit);
         assert!(matches!(rejected,
-            Err(staging::Error::WarmExceedsLimit { warm: actual, limit: ceiling })
+        Err(staging::Error::WarmTooHigh { warm: actual, limit: ceiling })
                 if actual.get() == warm && ceiling == limit));
     }
     if let Some(large) = max.checked_add(1) {
         let rejected = staging::Plan::new(large, large);
         assert!(
-            matches!(rejected, Err(staging::Error::LimitTooLarge { limit }) if limit.get() == large)
+            matches!(rejected, Err(staging::Error::LimitTooWide { limit }) if limit.get() == large)
         );
     }
 }
@@ -392,7 +413,7 @@ fn empty_retry() {
         source.write_slice(b"abcd").expect("initialized prefix");
         let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
         let held =
-            staging::Buf::try_retain(View::new(&source), retained,slot::Vacant::new(&mut held))
+            staging::Buf::try_retain(View::new(&source), retained, slot::Vacant::new(&mut held))
                 .expect("retained input")
                 .into_inner();
         source.try_consume(4).expect("complete input");

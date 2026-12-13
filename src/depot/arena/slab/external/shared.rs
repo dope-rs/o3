@@ -32,7 +32,7 @@ impl<T, G: num::Step, Tag> Storage<T, G, Tag> {
     pub fn vacancy(
         &self,
     ) -> Result<external::Vacant<'_, T, G, Tag, entries::Interior<true>>, slab::Vacancy> {
-        let epoch = self.next.get().ok_or(slab::Vacancy::IdentityExhausted)?;
+        let epoch = self.next.get().ok_or(slab::Vacancy::NoIdentity)?;
         let entry = self.core.free().ok_or(slab::Vacancy::Full)?;
         self.next.set(epoch.next());
         Ok(external::Vacant::new(entry, epoch))

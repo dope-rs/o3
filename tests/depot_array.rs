@@ -3,7 +3,14 @@ pub mod common;
 use std::{cell::Cell, hint, mem, ptr};
 
 use common::{Counted, Order, alloc::system::Tracker, depot::CompactBytes};
-use o3::depot::array::{self, Len, copy, init, sorted};
+use o3::{
+    alloc::array::raw::Fill,
+    depot::{
+        Bounds,
+        array::{self, Len, copy, sorted},
+    },
+    mem::slot,
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
@@ -33,14 +40,48 @@ fn length_overflow() {
     for actual in [3, usize::MAX] {
         assert_eq!(
             Len::<2>::try_from(actual),
-            Err(array::Error {
-                actual,
+            Err(Bounds {
+                index: actual,
                 capacity: 2
             })
         );
     }
     let len = Len::<2>::try_from(2).expect("boundary length");
     assert_eq!(len.prefix(&[1, 2]), &[1, 2]);
+}
+
+#[test]
+fn pinned_prefix() {
+    use std::{marker::PhantomPinned, pin::pin};
+
+    use common::depot::arena::slab::external::Pinned;
+
+    let drops = [const { Cell::new(0) }; 4];
+    {
+        let mut items = pin!(drops.each_ref().map(Pinned::new));
+        for item in items.iter() {
+            item.address.set(ptr::from_ref(item));
+        }
+        let (first, second) = {
+            let mut prefix = Len::exact::<3>().pins(items.as_mut());
+            let first = prefix.next().expect("first");
+            let second = prefix.next().expect("second");
+            assert_eq!(prefix.len(), 1);
+            (first, second)
+        };
+        assert!(ptr::eq(first.as_ref().get_ref(), first.address.get()));
+        let address = second.address.get();
+        assert!(ptr::eq(second.as_ref().get_ref(), address));
+        let again = array::Vacancy::at::<1>().pin_mut(items.as_mut());
+        assert!(ptr::eq(again.as_ref().get_ref(), address));
+    }
+    assert_eq!(drops.map(Cell::into_inner), [1; 4]);
+
+    let items = pin!([PhantomPinned; 2]);
+    let mut pair = Len::MAX.pins(items);
+    let first = pair.next().expect("first");
+    let second = pair.next().expect("second");
+    assert!(ptr::eq(first.as_ref().get_ref(), second.as_ref().get_ref()));
 }
 
 #[test]
@@ -51,8 +92,8 @@ fn copy_mutation_bounds() {
         values
             .try_concat(Some(&copy::Vec::from([5, 7, 9, 11])))
             .err(),
-        Some(array::Error {
-            actual: 5,
+        Some(Bounds {
+            index: 5,
             capacity: 4
         })
     );
@@ -69,10 +110,9 @@ fn copy_mutation_bounds() {
     values[1] = 6;
     assert_eq!(values.pop(), Some(9));
     assert_eq!(&*values, [3, 6, 7]);
-    assert_eq!(values.pop(), Some(7));
-    assert_eq!(values.pop(), Some(6));
-    assert_eq!(values.pop(), Some(3));
-    assert_eq!(values.pop(), None);
+    for expected in [Some(7), Some(6), Some(3), None] {
+        assert_eq!(values.pop(), expected);
+    }
     assert!(copy::Vec::<u8, 0>::new().vacancy().is_none());
     assert_eq!(copy::Vec::<u8, 0>::new().pop(), None);
 }
@@ -118,21 +158,25 @@ fn sorted_membership() {
 fn retains_original_slots() {
     let mut values = hint::black_box(copy::Vec::from([[2_u64; 6], [7; 6], [4; 6], [5; 6]]));
     let base = values.as_ptr();
-    let mut calls = 0;
-    let ((), allocs) = Tracker::activity(|| {
-        values.retain(|value| {
-            assert_eq!(ptr::from_ref(value), base.wrapping_add(calls));
-            calls += 1;
-            value[0] % 2 == 0
-        });
-    });
-    assert_eq!(calls, 4);
-    assert_eq!(&*values, [[2; 6], [4; 6]]);
-    allocs.assert_idle();
-    values.retain(|_| true);
-    assert_eq!(&*values, [[2; 6], [4; 6]]);
-    values.retain(|_| false);
-    values.retain(|_| unreachable!("empty"));
+    let kept = [[2; 6], [4; 6]];
+    let before = Tracker::begin();
+    for (all, expected) in [(None, &kept[..]), (Some(true), &kept), (Some(false), &[])] {
+        let count = values.len();
+        let mut sift = values.sift();
+        for index in 0..count {
+            let row = sift.row().expect("original row");
+            let value = row.get();
+            assert_eq!(ptr::from_ref(value), base.wrapping_add(index));
+            if all.unwrap_or(value[0] % 2 == 0) {
+                row.keep();
+            }
+        }
+        assert!(sift.row().is_none());
+        drop(sift);
+        assert_eq!(&*values, expected);
+    }
+    before.finish().assert_idle();
+    assert!(values.sift().row().is_none());
     assert!(values.is_empty());
 }
 
@@ -141,7 +185,10 @@ fn mapping_retains_source() {
     let source = copy::Vec::from([3, 5, 8, 13]);
     let mut mapped = copy::Vec::<_, 4>::new();
     Tracker::assert_idle(|| {
-        mapped.map_from(&source, |slot, value| (slot.commit(), value));
+        let mut fill = mapped.map_from(&source);
+        while let Some(((slot, value), out)) = fill.row() {
+            out.insert((slot.commit(), value));
+        }
     });
     for (index, (len, value)) in mapped.iter().enumerate() {
         assert_eq!(len.get(), index + 1);
@@ -156,37 +203,35 @@ fn mapping_releases_values() {
     {
         let mut mapped = array::Vec::from(counts.each_ref().map(Counted));
         assert_eq!(mapped.len(), 2);
-        mapped.map_from(&source, |index| Counted(&counts[*index]));
+        let mut fill = mapped.map_from(&source);
+        while let Some((index, out)) = fill.row() {
+            out.insert(Counted(&counts[*index]));
+        }
         assert_eq!(counts.each_ref().map(Cell::get), [Some(1); 2]);
     }
     assert_eq!(counts.each_ref().map(Cell::get), [Some(2); 2]);
     let mut empty = array::Vec::<u8, 0>::new();
-    let mut calls = 0;
-    empty.map_from(&copy::Vec::new(), |value| {
-        calls += 1;
-        *value
-    });
-    assert_eq!(calls, 0);
+    let source = copy::Vec::<u8, 0>::new();
+    assert!(empty.map_from(&source).row().is_none());
     assert!(empty.is_empty());
 }
 
 #[test]
 fn default_is_empty() {
-    let counts = [Cell::new(Some(0))];
+    let count = Cell::new(Some(0));
     Tracker::assert_idle(|| {
         let mut values = array::Vec::<Counted<_>, 2>::default();
         assert!(values.is_empty());
         values
             .vacancy()
             .expect("empty vector")
-            .insert(Counted(&counts[0]));
-        {
-            let owned = mem::take(&mut values);
-            assert!(values.is_empty());
-            assert_eq!(owned.len(), 1);
-            assert_eq!(counts[0].get(), Some(0));
-        }
-        assert_eq!(counts[0].get(), Some(1));
+            .insert(Counted(&count));
+        let owned = mem::take(&mut values);
+        assert!(values.is_empty());
+        assert_eq!(owned.len(), 1);
+        assert_eq!(count.get(), Some(0));
+        drop(owned);
+        assert_eq!(count.get(), Some(1));
         assert!(array::Vec::<Counted<&Cell<Option<usize>>>, 0>::default().is_empty());
     });
 }
@@ -214,10 +259,12 @@ fn len_proofs() {
 #[test]
 fn front_restores_owner() {
     let counts = [const { Cell::new(Some(0)) }; 2];
-    let mut values = array::Vec::<_, 2>::from_fn(Len::MAX, |slot| {
-        (slot.index(), Counted(&counts[slot.index()]))
-    })
-    .into_iter();
+    let mut values = array::Vec::<_, 2>::new();
+    let mut fill = values.fill(Len::MAX);
+    while let Some((slot, out)) = fill.row() {
+        out.insert((slot.index(), Counted(&counts[slot.index()])));
+    }
+    let mut values = values.into_iter();
     let removed = values.remove_front().expect("front");
     assert_eq!(removed.sink().index(), 0);
     drop(removed);
@@ -242,13 +289,13 @@ fn guard_release_order() {
     let order = Cell::new(Some(0));
     let mut backing = mem::MaybeUninit::uninit();
     assert!(matches!(
-        Order::fill(init::Guard::<_, 3>::new(&mut backing), &order, true),
+        Order::fill(Fill::new(slot::Vacant::new(&mut backing)), &order, true),
         Err(3)
     ));
     assert_eq!(order.get(), Some(12));
     order.set(Some(0));
     {
-        let values = Order::fill(init::Guard::<_, 3>::new(&mut backing), &order, false)
+        let values = Order::fill(Fill::new(slot::Vacant::new(&mut backing)), &order, false)
             .expect("complete array");
         assert_eq!(values.each_ref().map(|value| value.1), [1, 2, 3]);
         assert_eq!(order.get(), Some(0));
@@ -260,7 +307,7 @@ fn guard_release_order() {
 fn guard_large_zst() {
     const N: usize = u32::MAX as usize + 1;
     let mut backing = mem::MaybeUninit::<[(); N]>::uninit();
-    let vacant = init::Guard::<_, N>::new(&mut backing)
+    let vacant = Fill::new(slot::Vacant::new(&mut backing))
         .next()
         .continue_value()
         .expect("nonempty backing array");
@@ -270,8 +317,11 @@ fn guard_large_zst() {
 #[test]
 fn lifecycle_no_alloc() {
     Tracker::assert_idle(|| {
-        let mut owned =
-            array::Vec::<u64, 4>::from_fn(Len::exact::<2>(), |slot| slot.index() as u64 + 1);
+        let mut owned = array::Vec::<u64, 4>::new();
+        let mut fill = owned.fill(Len::exact::<2>());
+        while let Some((slot, out)) = fill.row() {
+            out.insert(slot.index() as u64 + 1);
+        }
         assert_eq!(owned.push(3), Ok(()));
         let mut iter = owned.into_iter();
         assert_eq!(iter.next(), Some(1));
@@ -281,10 +331,10 @@ fn lifecycle_no_alloc() {
         assert_eq!(copied.into_iter().sum::<u64>(), 8);
 
         let mut backing = mem::MaybeUninit::<[(); 0]>::uninit();
-        let empty = init::Guard::<_, 0>::new(&mut backing)
+        let empty = Fill::new(slot::Vacant::new(&mut backing))
             .next()
             .break_value()
             .expect("zero capacity is full");
-        assert_eq!(empty.into_array(), []);
+        assert_eq!(empty.into_inner(), []);
     });
 }

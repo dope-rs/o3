@@ -8,7 +8,7 @@ use o3::{
     buffer::{
         self, Residency as _,
         bytes::window::Snapshot,
-        storage,
+        storage::{self, alloc::Error::Allocation},
         write::{Sink as _, consume::Consume},
     },
 };
@@ -18,13 +18,6 @@ static ALLOCATOR: Tracker = Tracker;
 
 fn spare<const MAX: usize>(window: &Snapshot<MAX>, consumed: usize) -> usize {
     window.resident() - consumed - window.remaining()
-}
-
-fn snapshot<const MAX: usize>(window: &Snapshot<MAX>) -> Option<storage::Shared> {
-    let held = buffer::View::new(window)
-        .try_retain()
-        .expect("retained edge");
-    (!held.is_empty()).then_some(held)
 }
 
 #[test]
@@ -41,15 +34,12 @@ fn retains_selection() {
     let address = view.as_slice().as_ptr();
     let empty = view.get(1..1).expect("empty selection");
     assert_eq!(empty.resident(), 0);
-    let ((retained, empty), hot) = Tracker::activity(|| (view.try_retain(), empty.try_retain()));
+    let (retained, empty) = Tracker::assert_idle(|| (view.try_retain(), empty.try_retain()));
     let retained = retained.expect("retained selection");
     let empty = empty.expect("empty selection");
-    hot.assert_idle();
     assert_eq!(retained.as_ref().as_ptr(), address);
     assert!(empty.is_empty());
-    let release = Tracker::begin();
-    drop(source);
-    release.finish().assert_idle();
+    Tracker::assert_idle(|| drop(source));
     assert_eq!(retained.as_ref(), b"bcd");
     let release = Tracker::begin();
     drop(retained);
@@ -59,13 +49,11 @@ fn retains_selection() {
 
 #[test]
 fn freeze_retains_extent() {
-    let mut window =
-        Snapshot::<8>::try_copy(&[], num::NonZero::new(4).expect("capacity")).expect("window");
-    window.write_slice(b"abcd").expect("prefix");
+    let capacity = num::NonZero::new(4).expect("capacity");
+    let mut window = Snapshot::<8>::try_copy(b"abcd", capacity).expect("window");
     window.try_consume(3).expect("consume");
     assert_eq!(window.freeze().as_ref(), b"d");
-    let mut window = Snapshot::<8>::try_copy(&[], num::NonZero::new(4).expect("capacity"))
-        .expect("empty window");
+    let mut window = Snapshot::<8>::try_copy(&[], capacity).expect("empty window");
     let before = (window.as_ref().as_ptr(), spare(&window, 0));
     let hot = Tracker::begin();
     window.write_slices([]).expect("empty batch");
@@ -77,35 +65,25 @@ fn freeze_retains_extent() {
 
 #[test]
 fn batch_failure_is_inert() {
-    let mut window = Snapshot::<8>::try_copy(&[], num::NonZero::new(4).expect("capacity"))
+    let mut window = Snapshot::<8>::try_copy(b"abcd", num::NonZero::new(4).expect("capacity"))
         .expect("window allocation");
-    window.write_slice(b"abcd").expect("initial prefix");
-    let retained = snapshot(&window).expect("prefix");
+    let retained = buffer::View::new(&window).try_retain().expect("prefix");
     window.try_consume(3).expect("consumed prefix");
-    let before = (
-        window.remaining(),
-        window.as_ref().as_ptr(),
-        spare(&window, 3),
-    );
-    let ((result, next), activity) = Tracker::activity(|| {
+    let pointer = window.as_ref().as_ptr();
+    let before = (window.remaining(), spare(&window, 3));
+    assert_eq!(before, (1, 0));
+    let (result, next) = Tracker::assert_idle(|| {
         Tracker::fail_after(0, || {
             let result = window.write_slices([b"efgh".as_slice(), b"ijkl"]);
-            let next = <Box<u8> as alloc::BoxExt<u8>>::try_new(0);
+            let next = alloc::Global.try_box(0u8);
             (result, next)
         })
     });
     assert!(matches!(result, Err(storage::AllocError::Capacity(error))
         if error.into_parts() == (num::NonZero::<usize>::MIN.saturating_add(3), 3)));
     assert!(matches!(next, Err(alloc::Exhausted)));
-    activity.assert_idle();
-    assert_eq!(
-        (
-            window.remaining(),
-            window.as_ref().as_ptr(),
-            spare(&window, 3)
-        ),
-        before
-    );
+    assert_eq!(window.as_ref().as_ptr(), pointer);
+    assert_eq!((window.remaining(), spare(&window, 3)), before);
     assert_eq!(window.as_ref(), b"d");
     assert_eq!(retained.as_ref(), b"abcd");
     window
@@ -116,35 +94,38 @@ fn batch_failure_is_inert() {
 
 #[test]
 fn keeps_exhausted_batch() {
-    for shared in [false, true] {
-        let mut window = Snapshot::<8>::try_copy(&[], num::NonZero::new(4).expect("capacity"))
-            .expect("window allocation");
+    for (capacity, shared, pair) in [
+        (4, false, false),
+        (4, true, false),
+        (5, true, false),
+        (5, true, true),
+    ] {
+        let cap = num::NonZero::new(capacity).expect("capacity");
+        let mut window = Snapshot::<8>::try_copy(&[], cap).expect("window allocation");
         window.write_slice(b"abcd").expect("initial prefix");
-        let retained = shared.then(|| snapshot(&window).expect("prefix"));
-        let before = (
-            window.remaining(),
-            window.as_ref().as_ptr(),
-            spare(&window, 0),
-        );
-        let (result, activity) = Tracker::activity(|| {
-            Tracker::fail_after(0, || window.write_slices([b"e".as_slice(), b"fgh"]))
+        let retained = shared.then(|| buffer::View::new(&window).try_retain().expect("prefix"));
+        let pointer = window.as_ref().as_ptr();
+        let activity = Tracker::begin();
+        let result = Tracker::fail_after(0, || {
+            if pair {
+                window.write_pair(b"e", b"fgh")
+            } else {
+                window.write_slices([b"e", b"fgh"])
+            }
         });
-        assert!(matches!(
-            result,
-            Err(storage::AllocError::Exhausted(alloc::Exhausted))
-        ));
-        activity.assert_idle();
+        activity.finish().assert_idle();
         assert_eq!(
-            (
-                window.remaining(),
-                window.as_ref().as_ptr(),
-                spare(&window, 0)
-            ),
-            before
+            result,
+            Err(storage::AllocError::Alloc(Allocation(alloc::Exhausted)))
         );
-        assert_eq!(window.as_ref(), b"abcd");
+        let expected: &[u8] = if pair { b"abcde" } else { b"abcd" };
+        assert_eq!(window.as_ref(), expected);
+        assert_eq!(window.remaining(), expected.len());
+        assert_eq!(window.as_ref().as_ptr(), pointer);
+        assert_eq!(spare(&window, 0), capacity - expected.len());
         if let Some(retained) = retained {
             assert_eq!(retained.as_ref(), b"abcd");
+            assert_eq!(retained.as_ref().as_ptr(), pointer);
         }
     }
 }
@@ -172,9 +153,8 @@ fn compacts_batch() {
             .expect("window allocation");
     let base = window.as_ref().as_ptr();
     window.try_consume(2).expect("consumed prefix");
-    let (result, activity) = Tracker::activity(|| window.write_slices([&b"h"[..], b"i"]));
-    result.expect("complete batch fits after compaction");
-    activity.assert_idle();
+    Tracker::assert_idle(|| window.write_slices([&b"h"[..], b"i"]))
+        .expect("complete batch fits after compaction");
     assert_eq!(window.as_ref(), b"cdefghi");
     assert_eq!(window.as_ref().as_ptr(), base);
     assert_eq!(spare(&window, 0), 1);
@@ -183,18 +163,17 @@ fn compacts_batch() {
 #[test]
 fn reuses_batch_spare() {
     let bytes = b"cde".as_slice();
-    for split in 0..=bytes.len() {
-        let split = hint::black_box(split);
-        let mut window = Snapshot::<8>::try_copy(&[], num::NonZero::new(6).expect("capacity"))
+    for split in (0..=bytes.len()).map(Some).chain([None]) {
+        let mut window = Snapshot::<8>::try_copy(b"ab", num::NonZero::new(6).expect("capacity"))
             .expect("window allocation");
-        window.write_slice(b"ab").expect("initial prefix");
-        let retained = snapshot(&window).expect("prefix");
+        let retained = buffer::View::new(&window).try_retain().expect("prefix");
         window.try_consume(1).expect("consumed prefix");
         let pointer = window.as_ref().as_ptr();
-        let (result, activity) =
-            Tracker::activity(|| window.write_slices([&bytes[..split], &bytes[split..]]));
-        result.expect("whole batch");
-        activity.assert_idle();
+        Tracker::assert_idle(|| match hint::black_box(split) {
+            Some(at) => window.write_slices([&bytes[..at], &bytes[at..]]),
+            None => window.write_slice(bytes),
+        })
+        .expect("whole batch");
         assert_eq!(window.as_ref(), b"bcde");
         assert_eq!(window.as_ref().as_ptr(), pointer);
         assert_eq!(spare(&window, 1), 1);
@@ -204,67 +183,42 @@ fn reuses_batch_spare() {
 
 #[test]
 fn retains_shared_ranges() {
-    let mut buf =
-        Snapshot::<{ 1 << 20 }>::try_copy(&[], num::NonZero::<usize>::MIN.saturating_add(16383))
-            .expect("asserted snapshot allocation");
-    buf.write_slice(b"before")
-        .as_ref()
-        .expect("required fixture outcome");
-    let snap = snapshot(&buf).expect("written prefix produces a snapshot");
-    buf.write_slice(b"!")
-        .as_ref()
-        .expect("required fixture outcome");
-    let now = snapshot(&buf).expect("extended bytes produce a snapshot");
-    assert_eq!(snap.as_ref(), b"before");
-    assert_eq!(now.as_ref(), b"before!");
-    assert_eq!(snap.as_ref().as_ptr(), now.as_ref().as_ptr());
-    drop(now);
+    let capacity = num::NonZero::new(16384).expect("capacity");
+    for (src, consumed, extended) in [
+        (b"before".as_slice(), 0, b"before!".as_slice()),
+        (b"discardlive", 7, b"live!"),
+    ] {
+        let mut buf = Snapshot::<{ 1 << 20 }>::try_copy(src, capacity).expect("window");
+        buf.try_consume(consumed).expect("prefix");
+        let snap = buffer::View::new(&buf).try_retain().expect("suffix");
+        buf.write_slice(b"!").expect("extend");
+        let now = buffer::View::new(&buf).try_retain().expect("extended");
+        assert_eq!(snap.as_ref(), &src[consumed..]);
+        assert_eq!(now.as_ref(), extended);
+        assert_eq!(snap.as_ref().as_ptr(), now.as_ref().as_ptr());
+        drop(now);
 
-    assert_eq!(buf.consume_max(usize::MAX), 7);
-    assert!(buf.is_empty());
-    assert!(snapshot(&buf).is_none());
-    buf.write_slice(b"later")
-        .as_ref()
-        .expect("required fixture outcome");
-    let later = snapshot(&buf).expect("replacement bytes produce a snapshot");
-    assert_eq!(snap.as_ref(), b"before");
-    assert_eq!(later.as_ref(), b"later");
-    assert_ne!(snap.as_ref().as_ptr(), later.as_ref().as_ptr());
-
-    let mut buf =
-        Snapshot::<{ 1 << 20 }>::try_copy(&[], num::NonZero::<usize>::MIN.saturating_add(16383))
-            .expect("asserted snapshot allocation");
-    buf.write_slice(b"discardlive")
-        .as_ref()
-        .expect("required fixture outcome");
-    let () =
-        (buf.try_consume(7)).expect("the seven-byte discarded snapshot prefix must be consumable");
-    let snap = snapshot(&buf).expect("live suffix produces a snapshot");
-    buf.write_slice(b"!")
-        .as_ref()
-        .expect("required fixture outcome");
-    let now = snapshot(&buf).expect("extended suffix produces a snapshot");
-    assert_eq!(snap.as_ref(), b"live");
-    assert_eq!(now.as_ref(), b"live!");
-    assert_eq!(snap.as_ref().as_ptr(), now.as_ref().as_ptr());
+        assert_eq!(buf.consume_max(usize::MAX), extended.len());
+        assert!(buf.is_empty());
+        let empty = buffer::View::new(&buf).try_retain().expect("empty");
+        assert!(empty.is_empty());
+        buf.write_slice(b"later").expect("replace");
+        let later = buffer::View::new(&buf).try_retain().expect("replacement");
+        assert_eq!(snap.as_ref(), &src[consumed..]);
+        assert_eq!(later.as_ref(), b"later");
+        assert_ne!(snap.as_ref().as_ptr(), later.as_ref().as_ptr());
+    }
 }
 
 #[test]
 fn grows_retained_prefix() {
-    let mut buf = Snapshot::<64>::try_copy(&[], num::NonZero::<usize>::MIN.saturating_add(7))
+    let mut buf = Snapshot::<64>::try_copy(b"prefix", num::NonZero::<usize>::MIN.saturating_add(7))
         .expect("asserted snapshot allocation");
-    buf.write_slice(b"prefix")
-        .as_ref()
-        .expect("required fixture outcome");
-    let held = snapshot(&buf).expect("written prefix produces a snapshot");
+    let held = buffer::View::new(&buf).try_retain().expect("prefix");
     let alloc = held.as_ref().as_ptr();
 
-    buf.write_slice(held.as_ref())
-        .as_ref()
-        .expect("required fixture outcome");
-
-    let current =
-        snapshot(&buf).expect("the appended owner retains the complete initialized range");
+    buf.write_slice(held.as_ref()).expect("append");
+    let current = buffer::View::new(&buf).try_retain().expect("extended");
     assert_eq!(current.as_ref(), b"prefixprefix");
     assert_ne!(current.as_ref().as_ptr(), alloc);
     assert_eq!(held.as_ref(), b"prefix");
@@ -273,31 +227,19 @@ fn grows_retained_prefix() {
 #[test]
 fn transfers_reserved_tail() {
     let cap = num::NonZero::<usize>::MIN.saturating_add(7);
-    let (last, cold) = {
-        let (owner, first, cold) = {
-            let (built, cold) = Tracker::measure(|| Snapshot::<16>::try_copy(&[], cap));
-            let mut window = (built).expect("the reserved window must allocate");
-            assert_eq!(cold[0], 1);
-            let (written, hot) = Tracker::activity(|| window.write_slice(b"abcdef"));
-            written.as_ref().expect("required fixture outcome");
-            hot.assert_idle();
-            window
-                .try_consume(2)
-                .as_ref()
-                .expect("required fixture outcome");
-            let (peer, hot) = Tracker::activity(|| buffer::View::new(&window).try_retain());
-            let peer = peer.expect("snapshot retention must fit");
-            hot.assert_idle();
-            assert_eq!(peer.as_ref(), b"cdef");
-            let address = peer.as_ref().as_ptr();
-            let owner = Tracker::assert_idle(|| window.freeze());
-            assert_eq!(owner.as_ref().as_ptr(), address);
-            (owner, Tracker::begin(), cold)
-        };
-        first.finish().assert_idle();
-        assert_eq!(owner.as_ref(), b"cdef");
-        (Tracker::begin(), cold)
-    };
+    let (built, cold) = Tracker::measure(|| Snapshot::<16>::try_copy(&[], cap));
+    let mut window = built.expect("window");
+    assert_eq!(cold[0], 1);
+    Tracker::assert_idle(|| window.write_slice(b"abcdef")).expect("prefix");
+    window.try_consume(2).expect("consume");
+    let peer = Tracker::assert_idle(|| buffer::View::new(&window).try_retain()).expect("retain");
+    assert_eq!(peer.as_ref(), b"cdef");
+    let owner = Tracker::assert_idle(|| window.freeze());
+    assert_eq!(owner.as_ref().as_ptr(), peer.as_ref().as_ptr());
+    Tracker::assert_idle(|| drop(peer));
+    assert_eq!(owner.as_ref(), b"cdef");
+    let last = Tracker::begin();
+    drop(owner);
     last.assert_freed(cold[0], cold[1]);
 }
 
@@ -305,19 +247,11 @@ fn transfers_reserved_tail() {
 fn rejects_capacity() {
     let cap = num::NonZero::<usize>::MIN.saturating_add(8);
     let built = Tracker::assert_idle(|| Snapshot::<8>::try_copy(&[], cap));
-    let error = match built {
-        Err(storage::AllocError::Capacity(error)) => Some(error),
-        _ => None,
-    }
-    .expect("the exact ceiling rejects the ninth byte");
-    let (required, capacity) = error.into_parts();
-    assert_eq!(required.get(), 9);
-    assert_eq!(capacity, 8);
-    let (result, allocs) =
-        Tracker::count(|| Snapshot::<0>::try_copy(&[], num::NonZero::<usize>::MIN));
+    assert!(matches!(built, Err(storage::AllocError::Capacity(error))
+        if error.into_parts() == (cap, 8)));
+    let result = Tracker::assert_idle(|| Snapshot::<0>::try_copy(&[], num::NonZero::<usize>::MIN));
     assert!(matches!(result, Err(storage::AllocError::Capacity(error))
             if error.into_parts() == (num::NonZero::<usize>::MIN, 0)));
-    assert_eq!(allocs, 0);
 }
 
 #[test]
@@ -338,13 +272,19 @@ fn initializes_capacity() {
     assert_eq!(spare(&window, 0), 0);
     let (built, allocs) =
         Tracker::count(|| Tracker::fail_after(0, || Snapshot::<16>::try_copy(b"abcdefgh", floor)));
-    assert!(matches!(built, Err(storage::AllocError::Exhausted(_))));
+    assert!(matches!(
+        built,
+        Err(storage::AllocError::Alloc(Allocation(_)))
+    ));
     assert_eq!(allocs, 0);
     let over = num::NonZero::<usize>::MIN.saturating_add(16);
-    for (src, initial) in [(&b""[..], over), (&b"abcdefghijklmnopq"[..], floor)] {
-        let (built, activity) = Tracker::activity(|| Snapshot::<16>::try_copy(src, initial));
+    for (src, initial) in [
+        (&b""[..], over),
+        (&b"abcdefghijklmnopq"[..], floor),
+        (&b"abcdefghijklmnopqr"[..], over),
+    ] {
+        let built = Tracker::assert_idle(|| Snapshot::<16>::try_copy(src, initial));
         assert!(matches!(built, Err(storage::AllocError::Capacity(error))
             if error.into_parts() == (over, 16)));
-        activity.assert_idle();
     }
 }

@@ -159,7 +159,7 @@ fn retains_partial_drain() {
         (ledger.push_back(Index::at::<1>(), 7, 99)).is_ok(),
         "required fixture outcome"
     );
-    Tracker::assert_idle(|| {
+    let released = Tracker::assert_idle(|| {
         let (policy, front) = ledger
             .select([(Index::at::<1>(), 17), (Index::at::<0>(), 29)])
             .expect("queued front");
@@ -179,8 +179,14 @@ fn retains_partial_drain() {
             .next_entry()
             .expect("the successor must retain its owner");
         assert_eq!(*item.get(), 11);
+        pointer
     });
     assert_eq!(ledger.available(), 1);
+    ledger.push_back(Index::at::<0>(), 9, 30).expect("reuse");
+    assert_eq!(
+        ledger.get(9, Index::at::<0>()).map(ptr::from_ref),
+        Some(released)
+    );
     assert!(ledger.get(7, Index::at::<0>()) == Some(&11));
     assert!(ledger.get(7, Index::at::<1>()) == Some(&99));
     {
@@ -189,6 +195,7 @@ fn retains_partial_drain() {
         assert!(drain.next_entry().is_none());
     }
     assert!(ledger.pop_front(Index::at::<0>(), 8) == Some(20));
+    assert_eq!(ledger.pop_front(Index::at::<0>(), 9), Some(30));
     assert!(ledger.pop_front(Index::at::<1>(), 7) == Some(99));
     assert_eq!(ledger.available(), 4);
 }

@@ -3,7 +3,7 @@ use std::{marker, mem};
 use crate::buffer::{self, storage::provided::view::LengthError};
 
 /// Resident byte ceiling supplied to one projection operation.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 #[repr(transparent)]
 pub struct Limit<'id> {
     resident: u32,
@@ -11,7 +11,14 @@ pub struct Limit<'id> {
 }
 
 impl<'id> Limit<'id> {
-    pub const fn get(self) -> u32 {
+    pub(in crate::buffer) const fn new(resident: &'id u32) -> Self {
+        Self {
+            resident: *resident,
+            operation: marker::PhantomData,
+        }
+    }
+
+    pub const fn get(&self) -> u32 {
         self.resident
     }
 
@@ -24,17 +31,18 @@ impl<'id> Limit<'id> {
             operation: self.operation,
         }
     }
-}
 
-impl Limit<'_> {
-    pub(in crate::buffer) fn scope<R>(
-        resident: u32,
-        apply: impl for<'id> FnOnce(Limit<'id>) -> R,
-    ) -> R {
-        apply(Limit {
-            resident,
-            operation: marker::PhantomData,
-        })
+    /// Projects one mutable item extent after checking its resident ceiling.
+    pub fn try_project<'a>(
+        self,
+        bytes: &'a mut [u8],
+    ) -> Result<buffer::raw::Projection<'a, 'id>, LengthError> {
+        let len = bytes.len();
+        let bound = self.get();
+        if len > bound as usize {
+            return Err(LengthError::new(len, bound));
+        }
+        Ok(unsafe { self.project(bytes) })
     }
 }
 
@@ -44,17 +52,3 @@ const _: () = {
         mem::size_of::<buffer::raw::Projection<'static, 'static>>() == 2 * mem::size_of::<usize>()
     );
 };
-
-impl<'id> Limit<'id> {
-    /// Projects one mutable item extent after checking its resident ceiling.
-    pub fn try_project<'a>(
-        self,
-        bytes: &'a mut [u8],
-    ) -> Result<buffer::raw::Projection<'a, 'id>, LengthError> {
-        if bytes.len() > self.get() as usize {
-            return Err(LengthError::new(bytes.len(), self.get()));
-        }
-        // SAFETY: the check above bounds this slice by the same ceiling.
-        Ok(unsafe { self.project(bytes) })
-    }
-}

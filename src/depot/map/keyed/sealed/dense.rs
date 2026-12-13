@@ -1,4 +1,4 @@
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ptr, slice};
+use std::{convert::Infallible, mem, num::NonZero, ptr, slice};
 
 use crate::{
     alloc::{self, array},
@@ -6,13 +6,15 @@ use crate::{
         capacity,
         map::{
             Plan,
-            keyed::pool::{Allot, Clear, Gone, Live, Lodging, Planned, Pool, Room},
+            keyed::pool::{Allot, Gone, Live, Lodging, Planned, Pool, Room},
         },
     },
 };
 
+type Rows<T> = array::raw::Block<mem::MaybeUninit<T>, capacity::Count, u32>;
+
 pub struct Dense<T> {
-    rows: array::raw::Block<MaybeUninit<T>, capacity::Count, u32>,
+    rows: Rows<T>,
 }
 
 impl<T> Dense<T> {
@@ -20,21 +22,14 @@ impl<T> Dense<T> {
         unsafe { slice::from_raw_parts(self.rows.as_ptr().cast(), *self.rows.state() as usize) }
     }
 
-    pub(in crate::depot::map::keyed) const fn extent(&self) -> capacity::Count {
-        *self.rows.extent()
+    pub(in crate::depot::map::keyed) fn clear(&mut self) {
+        Self::release::<true>(&mut self.rows);
     }
 
-    pub(in crate::depot::map::keyed) fn below(&self, bound: u32) -> Option<NonZero<u32>> {
-        let len = *self.rows.state();
-        if len < bound {
-            NonZero::new(len + 1)
-        } else {
-            None
-        }
-    }
-
-    pub(in crate::depot::map::keyed) unsafe fn next(&self) -> NonZero<u32> {
-        unsafe { NonZero::new_unchecked(*self.rows.state() + 1) }
+    fn release<const REUSE: bool>(rows: &mut Rows<T>) {
+        let (len, data) = rows.parts_mut();
+        let end = if REUSE { mem::take(len) } else { *len };
+        unsafe { data.get_unchecked_mut(..end as usize).assume_init_drop() };
     }
 
     fn close(&mut self, slot: Live<Self>) -> Option<NonZero<u32>> {
@@ -56,26 +51,20 @@ impl<T> Planned for Dense<T> {
     }
 }
 
-impl<T> Clear for Dense<T> {
-    fn clear(&mut self) {
-        let len = *self.rows.state() as usize;
-        let rows = ptr::slice_from_raw_parts_mut(self.rows.as_mut_ptr().cast::<T>(), len);
-        *self.rows.state_mut() = 0;
-        unsafe { ptr::drop_in_place(rows) };
-    }
-}
-
 impl<T> Drop for Dense<T> {
     fn drop(&mut self) {
-        let len = *self.rows.state() as usize;
-        let rows = ptr::slice_from_raw_parts_mut(self.rows.as_mut_ptr().cast::<T>(), len);
-        unsafe { ptr::drop_in_place(rows) };
+        Self::release::<false>(&mut self.rows);
     }
 }
 
 impl<T> Allot for Dense<T> {
     fn room(&self) -> Option<NonZero<u32>> {
-        self.below(self.rows.extent().raw())
+        let len = *self.rows.state();
+        if len < self.rows.extent().raw() {
+            NonZero::new(len + 1)
+        } else {
+            None
+        }
     }
 }
 
@@ -87,11 +76,11 @@ impl<T> Pool for Dense<T> {
         self.rows.extent().get()
     }
 
-    fn fill(&mut self, room: Room<Self>, record: T) {
-        let slot = room.slot().get();
-        let base = self.rows.as_mut_ptr().cast::<T>();
-        unsafe { base.add((slot - 1) as usize).write(record) };
-        *self.rows.state_mut() = slot;
+    fn fill(room: Room<'_, Self>, record: T) {
+        let (owner, slot) = room.into_parts();
+        let base = owner.rows.as_mut_ptr().cast::<T>();
+        unsafe { base.add((slot.get() - 1) as usize).write(record) };
+        *owner.rows.state_mut() = slot.get();
     }
 
     fn live(&self, slot: Live<Self>) -> &T {

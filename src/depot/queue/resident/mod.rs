@@ -1,20 +1,27 @@
 //! Fixed-domain resident values scheduled through an insertion-ordered round-robin
 //! lane ring.
 
-use std::{convert::Infallible, marker, mem, num};
+use std::{convert::Infallible, marker, mem, num, ops::ControlFlow};
 
 use crate::{
-    alloc,
-    depot::{self, capacity, queue::links},
+    alloc::{self, array},
+    depot::{
+        self, capacity,
+        queue::{At, links},
+    },
 };
 pub(super) use grant::Grant;
-pub use lanes::Lanes;
 
 pub mod fifo;
 mod grant;
 pub mod handoff;
-mod lanes;
 pub mod raw;
+mod sealed;
+pub use sealed::{
+    lanes::Lanes,
+    registry::{Refusal, Registry, Step, Subscription},
+    table::{Conflict, Registration, Scoped, Slot, Table},
+};
 
 /// The destination lane and exact cause of a rejected registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,19 +52,6 @@ impl<const N: usize> Extent for Fixed<N> {
     fn count(self) -> num::NonZero<usize> {
         const { assert!(N > 0 && N <= u32::MAX as usize) };
         num::NonZero::<usize>::MIN.saturating_add(N - 1)
-    }
-}
-
-/// Exact failed indexed lookup against one resident extent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Bounds<N> {
-    pub index: usize,
-    pub len: N,
-}
-
-impl<N> Bounds<N> {
-    pub const fn new(index: usize, len: N) -> Self {
-        Self { index, len }
     }
 }
 
@@ -118,49 +112,59 @@ impl<T, L, E> Capacity<T, L, E> {
 
 type Storage<T, L> = alloc::raw::Block<Capacity<T, L>, (), (), depot::raw::Node<T>>;
 
-/// A lane borrowed from the store that admitted its position.
-pub struct Lane<'a, T> {
-    owner: &'a T,
-    index: links::Index,
+pub(in crate::depot::queue) fn seed<const FREE: bool, T: Default, B>(
+    mut fill: array::raw::Fill<B>,
+) -> B::Full
+where
+    B: array::raw::Site<Item = depot::raw::Node<T>>,
+{
+    let end = if FREE { fill.site().extent() as u32 } else { 0 };
+    loop {
+        fill = match fill.next() {
+            ControlFlow::Continue(vacant) => {
+                let key = links::Index::ordinal(vacant.index());
+                let next = links::Index::positions(key.position().get()..end).next();
+                vacant.insert(depot::raw::Node::vacant(T::default(), key, next))
+            }
+            ControlFlow::Break(full) => return full,
+        };
+    }
 }
 
-impl<T> Clone for Lane<'_, T> {
+/// A lane borrowed from the store that admitted its position.
+pub enum Lane {}
+
+impl<T> Clone for At<'_, T, Lane> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T> Copy for Lane<'_, T> {}
+impl<T> Copy for At<'_, T, Lane> {}
 
-impl<'a, T> Lane<'a, T> {
-    fn new(owner: &'a T, index: links::Index) -> Self {
-        Self { owner, index }
-    }
-}
-
-impl<W, L, G, P> Lane<'_, Lanes<W, L, G, P>> {
+impl<W, L, G, P> At<'_, Lanes<W, L, G, P>, Lane> {
     #[must_use = "a taken item remains caller-owned"]
     pub fn take_one(self) -> Option<W> {
         raw::Entry::take_front(self)
     }
 }
 
-impl<'a, W, L, G, P: Grant> Lane<'a, Lanes<W, L, G, P>> {
+impl<'a, W, L, G, P: Grant> At<'a, Lanes<W, L, G, P>, Lane> {
     pub fn try_keep(self, slot: &mut Lease<'a, W, L, G, P>, value: W) -> Result<(), Reject<P>>
     where
         W: Copy,
     {
-        let index = self.index.get();
-        if self.owner.is_draining() {
-            return Err(Reject::Draining { index });
+        let (owner, key) = self.parts();
+        if owner.is_draining() {
+            return Err(Reject::Draining { index: key.get() });
         }
         raw::Binding::keep(&mut slot.active, self, value)
     }
 }
 
-impl<W, L, G> Lane<'_, Lanes<W, L, G, usize>> {
+impl<W, L, G> At<'_, Lanes<W, L, G, usize>, Lane> {
     pub fn offer_one(self, grant: G) -> handoff::Offer<W, G> {
-        if self.owner.is_draining() {
+        if self.parts().0.is_draining() {
             return handoff::Offer::Draining(grant);
         }
         raw::Entry::offer(self, grant)
@@ -208,7 +212,7 @@ impl<W, L> Lease<'_, W, L> {
     pub fn cancel(&mut self) -> Option<W> {
         let binding = self.active.take()?;
         let lane = binding.lane();
-        if matches!(binding.remove(), handoff::Cancel::Empty) && !lane.owner.is_draining() {
+        if matches!(binding.remove(), handoff::Cancel::Empty) && !lane.parts().0.is_draining() {
             return lane.take_one();
         }
         None
@@ -230,7 +234,6 @@ impl<W, L, G> Lease<'_, W, L, G, usize> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Bounds<usize>>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Error>() == 2 * mem::size_of::<usize>());
     assert!(mem::size_of::<Storage<(), num::NonZero<usize>>>() == 24);
     assert!(mem::size_of::<Lanes<()>>() == 5 * mem::size_of::<usize>());

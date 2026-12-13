@@ -1,6 +1,6 @@
 use std::{marker, mem};
 
-use crate::depot::capacity;
+use crate::{base::num, depot::capacity};
 
 /// A validated u32-sized domain for one semantic tag and storage width.
 #[repr(transparent)]
@@ -9,11 +9,11 @@ pub struct Domain<Tag = (), Raw = usize> {
     index: Identity<Tag, Raw>,
 }
 
-impl<Tag, Raw: crate::depot::raw::Word> Domain<Tag, Raw> {
+impl<Tag, Raw: num::raw::Word> Domain<Tag, Raw> {
     pub const fn try_new(capacity: usize) -> Result<Self, capacity::Error> {
         let count = match capacity::Count::try_index(
             capacity,
-            <Raw as crate::depot::raw::Word>::MAX.get(),
+            Raw::MAX.get(),
             capacity::Error::new(capacity),
         ) {
             Ok(count) => count,

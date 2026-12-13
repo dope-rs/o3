@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use o3::base::time::DurationExt as _;
+use o3::base::time::Amount;
 
 #[test]
 fn averages_full_domain() {
@@ -15,9 +15,9 @@ fn averages_full_domain() {
     for prior in values {
         for sample in values {
             for (n, result) in [
-                (2, prior.average::<2>(sample)),
-                (4, prior.average::<4>(sample)),
-                (8, prior.average::<8>(sample)),
+                (2, Amount::<2>::average(prior, sample)),
+                (4, Amount::<4>::average(prior, sample)),
+                (8, Amount::<8>::average(prior, sample)),
             ] {
                 let expected = ((n - 1) * prior.as_nanos() + sample.as_nanos()) / n;
                 assert_eq!(result.as_nanos(), expected, "{prior:?}, {sample:?}, {n}");

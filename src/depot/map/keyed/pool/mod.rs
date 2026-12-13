@@ -1,37 +1,47 @@
 use std::{convert::Infallible, marker::PhantomData, num::NonZero};
 
 pub use held::Held;
-pub use loose::Loose;
 pub use sided::Sided;
+pub use sight::Sight;
 
 use crate::{
     alloc,
-    depot::map::{Entry, Plan},
+    depot::{
+        self,
+        index::Initialized,
+        map::{Entry, Plan},
+    },
 };
 
+mod cut;
+mod evict;
+pub mod fifo;
 mod held;
-mod loose;
 mod sided;
+mod sight;
 
-pub struct Live<P: Pool> {
+pub(in crate::depot::map::keyed) use cut::Cut;
+pub(in crate::depot::map::keyed) use evict::Evict;
+
+type Slotted<O, X> = depot::raw::Proof<(O, NonZero<u32>), Initialized<X>>;
+
+type Record<O> = <<O as Owner>::Pool as Pool>::Record;
+type Mark<O> = <<O as Owner>::Pool as Pool>::Mark;
+type Handle<O> = <<O as Owner>::Pool as Handled>::Handle;
+
+struct Slot<P> {
     slot: NonZero<u32>,
     pool: PhantomData<fn(P) -> P>,
 }
 
-pub struct Room<P: Pool> {
+pub struct Live<P: Pool>(Slot<P>);
+
+pub struct Room<'a, P: Pool> {
+    owner: &'a mut P,
     slot: NonZero<u32>,
-    pool: PhantomData<fn(P) -> P>,
 }
 
-pub struct Listed<P: Pool> {
-    slot: NonZero<u32>,
-    pool: PhantomData<fn(P) -> P>,
-}
-
-#[must_use]
-pub struct Permit<P: Pool> {
-    pool: PhantomData<fn(P) -> P>,
-}
+pub struct Listed<P: Pool>(Slot<P>);
 
 pub struct Gone<P: Pool> {
     pub record: P::Record,
@@ -45,14 +55,11 @@ pub enum Lodging<L = Infallible> {
     Parked(L),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Outside;
-
 pub trait Pool: Sized {
     type Record;
     type Mark: Copy;
     fn limit(&self) -> usize;
-    fn fill(&mut self, room: Room<Self>, record: Self::Record);
+    fn fill(room: Room<'_, Self>, record: Self::Record);
     fn live(&self, slot: Live<Self>) -> &Self::Record;
     fn live_mut(&mut self, slot: Live<Self>) -> &mut Self::Record;
     fn take(&mut self, slot: Live<Self>) -> Gone<Self>;
@@ -70,18 +77,8 @@ pub trait Pool: Sized {
     }
 
     fn lodged(&self, slot: NonZero<u32>) -> Option<Lodged<'_, Self>> {
-        let live = Live::new(slot);
-        match self.seen(slot) {
-            Lodging::Listed => Some(Entry::Occupied(Lodger { pool: self, live })),
-            Lodging::Parked(mark) => Some(Entry::Vacant((Lodger { pool: self, live }, mark))),
-            Lodging::Absent => None,
-        }
+        Some(Sight::at(self, slot)?.view(self))
     }
-}
-
-pub struct Sight<P: Pool> {
-    pub(in crate::depot::map::keyed) live: Live<P>,
-    pub(in crate::depot::map::keyed) mark: Option<P::Mark>,
 }
 
 pub struct Lodger<'a, P: Pool> {
@@ -93,16 +90,8 @@ pub trait Allot: Pool {
     fn room(&self) -> Option<NonZero<u32>>;
 }
 
-pub trait Named: Pool {
-    fn named(&self, slot: NonZero<u32>) -> Result<Entry<(), ()>, Outside>;
-}
-
 pub trait Planned: Pool {
     fn try_new(plan: Plan) -> Result<Self, alloc::Error>;
-}
-
-pub trait Clear: Pool {
-    fn clear(&mut self);
 }
 
 pub trait Steady: Pool {}
@@ -125,6 +114,7 @@ pub trait Handled: Steady {
 }
 
 pub trait Park: Steady {
+    fn mark(&self, slot: Live<Self>) -> Option<Self::Mark>;
     fn park(&mut self, slot: Live<Self>, mark: Self::Mark);
     fn list(&mut self, slot: Live<Self>);
     fn set(&mut self, slot: Live<Self>, mark: Self::Mark);
@@ -140,35 +130,47 @@ pub trait Park: Steady {
 pub trait Owner {
     type Pool: Pool;
     fn pool(&self) -> &Self::Pool;
-    fn pool_mut(&mut self) -> &mut Self::Pool;
+
+    fn held(&mut self, slot: NonZero<u32>) -> Option<Held<'_, Self>>
+    where
+        Self: Cut + Sized,
+    {
+        let slot = self.pool().listed(slot)?.slot();
+        Some(Held::of(self, slot))
+    }
 }
 
-pub trait Cut: Owner {
-    fn cut(&mut self, slot: Listed<Self::Pool>);
-    fn take(&mut self, slot: Live<Self::Pool>) -> <Self::Pool as Pool>::Record;
-    fn shed(&mut self, slot: Live<Self::Pool>);
-}
-
-impl<P: Pool> Live<P> {
-    pub(in crate::depot::map::keyed) const fn new(slot: NonZero<u32>) -> Self {
+impl<P> Slot<P> {
+    const fn new(slot: NonZero<u32>) -> Self {
         Self {
             slot,
             pool: PhantomData,
         }
     }
+}
+
+impl<P: Pool> Live<P> {
+    pub fn project<X>(live: Slotted<&P, X>) -> &P::Record {
+        let (pool, slot) = live.into_inner();
+        pool.live(Self::new(slot))
+    }
+
+    pub(in crate::depot::map::keyed) const fn new(slot: NonZero<u32>) -> Self {
+        Self(Slot::new(slot))
+    }
 
     pub const fn slot(&self) -> NonZero<u32> {
-        self.slot
+        self.0.slot
     }
 }
 
 impl<'a, P: Pool> Lodger<'a, P> {
     pub const fn slot(&self) -> NonZero<u32> {
-        self.live.slot
+        self.live.slot()
     }
 
     pub fn get(&self) -> &'a P::Record {
-        self.pool.live(Live::new(self.live.slot))
+        self.pool.live(Live::new(self.slot()))
     }
 }
 
@@ -179,65 +181,47 @@ impl<'a, P: Handled> Lodger<'a, P> {
     }
 
     pub fn found(pool: &'a P, key: P::Handle) -> Option<Lodged<'a, P>> {
-        let Sight { live, mark } = pool.found(key)?;
-        let view = Self { pool, live };
-        Some(match mark {
-            None => Entry::Occupied(view),
-            Some(mark) => Entry::Vacant((view, mark)),
-        })
+        Some(pool.found(key)?.view(pool))
     }
 
     pub fn key(&self) -> P::Handle {
-        self.pool.key(Live::new(self.live.slot))
+        self.pool.key(Live::new(self.slot()))
     }
 }
 
 impl<P: Pool> Listed<P> {
+    pub fn hold<X, O: Owner<Pool = P>>(live: Slotted<&mut O, X>) -> Held<'_, O> {
+        let (owner, slot) = live.into_inner();
+        Held::of(owner, slot)
+    }
+
     pub(in crate::depot::map::keyed) const fn new(slot: NonZero<u32>) -> Self {
-        Self {
-            slot,
-            pool: PhantomData,
-        }
+        Self(Slot::new(slot))
     }
 
     pub const fn slot(&self) -> NonZero<u32> {
-        self.slot
+        self.0.slot
     }
 
     pub(in crate::depot::map::keyed) const fn live(&self) -> Live<P> {
-        Live::new(self.slot)
+        Live::new(self.slot())
     }
 }
 
-impl<P: Pool> Room<P> {
-    pub(in crate::depot::map::keyed) const fn new(slot: NonZero<u32>) -> Self {
-        Self {
-            slot,
-            pool: PhantomData,
-        }
+impl<'a, P: Pool> Room<'a, P> {
+    pub(in crate::depot::map::keyed) const fn new(owner: &'a mut P, slot: NonZero<u32>) -> Self {
+        Self { owner, slot }
     }
 
-    pub(in crate::depot::map::keyed) fn of(pool: &P) -> Option<Self>
-    where
-        P: Allot,
-    {
-        Some(Self::new(pool.room()?))
-    }
-
-    pub const fn slot(&self) -> NonZero<u32> {
-        self.slot
-    }
-}
-
-impl<P: Pool> Permit<P> {
-    pub(in crate::depot::map::keyed) const fn new() -> Self {
-        Self { pool: PhantomData }
+    pub fn into_parts(self) -> (&'a mut P, NonZero<u32>) {
+        (self.owner, self.slot)
     }
 }
 
 const _: () = {
-    assert!(size_of::<Outside>() == 0);
-    assert!(size_of::<Lodger<'_, crate::depot::map::keyed::Dense<u64>>>() == 2 * size_of::<usize>());
+    assert!(
+        size_of::<Lodger<'_, crate::depot::map::keyed::Dense<u64>>>() == 2 * size_of::<usize>()
+    );
     assert!(size_of::<Lodging>() == 1);
     assert!(size_of::<Lodging<()>>() == 1);
 };

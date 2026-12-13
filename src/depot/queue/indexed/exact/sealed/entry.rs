@@ -1,8 +1,7 @@
-use crate::depot::queue::indexed::{Membership, exact::Admission};
 use crate::depot::{
     map,
     queue::{
-        indexed::fifo::{self, store},
+        indexed::{Membership, exact::Admission, fifo},
         links,
     },
 };
@@ -15,22 +14,19 @@ pub struct Entry<'a, T: Copy + Eq, I: crate::depot::raw::Compact = u32> {
 }
 
 impl<'a, T: Copy + Eq, I: crate::depot::raw::Compact> Entry<'a, T, I> {
-    pub fn index(&self) -> I {
-        // SAFETY: the FIFO admitted this index against the original compact identity domain.
-        unsafe { I::from_raw(self.index.raw()) }
+    pub fn index(&self) -> links::Index {
+        self.index
     }
 
     /// Projects an admitted node with the complete joint source still borrowed.
     pub fn from_source<C>(source: Admission<'a, T, I, C>) -> (Self, C) {
         let ((owner, context), index) = source.into_inner();
-        // SAFETY: this source retains the represented physical index, strictly below the sentinel.
-        let index = unsafe { links::Index::new_raw(index.into_raw()) };
+        let index = links::Index::ordinal(index.into_raw() as usize);
         (Self { owner, index }, context)
     }
 
     fn plane(&mut self) -> Membership<'_, T, (), 1, 0> {
-        // SAFETY: this original exclusive loan retains the physical row and its current membership.
-        unsafe { store::Entry::at(&self.owner.store, self.index).classify() }
+        fifo::raw::Exclusive::from(self).classify()
     }
 
     pub fn schedule<const KEEP_EQUAL: bool>(&mut self, value: T) {

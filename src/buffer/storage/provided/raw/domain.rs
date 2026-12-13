@@ -87,7 +87,7 @@ pub(in crate::buffer::storage::provided) enum Phase {
 /// An account can only exist while the slot is detached from both lists.
 pub(in crate::buffer::storage::provided) union Data<L: provided::raw::Layout> {
     pub(in crate::buffer::storage::provided) free: Option<provided::raw::Link<L>>,
-    pub(super) returned: provided::raw::Link<L>,
+    returned: provided::raw::Link<L>,
 }
 
 #[repr(C, align(8))]
@@ -136,17 +136,6 @@ impl<L: provided::raw::Layout> Entry<L> {
     pub(super) unsafe fn refund(&self) {
         // SAFETY: terminal or last-edge ownership retains the original initialized budget and capacity.
         unsafe { self.payer().release(self.capacity() as usize) };
-    }
-
-    /// # Safety
-    /// The native terminal ended every projection and account in this generation.
-    pub(in crate::buffer::storage::provided) unsafe fn refund_ended(&self) -> Phase {
-        let phase = self.state.get();
-        if !matches!(phase, Phase::Empty) && !mem::raw::Edge::is_empty(self) {
-            // SAFETY: the terminal owns the remaining debit, including forgotten account edges.
-            unsafe { self.refund() };
-        }
-        phase
     }
 }
 

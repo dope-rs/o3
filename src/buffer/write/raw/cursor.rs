@@ -9,22 +9,20 @@ use crate::buffer::{
 pub struct Cursor<'a>(*mut u8, PhantomData<&'a mut [MaybeUninit<u8>]>);
 
 impl<'a> Cursor<'a> {
-    /// # Safety
-    /// The exclusive target has space for this unchanged source's limit. Returns the initialized prefix length.
-    pub unsafe fn write_bound<B: super::Bounded>(
-        source: &B,
-        target: &'a mut [MaybeUninit<u8>],
-    ) -> usize {
-        let start = target.as_mut_ptr().cast::<u8>();
-        let mut cursor = Self(start, PhantomData);
-        let Ok(()) = source.write(&mut cursor);
-        unsafe { cursor.0.offset_from_unsigned(start) }
+    pub fn written(self, start: *const MaybeUninit<u8>) -> usize {
+        self.0.addr().wrapping_sub(start.addr())
     }
 
     /// # Safety
     /// All writes through this cursor must fit the exclusive target.
     pub unsafe fn new(target: &'a mut [MaybeUninit<u8>]) -> Self {
-        Self(target.as_mut_ptr().cast(), PhantomData)
+        unsafe { Self::output(write::Output::from_mut(target)) }
+    }
+
+    /// # Safety
+    /// All writes through this cursor must fit the exclusive target.
+    pub unsafe fn output(target: &'a mut write::Output) -> Self {
+        Self(target.as_mut_ptr(), PhantomData)
     }
 
     /// # Safety
@@ -44,7 +42,7 @@ impl<'a> Cursor<'a> {
         // SAFETY: this same exclusive slot admits the initializer's exact extent.
         let out = unsafe { slice::from_raw_parts_mut(base.add(start), len) };
         // SAFETY: the initializer owns the admitted suffix until it is fully initialized.
-        unsafe { source.initialize(out) };
+        unsafe { source.initialize(write::Output::from_mut(out)) };
         *target.len_mut() = (start + len) as u32;
         (target, brand)
     }
@@ -76,7 +74,8 @@ impl write::Init for Cursor<'_> {
     fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error> {
         let len = source.len();
         unsafe {
-            source.initialize(slice::from_raw_parts_mut(self.0.cast(), len));
+            let out = slice::from_raw_parts_mut(self.0.cast(), len);
+            source.initialize(write::Output::from_mut(out));
             self.0 = self.0.add(len);
         }
         Ok(())

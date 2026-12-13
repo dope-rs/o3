@@ -1,105 +1,122 @@
-use std::{
-    array, cell, convert::Infallible, hint, marker, mem::MaybeUninit, num::NonZero, ops, ptr,
-};
-
-pub(crate) use account::Account;
+use std::{cell, marker::PhantomData, ops, ptr};
 
 use crate::{
-    base::marker::ThreadBound,
-    mem::{credit::fair, lease, quota, rc},
+    base::{
+        cell::region::{Identity, Seed},
+        marker::ThreadBound,
+        num,
+    },
+    mem::{
+        rc,
+        slot::{Occupied, Tagged},
+    },
 };
+
 mod account;
-mod occupied;
+mod amount;
+mod convert;
 mod owner;
 mod storage;
-mod vacant;
-pub use occupied::Occupied;
+
+pub(crate) use account::Account;
+pub use amount::Amount;
+pub use convert::Convert;
 pub use owner::Owner;
+pub(in crate::mem) use storage::Selected;
 pub use storage::Storage;
-pub use vacant::Vacant;
 
-/// # Safety
-/// `source` is `Some` and remains initialized for the returned loan.
-pub(crate) unsafe fn initialized<T>(source: &Option<T>) -> &T {
-    unsafe { &*source.as_slice().as_ptr() }
-}
+pub struct Cohort<'id>(Identity<'id>);
 
-/// # Safety
-/// `source` is `Some` and remains initialized for the returned loan.
-unsafe fn initialized_mut<T>(source: &mut Option<T>) -> &mut T {
-    unsafe { &mut *source.as_mut_slice().as_mut_ptr() }
-}
+#[repr(transparent)]
+pub struct Member<'id, T>(Storage<T, Identity<'id>>);
 
-/// # Safety
-/// Preserve the owner, visible range, resident capacity, and owner lifetimes.
-/// Allocate, copy, and clone nothing; do not introduce sharing.
-pub unsafe trait Convert<T, const BRANCH: u8 = 0> {
-    fn into(self) -> T;
+#[derive(Clone, Copy)]
+pub struct Members<'a, 'id>(PhantomData<&'a Cohort<'id>>);
 
-    /// # Safety
-    /// `source` owns one initialized, unpinned Self without loans; `place` is disjoint uninitialized storage.
-    /// Consume source once with `into`'s value and destruction effects; never access or drop source again.
-    unsafe fn take_into(source: *mut Self, place: &mut MaybeUninit<T>)
+pub struct Survivors<'id>(PhantomData<Identity<'id>>);
+
+type Entry<'a, T, M> = (Occupied<'a, T, (), Tagged>, M);
+
+impl<'id> Cohort<'id> {
+    pub const fn new(seed: Seed<'id>) -> Self {
+        Self(seed.token().proof())
+    }
+
+    pub const fn member<T>(&self, value: T) -> Member<'id, T> {
+        Member(Storage::filled(value, self.0))
+    }
+
+    pub const fn members(&self) -> Members<'_, 'id> {
+        Members(PhantomData)
+    }
+
+    pub fn retain<'a, T: 'a, M, E>(
+        self,
+        entries: impl Iterator<Item = (&'a mut Member<'id, T>, M)>,
+        mut keep: impl FnMut(&T, M) -> Result<(), E>,
+    ) -> Result<Self, (Survivors<'id>, E)>
     where
-        Self: Sized,
+        'id: 'a,
     {
-        place.write(<Self as Convert<T, BRANCH>>::into(unsafe { source.read() }));
+        let id = self.0;
+        let mut first = None;
+        for (entry, metadata) in self.entries(entries) {
+            if let Err(error) = keep(entry.get(), metadata) {
+                entry.clear();
+                first.get_or_insert(error);
+            }
+        }
+        match first {
+            Some(error) => Err((Survivors(PhantomData), error)),
+            None => Ok(Self(id)),
+        }
+    }
+
+    pub fn entries<'a, T: 'a, M>(
+        self,
+        entries: impl Iterator<Item = (&'a mut Member<'id, T>, M)>,
+    ) -> impl Iterator<Item = Entry<'a, T, M>>
+    where
+        'id: 'a,
+    {
+        entries.map(|(member, metadata)| (unsafe { member.0.occupy() }, metadata))
     }
 }
 
-// SAFETY: identity retains the complete original value and its byte storage.
-unsafe impl<T> Convert<T> for T {
-    fn into(self) -> T {
-        self
+impl<'id> Members<'_, 'id> {
+    pub fn get<'a, T>(self, member: &'a Member<'id, T>) -> &'a T {
+        unsafe { member.0.project() }
     }
 }
 
-// SAFETY: Infallible has no values, so conversion cannot move owners or bytes,
-// alter ranges or residency, or allocate, copy, clone or introduce sharing.
-unsafe impl Convert<()> for Infallible {
-    fn into(self) {
-        match self {}
+impl<'id> Survivors<'id> {
+    pub fn entries<'a, T: 'a, M>(
+        self,
+        entries: impl Iterator<Item = (&'a mut Member<'id, T>, M)>,
+    ) -> impl Iterator<Item = Entry<'a, T, M>>
+    where
+        'id: 'a,
+    {
+        entries.filter_map(|(member, metadata)| Some((member.0.occupied()?, metadata)))
     }
 }
 
-// SAFETY: the selected variant owns this unchanged value and its complete storage.
-unsafe impl<L, R> Convert<crate::base::Either<L, R>, 1> for L {
-    fn into(self) -> crate::base::Either<L, R> {
-        crate::base::Either::Left(self)
-    }
-}
-
-// SAFETY: the selected variant owns this unchanged value and its complete storage.
-unsafe impl<L, R> Convert<crate::base::Either<L, R>, 2> for R {
-    fn into(self) -> crate::base::Either<L, R> {
-        crate::base::Either::Right(self)
-    }
-}
-
-/// Reborrows uninitialized storage for the same number of fitting values.
-/// This view does not reinterpret initialized values or own their destruction.
-pub(crate) fn cast_uninit<T, U, const N: usize>(
-    source: &mut [MaybeUninit<T>; N],
-) -> &mut [MaybeUninit<U>; N] {
-    const {
-        assert!(size_of::<U>() <= size_of::<T>(), "size");
-        assert!(align_of::<T>().is_multiple_of(align_of::<U>()), "align");
-    };
-    // SAFETY: the target array fits the source extent at compatible alignment.
-    // Its elements use U's stride; MaybeUninit permits the untouched contents.
-    // The exclusive view retains the original borrow and allocation owner.
-    unsafe { &mut *ptr::from_mut(source).cast::<[MaybeUninit<U>; N]>() }
-}
+const _: () = {
+    assert!(size_of::<Cohort<'static>>() == 0);
+    assert!(size_of::<Members<'static, 'static>>() == 0);
+    assert!(size_of::<Survivors<'static>>() == 0);
+    assert!(size_of::<Member<'static, &u8>>() == size_of::<&u8>());
+};
 
 /// Embedded thread-local count; only its nominal owner can transition it.
 #[derive(Debug)]
 #[repr(transparent)]
-pub struct Count<W: Counter = u32> {
+pub struct Count<W: Word = u32> {
     value: cell::Cell<W>,
     thread: ThreadBound,
 }
 
-impl<W: Counter> Count<W> {
+impl<W: Word> Count<W> {
     pub const fn empty() -> Self {
         Self {
             value: cell::Cell::new(W::ZERO),
@@ -120,7 +137,7 @@ const _: () = assert!(size_of::<Count>() == size_of::<u32>());
 /// One nominal owner domain projected onto its embedded local count.
 /// # Safety
 /// The returned count must remain the exact count for every edge operation.
-pub unsafe trait Edge<W: Counter = u32> {
+pub unsafe trait Edge<W: Word = u32> {
     fn count(&self) -> &crate::mem::raw::Count<W>;
 
     #[inline]
@@ -188,141 +205,18 @@ pub unsafe trait Edge<W: Counter = u32> {
 /// # Safety
 /// Safe target access preserves its exact count and allocation until all edges end.
 /// Finalization consumes ownership once; empty domains cannot be reused during it.
-pub unsafe trait Target<W: Counter = u32>: crate::mem::raw::Edge<W> + Sized {
+pub unsafe trait Target<W: Word = u32>: crate::mem::raw::Edge<W> + Sized {
     /// # Safety
     /// `pointer` owns the exact initialized allocation after its last counted
     /// edge ended. Its count is zero and no outstanding borrow can access it.
     unsafe fn destroy(pointer: ptr::NonNull<Self>);
 }
 
-/// # Safety
-/// `get` returns the immutable component vector; AXES is within 0..N and omitted axes are zero.
-/// Every operation preserves exact admission, all-or-nothing commit and conserved refunds.
-pub unsafe trait Amount<const N: usize, W: crate::mem::raw::Word>: Copy + Eq {
-    const AXES: ops::Range<usize> = 0..N;
-
-    fn get(self) -> [W; N];
-
-    /// The portion of an axis request that exceeds the lane's unused reserve.
-    fn shared_need(held: W, reserve: W, amount: W) -> W {
-        amount.sub_or_zero(reserve.sub_or_zero(held))
-    }
-
-    fn try_acquire<const COMMIT: bool>(
-        self,
-        held: &cell::Cell<[W; N]>,
-        shared: &cell::Cell<[W; N]>,
-        reserve: &[W; N],
-    ) -> Result<(), fair::Cause<W, N>> {
-        let amount = self.get();
-        let held = held.as_array_of_cells();
-        let shared = shared.as_array_of_cells();
-        let mut next = [(W::ZERO, W::ZERO); N];
-        for index in Self::AXES {
-            let current = held[index].get();
-            let request = amount[index];
-            let Some(total) = current.checked_add(request) else {
-                hint::cold_path();
-                return Err(fair::Cause::Overflow {
-                    axis: fair::Axis::<N>::ALL[index],
-                    held: current,
-                    requested: request,
-                });
-            };
-            let required = Self::shared_need(current, reserve[index], request);
-            let spare = shared[index].get();
-            if required > spare {
-                return Err(fair::Cause::Exhausted {
-                    axis: fair::Axis::<N>::ALL[index],
-                    required,
-                    available: spare,
-                });
-            }
-            if COMMIT {
-                next[index] = (total, spare - required);
-            }
-        }
-        if COMMIT {
-            for index in Self::AXES {
-                let (owned, spare) = next[index];
-                held[index].set(owned);
-                shared[index].set(spare);
-            }
-        }
-        Ok(())
-    }
-
-    /// # Safety
-    /// Exact held-plus-amount sums fit W and all shared demand remains available.
-    unsafe fn acquire(
-        self,
-        held: &cell::Cell<[W; N]>,
-        shared: &cell::Cell<[W; N]>,
-        reserve: &[W; N],
-    ) {
-        let amount = self.get();
-        let held = held.as_array_of_cells();
-        let shared = shared.as_array_of_cells();
-        for axis in Self::AXES {
-            let current = held[axis].get();
-            let required = Self::shared_need(current, reserve[axis], amount[axis]);
-            held[axis].set(current + amount[axis]);
-            shared[axis].set(shared[axis].get() - required);
-        }
-    }
-
-    fn demand(self, held: &cell::Cell<[W; N]>, reserve: &[W; N]) -> [W; N] {
-        let amount = self.get();
-        let held = held.as_array_of_cells();
-        array::from_fn(|axis| Self::shared_need(held[axis].get(), reserve[axis], amount[axis]))
-    }
-
-    /// # Safety
-    /// These exact accounts hold this acquisition; conserved capacity bounds its refund.
-    unsafe fn release(
-        self,
-        held: &cell::Cell<[W; N]>,
-        shared: &cell::Cell<[W; N]>,
-        reserve: &[W; N],
-    ) {
-        let amount = self.get();
-        let held = held.as_array_of_cells();
-        let shared = shared.as_array_of_cells();
-        for axis in Self::AXES {
-            unsafe { Self::refund_axis(amount[axis], &held[axis], &shared[axis], reserve[axis]) };
-        }
-    }
-
-    /// Returns the held balance after refunding one axis.
-    /// # Safety
-    /// These exact accounts hold the acquisition, and conserved capacity bounds its refund.
-    unsafe fn refund_axis(
-        amount: W,
-        held: &cell::Cell<W>,
-        shared: &cell::Cell<W>,
-        reserve: W,
-    ) -> W {
-        let current = held.get();
-        let left = current - amount;
-        held.set(left);
-        shared.set(shared.get() + current.sub_or_zero(reserve).min(amount));
-        left
-    }
-}
-
-// SAFETY: the array is its own immutable component vector.
-unsafe impl<const N: usize, W: crate::mem::raw::Word> Amount<N, W> for [W; N] {
-    fn get(self) -> [W; N] {
-        self
-    }
-}
-
 /// Representable arithmetic is exact.
 /// `checked_add` rejects overflow; `sub_or_zero` clamps negative differences to zero.
-pub trait Word:
-    Copy + Eq + Ord + ops::Add<Output = Self> + ops::Sub<Output = Self> + owner::Sealed
-{
-    const ZERO: Self;
+pub trait Word: num::raw::Word + Ord + ops::Add<Output = Self> + ops::Sub<Output = Self> {
+    const ONE: Self;
+    const TWO: Self;
 
     fn checked_add(self, other: Self) -> Option<Self>;
 
@@ -330,7 +224,8 @@ pub trait Word:
 }
 
 impl Word for u32 {
-    const ZERO: Self = 0;
+    const ONE: Self = 1;
+    const TWO: Self = 2;
 
     fn checked_add(self, other: Self) -> Option<Self> {
         self.checked_add(other)
@@ -342,7 +237,8 @@ impl Word for u32 {
 }
 
 impl Word for usize {
-    const ZERO: Self = 0;
+    const ONE: Self = 1;
+    const TWO: Self = 2;
 
     fn checked_add(self, other: Self) -> Option<Self> {
         self.checked_add(other)
@@ -353,79 +249,4 @@ impl Word for usize {
     }
 }
 
-/// Supported local reference-count integers and their nonzero representations.
-pub trait Counter: Word {
-    const ONE: Self;
-    const TWO: Self;
-}
-
-impl Counter for u32 {
-    const ONE: Self = 1;
-    const TWO: Self = 2;
-}
-
-impl Counter for usize {
-    const ONE: Self = 1;
-    const TWO: Self = 2;
-}
-
-/// A reservation which can split exclusive child leases through shared access.
-#[must_use = "unused quota is returned when the shared reservation is dropped"]
-#[repr(C)]
-pub struct Shared<'source, Tag = (), M = lease::Sealed> {
-    source: &'source Account,
-    remaining: quota::Ledger<Tag>,
-    mode: marker::PhantomData<M>,
-}
-
-impl<'source, Tag, M> Shared<'source, Tag, M> {
-    pub fn reserve_up<SourceTag>(source: &'source quota::Ledger<SourceTag>, limit: usize) -> Self {
-        Self {
-            source: &source.remaining,
-            remaining: quota::Ledger::new(source.remaining.reserve_up(limit)),
-            mode: marker::PhantomData,
-        }
-    }
-
-    pub fn reserve_all<SourceTag>(source: &'source quota::Ledger<SourceTag>) -> Self {
-        Self::reserve_up(source, usize::MAX)
-    }
-
-    pub fn lease_up_to<ChildTag>(&self, limit: usize) -> quota::Lease<'_, ChildTag> {
-        quota::Lease::reserve_up(&self.remaining, limit)
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.remaining.remaining()
-    }
-}
-
-impl<'source, Tag> Shared<'source, Tag, lease::Open> {
-    /// Reserves `limit - 1` refundable units; `debit` charges one more unit.
-    pub fn reserve<SourceTag>(
-        source: &'source quota::Ledger<SourceTag>,
-        limit: NonZero<usize>,
-        debit: bool,
-    ) -> Option<Self> {
-        let unused = limit.get() - 1;
-        let source = &source.remaining;
-        source.reserve(unused + usize::from(debit)).ok()?;
-        Some(Self {
-            source,
-            remaining: quota::Ledger::new(unused),
-            mode: marker::PhantomData,
-        })
-    }
-
-    /// # Safety
-    /// `unused` is this reservation's exact unused quota, excluding outstanding debits.
-    pub unsafe fn settle(&mut self, unused: usize) {
-        self.remaining.reset(unused);
-    }
-}
-
-impl<Tag, M> Drop for Shared<'_, Tag, M> {
-    fn drop(&mut self) {
-        self.source.refund_spare(self.remaining.remaining());
-    }
-}
+pub enum Batch {}

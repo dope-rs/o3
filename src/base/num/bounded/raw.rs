@@ -1,4 +1,4 @@
-use std::num::{self, NonZero};
+use std::num::NonZero;
 
 use crate::base::num::bounded;
 
@@ -14,8 +14,6 @@ impl<const MIN: u32, const MAX: u32> U32<MIN, MAX> {
         Self(value)
     }
 
-    const NONEMPTY: () = assert!(MIN <= MAX, "bounded U32 clamp requires MIN <= MAX");
-
     pub const fn new(value: u32) -> Option<Self> {
         Self::from_usize(value as usize)
     }
@@ -27,7 +25,7 @@ impl<const MIN: u32, const MAX: u32> U32<MIN, MAX> {
     }
 
     pub const fn from_usize(value: usize) -> Option<Self> {
-        if value >= MIN as usize && value <= MAX as usize {
+        if bounded::contains(value, MIN as usize, MAX as usize) {
             Some(Self(value as u32))
         } else {
             None
@@ -36,14 +34,8 @@ impl<const MIN: u32, const MAX: u32> U32<MIN, MAX> {
 
     /// Clamps to the inclusive bounds.
     pub const fn clamp(value: usize) -> Self {
-        let () = Self::NONEMPTY;
-        if value < MIN as usize {
-            Self(MIN)
-        } else if value > MAX as usize {
-            Self(MAX)
-        } else {
-            Self(value as u32)
-        }
+        const { assert!(MIN <= MAX, "bounded U32 clamp requires MIN <= MAX") };
+        Self(bounded::clamp(value, MIN as usize, MAX as usize) as u32)
     }
 
     pub const fn get(self) -> u32 {
@@ -74,13 +66,25 @@ impl<const MIN: u32, const MAX: u32> U32<MIN, MAX> {
 }
 
 impl<const MAX: u32> U32<0, MAX> {
+    pub const fn nonzero(self) -> Option<NonZeroU32<1, MAX>> {
+        match NonZero::new(self.0) {
+            Some(value) => Some(NonZeroU32(value)),
+            None => None,
+        }
+    }
+
+    pub const fn mask(bits: u32) -> Self {
+        Self(bits & MAX)
+    }
+
+    pub const fn position<const END: u32>(self) -> NonZeroU32<1, END> {
+        const { assert!(MAX < END, "bounds") };
+        NonZeroU32(NonZero::<u32>::MIN.saturating_add(self.get()))
+    }
+
     /// Selects a count no greater than the retained limit.
     pub const fn prefix(value: usize, limit: Self) -> Self {
-        if value > limit.0 as usize {
-            limit
-        } else {
-            Self(value as u32)
-        }
+        Self(bounded::prefix(value, limit.0 as usize) as u32)
     }
 
     pub const fn try_usize(value: usize) -> Result<Self, bounded::Overflow<MAX>> {
@@ -107,17 +111,10 @@ impl<const MIN: u32, const MAX: u32> NonZeroU32<MIN, MAX> {
         Self(value)
     }
 
-    const RANGE: () = assert!(
-        1 <= MIN && MIN <= MAX,
-        "nonzero bound requires 1 <= MIN <= MAX"
-    );
+    const RANGE: () = bounded::nonzero(MIN as usize, MAX as usize);
 
     pub const fn new(value: u32) -> Option<Self> {
-        let () = Self::RANGE;
-        match NonZero::new(value) {
-            Some(value) if value.get() >= MIN && value.get() <= MAX => Some(Self(value)),
-            _ => None,
-        }
+        Self::from_usize(value as usize)
     }
 
     /// Constructs the bound from a compile-time value within its range.
@@ -142,10 +139,10 @@ impl<const MIN: u32, const MAX: u32> NonZeroU32<MIN, MAX> {
     }
 
     pub const fn from_usize(value: usize) -> Option<Self> {
-        if value <= u32::MAX as usize {
-            Self::new(value as u32)
-        } else {
-            None
+        let () = Self::RANGE;
+        match NonZero::new(value as u32) {
+            Some(n) if bounded::contains(value, MIN as usize, MAX as usize) => Some(Self(n)),
+            _ => None,
         }
     }
 
@@ -173,21 +170,23 @@ impl<const MIN: u32, const MAX: u32> NonZeroU32<MIN, MAX> {
     }
 }
 
+impl<const MAX: u32> NonZeroU32<1, MAX> {
+    pub const fn try_usize(value: NonZero<usize>) -> Result<Self, bounded::Overflow<MAX>> {
+        match U32::<0, MAX>::try_usize(value.get()) {
+            Ok(count) => Ok(Self(NonZero::<u32>::MIN.saturating_add(count.get() - 1))),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub const fn extend<const ADD: u32, const END: u32>(self) -> NonZeroU32<1, END> {
+        const { assert!(MAX as u64 + ADD as u64 <= END as u64, "bounds") };
+        NonZeroU32(self.0.saturating_add(ADD))
+    }
+}
+
 impl U32<0, { u32::MAX - 1 }> {
     /// Converts a nonzero one-based position to its zero-based index.
     pub const fn from_one(position: NonZero<u32>) -> Self {
         Self(position.get() - 1)
     }
-}
-
-/// Retains an already-proven nonzero count within its exact upper bound.
-///
-/// # Safety
-/// `value` satisfies `1..=MAX`.
-pub(crate) const unsafe fn nonzero_usize<const MAX: usize>(
-    value: usize,
-) -> super::NonZeroUsize<1, MAX> {
-    let () = super::NonZeroUsize::<1, MAX>::RANGE;
-    // SAFETY: the caller proves value is nonzero and no greater than MAX.
-    super::NonZeroUsize(unsafe { num::NonZero::new_unchecked(value) })
 }

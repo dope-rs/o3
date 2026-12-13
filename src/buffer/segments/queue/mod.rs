@@ -2,13 +2,18 @@
 use std::{mem, num::NonZero, ops};
 
 use crate::{
-    buffer::{self, hold, is_within, segments, write::consume},
+    buffer::{hold, segments, storage::range},
     depot::capacity,
 };
 
 mod fifo;
-pub(in crate::buffer) mod raw;
+mod sealed;
+
 pub use fifo::Fifo;
+pub use sealed::{
+    drain::Drain,
+    reads::{Array, Iter},
+};
 
 /// Exact metadata or payload-copy failure while retaining bounded owners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,46 +72,14 @@ pub enum Error {
 
 const _: () = assert!(size_of::<Error>() == 2 * size_of::<usize>());
 
-/// A validated prefix retaining its exclusive owner through inspection and commit.
-#[must_use]
-pub struct Drain<'a, T> {
-    target: &'a mut Fifo<T>,
-    amount: u32,
-}
-
-impl<'a, T: buffer::raw::Segment> Drain<'a, T> {
-    pub fn try_new(target: &'a mut Fifo<T>, amount: usize) -> Result<Self, consume::Error> {
-        consume::Error::check(amount, target.len())?;
-        Ok(Self {
-            target,
-            amount: amount as u32,
-        })
-    }
-
-    pub fn fragments(&self) -> Iter<'_, T> {
-        Iter::new(self.target.cursor(), 0, self.amount)
-    }
-
-    pub fn commit(self) {
-        raw::commit(self);
-    }
-}
-
 pub struct Cursor<'a, T> {
     queue: &'a Fifo<T>,
     segment: u32,
     start: u32,
 }
 
-impl<'a, T> Cursor<'a, T> {
-    const fn new(queue: &'a Fifo<T>) -> Self {
-        Self {
-            queue,
-            segment: 0,
-            start: 0,
-        }
-    }
-
+/// Monotonic physical position tied to the queue it indexes.
+impl<T> Cursor<'_, T> {
     fn end(&self, offset: usize, len: usize) -> Result<u32, Bounds> {
         let floor = self.start as usize;
         let ceiling = self.queue.len();
@@ -120,10 +93,7 @@ impl<'a, T> Cursor<'a, T> {
         }
         Ok((offset + len) as u32)
     }
-}
 
-/// Monotonic physical position tied to the queue it indexes.
-impl<T> Cursor<'_, T> {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
@@ -135,77 +105,6 @@ impl<T> Cursor<'_, T> {
 }
 
 const _: () = assert!(mem::size_of::<Cursor<'static, u64>>() == 2 * mem::size_of::<u64>());
-
-/// An exact array-sized range retaining its immutable queue owner.
-pub struct Array<'a, T, const N: usize> {
-    source: Iter<'a, T>,
-}
-
-impl<'a, T: buffer::raw::Segment, const N: usize> Array<'a, T, N> {
-    pub fn try_new(location: &Cursor<'a, T>, offset: usize) -> Result<Self, Bounds> {
-        let end = location.end(offset, N)?;
-        Ok(Self {
-            source: Iter::new(Cursor { ..*location }, offset as u32, end),
-        })
-    }
-
-    /// Borrows a contiguous array or initializes the scratch array across fragments.
-    pub fn read<'out>(self, target: &'out mut mem::MaybeUninit<[u8; N]>) -> &'out [u8; N]
-    where
-        'a: 'out,
-    {
-        raw::read(self, target)
-    }
-
-    pub fn copy(self, target: &mut [u8; N]) {
-        raw::copy(self, target);
-    }
-}
-
-const _: () = assert!(size_of::<Array<'static, (), 9>>() == 3 * size_of::<usize>());
-
-/// Allocation-free iterator over the physical fragments of one queue slice.
-pub struct Iter<'a, T> {
-    location: Cursor<'a, T>,
-    start: u32,
-    end: u32,
-}
-
-impl<'a, T> Iter<'a, T> {
-    const fn new(location: Cursor<'a, T>, start: u32, end: u32) -> Self {
-        Self {
-            location,
-            start,
-            end,
-        }
-    }
-
-    pub(in crate::buffer) fn remaining(&self) -> usize {
-        (self.end - self.start) as usize
-    }
-
-    /// Borrows or assembles the next array, advancing only on success.
-    pub fn try_read<'out, const N: usize>(
-        &mut self,
-        target: &'out mut mem::MaybeUninit<[u8; N]>,
-    ) -> Result<&'out [u8; N], Bounds>
-    where
-        T: buffer::raw::Segment,
-        'a: 'out,
-    {
-        raw::try_read(self, target)
-    }
-}
-
-impl<'a, T: buffer::raw::Segment> Iterator for Iter<'a, T> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Some(raw::next_view(self)?.into_storage().as_slice())
-    }
-}
-
-const _: () = assert!(mem::size_of::<Iter<'static, u64>>() == 3 * mem::size_of::<u64>());
 
 /// A validated logical byte range tied to its immutable queue owner.
 pub struct Slice<'a, T> {
@@ -235,9 +134,7 @@ impl<'a, T> Slice<'a, T> {
 
     #[must_use]
     pub fn get(&self, range: ops::Range<usize>) -> Option<Self> {
-        if !is_within(&range, self.len()) {
-            return None;
-        }
+        range::Error::check(&range, self.len()).ok()?;
         Some(Self {
             queue: self.queue,
             start: self.start + range.start as u32,
@@ -248,10 +145,6 @@ impl<'a, T> Slice<'a, T> {
     #[must_use]
     pub const fn fragments(self) -> Iter<'a, T> {
         Iter::new(self.queue.cursor(), self.start, self.end)
-    }
-
-    pub(in crate::buffer) fn chunks_from(self, offset: usize) -> Option<Iter<'a, T>> {
-        self.get(offset..self.len()).map(Self::fragments)
     }
 }
 

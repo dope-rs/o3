@@ -1,15 +1,121 @@
-use crate::depot::{arena::linked, capacity};
+use crate::{
+    depot::{
+        arena::linked::{self, fifo},
+        capacity::Count,
+    },
+    mem::credit,
+};
 use std::{cell, marker, mem, num::NonZero, ptr};
 
 /// Access to one exact linked-slot region without owning its allocation.
 #[derive(Debug)]
 pub struct Store<T> {
-    pub(super) slots: ptr::NonNull<mem::MaybeUninit<linked::raw::Node<T>>>,
-    pub(super) capacity: linked::raw::Capacity<T>,
+    slots: ptr::NonNull<mem::MaybeUninit<linked::raw::Node<T>>>,
+    capacity: linked::raw::Capacity<T>,
     pub(super) initialized: cell::Cell<u32>,
-    pub(super) free: cell::Cell<u32>,
+    free: cell::Cell<u32>,
     pub(in crate::depot) available: cell::Cell<u32>,
-    pub(super) ownership: marker::PhantomData<T>,
+    ownership: marker::PhantomData<T>,
+}
+
+#[must_use]
+pub(in crate::depot) struct Removed<'s, T, H: linked::Source<T>, Tag, const LIVE: bool> {
+    store: &'s Store<T>,
+    node: &'s linked::raw::Node<T>,
+    index: linked::raw::Index<Tag>,
+    source: marker::PhantomData<fn() -> H>,
+}
+
+impl<'s, T, H: linked::Source<T>, Tag, const LIVE: bool> Removed<'s, T, H, Tag, LIVE> {
+    pub(in crate::depot) unsafe fn new(
+        store: &'s Store<T>,
+        index: linked::raw::Index<Tag>,
+    ) -> Self {
+        Self {
+            store,
+            node: unsafe { store.slot(index.raw()) },
+            index,
+            source: marker::PhantomData,
+        }
+    }
+
+    pub(in crate::depot) fn release(self) {
+        if LIVE {
+            unsafe { (&mut *self.node.value.get()).assume_init_drop() };
+        }
+        self.node
+            .next
+            .set(self.store.free.replace(self.index.raw()));
+        if H::TRACK {
+            self.store.refund(1);
+        }
+    }
+}
+
+impl<'s, T, H: linked::Source<T>, Tag> Removed<'s, T, H, Tag, true> {
+    pub(in crate::depot) fn value_ptr(&self) -> *mut T {
+        self.node.value_ptr()
+    }
+
+    pub(in crate::depot) unsafe fn empty(self) -> Removed<'s, T, H, Tag, false> {
+        Removed {
+            store: self.store,
+            node: self.node,
+            index: self.index,
+            source: self.source,
+        }
+    }
+
+    pub(in crate::depot) fn pop(self) -> T {
+        let value = unsafe { self.value_ptr().read() };
+        unsafe { self.empty() }.release();
+        value
+    }
+}
+
+impl<'s, T, Tag, const TRACK: bool> Removed<'s, T, linked::raw::Borrow<'s, T, TRACK>, Tag, true> {
+    pub(in crate::depot) fn next(&self) -> linked::raw::Index<Tag> {
+        self.node.next()
+    }
+
+    pub(in crate::depot) fn detach(
+        self,
+    ) -> linked::raw::Live<T, linked::raw::Borrow<'s, T, TRACK>, Tag> {
+        unsafe { linked::raw::Live::detached(linked::raw::Borrow(self.store), self.index) }
+    }
+}
+
+impl<'s, T, Tag> Removed<'s, T, linked::raw::Borrow<'s, T, true>, Tag, true> {
+    fn vacancy(
+        self,
+    ) -> (
+        T,
+        Removed<'s, T, linked::raw::Borrow<'s, T, true>, Tag, false>,
+    ) {
+        let value = unsafe { self.value_ptr().read() };
+        self.node.next.set(self.index.raw());
+        (value, unsafe { self.empty() })
+    }
+
+    pub(in crate::depot) fn vacate(self) -> (T, linked::raw::Vacant<T, &'s Store<T>, Tag>) {
+        let (value, row) = self.vacancy();
+        (value, unsafe {
+            linked::raw::Vacant::detached(row.store, row.index)
+        })
+    }
+}
+
+impl<'s, T> Removed<'s, T, linked::raw::Borrow<'s, T, true>, (), true> {
+    pub(in crate::depot) unsafe fn bind(
+        self,
+        state: &'s mut fifo::Fifo,
+    ) -> (T, linked::raw::Vacant<T, linked::raw::Bound<'s, T>>) {
+        let (value, row) = self.vacancy();
+        let owner = unsafe { linked::raw::Bound::new(state, row.store) };
+        (value, unsafe {
+            linked::raw::Vacant::detached(owner, row.index)
+        })
+    }
 }
 
 /// Moving the descriptor preserves its region pointer and resident addresses.
@@ -17,6 +123,23 @@ impl<T> Unpin for Store<T> {}
 
 impl<T> Store<T> {
     pub(crate) const END: u32 = u32::MAX;
+
+    /// # Safety
+    /// The base owns this admitted uninitialized extent and outlives every store loan.
+    /// Destroy its live values before returning the allocation.
+    pub const unsafe fn bind(
+        capacity: linked::raw::Capacity<T>,
+        base: ptr::NonNull<linked::raw::Node<T>>,
+    ) -> Self {
+        Self {
+            slots: base.cast(),
+            capacity,
+            initialized: cell::Cell::new(0),
+            free: cell::Cell::new(Self::END),
+            available: cell::Cell::new(capacity.get()),
+            ownership: marker::PhantomData,
+        }
+    }
 
     pub const fn capacity(&self) -> linked::raw::Capacity<T> {
         self.capacity
@@ -41,18 +164,15 @@ impl<T> Store<T> {
         self.available.set(self.available.get().wrapping_add(count));
     }
 
-    pub(crate) fn check(&self, count: capacity::Count) -> Result<(), capacity::Shortage> {
+    pub(crate) fn check(&self, count: Count) -> Result<(), credit::Error> {
         let room = self.available.get();
         match NonZero::new(count.get()) {
-            Some(demand) if count.raw() > room => Err(capacity::Shortage {
-                requested: demand,
-                available: room as usize,
-            }),
+            Some(demand) if count.raw() > room => Err(credit::Error::new(demand, room as usize)),
             _ => Ok(()),
         }
     }
 
-    pub(in crate::depot::arena::linked) fn debit(&self, count: capacity::Count) {
+    pub(in crate::depot::arena::linked) fn debit(&self, count: Count) {
         self.available
             .set(self.available.get().wrapping_sub(count.raw()));
     }
@@ -81,29 +201,10 @@ impl<T> Store<T> {
     }
 
     /// # Safety
-    /// This detached node belongs to this store at index, with the specified live state.
-    pub(in crate::depot) unsafe fn recycle<const LIVE: bool>(
-        &self,
-        index: u32,
-        node: &linked::raw::Node<T>,
-        refund: bool,
-    ) {
-        if LIVE {
-            unsafe { (&mut *node.value.get()).assume_init_drop() };
-        }
-        node.next.set(self.free.replace(index));
-        if refund {
-            self.refund(1);
-        }
-    }
-
-    /// # Safety
     /// The caller solely owns this detached live slot with this exact TRACK policy.
     pub(crate) unsafe fn take<Tag, const TRACK: bool>(&self, index: linked::raw::Index<Tag>) -> T {
-        let node = unsafe { self.slot(index.raw()) };
-        let value = unsafe { (&*node.value.get()).assume_init_read() };
-        unsafe { self.recycle::<false>(index.raw(), node, TRACK) };
-        value
+        unsafe { Removed::<T, linked::raw::Borrow<'_, T, TRACK>, Tag, true>::new(self, index) }
+            .pop()
     }
 
     /// Returns one live slot's next.
@@ -162,8 +263,6 @@ impl<T> Store<T> {
         }
     }
 }
-
-impl<T> linked::Sealed<T> for &Store<T> {}
 
 impl<T> Store<T> {
     /// # Safety
@@ -240,6 +339,8 @@ impl<T> Store<T> {
         )
     }
 }
+
+impl<T> linked::Sealed<T> for &Store<T> {}
 
 impl<T> linked::Source<T> for &Store<T> {
     fn store(&self) -> &Store<T> {

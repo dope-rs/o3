@@ -42,10 +42,7 @@ impl<'a, const N: usize> Slices<'a, N> {
     /// Admits one exact slice set whose byte sum fits the allocation domain.
     pub fn try_new(values: [&'a [u8]; N]) -> Result<Option<Self>, consume::Error> {
         let capacity = consume::Error::checked_end(0, u32::MAX as usize, &values)?;
-        Ok(NonZero::<u32>::new(capacity as u32).map(|capacity| {
-            // SAFETY: admission proves `capacity` is the sum of every slice length.
-            unsafe { Self::new(capacity, values) }
-        }))
+        Ok(NonZero::new(capacity as u32).map(|capacity| Self { capacity, values }))
     }
 }
 
@@ -54,8 +51,11 @@ impl<const N: usize> Slices<'_, N> {
         self,
         seed: P,
     ) -> Result<storage::raw::Init<P>, alloc::Error<P::Failure>> {
-        // SAFETY: admission retains every source and their exact nonzero byte sum.
-        unsafe { storage::raw::Init::try_copy(self.len(), self.slices(), seed) }
+        let input = buffer::raw::Input {
+            source: self.slices(),
+            proof: self.len(),
+        };
+        storage::raw::Init::try_copy(input, seed)
     }
 
     /// Allocates and initializes the exact admitted source without revalidation.
@@ -69,9 +69,9 @@ impl<'a> Slices<'a, 1> {
     /// Admits one complete bounded source as an exact nonzero allocation.
     pub(in crate::buffer) fn from_source(source: &'a impl bounded::Source) -> Option<Self> {
         let bytes = source.as_ref();
-        NonZero::new(bytes.len() as u32).map(|capacity| {
-            // SAFETY: the single retained slice is exactly `capacity` bytes.
-            unsafe { Self::new(capacity, [bytes]) }
+        NonZero::new(bytes.len() as u32).map(|capacity| Self {
+            capacity,
+            values: [bytes],
         })
     }
 }

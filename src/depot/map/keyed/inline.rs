@@ -1,12 +1,13 @@
-use std::{marker::PhantomData, mem};
+use std::{marker::PhantomData, mem, num::NonZero};
 
 use crate::{
     alloc,
     base::marker::ThreadBound,
+    depot::capacity::Full,
     depot::map::{
         Entry, Plan,
         keyed::{
-            Cell, Cells, Full, Kept, Key, Probe, Store, Uneven,
+            Cell, Cells, Fixed, HasSlot, Key, Probe, Store, Uneven,
             sealed::cells::{At, Spot},
         },
     },
@@ -17,6 +18,26 @@ pub struct Table<V, S: Store<Option<V>>> {
     limit: S::Limit,
     cells: Cells<S>,
     value: PhantomData<(V, ThreadBound)>,
+}
+
+pub trait Account {
+    fn count_mut(&mut self) -> Option<&mut u32>;
+
+    fn is_direct(&self) -> bool {
+        false
+    }
+}
+
+impl Account for () {
+    fn count_mut(&mut self) -> Option<&mut u32> {
+        None
+    }
+}
+
+impl Account for &mut u32 {
+    fn count_mut(&mut self) -> Option<&mut u32> {
+        Some(self)
+    }
 }
 
 pub struct Occupied<'a, V, L = &'a mut u32> {
@@ -30,7 +51,14 @@ pub struct Vacant<'a, V, Q, L = &'a mut u32> {
     pub(in crate::depot::map::keyed) key: Q,
 }
 
+pub struct Gap<'a, V, Q> {
+    cell: &'a mut Option<V>,
+    key: Q,
+    bound: PhantomData<ThreadBound>,
+}
+
 const _: () = {
+    assert!(size_of::<Gap<usize, usize>>() == 2 * size_of::<usize>());
     assert!(size_of::<<[Option<u32>; 4] as Store<Option<u32>>>::Limit>() == 0);
     assert!(
         size_of::<Table<u32, [Option<u32>; 4]>>()
@@ -55,6 +83,16 @@ impl<'a, V> Occupied<'a, V, ()> {
     }
 }
 
+impl<'a, V, Q> From<Vacant<'a, V, Q, ()>> for Gap<'a, V, Q> {
+    fn from(place: Vacant<'a, V, Q, ()>) -> Self {
+        Self {
+            cell: place.free.into_cell(),
+            key: place.key,
+            bound: PhantomData,
+        }
+    }
+}
+
 impl<'a, V, Q> Vacant<'a, V, Q, ()> {
     fn counted(self, len: &'a mut u32) -> Vacant<'a, V, Q> {
         Vacant {
@@ -67,23 +105,24 @@ impl<'a, V, Q> Vacant<'a, V, Q, ()> {
 
 impl<V: Cell> Table<V, Box<[Option<V>]>> {
     pub fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            len: 0,
-            limit: plan.capacity().raw(),
-            cells: Cells::try_new(plan)?,
-            value: PhantomData,
-        })
+        Ok(from_cells(Cells::try_new(plan)?, plan.capacity().raw()))
+    }
+}
+
+impl<V: Cell, const ITEMS: usize> Table<V, Fixed<Option<V>, ITEMS, true>> {
+    pub fn try_fixed() -> Result<Self, alloc::Error> {
+        Ok(from_cells(
+            Cells {
+                rows: Fixed::try_new()?,
+            },
+            (),
+        ))
     }
 }
 
 impl<V: Cell, const N: usize> Table<V, [Option<V>; N]> {
     pub const fn new() -> Self {
-        Self {
-            len: 0,
-            limit: (),
-            cells: Cells::new(),
-            value: PhantomData,
-        }
+        from_cells(Cells::new(), ())
     }
 }
 
@@ -95,12 +134,7 @@ impl<V: Cell, const N: usize> Default for Table<V, [Option<V>; N]> {
 
 impl<'s, V: Cell> Table<V, &'s mut [Option<V>]> {
     pub fn over(rows: &'s mut [Option<V>]) -> Result<Self, Uneven> {
-        Ok(Self {
-            len: 0,
-            limit: (),
-            cells: Cells::over(rows)?,
-            value: PhantomData,
-        })
+        Ok(from_cells(Cells::over(rows)?, ()))
     }
 }
 
@@ -125,7 +159,7 @@ impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
         let count = self.cells.count();
         match self.cells.entry(key) {
             Entry::Occupied(found) => Ok(Entry::Occupied(found.counted(&mut self.len))),
-            Entry::Vacant(place) if self.len < self.limit.limit(count) => {
+            Entry::Vacant(place) if self.len < S::limit(self.limit, count) => {
                 Ok(Entry::Vacant(place.counted(&mut self.len)))
             }
             Entry::Vacant(_) => Err(Full),
@@ -136,8 +170,17 @@ impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
         Some(self.occupied(key)?.into_inner())
     }
 
-    pub(in crate::depot::map::keyed) fn locate<Q: Probe<V>>(&mut self, key: Q) -> Occupied<'_, V> {
-        self.cells.locate(key).counted(&mut self.len)
+    pub(in crate::depot::map::keyed) fn by_slot(
+        &mut self,
+        slot: NonZero<u32>,
+    ) -> Option<Occupied<'_, V>>
+    where
+        V: HasSlot,
+    {
+        Some(Occupied {
+            held: self.cells.wide().by_slot(slot)?,
+            len: &mut self.len,
+        })
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
@@ -160,13 +203,13 @@ impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
     }
 
     pub fn limit(&self) -> usize {
-        self.limit.limit(self.cells.count()) as usize
+        S::limit(self.limit, self.cells.count()) as usize
     }
 }
 
 impl<'a, V, L> Occupied<'a, V, L> {
     pub fn get(&self) -> &V {
-        self.held.get()
+        self.held.as_ref()
     }
 
     pub fn get_mut(&mut self) -> &mut V {
@@ -178,27 +221,28 @@ impl<'a, V, L> Occupied<'a, V, L> {
     }
 }
 
-impl<V: Cell> Occupied<'_, V, ()> {
-    pub fn into_inner(self) -> V {
-        self.held.close().0
+impl<V: Cell, L: Account> Occupied<'_, V, L> {
+    fn release(&mut self) {
+        if let Some(count) = self.len.count_mut() {
+            *count -= 1;
+        }
     }
 
-    pub fn clear(self) {
+    pub fn into_inner(mut self) -> V {
+        self.release();
+        if !self.len.is_direct() {
+            self.held.close().0
+        } else {
+            self.held.take().0
+        }
+    }
+
+    pub fn clear(mut self) {
+        self.release();
         let (lane, hole) = self.held.wipe();
-        lane.mend(hole);
-    }
-}
-
-impl<V: Cell> Occupied<'_, V> {
-    pub fn into_inner(self) -> V {
-        *self.len -= 1;
-        self.held.close().0
-    }
-
-    pub fn clear(self) {
-        *self.len -= 1;
-        let (lane, hole) = self.held.wipe();
-        lane.mend(hole);
+        if !self.len.is_direct() {
+            lane.mend(hole);
+        }
     }
 }
 
@@ -208,18 +252,21 @@ impl<V, Q: Key<V>, L> Vacant<'_, V, Q, L> {
     }
 }
 
-impl<'a, V, Q: Key<V>> Vacant<'a, V, Q, ()> {
-    pub fn insert(self, rest: Q::Rest) -> Occupied<'a, V, ()> {
-        Occupied {
-            len: (),
-            held: self.free.fill(self.key.make(rest)),
-        }
+impl<'a, V, Q: Key<V>> Gap<'a, V, Q> {
+    pub fn key(&self) -> Q {
+        self.key
+    }
+
+    pub fn insert(self, rest: Q::Rest) -> &'a mut V {
+        self.cell.insert(self.key.make(rest))
     }
 }
 
-impl<'a, V, Q: Key<V>> Vacant<'a, V, Q> {
-    pub fn insert(self, rest: Q::Rest) -> Occupied<'a, V> {
-        *self.len += 1;
+impl<'a, V, Q: Key<V>, L: Account> Vacant<'a, V, Q, L> {
+    pub fn insert(mut self, rest: Q::Rest) -> Occupied<'a, V, L> {
+        if let Some(count) = self.len.count_mut() {
+            *count += 1;
+        }
         Occupied {
             len: self.len,
             held: self.free.fill(self.key.make(rest)),
@@ -231,5 +278,14 @@ impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
     pub(in crate::depot::map::keyed) fn seat(&mut self, at: At, cell: V) {
         self.len += 1;
         mem::forget(self.cells.wide().cell(at).replace(cell));
+    }
+}
+
+const fn from_cells<V, S: Store<Option<V>>>(cells: Cells<S>, limit: S::Limit) -> Table<V, S> {
+    Table {
+        len: 0,
+        limit,
+        cells,
+        value: PhantomData,
     }
 }

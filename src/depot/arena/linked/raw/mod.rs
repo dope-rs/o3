@@ -1,83 +1,99 @@
 use crate::{
-    alloc,
-    base::num::bounded,
+    alloc::{self, array},
+    base::{cell::region, num::bounded},
     depot::{
         self,
-        arena::linked::{self, fifo, fifo::ends, head},
+        arena::linked::{self, fifo, fifo::ends},
+        capacity::Count,
     },
 };
-use std::{cell, marker, mem, ptr};
+use std::{mem, ptr};
 
-mod batch;
-mod fixed;
+mod bound;
+mod cursor;
 mod index;
 mod live;
+mod node;
 mod reserve;
 mod store;
 mod vacant;
 
-pub use batch::Batch;
-pub use fixed::Fixed;
+pub use bound::Bound;
+pub use cursor::Cursor;
+pub(crate) use cursor::Drain;
 pub use index::Index;
 pub use live::Live;
+use live::Slot;
+pub use node::Node;
 pub use reserve::Reserve;
+pub(in crate::depot) use store::Removed;
 pub use store::Store;
 pub use vacant::Vacant;
 
-pub struct Released;
+pub struct Seat<'a, T, G> {
+    slot: Vacant<T, Borrow<'a, T, false>>,
+    held: G,
+}
 
-unsafe impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &ends::Cell<L> {
-    unsafe fn advance(self, next: L) {
-        let [first, last] = self.0.as_array_of_cells();
-        first.set(next);
-        if next == L::NONE {
-            last.set(L::NONE);
+pub struct Placed<'a, T, U, G> {
+    seat: Seat<'a, T, G>,
+    value: ptr::NonNull<U>,
+}
+
+impl<'a, T, G> Seat<'a, T, G> {
+    pub fn place<U>(mut self, value: U) -> Placed<'a, T, U, G> {
+        const {
+            assert!(mem::size_of::<U>() <= mem::size_of::<T>());
+            assert!(mem::align_of::<U>() <= mem::align_of::<T>());
         }
+        let field = ptr::NonNull::from(self.slot.get_mut()).cast::<U>();
+        unsafe { field.write(value) };
+        Placed {
+            seat: self,
+            value: field,
+        }
+    }
+
+    pub fn into_inner(self) -> G {
+        drop(self.slot);
+        self.held
     }
 }
 
-#[repr(C)]
-pub struct Node<T> {
-    pub(in crate::depot::arena::linked) value: cell::UnsafeCell<mem::MaybeUninit<T>>,
-    pub(in crate::depot::arena::linked) next: cell::Cell<u32>,
+impl<'a, T, U, G> Placed<'a, T, U, G> {
+    pub fn get(&self) -> &U {
+        unsafe { self.value.as_ref() }
+    }
+
+    pub fn take(self) -> (U, Seat<'a, T, G>) {
+        let placed = mem::ManuallyDrop::new(self);
+        unsafe { (placed.value.read(), ptr::read(&placed.seat)) }
+    }
+
+    pub fn into_parts(self) -> (U, G) {
+        let (value, seat) = self.take();
+        (value, seat.into_inner())
+    }
 }
 
-impl<T> Node<T> {
-    pub(crate) fn value_ptr(&self) -> *mut T {
-        self.value.get().cast()
+impl<T, U, G> Drop for Placed<'_, T, U, G> {
+    fn drop(&mut self) {
+        unsafe { self.value.drop_in_place() };
+    }
+}
+
+pub struct Retained<T, H> {
+    value: T,
+    held: H,
+}
+
+impl<T, H> Retained<T, H> {
+    pub fn value(&self) -> &T {
+        &self.value
     }
 
-    pub(crate) fn next<Tag>(&self) -> Index<Tag> {
-        Index::new(self.next.get())
-    }
-
-    /// # Safety
-    /// The caller exclusively initializes this unpublished slot. Its value and link
-    /// must both be initialized before extending the live prefix.
-    pub(crate) unsafe fn parts(node: *mut Self) -> (*mut T, *mut u32) {
-        unsafe {
-            (
-                (&raw mut (*node).value).cast(),
-                (&raw mut (*node).next).cast(),
-            )
-        }
-    }
-
-    /// # Safety
-    /// The caller owns this uninitialized slot and establishes its next before publication.
-    pub(crate) unsafe fn write(node: *mut Self, value: T, next: u32) {
-        let (slot, link) = unsafe { Self::parts(node) };
-        unsafe {
-            slot.write(value);
-            link.write(next);
-        }
-    }
-
-    pub(crate) const fn vacant(index: u32) -> Self {
-        Self {
-            value: cell::UnsafeCell::new(mem::MaybeUninit::uninit()),
-            next: cell::Cell::new(index),
-        }
+    pub fn into_parts(self) -> (T, H) {
+        (self.value, self.held)
     }
 }
 
@@ -86,46 +102,28 @@ impl<T> Node<T> {
 #[derive(Debug)]
 pub struct Capacity<T> {
     /// The absent-link sentinel is excluded from every admitted extent.
-    raw: bounded::raw::U32<0, { u32::MAX - 1 }>,
-    value: marker::PhantomData<fn(T) -> T>,
+    plan: array::Plan<Node<T>, Count>,
 }
 
 impl<T> Capacity<T> {
-    /// # Safety
-    /// The base owns this admitted uninitialized extent and outlives every store loan.
-    /// Destroy its live values before returning the allocation.
-    pub const unsafe fn bind(self, base: ptr::NonNull<Node<T>>) -> Store<T> {
-        Store {
-            slots: base.cast(),
-            capacity: self,
-            initialized: cell::Cell::new(0),
-            free: cell::Cell::new(Store::<T>::END),
-            available: cell::Cell::new(self.get()),
-            ownership: marker::PhantomData,
-        }
-    }
-
     pub fn new(capacity: usize) -> Result<Self, alloc::Overflow> {
-        let raw = bounded::raw::U32::from_usize(capacity).ok_or(alloc::Overflow)?;
-        alloc::raw::Layout::<Node<T>>::try_layout(raw.into_usize())?;
+        let raw = bounded::raw::U32::<0, { u32::MAX - 1 }>::from_usize(capacity)
+            .ok_or(alloc::Overflow)?;
         Ok(Self {
-            raw,
-            value: marker::PhantomData,
+            plan: array::Plan::try_new(Count::new(raw.get()))?,
         })
     }
 
     pub(crate) const fn get(self) -> u32 {
-        self.raw.get()
+        self.plan.extent().raw()
     }
 
     pub(crate) const fn len(self) -> usize {
-        self.raw.get() as usize
+        self.plan.extent().get()
     }
 
     pub fn bundle(self) -> alloc::raw::Bundle<alloc::raw::Layout<Node<T>>> {
-        use alloc::raw::Bundle;
-
-        unsafe { Bundle::root::<Node<T>>(self.len()) }
+        alloc::raw::Bundle::from_plan(&self.plan)
     }
 }
 
@@ -139,74 +137,6 @@ impl<T> Copy for Capacity<T> {}
 
 const _: () = assert!(mem::size_of::<Capacity<u64>>() == mem::size_of::<u32>());
 const _: () = assert!(mem::size_of::<Node<u64>>() == 2 * mem::size_of::<u64>());
-
-#[must_use = "a detached slot retains its sole return entitlement"]
-struct Slot<T, H: linked::Source<T>, Tag, const LIVE: bool> {
-    owner: H,
-    index: Index<Tag>,
-    value: marker::PhantomData<T>,
-}
-
-impl<T, H: linked::Source<T>, Tag, const LIVE: bool> Slot<T, H, Tag, LIVE> {
-    /// # Safety
-    /// The owner retains one debit without loans and a vacant or initialized node.
-    unsafe fn new(owner: H, index: Index<Tag>) -> Self {
-        Self {
-            owner,
-            index,
-            value: marker::PhantomData,
-        }
-    }
-
-    /// # Safety
-    /// Transfer the slot, its initialization state and its sole return right to
-    /// the original topology or reservation before exposing it to another caller.
-    unsafe fn into_parts(self) -> (H, Index<Tag>) {
-        let slot = mem::ManuallyDrop::new(self);
-        (unsafe { ptr::read(&slot.owner) }, slot.index)
-    }
-}
-
-impl<T, H: linked::Source<T>, Tag, const LIVE: bool> Drop for Slot<T, H, Tag, LIVE> {
-    fn drop(&mut self) {
-        let store = self.owner.store();
-        let index = self.index.raw();
-        let node = unsafe { store.slot(index) };
-        // SAFETY: this slot retains the value and its address throughout destruction.
-        unsafe { store.recycle::<LIVE>(index, node, H::TRACK) };
-    }
-}
-
-/// Exclusive proof that one exact node set has insertion capacity.
-#[must_use]
-pub struct Permit<'a, T, Tag> {
-    pub(in crate::depot::arena::linked) store: &'a mut Store<T>,
-    domain: marker::PhantomData<fn(Tag) -> Tag>,
-}
-
-impl<'a, T, Tag> Permit<'a, T, Tag> {
-    pub(in crate::depot) fn try_new(store: &'a mut Store<T>) -> Option<Self> {
-        if store.available() == 0 {
-            return None;
-        }
-        Some(Self {
-            store,
-            domain: marker::PhantomData,
-        })
-    }
-
-    /// Initializes the slot proved available by this permit.
-    pub fn claim(self, value: T) -> Live<T, &'a Store<T>, Tag> {
-        unsafe { Vacant::insert_one::<0>(&*self.store, value) }
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Permit<'_, u64, ()>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Option<Permit<'_, u64, ()>>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Vacant<u64, &'_ Store<u64>, ()>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Live<u64, &'_ Store<u64>, ()>>() == 2 * mem::size_of::<usize>());
-};
 
 /// A store borrow whose accounting is fixed by its exclusive topology owner.
 pub struct Borrow<'a, T, const TRACK: bool>(pub(crate) &'a Store<T>);
@@ -222,197 +152,122 @@ impl<T, const TRACK: bool> linked::Source<T> for Borrow<'_, T, TRACK> {
     }
 }
 
-pub struct Bound<'a, T, Tag = (), const TRACK: bool = true> {
-    store: &'a Store<T>,
-    state: &'a mut fifo::Fifo<Tag>,
-}
+struct Debit<H>(H);
 
-impl<'a, T, Tag, const TRACK: bool> Bound<'a, T, Tag, TRACK> {
-    /// # Safety
-    /// The state owns this store's live partition under its unchanged TRACK policy.
-    pub unsafe fn new(state: &'a mut fifo::Fifo<Tag>, store: &'a Store<T>) -> Self {
-        Self { store, state }
+impl<H> Debit<H> {
+    unsafe fn place<T, Tag, const BRANCH: u8>(
+        self,
+        next: Index<Tag>,
+        value: impl crate::mem::raw::Convert<T, BRANCH>,
+    ) -> (H, Index<Tag>)
+    where
+        H: linked::Source<T>,
+    {
+        let (index, slot) = unsafe { self.0.store().claim(Some(next)) };
+        unsafe { (*slot).write(crate::mem::raw::Convert::<T, BRANCH>::into(value)) };
+        (self.0, index)
     }
 }
 
-impl<T, Tag, const TRACK: bool> linked::Sealed<T> for Bound<'_, T, Tag, TRACK> {}
+const _: () = {
+    assert!(mem::size_of::<Vacant<u64, &'_ Store<u64>, ()>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Live<u64, &'_ Store<u64>, ()>>() == 2 * mem::size_of::<usize>());
+};
 
-impl<T, Tag, const TRACK: bool> linked::Source<T> for Bound<'_, T, Tag, TRACK> {
-    const TRACK: bool = TRACK;
+type Tag<'id, P> = region::Identity<'id, 0, P>;
 
-    fn store(&self) -> &Store<T> {
-        self.store
-    }
-}
+#[repr(transparent)]
+pub struct Scope<'id, T, P = ()>(depot::raw::Arena<T, Tag<'id, P>>);
 
-impl<T, Tag, const TRACK: bool> Bound<'_, T, Tag, TRACK> {
-    pub fn pop_front(&mut self) -> Option<T> {
-        let index = self.state.links.head()?;
-        Some(unsafe { index.pop::<_, TRACK>(self.state, self.store) })
-    }
-}
-
-impl<'a, T, Tag> Bound<'a, T, Tag> {
-    /// # Safety
-    /// `index` is the unchanged front of this bound queue.
-    pub(in crate::depot) unsafe fn detach(self, index: Index<Tag>) -> Live<T, Self, Tag> {
-        unsafe { index.unlink(self.state, self.store) };
-        unsafe { Live::detached(self, index) }
-    }
-
-    pub fn front_entry(self) -> Option<Front<'a, T, Tag>> {
-        let index = self.state.links.head()?;
-        Some(Front { owner: self, index })
-    }
-}
-
-pub struct Front<'a, T, Tag> {
-    owner: Bound<'a, T, Tag>,
-    index: Index<Tag>,
-}
-
-impl<T, Tag> Front<'_, T, Tag> {
-    pub fn get_mut(&mut self) -> &mut T {
-        // SAFETY: this entry's exclusive owner borrow is the capability for
-        // the unchanged front slot; the returned borrow cannot outlive `self`.
-        unsafe { &mut *self.owner.store.value_ptr(self.index) }
-    }
-
-    pub fn discard(self) {
-        drop(unsafe { self.owner.detach(self.index) });
-    }
-}
-
-const _: () = assert!(mem::size_of::<Front<'_, u64, ()>>() == 3 * mem::size_of::<usize>());
-
-/// Insertion cursor with only predecessor and current positions.
-pub struct Cursor<'a, T, Tag> {
-    store: &'a Store<T>,
-    state: &'a mut head::List<Tag>,
-    previous: Index<Tag>,
-    current: Index<Tag>,
-}
-
-impl<'a, T, Tag> Cursor<'a, T, Tag> {
-    /// # Safety
-    /// The state owns one acyclic live partition in this exact store.
-    pub(in crate::depot) const unsafe fn new(
-        store: &'a Store<T>,
-        state: &'a mut head::List<Tag>,
-    ) -> Self {
-        Self {
-            store,
-            current: state.head,
-            state,
-            previous: Index::NONE,
-        }
-    }
-
-    pub fn current(&self) -> Option<&T> {
-        let current = self.current;
-        if current == Index::NONE {
-            return None;
-        }
-        Some(unsafe { self.store.value(current) })
-    }
-
-    pub fn advance(&mut self) {
-        let current = self.current;
-        if current.get().is_none() {
-            return;
-        }
-        self.previous = current;
-        self.current = unsafe { self.store.next(current) };
-    }
-
-    /// Publishes the initialized detached claim into its proved original node set.
-    pub fn insert(proof: Member<'_, 'a, Self, T, Tag>) {
-        let (cursor, claim) = proof.into_inner();
-        let inserted = unsafe { claim.into_index() };
-        unsafe { cursor.store.set_next(inserted, cursor.current) };
-        if cursor.previous.get().is_none() {
-            cursor.state.head = inserted;
-        } else {
-            unsafe { cursor.store.set_next(cursor.previous, inserted) };
-        }
-        cursor.previous = inserted;
-    }
-}
-
-const _: () = assert!(mem::size_of::<Cursor<'_, u64, ()>>() == 3 * mem::size_of::<usize>());
-
-type Member<'s, 'a, S, T, Tag> =
-    depot::raw::Proof<(&'s mut S, Live<T, &'a Store<T>, Tag>), linked::Same>;
-
-pub(crate) struct Drain<'a, T, Tag = ()> {
-    store: &'a Store<T>,
-    next: Index<Tag>,
-}
-
-impl<'a, T, Tag> Drain<'a, T, Tag> {
-    /// # Safety
-    /// Transfer the complete, disjoint, tracked partition starting at `next` in this store.
-    pub(crate) unsafe fn new(store: &'a Store<T>, next: Index<Tag>) -> Self {
-        Self { store, next }
-    }
-}
-
-impl<'a, T, Tag> Iterator for Drain<'a, T, Tag> {
-    type Item = Live<T, &'a Store<T>, Tag>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let head = self.next;
-        head.get()?;
-        // SAFETY: keep the next before transferring this initialized slot and its return right.
-        self.next = unsafe { self.store.next(head) };
-        Some(unsafe { Live::detached(self.store, head) })
-    }
-}
-
-impl<T, Tag> Drop for Drain<'_, T, Tag> {
-    fn drop(&mut self) {
-        for _ in self {}
-    }
-}
-
-/// The unchanged list front tied to its store and owner borrows.
 #[must_use]
-pub struct Entry<'a, 'b, T, Tag> {
-    store: &'a Store<T>,
-    state: &'b mut head::List<Tag>,
-}
+#[repr(transparent)]
+pub struct Claim<'a, 'id, T, P = ()>(Vacant<T, &'a Store<T>, Tag<'id, P>>);
 
-impl<'a, 'b, T, Tag> Entry<'a, 'b, T, Tag> {
-    /// # Safety
-    /// The state owns one acyclic live partition in this exact store.
-    pub(in crate::depot) unsafe fn new(
-        store: &'a Store<T>,
-        state: &'b mut head::List<Tag>,
-    ) -> Option<Self> {
-        state.head.get()?;
-        Some(Self { store, state })
+impl<'id, T, P> Scope<'id, T, P> {
+    pub fn try_new<N>(capacity: usize, _: region::Seed<'id, P, N>) -> Result<Self, alloc::Error> {
+        Ok(Self(depot::raw::Arena::try_new(capacity)?))
     }
 
-    pub fn get(&self) -> &T {
-        unsafe { self.store.value(self.state.head) }
+    pub fn available(&self) -> usize {
+        self.0.available()
     }
 
-    fn unlink(&mut self) -> Index<Tag> {
-        let index = self.state.head;
-        self.state.head = unsafe { self.store.next(index) };
-        index
+    pub fn vacant(&self) -> Option<Claim<'_, 'id, T, P>> {
+        self.0.vacant().map(Claim)
     }
 
-    pub fn pop(mut self) -> T {
-        let index = self.unlink();
-        // SAFETY: this detached list head owns its value and its tracked credit.
-        unsafe { self.store.take::<_, true>(index) }
-    }
-
-    pub fn take(mut self) -> (T, Vacant<T, &'a Store<T>, Tag>) {
-        let index = self.unlink();
-        unsafe { Live::detached(self.store, index) }.take()
+    pub fn queue<'a>(
+        &'a self,
+        queue: &'a mut fifo::Fifo<Tag<'id, P>>,
+    ) -> Bound<'a, T, Tag<'id, P>> {
+        depot::raw::Arena::queue(unsafe { depot::raw::Proof::same(&self.0, queue) })
     }
 }
 
-const _: () = assert!(mem::size_of::<Entry<'_, '_, u64, ()>>() == 2 * mem::size_of::<usize>());
+impl<'id, T, P> Claim<'_, 'id, T, P> {
+    pub fn publish(self, value: T, queue: &mut fifo::Fifo<Tag<'id, P>>) {
+        let node = self.0.insert(value);
+        Live::push_back(unsafe { depot::raw::Proof::append(node, queue) });
+    }
+}
+
+pub struct Partition<'a, T> {
+    arena: &'a depot::raw::Arena<T>,
+    ends: ends::Exclusive<Index>,
+}
+
+#[must_use]
+pub struct Append<'a, T> {
+    node: Vacant<T, &'a Store<T>>,
+    ends: &'a mut ends::Exclusive<Index>,
+}
+
+impl<'a, T> Partition<'a, T> {
+    pub const fn new(arena: &'a depot::raw::Arena<T>) -> Self {
+        Self {
+            arena,
+            ends: ends::Exclusive::empty(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn iter(&self) -> linked::Iter<'_, T> {
+        depot::raw::Arena::fifo_iter(unsafe { depot::raw::Proof::same(self.arena, &self.ends) })
+    }
+
+    pub fn vacant(&mut self) -> Option<Append<'_, T>> {
+        Some(Append {
+            node: self.arena.vacant()?,
+            ends: &mut self.ends,
+        })
+    }
+
+    pub fn pop_front(&mut self) -> Option<T> {
+        let front = depot::raw::Arena::fifo_front(unsafe {
+            depot::raw::Proof::same(self.arena, &mut self.ends)
+        })?;
+        Some(front.pop())
+    }
+}
+
+impl<T> Append<'_, T> {
+    pub fn append(self, value: T) {
+        let node = self.node.insert(value);
+        Live::append_ends(unsafe { depot::raw::Proof::append(node, self.ends) });
+    }
+}
+
+impl<T> Drop for Partition<'_, T> {
+    fn drop(&mut self) {
+        while self.pop_front().is_some() {}
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<Scope<'static, u64>>() == 3 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Claim<'static, 'static, u64>>() == 2 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Partition<'static, u64>>() == 2 * mem::size_of::<usize>());
+};

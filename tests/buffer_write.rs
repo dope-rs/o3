@@ -7,12 +7,13 @@ use std::cell::Cell;
 
 use common::{
     alloc::system::Tracker,
-    buffer::scatter::{Pair, Placed, Source},
+    buffer::scatter::{Nested, Pair, Placed, Source},
 };
 use o3::buffer::{
     pool,
-    storage::{self, Owned, inline},
-    write::{self, Init as _, Sink as _, SpareExt as _, edit},
+    raw::Initializer,
+    storage::{Owned, inline},
+    write::{self, Init as _, Sink as _, SpareExt as _, consume::Error, edit},
 };
 
 #[test]
@@ -26,8 +27,7 @@ fn commits_bounded_edit() {
     let mut edit = lease.try_prefix::<2>(0).expect("initialized prefix");
     *edit.prefix() = *b"AB";
     edit.write_byte(b'c').expect("first byte");
-    assert!(matches!(edit.write_slices([b"de", b"fgh"]), Err(error)
-        if { let (required, room) = error.into_parts(); (required.get(), room) == (3, 2) }));
+    assert_eq!(edit.write_slices([b"de", b"fgh"]), Error::check(3, 2));
     edit.write_slices([b"de", b"", b"fg"]).expect("exact fit");
     edit.commit();
     assert_eq!(lease.as_slice(), b"ABcdefg");
@@ -38,11 +38,10 @@ fn keeps_prefixed_edit() {
     let mut owner = Owned::try_with(7).expect("prefix and tail storage");
     let mut writer = owner.spare();
     writer.write_slice(b"ab").expect("staged prefix");
-    let Err(error) = edit::Edit::try_new(writer, b"longer") else {
-        panic!("prefix shortfall");
-    };
-    let error = error.into_parts();
-    assert_eq!((error.0.get(), error.1), (6, 5));
+    assert_eq!(
+        edit::Edit::try_new(writer, b"longer").err(),
+        Error::check(6, 5).err()
+    );
     assert!(owner.is_empty());
     {
         let mut output = edit::Edit::try_new(owner.spare(), b"??").expect("discarded prefix");
@@ -73,181 +72,167 @@ fn rollback_keeps_frames() {
     let mut bytes = Vec::with_capacity(64);
     bytes.extend_from_slice(b"header");
     let pointer = bytes.as_ptr();
-    Tracker::assert_idle(|| {
-        let mut payload = write::Append::new(&mut bytes);
-        assert!(payload.as_ref().is_empty());
-        payload.write_slice(b"first").expect("first frame");
-        assert_eq!(payload.as_ref(), b"first");
-        {
-            let mut frame = write::Append::new(&mut bytes);
-            frame.write_byte(0xff).expect("frame type");
-            frame.write_slice(&[0x11, 0x22]).expect("frame body");
-            frame.try_fill(4, 0).expect("padding");
-            assert_eq!(frame.as_ref().len(), 7);
-            frame.rollback();
-        }
-        assert_eq!(bytes, b"headerfirst");
-        let mut payload = write::Append::new(&mut bytes);
-        payload.write_slice(b"second").expect("second frame");
-        assert_eq!(payload.as_ref(), b"second");
-        assert_eq!(payload.as_ref().as_ptr(), pointer.wrapping_add(11));
-    });
+    let idle = Tracker::begin();
+    let mut payload = write::Append::new(&mut bytes);
+    assert!(payload.as_ref().is_empty());
+    payload.write_slice(b"first").expect("first frame");
+    assert_eq!(payload.as_ref(), b"first");
+    let mut frame = write::Append::new(&mut bytes);
+    frame.write_byte(0xff).expect("frame type");
+    frame.write_slice(&[0x11, 0x22]).expect("frame body");
+    frame.try_fill(4, 0).expect("padding");
+    assert_eq!(frame.as_ref().len(), 7);
+    frame.rollback();
+    assert_eq!(bytes, b"headerfirst");
+    let mut payload = write::Append::new(&mut bytes);
+    payload.write_slice(b"second").expect("second frame");
+    assert_eq!(payload.as_ref(), b"second");
+    assert_eq!(payload.as_ref().as_ptr(), pointer.wrapping_add(11));
+    idle.finish().assert_idle();
     assert_eq!(bytes, b"headerfirstsecond");
     assert_eq!(bytes.as_ptr(), pointer);
 }
 
 #[test]
 fn rejects_vector_growth() {
-    let mut bytes = b"header".to_vec();
+    use o3::alloc;
+
+    let mut bytes = alloc::Global.try_vec(7).expect("header and one byte");
+    bytes.extend_from_slice(b"header");
     let pointer = bytes.as_ptr();
-    let source = vec![0; bytes.capacity() + 1];
-    let error = Tracker::fail_after(0, || bytes.write_slices([b"prefix", &source]));
-    assert_eq!(error, Err(o3::alloc::Error::Exhausted));
+    let activity = Tracker::begin();
+    let error = Tracker::fail_after(0, || bytes.write_slices([b"x", b"yz"]));
+    assert_eq!(error, Err(alloc::Error::Exhausted));
     let mut append = write::Append::new(&mut bytes);
-    assert_eq!(
-        append.try_fill(usize::MAX, 0),
-        Err(o3::alloc::Error::Overflow)
-    );
+    assert_eq!(append.try_fill(usize::MAX, 0), Err(alloc::Error::Overflow));
     assert!(append.as_ref().is_empty());
     assert_eq!(bytes, b"header");
+
+    let error = Tracker::fail_after(0, || bytes.write_pair(b"x", b"yz"));
+    activity.finish().assert_idle();
+    assert_eq!(error, Err(alloc::Error::Exhausted));
+    assert_eq!(bytes, b"headerx");
     assert_eq!(bytes.as_ptr(), pointer);
 }
 
 #[test]
 fn admission_then_init() {
+    let mut out = Owned::try_with(6).expect("storage");
     let calls = Cell::new(Some(0));
-    let mut owner = storage::Owned::try_with(6).expect("admitted");
-    owner.write_slice(b"hi").expect("admitted");
-    assert!(
-        matches!(owner.try_init(&Source(b"large", &calls)), Err(error)
-        if { let (required, room) = error.into_parts(); (required.get(), room) == (5, 4) })
-    );
-    assert_eq!((owner.as_ref(), calls.get()), (&b"hi"[..], Some(0)));
-    owner.try_init(&Source(b"body", &calls)).expect("admitted");
-    assert_eq!(calls.get(), Some(1));
-    assert_eq!(owner.as_ref(), b"hibody");
+    out.write_slice(b"hi").expect("prefix");
+    assert_eq!(out.try_init(&Source(b"large", &calls)), Error::check(5, 4));
+    assert_eq!((out.as_ref(), calls.get()), (&b"hi"[..], Some(0)));
+    out.try_init(&Source(b"body", &calls)).expect("admitted");
+    assert_eq!((out.as_ref(), calls.get()), (&b"hibody"[..], Some(1)));
 }
 
 #[test]
 fn initializes_slice_prefix() {
-    let calls = Cell::new(Some(0));
     let mut bytes = [0; 6];
     let mut out = write::raw::Slice::new(&mut bytes);
+    let calls = Cell::new(Some(0));
     out.write_slice(b"hi").expect("prefix");
-    assert!(
-        matches!(out.reborrow().try_init(&Source(b"large", &calls)), Err(error)
-        if { let (required, room) = error.into_parts(); (required.get(), room) == (5, 4) })
+    assert_eq!(
+        out.reborrow().try_init(&Source(b"large", &calls)),
+        Error::check(5, 4)
     );
     assert_eq!((out.len(), calls.get()), (2, Some(0)));
-    out.try_init(&Source(b"body", &calls)).expect("admitted");
+    out.try_init(&Source(b"body", &calls)).expect("body");
     out.reborrow()
         .try_init(&Source(b"", &calls))
-        .expect("empty initializer");
+        .expect("empty");
     assert_eq!(calls.get(), Some(2));
     assert_eq!(out.into_mut(), b"hibody");
 }
 
 #[test]
 fn admits_bounded_prefix() {
-    let mut bytes = [b'#'; 6];
-    let mut out = write::raw::Slice::new(&mut bytes);
-    out.write_byte(b'x').expect("prefix");
-    out.bounded(Pair).expect("admitted bound");
-    assert_eq!(out.into_mut(), b"xabcd");
-    assert_eq!(&bytes, b"xabcd#");
+    fn check(
+        [short, slice, inline]: [impl Initializer<usize>; 3],
+        calls: &Cell<Option<usize>>,
+        expected: usize,
+    ) {
+        let mut bytes = [0; 4];
+        let mut out = write::raw::Slice::new(&mut bytes);
+        out.write_byte(b'x').expect("prefix");
+        assert_eq!(out.try_init(short), Error::check(5, 3));
+        assert_eq!((out.as_ref(), calls.get()), (&b"x"[..], Some(0)));
 
-    let mut inline = inline::Bytes::<6>::new();
-    inline.backing_mut().fill(b'#');
-    inline.write_byte(b'x').expect("prefix");
-    inline.bounded(Pair).expect("admitted bound");
-    assert_eq!(inline.as_ref(), b"xabcd");
-    assert_eq!(inline.backing_mut(), b"xabcd#");
+        let mut bytes = [b'#'; 6];
+        let mut out = write::raw::Slice::new(&mut bytes);
+        out.write_byte(b'x').expect("prefix");
+        out.try_init(slice).expect("slice");
+        assert_eq!(out.into_mut(), b"xabcd");
+        assert_eq!(&bytes, b"xabcd#");
+        assert_eq!(calls.replace(Some(0)), Some(expected));
 
-    let mut bytes = [0; 4];
-    let mut out = write::raw::Slice::new(&mut bytes);
-    out.write_byte(b'x').expect("prefix");
-    let Err(error) = out.bounded(Pair) else {
-        unreachable!("capacity")
-    };
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room, out.as_ref()), (5, 3, &b"x"[..]));
+        let mut out = inline::Bytes::<6>::new();
+        out.backing_mut().fill(b'#');
+        out.write_byte(b'x').expect("prefix");
+        out.try_init(inline).expect("inline");
+        assert_eq!(out.as_ref(), b"xabcd");
+        assert_eq!(out.backing_mut(), b"xabcd#");
+        assert_eq!(calls.get(), Some(expected));
+    }
+
+    let calls = Cell::new(Some(0));
+    check([Pair, Pair, Pair], &calls, 0);
+    check([Nested(&calls), Nested(&calls), Nested(&calls)], &calls, 1);
 }
 
 #[test]
 fn places_bounded_init() {
-    let calls = Cell::new(Some(0));
-    let placed = |body: &'static [u8], tail: &'static [u8], slack| Placed {
-        body: Source(body, &calls),
-        tail,
-        slack,
-    };
-    let mut out = write::raw::Slice::new(&mut []);
-    out.bounded(placed(b"", b"", 0)).expect("empty bound");
-    assert_eq!((out.len(), calls.replace(Some(0))), (0, Some(1)));
-    let Err(error) = out.bounded(placed(b"a", b"", 0)) else {
-        unreachable!("capacity")
-    };
-    let (required, room) = error.into_parts();
-    assert_eq!((required.get(), room, calls.get()), (1, 0, Some(0)));
-
-    let mut bytes = [0; 1];
-    let mut out = write::raw::Slice::new(&mut bytes);
-    out.bounded(placed(b"a", b"", 0)).expect("one byte");
-    assert_eq!(out.into_mut(), b"a");
-
-    for (capacity, body, tail, slack) in [
-        (6, &b"body"[..], &b"."[..], 0),
-        (6, b"bo", b"dy", 1),
-        (7, b"", b"body.", 2),
-        (9, b"body.", b"", 3),
+    let empty = b"".as_slice();
+    for (prefix, body, tail, slack, capacity) in [
+        (empty, empty, empty, 0, 0),
+        (empty, b"a", empty, 0, 0),
+        (empty, b"a", empty, 0, 1),
+        (b"x", b"body", b".", 0, 6),
+        (b"x", b"bo", b"dy", 1, 6),
+        (b"x", empty, b"body.", 2, 7),
+        (b"x", b"body.", empty, 3, 9),
     ] {
-        calls.set(Some(0));
-        let mut expected = [0; 9];
-        let mut direct = write::raw::Slice::new(&mut expected);
-        direct.write_byte(b'x').expect("prefix");
-        direct.try_init(&Source(body, &calls)).expect("body");
-        direct.write_slice(tail).expect("tail");
-        let expected = direct.into_mut();
-
+        let calls = Cell::new(Some(0));
         let mut bytes = [0; 9];
         let mut out = write::raw::Slice::new(&mut bytes[..capacity]);
-        out.write_byte(b'x').expect("prefix");
-        let source = placed(body, tail, slack);
-        let short = write::raw::Bounded::limit(&source) + 1 - capacity;
-        if short == 0 {
-            out.bounded(source).expect("exact fit");
-            assert_eq!(calls.get(), Some(2));
-            assert_eq!(out.len(), 1 + body.len() + tail.len());
-            out.write_slice(&b"!!!"[..slack]).expect("slack remains");
-            assert!(out.write_byte(b'!').is_err());
-            assert_eq!(&out.into_mut()[..expected.len()], &*expected);
-        } else {
-            let Err(error) = out.bounded(source) else {
-                unreachable!("capacity")
-            };
-            let (required, room) = error.into_parts();
-            assert_eq!((required.get(), room), (capacity + short - 1, capacity - 1));
-            assert_eq!((out.as_ref(), calls.get()), (&b"x"[..], Some(1)));
+        out.write_slice(prefix).expect("prefix");
+        let source = Placed {
+            body: Source(body, &calls),
+            tail,
+            slack,
+        };
+        let expected = Error::check(body.len() + tail.len() + slack, capacity - prefix.len());
+        assert_eq!(out.try_init(source), expected);
+        if expected.is_err() {
+            assert_eq!((out.as_ref(), calls.get()), (prefix, Some(0)));
+            continue;
         }
+        assert_eq!((calls.get(), out.remaining()), (Some(1), slack));
+        let pad = &b"!!!"[..slack];
+        out.write_slice(pad).expect("slack");
+        assert_eq!(out.write_byte(b'!'), Error::check(1, 0));
+        assert!(
+            out.into_mut()
+                .iter()
+                .eq([prefix, body, tail, pad].into_iter().flatten())
+        );
     }
 }
 
 #[test]
-fn publishes_tail() -> Result<(), &'static str> {
+fn publishes_tail() {
     let mut bytes = Vec::with_capacity(8);
     bytes.extend_from_slice(b"old");
     let pointer = bytes.as_ptr();
-    let mut stage = match write::Reserved::<u32>::try_new(&mut bytes, 4) {
-        Ok(reserved) => reserved.into_staged(),
-        Err(_) => return Err("stage admission"),
-    };
+    let mut stage = write::Reserved::<u32>::try_new(&mut bytes, 4)
+        .expect("stage")
+        .into_staged();
     assert!(stage.spare().try_tail::<5>(0).is_err());
     assert!(stage.spare().try_tail::<2>(3).is_err());
     assert_eq!(stage.len(), 0);
     for publish in [false, true] {
-        let mut spare = match stage.spare().try_tail::<2>(2) {
-            Ok(spare) => spare,
-            Err(_) => return Err("tail admission"),
+        let Ok(mut spare) = stage.spare().try_tail::<2>(2) else {
+            unreachable!("capacity")
         };
         assert!(spare.write_slice(b"long").is_err());
         {
@@ -266,5 +251,48 @@ fn publishes_tail() -> Result<(), &'static str> {
     assert_eq!(stage.commit(), b"ABXY");
     assert_eq!(bytes, b"oldABXY");
     assert_eq!(bytes.as_ptr(), pointer);
-    Ok(())
+}
+
+#[test]
+fn header_fit() {
+    let mut span = pool::Span::try_new(4).expect("span");
+    let mut parent = span.spare();
+    parent.write_byte(b'p').expect("prefix");
+    assert_eq!(
+        write::raw::Header::<4>::try_new(&mut parent).err(),
+        Error::check(4, 3).err()
+    );
+    assert_eq!((parent.as_ref(), parent.remaining()), (&b"p"[..], 3));
+    write::raw::Header::try_new(&mut parent)
+        .expect("exact")
+        .commit(*b"abc");
+    write::Commit::commit(parent);
+    assert_eq!(span.as_slice(), b"pabc");
+}
+
+#[test]
+fn header_body() {
+    let mut span = pool::Span::try_new(9).expect("two headers");
+    let mut parent = span.spare();
+    parent.write_byte(b'p').expect("prefix");
+    let mut header = unsafe { write::raw::Header::<4>::new(&mut parent) };
+    for byte in *b"axb" {
+        let mut child = header.spare();
+        child.write_byte(byte).expect("child");
+        if byte != b'x' {
+            write::Commit::commit(child);
+        }
+    }
+    header.commit(*b"HEAD");
+    assert_eq!(parent.as_ref(), b"pHEADab");
+
+    {
+        let mut header = write::raw::Header::<1>::try_new(&mut parent).expect("last header");
+        let mut child = header.spare();
+        child.write_byte(b'c').expect("last byte");
+        write::Commit::commit(child);
+    }
+    assert_eq!(parent.len(), 7);
+    write::Commit::commit(parent);
+    assert_eq!(span.as_slice(), b"pHEADab");
 }
