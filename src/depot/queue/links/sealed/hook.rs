@@ -18,10 +18,6 @@ impl Hook {
         Self::vacant(index, None)
     }
 
-    pub const fn parked(index: Index) -> Self {
-        Self::vacant(index, Some(index))
-    }
-
     pub(in crate::depot) const fn vacant(index: Index, next: Option<Index>) -> Self {
         Self {
             previous: Cell::new(index.raw()),

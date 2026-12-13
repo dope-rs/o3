@@ -1,18 +1,4 @@
-use core::{ops::Range, ptr, str};
-
-use crate::buffer::pool::{self, Span, owners};
-
-type Frozen = Span<owners::Plain, pool::Owned, pool::Frozen>;
-
-#[repr(transparent)]
-#[derive(Debug)]
-pub struct Text<const N: usize>(Frozen);
-
-pub struct Draft<const N: usize> {
-    span: Span,
-    start: u32,
-    end: u32,
-}
+use core::{ops::Range, ptr};
 
 #[derive(Debug)]
 pub enum RepairError {
@@ -29,102 +15,6 @@ pub struct Repair<'a> {
     start: usize,
     written: usize,
 }
-
-impl<const N: usize> Draft<N> {
-    pub fn try_new(span: Span) -> Result<Self, Span> {
-        if span.len() < N {
-            return Err(span);
-        }
-        Ok(unsafe { Self::admitted(span) })
-    }
-
-    pub(in crate::buffer) unsafe fn admitted(span: Span) -> Self {
-        const { assert!(N >= 8) };
-        Self {
-            span,
-            start: 0,
-            end: N as u32,
-        }
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        unsafe { self.span.as_slice().get_unchecked(self.offset()..) }
-    }
-
-    pub const fn offset(&self) -> usize {
-        self.end as usize
-    }
-
-    pub fn parts(&mut self) -> (&mut [u8; N], &mut [u8]) {
-        let offset = self.offset();
-        let bytes = self.span.as_mut_slice();
-        unsafe {
-            let (prefix, tail) = bytes.split_at_mut_unchecked(offset);
-            (&mut *prefix.as_mut_ptr().cast(), tail)
-        }
-    }
-
-    pub fn repair<const ESCAPE: u8>(
-        &mut self,
-        source: Range<usize>,
-        dst: usize,
-        decode: impl Fn(u8, u8) -> Option<u8>,
-    ) -> Result<(Range<usize>, &mut [u8]), RepairError> {
-        let base = self.offset();
-        let bytes = unsafe { self.span.as_mut_slice().get_unchecked_mut(base..) };
-        let range = Repair::try_new(bytes, source, dst)?.decode::<ESCAPE>(decode);
-        self.start = (base + range.start) as u32;
-        self.end = (base + range.end) as u32;
-        let before = unsafe { bytes.get_unchecked_mut(..range.start) };
-        Ok((range, before))
-    }
-
-    pub fn into_bytes(mut self, rest: usize) -> Frozen {
-        self.span.truncate(self.offset().saturating_add(rest));
-        self.span.freeze()
-    }
-
-    pub fn freeze(mut self, rest: usize) -> Text<N> {
-        let prefix = self.span.as_mut_slice().as_mut_ptr().cast::<[u32; 2]>();
-        unsafe { prefix.write_unaligned([self.start, self.end]) };
-        Text(self.into_bytes(rest))
-    }
-}
-
-pub(in crate::buffer::pool) unsafe fn marked<const FIRST: bool>(span: &Frozen) -> (bool, &[u8]) {
-    let bytes = span.as_slice();
-    let marks = bytes.as_ptr().cast::<[u32; 2]>();
-    let [start, end] = unsafe { marks.add(usize::from(!FIRST)).read_unaligned() };
-    let value = unsafe { bytes.get_unchecked(start as usize..end as usize) };
-    (start != 0, value)
-}
-
-pub(in crate::buffer::pool) unsafe fn present<const FIRST: bool>(span: &Frozen) -> Option<&[u8]> {
-    let (present, value) = unsafe { marked::<FIRST>(span) };
-    present.then_some(value)
-}
-
-impl<const N: usize> Text<N> {
-    pub const fn owner(&self) -> &Frozen {
-        &self.0
-    }
-
-    pub fn into_bytes(self) -> Frozen {
-        self.0
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        unsafe { Some(str::from_utf8_unchecked(present::<true>(&self.0)?)) }
-    }
-}
-
-impl<const N: usize> AsRef<[u8]> for Text<N> {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-unsafe impl<const N: usize> crate::buffer::raw::Source for Text<N> {}
 
 impl<'a> Repair<'a> {
     pub fn try_new(
@@ -255,8 +145,3 @@ impl<'a> Repair<'a> {
         self.written += bytes.len();
     }
 }
-
-const _: () = {
-    assert!(size_of::<Text<8>>() == size_of::<Span>());
-    assert!(size_of::<Option<Text<8>>>() == size_of::<Span>());
-};

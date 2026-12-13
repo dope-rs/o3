@@ -109,13 +109,6 @@ impl<T, L> Header<T, L> {
         }
     }
 
-    pub fn available(&self) -> segments::Plan {
-        segments::Plan {
-            segments: self.nodes.available(),
-            chains: self.rows.available(),
-        }
-    }
-
     pub fn try_hold(&self) -> Result<mem::raw::Owner<Self>, rc::Error> {
         unsafe { mem::raw::Edge::try_retain(self) }?;
         let root = self

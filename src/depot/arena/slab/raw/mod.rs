@@ -1,15 +1,14 @@
-use crate::base::num::Step;
 use crate::depot::{
     self,
     arena::slab::{
-        self, Plane, entries, external,
+        self, Plane, entries,
         key::{self, cycle, cycle::Policy},
     },
     capacity,
     index::{Initialized, Unborrowed},
     queue::links,
 };
-use std::{marker, mem, mem::MaybeUninit, ops, pin::Pin, ptr};
+use std::{marker, mem::MaybeUninit, ops, pin::Pin};
 
 mod core;
 mod entry;
@@ -51,7 +50,6 @@ pub struct Vacant<
     const N: usize = 1,
     const ROOT: bool = true,
     const ISSUED: bool = false,
-    const SHARED: bool = false,
 > {
     pub(in crate::depot) entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, false, ISSUED>,
     tag: marker::PhantomData<fn() -> Tag>,
@@ -61,8 +59,7 @@ pub struct Vacant<
 #[must_use = "keep the reservation with its original store"]
 pub struct Detached<V>(links::Index, marker::PhantomData<V>);
 
-type Unissued<'a, T, Tag, const MAX: u32> =
-    Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false, false, true>;
+type Unissued<'a, T, Tag, const MAX: u32> = Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false>;
 
 impl<'a, T, Tag, const MAX: u32> Detached<Unissued<'a, T, Tag, MAX>> {
     pub fn new(slot: Unissued<'a, T, Tag, MAX>) -> Self {
@@ -85,8 +82,7 @@ impl<
     const N: usize,
     const ROOT: bool,
     const ISSUED: bool,
-    const SHARED: bool,
-> Vacant<'a, T, Tag, MAX, M, N, ROOT, ISSUED, SHARED>
+> Vacant<'a, T, Tag, MAX, M, N, ROOT, ISSUED>
 {
     pub(in crate::depot::arena::slab) fn new(
         entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, false, ISSUED>,
@@ -102,33 +98,13 @@ impl<
     }
 }
 
-impl<
-    'a,
-    T,
-    Tag,
-    const MAX: u32,
-    M: entries::Mode,
-    const N: usize,
-    const ROOT: bool,
-    const SHARED: bool,
-> Vacant<'a, T, Tag, MAX, M, N, ROOT, false, SHARED>
+impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
+    Vacant<'a, T, Tag, MAX, M, N, ROOT>
 {
     pub fn insert(self, value: T) -> key::Handle<Tag, MAX> {
         let key = key::Handle::new(self.entry.index().raw(), self.entry.generation());
         self.entry.install::<false>(value);
         key
-    }
-
-    pub fn uninit(&mut self) -> &mut mem::MaybeUninit<T> {
-        self.entry.uninit()
-    }
-}
-
-impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
-    Vacant<'a, T, Tag, MAX, M, N, ROOT, false, false>
-{
-    pub fn stage(self, value: T) -> Occupied<'a, T, Tag, MAX, M, N, ROOT, true> {
-        self.entry.install::<true>(value).occupied(self.tag)
     }
 }
 
@@ -172,43 +148,36 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Vacant<'a, T, Tag, MAX, entries
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
-    Vacant<'a, T, Tag, MAX, M, N, ROOT, true>
-{
+impl<'a, T, Tag, const MAX: u32> Vacant<'a, T, Tag, MAX, entries::Interior, 1, true, true> {
     pub fn key(&self) -> key::Handle<Tag, MAX> {
         key::Handle::new(self.entry.index().raw(), self.entry.generation())
     }
 
-    pub fn occupy(self, value: T) -> Occupied<'a, T, Tag, MAX, M, N, ROOT> {
+    pub fn occupy(self, value: T) -> Occupied<'a, T, Tag, MAX, entries::Interior> {
         self.entry.install::<false>(value).occupied(self.tag)
     }
 }
 
 const _: () = {
     assert!(
-        size_of::<Vacant<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>>()
+        size_of::<Vacant<'_, u64, (), { u32::MAX }, entries::Interior, 1, true, true>>()
             == 2 * size_of::<usize>()
     );
     assert!(
-        size_of::<Option<Vacant<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>>>()
+        size_of::<Option<Vacant<'_, u64, (), { u32::MAX }, entries::Interior, 1, true, true>>>()
             == 2 * size_of::<usize>()
     );
 };
 
 impl<'a, T, Tag, const MAX: u32, const N: usize>
-    Vacant<'a, T, Tag, MAX, entries::Exclusive, N, false, false, true>
+    Vacant<'a, T, Tag, MAX, entries::Exclusive, N, false>
 {
     pub fn try_reserve(owner: &'a slab::Store<T, Tag, MAX, N>) -> Result<Self, slab::Vacancy> {
         Ok(Self::new(owner.core.try_free()?))
     }
-
-    pub fn publish(proof: depot::raw::Proof<Self, Initialized<T>>) -> key::Handle<Tag, MAX> {
-        slab::Written(proof.into_inner().entry).publish_key().0
-    }
 }
-impl<'a, T, Tag, const MAX: u32>
-    Vacant<'a, T, Tag, MAX, entries::Exclusive, 1, false, false, true>
-{
+
+impl<'a, T, Tag, const MAX: u32> Unissued<'a, T, Tag, MAX> {
     /// # Safety
     /// This unchanged owner has a free slot; no lookup may borrow or publish the reservation.
     pub unsafe fn claim(owner: &'a slab::Store<T, Tag, MAX>) -> Self {
@@ -277,19 +246,8 @@ where
         unsafe { Pin::new_unchecked(self.entry.value_mut()) }
     }
 
-    pub fn into_value(self) -> Pin<&'a mut T> {
-        // SAFETY: the original exclusive pinned owner loan outlives this projection.
-        unsafe { Pin::new_unchecked(self.entry.into_mut()) }
-    }
-
     pub fn discard(self) {
         self.entry.issue();
-    }
-
-    /// # Safety
-    /// This pinned value's destruction is complete and no value borrow remains.
-    pub unsafe fn release(self) {
-        unsafe { self.entry.release() };
     }
 }
 
@@ -304,10 +262,6 @@ where
             entry: owner.into_ref().get_ref().core.free()?,
             tag: marker::PhantomData,
         })
-    }
-
-    pub fn index(&self) -> u32 {
-        self.entry.index().raw()
     }
 
     pub fn occupy(
@@ -353,11 +307,6 @@ impl<'a, T, const MAX: u32, const N: usize>
         let (owner, index) = proof.into_inner();
         // SAFETY: the consumed proof retains the initialized slot without a live borrow.
         Self::new(&unsafe { Position::new(&owner.core, index) })
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        // SAFETY: this live position retains the exclusive loan.
-        unsafe { &mut *self.slot.value_ptr() }
     }
 
     pub fn discard(self) {
@@ -461,26 +410,5 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
                     .set_prev(index);
             }
         }
-    }
-}
-
-impl<T, G: Step>
-    Retirement<'_, external::Stamped<T, G>, 1, entries::Exclusive<true>, 1, slab::Lazy, true>
-{
-    pub(in crate::depot::arena::slab) fn payload(
-        slot: &slab::Slot<external::Stamped<T, G>, 1, entries::Exclusive<true>>,
-    ) -> *mut T {
-        // SAFETY: the original pinned allocation retains the complete stamped payload.
-        unsafe { ptr::addr_of_mut!((*slot.value_ptr()).value) }
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut T {
-        Self::payload(self.slot)
-    }
-
-    /// # Safety
-    /// T's destruction is complete and no value borrow or pin obligation remains.
-    pub unsafe fn release(self) {
-        unsafe { self.recycle::<true>() };
     }
 }

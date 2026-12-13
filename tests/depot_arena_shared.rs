@@ -52,11 +52,10 @@ fn recovers_unique_owner() {
     assert_eq!(second.as_str(), "old");
     drop(second.try_clone().expect("the rejected edge still retains"));
     let edge = unsafe { lease.detach() };
-    assert_eq!(ptr::from_ref(pool::raw::Shared::value(&edge)), address);
-    assert_eq!(pool::raw::Shared::value(&edge), "old");
     assert!(slots.vacancy().is_none());
     // SAFETY: this exact unreleased edge and its original pool remain live.
     let lease = unsafe { pool::raw::Shared::attach(edge) };
+    assert_eq!(ptr::from_ref(&*lease), address);
     assert!(lease.into_unique().is_none());
     assert_eq!(second.as_str(), "old");
     assert!(slots.vacancy().is_none());
@@ -131,17 +130,12 @@ fn recycle_is_cold() {
 
     Tracker::assert_idle(|| {
         {
-            let lease = pool.take().expect("a fresh recyclable pool has a slot");
+            let mut lease = pool.take().expect("a fresh recyclable pool has a slot");
             let address = ptr::from_ref(lease.get().get_ref());
+            *lease.get_mut().get_mut() = 11;
             let detached = unsafe { lease.detach() };
             assert_eq!(detached.as_ptr().as_ptr().cast_const(), address);
-            let mut lease = unsafe { detached.attach() };
-            *lease.get_mut().get_mut() = 11;
-            assert_eq!(*lease.get(), 11);
         }
-        let lease = (pool.take()).expect("the released recyclable slot returns to the pool");
-        assert_eq!(*lease.get(), 11);
-        drop(unsafe { lease.detach() });
         let recycled = pool.take().expect("detached slot recycles");
         assert_eq!(*recycled.get(), 11);
         drop(recycled);

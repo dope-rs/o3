@@ -59,8 +59,8 @@ impl<'pool, const SUFFIX: usize> Slice<'pool, SUFFIX> {
 
 impl<'pool> Slice<'pool> {
     #[must_use]
-    pub fn freeze(self) -> borrowed::Frozen<'pool> {
-        borrowed::Frozen { lease: self }
+    pub fn freeze(self) -> Frozen<'pool> {
+        Frozen(self)
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -80,7 +80,25 @@ impl<'pool> Slice<'pool> {
     }
 }
 
+#[repr(transparent)]
+pub struct Frozen<'pool>(Slice<'pool>);
+
+impl AsRef<[u8]> for Frozen<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl buffer::Residency for Frozen<'_> {
+    fn resident(&self) -> usize {
+        self.0.resident()
+    }
+}
+
+unsafe impl buffer::raw::Source for Frozen<'_> {}
+
 const _: () = {
+    assert!(size_of::<Option<Frozen<'static>>>() == size_of::<Frozen<'static>>());
     assert!(size_of::<Slice<'static>>() == 3 * size_of::<usize>());
     assert!(size_of::<Option<Slice<'static>>>() == size_of::<Slice<'static>>());
 };

@@ -1,3 +1,5 @@
+use std::ops;
+
 use crate::{
     depot::arena::pool::{
         self,
@@ -6,12 +8,18 @@ use crate::{
     mem::{self, rc},
 };
 
-mod deref;
-
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct Shared<'a, T> {
-    pub(in crate::depot::arena::pool::raw) entry: mem::raw::Owner<pool::raw::Counted<T, &'a T>>,
+    pub(super) entry: mem::raw::Owner<pool::raw::Counted<T, &'a T>>,
+}
+
+impl<T> ops::Deref for Shared<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        unsafe { self.entry.entry.value.value.assume_init_ref() }
+    }
 }
 
 impl<'a, T> Shared<'a, T> {
@@ -27,10 +35,6 @@ impl<'a, T> Shared<'a, T> {
         Self {
             entry: unsafe { mem::raw::Owner::from_raw(entry.into_raw().cast()) },
         }
-    }
-
-    pub fn value<B>(entry: &mem::raw::Owner<pool::raw::Counted<T, B>>) -> &T {
-        unsafe { entry.entry.value.value.assume_init_ref() }
     }
 
     /// Transfers this edge to a shorter borrow of the same store.

@@ -10,16 +10,13 @@ use std::{
     hint,
     num::NonZero,
     ops::ControlFlow::{Break, Continue},
-    pin::Pin,
 };
 
 use common::{
     alloc::system::Tracker,
-    buffer::{
-        domain::Capacity,
-        provided::{Item, scope::Scoped as _},
-    },
+    buffer::{domain::Capacity, provided::Item},
 };
+use o3::buffer::storage::provided::Arenas as _;
 use o3::{
     alloc,
     buffer::{
@@ -226,7 +223,7 @@ fn reuses_rejected_slot() {
     let mut buffer = Item::try_new(b"body", &drops).expect("item");
     let pointer = buffer.bytes.as_ptr();
     let measured = Tracker::begin();
-    arena.scope(Pin::new(&mut ()), |_, arena, _| {
+    arena.scope(&mut (), |_, provided::Roots(arena), _| {
         assert_eq!(*arena.context(), 7);
         assert_eq!(arena.capacity(), NonZero::<u32>::MIN);
         assert!(arena.vacant().is_some());
@@ -244,8 +241,8 @@ fn reuses_rejected_slot() {
 
         let vacant = arena.vacant().expect("rejected slot returned");
         let owner = Tracker::assert_idle(|| vacant.try_insert(buffer, 4)).expect("exact fit");
-        assert_eq!(owner.as_slice(), b"Body");
-        assert_eq!(owner.as_slice().as_ptr(), pointer);
+        assert_eq!(owner.as_ref(), b"Body");
+        assert_eq!(owner.as_ptr(), pointer);
         drop(owner);
         assert!(arena.has_returned());
         let returned = arena.pop_returned().expect("returned");

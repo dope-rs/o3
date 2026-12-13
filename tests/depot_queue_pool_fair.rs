@@ -32,7 +32,7 @@ const FULL: Cause<usize> = Cause::Exhausted {
     available: 0,
 };
 
-fn exhausted<const N: usize>(lanes: [fair::raw::Binding<'_, '_, u64>; N]) {
+fn exhausted<const N: usize>(lanes: [fair::Binding<'_, '_, u64>; N]) {
     for lane in lanes {
         assert_eq!(lane.reserve().err(), Some(FULL));
     }
@@ -92,11 +92,9 @@ fn settles_permits() {
         }
         assert_eq!(lane.view(&token).front(), Some(&7));
 
-        let target = token.bind(MaybeUninit::uninit());
-        let (front, cells) = lane.split_front(&mut token).expect("retained head");
-        let permit = front.take_into::<u64, 0>(cells.borrow_mut(&target));
-        assert_eq!(unsafe { target.into_inner().assume_init() }, 7);
-        assert_eq!(lane.view(&token).len(), 0);
+        let (value, permit) = lane.take_front(&mut token).expect("retained head");
+        assert_eq!(value, 7);
+        assert!(lane.view(&token).is_empty());
         permit.insert::<false, 0>(&mut token, 9);
         assert_eq!(lane.take_front(&mut token).expect("republished").0, 9);
         let values = [11, 13];
@@ -121,7 +119,6 @@ fn protects_idle_lanes() {
             let lanes = fair::Lanes::try_new(plan, &token).expect("lanes");
             let indices = [first, (first + 1) % 3, (first + 2) % 3];
             let [a, b, c] = indices.map(|i| lanes.bind(i).expect("lane"));
-            assert_eq!([a.index(), b.index(), c.index()], indices);
             for value in [21, 22, 23] {
                 a.reserve()
                     .expect("leader")
@@ -150,7 +147,7 @@ fn protects_idle_lanes() {
                 assert_eq!(lane.take_front(&mut token).expect("fifo").0, expected);
             }
             for lane in [a, b, c] {
-                assert_eq!(lane.view(&token).len(), 0);
+                assert!(lane.view(&token).is_empty());
                 let _permits = [lane; 3].map(|row| row.reserve().expect("refunded"));
                 exhausted([lane]);
             }
@@ -169,7 +166,7 @@ fn fair_keeps_allocation() {
             let lanes = created.expect("lanes");
             assert_eq!(lanes.capacity().get(), 1);
             let source = unsafe { depot::raw::Proof::physical(&lanes, 0) };
-            let lane = fair::raw::Binding::from_source(source);
+            let lane = fair::Binding::from_source(source);
             Tracker::assert_idle(|| {
                 let first = lane.reserve().expect("private");
                 let value = first.state_mut(&mut token);
@@ -209,7 +206,7 @@ fn fair_preserves_order() {
             for expected in [11, 22, 33] {
                 assert_eq!(left.take_front(&mut token).expect("fifo").0, expected);
             }
-            assert_eq!(left.view(&token).len(), 0);
+            assert!(left.view(&token).is_empty());
             assert_eq!(right.take_front(&mut token).expect("peer").0, 44);
             let _refunds = order.map(|(lane, _)| lane.reserve().expect("refunded"));
             exhausted(pair);

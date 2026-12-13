@@ -3,9 +3,9 @@ use std::str;
 use crate::buffer::storage::text::packed::ShortError;
 
 pub(super) mod ascii;
+pub(super) mod cstrings;
 pub(super) mod fields;
 pub(super) mod join;
-pub(super) mod nul;
 pub(super) mod parts;
 pub(super) mod prefix;
 pub(super) mod split;

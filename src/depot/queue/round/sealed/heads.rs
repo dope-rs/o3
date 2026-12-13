@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// The initialized front retained by one lane or active group.
-pub struct Head<'a, T: Copy, const G: usize, const N: usize = 0, const ACTIVE: bool = false> {
+pub struct Head<'a, T: Copy, const G: usize, const N: usize, const ACTIVE: bool = false> {
     owner: &'a values::Values<T, G, N>,
     position: round::Position,
 }

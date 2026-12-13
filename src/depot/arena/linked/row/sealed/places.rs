@@ -30,7 +30,7 @@ pub struct Posted<'s, 't, 'd, T, K, L: Copy, B, C> {
 }
 
 type Transfer<'a, 's, 'd, V, W, T, L, B, C> = (
-    fair::raw::Permit<'a, 'd, V, W>,
+    fair::Permit<'a, 'd, V, W>,
     Filled<'s, 'd, T, MaybeUninit<()>, L, B, C>,
 );
 
@@ -93,7 +93,7 @@ impl<'s, 'd, T, L: Copy, B: Book<'d, Ends>, C> One<'s, 'd, T, MaybeUninit<()>, L
     pub fn fill_from<'a, V: Into<(T, MaybeUninit<()>)>, W>(
         self,
         cells: &mut Cells<'d>,
-        head: fair::raw::Front<'_, 'a, 'd, V, W>,
+        head: fair::Front<'_, 'a, 'd, V, W>,
         wire: L,
     ) -> Transfer<'a, 's, 'd, V, W, T, L, B, C> {
         let (value, permit) = head.take();

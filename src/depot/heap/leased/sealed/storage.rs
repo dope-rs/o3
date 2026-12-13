@@ -13,25 +13,10 @@ use crate::{
         capacity::Count,
         heap::{
             self,
-            leased::{FIRED, FREE, IDLE, Key, Selected, Slot, Storage},
+            leased::{FIRED, FREE, IDLE, Key, Minimum, Selected, Slot, sealed::Planes},
         },
     },
 };
-
-/// # Safety
-/// The ticket retains a live key issued by this exact storage.
-pub(crate) unsafe fn select<'a, P: Ord, R>(
-    storage: &'a mut Storage<P, R>,
-    key: &Key,
-) -> Selected<'a, P, R> {
-    storage.selected(key)
-}
-
-/// # Safety
-/// The consumed ticket returns its live key to its issuing storage.
-pub(crate) unsafe fn remove<P: Ord, R>(storage: &mut Storage<P, R>, key: Key) -> (R, Option<P>) {
-    storage.0.release(key)
-}
 
 union Resident<R> {
     next: usize,
@@ -46,13 +31,13 @@ struct Counts {
     free: u32,
 }
 
-pub(super) struct Sealed<P: Ord, R> {
+pub struct Storage<P: Ord, R> {
     block: alloc::raw::Block<Layout<P, R>, Counts, Pointers<R>>,
     thread: PhantomData<ThreadBound>,
 }
 
-impl<P: Ord, R> Sealed<P, R> {
-    pub(super) fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
+impl<P: Ord, R> Storage<P, R> {
+    pub fn try_new(capacity: usize) -> Result<Self, alloc::Error> {
         if capacity > FIRED as usize {
             return Err(alloc::Overflow.into());
         }
@@ -88,14 +73,13 @@ impl<P: Ord, R> Sealed<P, R> {
         })
     }
 
-    pub(super) fn vacant(&mut self) -> Option<&mut Self> {
-        (self.block.state.free != FREE).then_some(self)
-    }
-
-    pub(super) fn lease(&mut self, item: R) -> Key {
+    pub(crate) fn reserve(&mut self, item: R) -> Option<Key> {
         let index = self.block.state.free;
+        if index == FREE {
+            return None;
+        }
         let (states, entries) = self.block.extra_mut();
-        // SAFETY: Vacancy holds the free head exclusively through this transition.
+        // SAFETY: the exclusive nonempty free list owns this admitted head.
         let (next, position) = unsafe {
             let entry = entries.get_unchecked_mut(index as usize);
             let next = entry.next;
@@ -104,42 +88,57 @@ impl<P: Ord, R> Sealed<P, R> {
             (next, NonZero::new_unchecked(index + 1))
         };
         self.block.state.free = next as u32;
-        Key(position, ThreadBound::NEW)
+        Some(Key(position, ThreadBound::NEW))
     }
 
-    pub(super) fn release(&mut self, key: Key) -> (R, Option<P>) {
+    /// # Safety
+    /// The ticket retains a live key issued by this exact storage.
+    pub(crate) unsafe fn select(&mut self, key: &Key) -> Selected<'_, P, R> {
+        let slot = Slot::from_one(key.0);
+        Selected {
+            slot,
+            phase: self.phase(slot),
+            core: self,
+        }
+    }
+
+    /// # Safety
+    /// The consumed ticket returns its live key to its issuing storage.
+    pub(crate) unsafe fn release(&mut self, key: Key) -> Option<P> {
         let slot = Slot::from_one(key.0);
         let priority = self.withdraw(self.phase(slot));
         let free = self.block.state.free;
         let (states, entries) = self.block.extra_mut();
-        // SAFETY: the consumed lease owns this resident. Move it before linking
-        // the union back into the free list.
-        let item = unsafe {
+        // SAFETY: the consumed ticket owns this resident until the slot is linked back.
+        unsafe {
             let entry = entries.get_unchecked_mut(slot.into_usize());
-            let item = ManuallyDrop::take(&mut entry.value);
+            ManuallyDrop::drop(&mut entry.value);
             entry.next = free as usize;
             *states.get_unchecked_mut(slot.into_usize()) = FREE;
-            item
-        };
+        }
         self.block.state.free = slot.get();
-        (item, priority)
+        priority
     }
 
-    pub(super) fn phase(&self, slot: Slot) -> u32 {
-        // SAFETY: the store brand ties this live lease to the admitted extent.
+    pub(crate) fn minimum(&mut self) -> Option<Minimum<'_, P, R>> {
+        (self.block.state.len != 0).then_some(Minimum(self))
+    }
+
+    pub(crate) fn peek(&self) -> Option<&P> {
+        (self.block.state.len != 0).then(|| self.priority_at(0))
+    }
+
+    fn phase(&self, slot: Slot) -> u32 {
+        // SAFETY: the issuing ticket ties this live slot to the admitted extent.
         unsafe { *self.block.extra().0.get_unchecked(slot.into_usize()) }
     }
 
-    pub(super) fn resident(&self, slot: Slot) -> &R {
+    pub(in crate::depot::heap::leased) fn resident(&self, slot: Slot) -> &R {
         // SAFETY: the selected lease or fired minimum retains its live resident.
         unsafe { &self.block.extra().1.get_unchecked(slot.into_usize()).value }
     }
 
-    pub(super) fn is_nonempty(&self) -> bool {
-        self.block.state.len != 0
-    }
-
-    pub(super) fn priority_at(&self, position: u32) -> &P {
+    pub(in crate::depot::heap::leased) fn priority_at(&self, position: u32) -> &P {
         // SAFETY: only a retained armed position or nonempty root grants this read.
         unsafe {
             self.block
@@ -149,7 +148,12 @@ impl<P: Ord, R> Sealed<P, R> {
         }
     }
 
-    pub(super) fn set<const REPLACE: bool>(&mut self, slot: Slot, phase: u32, priority: P) {
+    pub(in crate::depot::heap::leased) fn set<const REPLACE: bool>(
+        &mut self,
+        slot: Slot,
+        phase: u32,
+        priority: P,
+    ) {
         use heap::raw::Source;
 
         let rank = heap::raw::Tied(&priority, &slot);
@@ -179,13 +183,13 @@ impl<P: Ord, R> Sealed<P, R> {
         }
     }
 
-    pub(super) fn clear(&mut self, slot: Slot, phase: u32) -> Option<P> {
+    pub(in crate::depot::heap::leased) fn clear(&mut self, slot: Slot, phase: u32) -> Option<P> {
         let priority = self.withdraw(phase);
         self.mark(slot, IDLE);
         priority
     }
 
-    pub(super) fn fire(&mut self) -> &R {
+    pub(in crate::depot::heap::leased) fn fire(&mut self) -> &R {
         let (slot, priority) = self.remove(0);
         self.mark(slot, FIRED);
         drop(priority);
@@ -238,59 +242,7 @@ impl<P: Ord, R> Sealed<P, R> {
     }
 }
 
-struct Planes<'a, P> {
-    slots: NonNull<Slot>,
-    ranks: NonNull<P>,
-    states: NonNull<u32>,
-    len: u32,
-    loan: PhantomData<&'a mut P>,
-}
-
-impl<P> Planes<'_, P> {
-    unsafe fn take(&self, spot: u32) -> (Slot, P) {
-        let index = spot as usize;
-        unsafe { (self.slots.add(index).read(), self.ranks.add(index).read()) }
-    }
-
-    unsafe fn place(&self, spot: u32, slot: Slot, priority: P) {
-        unsafe {
-            self.slots.add(spot as usize).write(slot);
-            self.ranks.add(spot as usize).write(priority);
-            self.states.add(slot.into_usize()).write(spot);
-        }
-    }
-}
-
-impl<P: Ord> heap::raw::Source for Planes<'_, P> {
-    type Rank<'a>
-        = heap::raw::Tied<'a, P, &'a Slot>
-    where
-        Self: 'a;
-
-    fn len(&self) -> u32 {
-        self.len
-    }
-
-    unsafe fn rank(&self, spot: u32) -> Self::Rank<'_> {
-        let index = spot as usize;
-        unsafe {
-            heap::raw::Tied(
-                self.ranks.add(index).as_ref(),
-                self.slots.add(index).as_ref(),
-            )
-        }
-    }
-
-    unsafe fn shift(&self, from: u32, to: u32) {
-        // SAFETY: Source moves one member into the unique hole with its inverse.
-        unsafe {
-            let (slot, priority) = self.take(from);
-            self.place(to, slot, priority);
-        }
-    }
-}
-
-impl<P: Ord, R> Drop for Sealed<P, R> {
+impl<P: Ord, R> Drop for Storage<P, R> {
     fn drop(&mut self) {
         if mem::needs_drop::<P>() {
             let (counts, _, ranks) = self.block.parts_mut();

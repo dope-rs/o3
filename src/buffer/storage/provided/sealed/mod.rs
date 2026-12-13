@@ -42,6 +42,17 @@ pub(super) trait Chain<L: provided::raw::Layout>: alloc::Blank {
     fn link(&self, entry: Link<L>) -> MaybeUninit<provided::raw::Data<L>>;
 }
 
+impl Chain<cell::Cell<u32>> for cell::Cell<Option<Link<cell::Cell<u32>>>> {
+    fn link(
+        &self,
+        entry: Link<cell::Cell<u32>>,
+    ) -> MaybeUninit<provided::raw::Data<cell::Cell<u32>>> {
+        MaybeUninit::new(provided::raw::Data {
+            free: self.replace(Some(entry)),
+        })
+    }
+}
+
 #[repr(C)]
 pub(super) struct State<L: provided::raw::Layout, F> {
     pub(super) domain: provided::raw::Domain<L>,

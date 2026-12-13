@@ -1,13 +1,11 @@
 use crate::base::num;
-use std::{marker, mem::MaybeUninit};
+use std::marker;
 
 use crate::depot::{
-    self,
     arena::slab::{
         self, entries,
         external::{self, Anchored, Stamped},
     },
-    index::Initialized,
     queue::links,
 };
 
@@ -56,33 +54,18 @@ impl<'a, T, G: num::Step, Tag> Grant<'a, T, G, Tag, 1, slab::Lazy> {
         self.entry.index()
     }
 
-    pub fn uninit(&mut self) -> &mut MaybeUninit<T> {
-        Stamped::fields(self.entry.uninit()).0
-    }
-
     pub fn insert(mut self, value: T) -> (external::Key<G, Tag>, Anchored<'a, T, G, Tag>) {
-        self.uninit().write(value);
-        Self::issue(slab::Written(self))
-    }
-
-    pub fn publish(
-        proof: depot::raw::Proof<Self, Initialized<T>>,
-    ) -> (external::Key<G, Tag>, Anchored<'a, T, G, Tag>) {
-        Self::issue(slab::Written(proof.into_inner()))
-    }
-
-    fn issue(
-        slab::Written(mut slot): slab::Written<Self>,
-    ) -> (external::Key<G, Tag>, Anchored<'a, T, G, Tag>) {
-        let index = slot.entry.index();
-        Stamped::fields(slot.entry.uninit()).1.write(slot.epoch);
-        let entry = slab::Written(slot.entry).publish::<false>();
-        *slot.next = slot.epoch.next();
+        let index = self.entry.index();
+        let (payload, epoch) = Stamped::fields(self.entry.uninit());
+        payload.write(value);
+        epoch.write(self.epoch);
+        let entry = slab::Written(self.entry).publish::<false>();
+        *self.next = self.epoch.next();
         (
-            external::Key::new(index.raw(), slot.epoch),
+            external::Key::new(index.raw(), self.epoch),
             Anchored {
                 entry,
-                tag: slot.tag,
+                tag: self.tag,
             },
         )
     }

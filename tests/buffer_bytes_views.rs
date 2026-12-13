@@ -122,6 +122,8 @@ fn keeps_backing_layout() {
 
 #[test]
 fn bounds_follow_window() {
+    use o3::buffer::storage::range;
+
     let owner = storage::Shared::try_copy(b"abcdefgh").expect("owner");
     let window = buffer::View::new(&owner).try_get(2..6).expect("window");
     for start in 0..=6 {
@@ -135,8 +137,7 @@ fn bounds_follow_window() {
                     assert_eq!(retained.as_ref().as_ptr(), view.as_slice().as_ptr());
                 }
             } else {
-                assert!(matches!(result, Err(error) if
-                    (error.start(), error.end(), error.len()) == (start, end, 4)));
+                assert_eq!(result.err(), Some(range::Error::new(start..end, 4)));
             }
         }
     }

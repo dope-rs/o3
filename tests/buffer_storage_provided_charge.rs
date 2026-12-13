@@ -16,7 +16,7 @@ use common::{
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
-        provided::{Error, Item, Native, scope::Context},
+        provided::{Error, Item, Native},
     },
 };
 use o3::buffer::{
@@ -32,6 +32,7 @@ use o3::buffer::{
             native::{raw::Ring, timer::Clock},
             raw::{Arena, Paid},
         },
+        range,
     },
 };
 use o3::mem::{credit, slot};
@@ -55,20 +56,22 @@ fn native_returns() -> Result<(), Error> {
         // SAFETY: this test owns both cells and all native tokens in this generation.
         let root = unsafe { arena.enter(2) };
         assert!(matches!(unsafe { root.select(2, 0) }, Err(error) if error.index == 2));
-        let [first, second] = [(0, 5, 4), (1, 4, 8)].map(|(bid, count, charged)| {
+        {
+            let pending = unsafe { root.select(0, 5) }.map_err(Error::NativeIndex)?;
+            let Err((token, error)) = pending.publish() else {
+                return Err(Error::SlotEmpty);
+            };
+            assert_eq!(
+                (token.bid(), error.projected(), error.resident()),
+                (0, 5, 4)
+            );
+            assert!(!root.is_full());
+            assert!(!root.has_returned());
+        }
+        let [first, second] = [(0, 3, 4), (1, 4, 8)].map(|(bid, count, charged)| {
             // SAFETY: the same native owner transfers each distinct BID exactly once.
-            let mut pending = unsafe { root.select(bid, count) }.map_err(Error::NativeIndex)?;
-            if bid == 0 {
-                let Err((retry, error)) = pending.publish() else {
-                    return Err(Error::SlotEmpty);
-                };
-                assert_eq!((error.projected(), error.resident()), (5, 4));
-                assert!(!root.is_full());
-                assert!(!root.has_returned());
-                pending = retry;
-                pending.truncate(3);
-            }
-            let owner = pending
+            let owner = unsafe { root.select(bid, count) }
+                .map_err(Error::NativeIndex)?
                 .publish()
                 .map_err(|(_, error)| Error::Projection(error))?
                 .into_inner()
@@ -107,11 +110,13 @@ fn native_returns() -> Result<(), Error> {
 
 #[test]
 fn issues_timer_tickets() {
+    use leased::State;
     use o3::mem::quota;
     use provided::native::raw::Context as _;
+    use std::array;
     use std::time::{Duration, Instant};
 
-    let mut arenas = [1, 2].map(|slots| {
+    let mut arenas = [1, 2, 32].map(|slots| {
         let native = Native([const { UnsafeCell::new([0; 4]) }; 2]);
         let timers = leased::Storage::try_new(slots).expect("timers");
         Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
@@ -120,9 +125,9 @@ fn issues_timer_tickets() {
     });
     let now = Instant::now();
     let later = now + Duration::from_secs(1);
-    region::Seed::scope(&mut arenas, |_, [left, right]| {
-        // SAFETY: both inactive arenas own their mappings throughout this generation.
-        let (left, right) = unsafe { (left.enter(2), right.enter(2)) };
+    region::Seed::scope(&mut arenas, |_, [left, right, schedule]| {
+        // SAFETY: each inactive arena owns its mapping throughout this generation.
+        let (left, right, schedule) = unsafe { (left.enter(2), right.enter(2), schedule.enter(2)) };
         let clock = left.context();
         let (native, slots) = clock.state();
         assert_eq!((*slots, right.context().state().1), (1, 2));
@@ -154,7 +159,7 @@ fn issues_timer_tickets() {
         let (wake, mut budget) = right.first_due(now, &quota).expect("due");
         assert_eq!(wake, 3);
         assert!(second.is_armed());
-        assert_eq!(second.clear(), leased::State::Fired);
+        assert_eq!(second.clear(), State::Fired);
         assert_eq!(right.next_due(now, budget.take().expect("permit")), None);
         assert_eq!(
             right.next_due(later, budget.take().expect("permit")),
@@ -163,7 +168,7 @@ fn issues_timer_tickets() {
         drop(budget);
         assert_eq!(quota.remaining(), 1);
         assert!(first.poll(later, 4, Duration::MAX).is_ready());
-        assert_eq!(first.clear(), leased::State::Idle);
+        assert_eq!(first.clear(), State::Idle);
 
         second.set::<false>(later, 5);
         drop(second);
@@ -172,11 +177,63 @@ fn issues_timer_tickets() {
         assert!(!reused.is_armed());
         assert!(reused.poll(now, 6, Duration::from_secs(1)).is_pending());
         assert!(reused.poll(now, 7, now).is_pending());
-        assert_eq!(reused.clear(), leased::State::Armed(later));
+        assert_eq!(reused.clear(), State::Armed(later));
         let (owner, deadline) = far.remove();
         assert!(ptr::eq(owner.context(), clock));
         assert_eq!(deadline, Some(end));
         assert!(owner.reserve().is_some());
+
+        quota.reset(16_384);
+        let hot = Tracker::begin();
+        let tickets = array::from_fn::<_, 32, _>(|_| schedule.reserve().expect("slot"));
+        let mut model = [State::Idle; 32];
+        let mut earliest = None;
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        for step in 0..16_384 {
+            random ^= random << 7;
+            random ^= random >> 9;
+            let i = random as usize & 31;
+            match random >> 61 {
+                0..=3 => {
+                    let due = now + Duration::from_nanos(random.rotate_left(23) & 127);
+                    tickets[i].set::<true>(due, i as u8);
+                    model[i] = State::Armed(due);
+                }
+                4 | 5 => {
+                    assert_eq!(tickets[i].clear(), model[i]);
+                    model[i] = State::Idle;
+                }
+                _ => {
+                    if let Some((due, index)) = earliest {
+                        let (wake, _) = schedule.first_due(due, &quota).expect("due");
+                        assert_eq!(usize::from(wake), index);
+                        model[index] = State::Fired;
+                    }
+                }
+            }
+            earliest = model
+                .iter()
+                .enumerate()
+                .filter_map(|(index, state)| match state {
+                    State::Armed(due) => Some((*due, index)),
+                    State::Fired | State::Idle => None,
+                })
+                .min();
+            assert_eq!(schedule.earliest(), earliest.map(|(due, _)| due));
+            if step & 255 == 0 {
+                for (ticket, state) in tickets.iter().zip(&model) {
+                    assert_eq!(ticket.is_armed(), *state != State::Idle);
+                }
+            }
+        }
+        for (ticket, state) in tickets.into_iter().zip(model) {
+            let due = match state {
+                State::Armed(due) => Some(due),
+                State::Fired | State::Idle => None,
+            };
+            assert_eq!(ticket.remove().1, due);
+        }
+        hot.finish().assert_idle();
     });
     for arena in &mut arenas {
         // SAFETY: every native loan and timer ticket ended within the generation.
@@ -208,7 +265,7 @@ fn reclaims_pool() {
 #[test]
 fn projected_prefix() {
     Item::try_scope(|mut unique, _, arena| {
-        let pointer = unique.as_slice().as_ptr();
+        let pointer = unique.as_ptr();
         let mut prefix = unique
             .try_take(NonZero::<usize>::MIN.saturating_add(2))
             .expect("three-byte prefix");
@@ -227,7 +284,7 @@ fn projected_prefix() {
             }
         }
         assert!(!arena.has_returned());
-        assert_eq!(unique.as_slice(), b"ctly");
+        assert_eq!(unique.as_ref(), b"ctly");
         drop(unique);
         assert!(arena.has_returned());
     })
@@ -237,7 +294,7 @@ fn projected_prefix() {
 #[test]
 fn chunks_preserve_owner() {
     Item::try_scope(|mut unique, budget, arena| {
-        let start = unique.as_slice().as_ptr();
+        let start = unique.as_ptr();
         let size = NonZero::<usize>::MIN.saturating_add(2);
         let held = {
             let (mut first, mut second) = {
@@ -252,7 +309,7 @@ fn chunks_preserve_owner() {
             assert_eq!(second.as_ref(), b"Ctl");
             first.freeze().try_account(budget).expect("original slot")
         };
-        assert!(unique.as_slice().is_empty());
+        assert!(unique.is_empty());
         drop(unique);
         assert_eq!(held.as_ref(), b"Exa");
         assert_eq!(held.as_ref().as_ptr(), start);
@@ -441,10 +498,9 @@ fn shares_proved_charge() {
     Item::try_scope(|unique, budget, arena| {
         let source = unique.into_shared();
         let full = budget.any().try_charge(7).expect("full budget");
-        assert!(
-            matches!(source.try_get(6..8, budget), Err(account::Error::Range(e))
-            if (e.start(), e.end(), e.len()) == (6, 8, 7))
-        );
+        let expected = range::Error::new(6..8, 7);
+        let error = source.try_get(6..8, budget).err();
+        assert_eq!(error, Some(account::Error::Range(expected)));
         drop(full);
         let prefix = {
             let held = source.try_account(budget).expect("first charge");
@@ -532,24 +588,25 @@ fn keeps_registration() {
 
 #[test]
 fn reuses_last_registration() {
-    use common::buffer::provided::scope::Item;
-
-    let drops = Cell::new(Some(0));
     let mut domain = resident::Domain::new();
-    let mut arena = Arena::<_, _, ()>::try_allocate(NonZero::<u32>::MIN.saturating_add(1))
+    let mut arena = Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
         .expect("two independent slots")
-        .initialize(Context);
+        .initialize(Native([
+            UnsafeCell::new(*b"held"),
+            UnsafeCell::new(*b"live"),
+        ]));
     let mut state = (&mut arena, &mut domain);
     region::Seed::scope(&mut state, |seed, (arena, domain)| {
         let budget = domain.try_budget(8, seed).expect("fresh budget");
         // SAFETY: this generation retains both the arena and its paying domain.
         let root = unsafe { arena.enter(1) };
-        let first = root.try_vacant().expect("first resident slot");
-        let second = root.try_vacant().expect("second resident slot");
-        let [first, second] = [(first, *b"held"), (second, *b"live")].map(|(slot, bytes)| {
-            let item = Item(bytes, common::Counted(&drops));
-            // SAFETY: Context projects each item's complete initialized four-byte extent.
-            unsafe { buffer::raw::Fixed::insert(slot, item) }
+        let [first, second] = [0, 1].map(|bid| {
+            unsafe { root.select(bid, 4) }
+                .expect("native slot")
+                .publish()
+                .map_err(|(_, error)| error)
+                .expect("four bytes")
+                .into_inner()
                 .bill::<Paid<()>>()
                 .into_shared()
         });
@@ -586,10 +643,8 @@ fn reuses_last_registration() {
         drop(held);
         assert_eq!(budget.resident(), 0);
     });
-    assert_eq!(drops.get(), Some(0));
     // SAFETY: all generation loans ended; this exact paying domain remains live.
     unsafe { arena.refund_ended() };
-    assert_eq!(drops.get(), Some(2));
 }
 
 #[test]
@@ -607,7 +662,7 @@ fn rejects_without_refund() {
             panic!("range exceeds registration");
         };
         let (held, error) = rejected.into_parts();
-        assert_eq!((error.start(), error.end(), error.len()), (7, 8, 7));
+        assert_eq!(error, range::Error::new(7..8, 7));
         assert_eq!(held.as_ref(), b"exactly");
         assert_eq!(held.as_ref().as_ptr(), pointer);
         assert_eq!(budget.resident(), 7);
@@ -719,7 +774,7 @@ fn clones_allocation() {
 #[test]
 fn tracks_dispatch() {
     Item::try_scope(|unique, budget, arena| {
-        let pointer = unique.as_slice().as_ptr();
+        let pointer = unique.as_ptr();
         let value = Item::try_bound(unique).expect("bounded");
         let mut packet = region::Seed::scope(&mut (), |seed, ()| {
             let turn = provided::raw::Turn::new(value, ());

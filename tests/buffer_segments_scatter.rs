@@ -1,6 +1,6 @@
 use o3::buffer::{
     raw::Scatter as _,
-    segments::scatter::{Pair, Parts, PartsCursor, Take},
+    segments::scatter::{Member, Parts, PartsCursor, Tail, Take},
     storage::{self, inline},
 };
 
@@ -9,11 +9,12 @@ fn scatter_stream_pair() {
     let bytes = b"abcdef";
     for split in 0..=bytes.len() {
         let (prefix, body) = bytes.split_at(split);
-        let pair = Pair::try_new(prefix, body).expect("pair");
+        let (tail, _) = Tail::try_new(storage::Shared::from(body)).expect("bounded");
+        let pair = storage::Shared::pair(&tail, prefix, 0).expect("pair");
         assert!(pair.seek(bytes.len() + 1).is_none());
         for start in 0..=bytes.len() {
             for cap in 1..=bytes.len() + 1 {
-                let pair = Pair::try_new(prefix, body).expect("pair");
+                let pair = storage::Shared::pair(&tail, prefix, 0).expect("pair");
                 let mut cursor = pair.seek(start).expect("valid offset");
                 let mut limited = cursor.take_bytes(cap);
                 let held = [limited.next(), limited.next()];

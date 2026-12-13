@@ -37,14 +37,6 @@ impl<'pool, const SUFFIX: usize> Source<'pool, SUFFIX> {
         })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn len(&self) -> usize {
-        (self.end - self.start) as usize
-    }
-
     pub fn acquire(&self) -> Option<borrowed::Slice<'pool, SUFFIX>> {
         let mut span = self.pool.borrow()?;
         let data = owners::raw::Ptr::data(&span)

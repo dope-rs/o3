@@ -18,7 +18,7 @@ use o3::{
         capacity::{Count, Full},
         map::{
             Entry, Plan,
-            keyed::{Fixed, Ranked, inline, linked, pool::Owner as _},
+            keyed::{Ranked, inline, linked, pool::Owner as _},
         },
     },
 };
@@ -74,38 +74,6 @@ fn allocations_are_exact() {
         (Tracker::begin(), bytes)
     };
     freed.assert_freed(1, bytes);
-}
-
-#[test]
-fn fixed_bound() {
-    type Map<const N: usize> = inline::Table<Row<u64>, Fixed<Option<Row<u64>>, N, true>>;
-    let bytes = size_of::<Option<Row<u64>>>();
-    let ((), empty) = Tracker::measure(|| {
-        let mut map = Map::<0>::try_fixed().expect("empty table");
-        assert_eq!(map.limit(), 0);
-        assert!(matches!(map.entry(Query(7, 0)), Err(Full)));
-    });
-    assert_eq!(empty, [1, bytes, 1, bytes]);
-    let ((), counts) = Tracker::measure(|| {
-        let mut map = Map::<3>::try_fixed().expect("three items");
-        assert_eq!(map.limit(), 3);
-        for key in 0..3 {
-            let Ok(Entry::Vacant(place)) = map.entry(Query(7, key)) else {
-                unreachable!("vacant")
-            };
-            place.insert(key);
-        }
-        assert!(matches!(map.entry(Query(7, 2)), Ok(Entry::Occupied(_))));
-        assert!(matches!(map.entry(Query(7, 3)), Err(Full)));
-        assert_eq!(map.remove(Query(7, 0)).map(|row| row.value), Some(0));
-        assert_eq!(map.get(Query(7, 2)).map(|row| row.value), Some(2));
-        let Ok(Entry::Vacant(place)) = map.entry(Query(7, 3)) else {
-            unreachable!("vacant")
-        };
-        place.insert(3);
-        assert_eq!(map.len(), 3);
-    });
-    assert_eq!(counts, [1, 8 * bytes, 1, 8 * bytes]);
 }
 
 #[test]
@@ -182,7 +150,7 @@ fn binds_probe_to_mutation() {
     entry.get_mut().value.push_str(" updated");
     assert_eq!(entry.get().value, "value probed direct updated");
     assert_eq!(entry.into_inner().value, "value probed direct updated");
-    assert_eq!(table.values().count(), 0);
+    assert!(table.is_empty());
     table
         .entry(Query(11, 1))
         .expect("room")
@@ -192,10 +160,6 @@ fn binds_probe_to_mutation() {
     assert_eq!(
         table.get(Query(11, 1)).map(|r| r.value.as_str()),
         Some("reused")
-    );
-    assert_eq!(
-        table.values().map(|r| r.value.as_str()).collect::<Vec<_>>(),
-        ["reused"]
     );
 }
 
@@ -223,7 +187,7 @@ fn reuses_wrapped_clusters() {
                 );
             }
         }
-        assert_eq!(table.values().count(), 0);
+        assert!(table.is_empty());
     }
 }
 
@@ -277,7 +241,7 @@ fn clear_restores_table() {
         }
         table.clear();
         table.clear();
-        assert_eq!(table.values().count(), 0);
+        assert!(table.is_empty());
         assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 0].map(Some));
         let value = Tracked::try_new(2, &drops).expect("drop counter exists");
         table
@@ -286,7 +250,7 @@ fn clear_restores_table() {
             .vacant()
             .expect("cleared slot")
             .insert(value);
-        assert_eq!(table.values().count(), 1);
+        assert_eq!(table.len(), 1);
         assert!(table.get(Query(2, 0)).is_some());
         assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 0].map(Some));
     }
@@ -551,6 +515,5 @@ fn alloc_empty_index() {
         assert_eq!(counts, [1, buckets * size_of::<Option<Link>>(), 0, 0]);
         assert_eq!(table.limit(), capacity);
         assert_eq!(table.len(), 0);
-        assert_eq!(table.values().count(), 0);
     }
 }

@@ -1,13 +1,17 @@
-use std::cell::Cell;
-
 use crate::{
     alloc,
     base::num::bounded,
     depot::{
-        self, capacity, index,
+        self,
         queue::{
-            At, Attach, Linked, links,
-            round::{self, Join, Value, values::Values},
+            At, Attach, links,
+            round::{
+                self, Join, Value,
+                values::{
+                    Values,
+                    sealed::{Address, detach, saved},
+                },
+            },
         },
     },
 };
@@ -28,11 +32,10 @@ pub(in crate::depot::queue::round::values) trait Role:
         owner: &Values<T, G, N>,
         index: usize,
     ) -> Result<At<'_, Values<T, G, N>, Self>, depot::Bounds> {
-        let extent = owner.block.extent();
         let capacity = if Self::TAIL {
-            alloc::raw::Shape::tail_len(extent)
+            N
         } else {
-            alloc::raw::Shape::len(extent)
+            alloc::raw::Shape::len(owner.block.extent())
         };
         let key = links::Index::within(index, capacity as u32)
             .ok_or(depot::Bounds { index, capacity })?;
@@ -64,61 +67,26 @@ impl Lane {
     }
 }
 
-type Address<'a, T, const G: usize, const N: usize> = At<'a, Values<T, G, N>, Slot>;
-
-impl Slot {
-    pub(in crate::depot::queue::round::values) fn at<T: Copy, const G: usize, const N: usize>(
-        self,
-        source: depot::raw::Proof<(&Values<T, G, N>, links::Index), capacity::Physical>,
-    ) -> Address<'_, T, G, N> {
-        let (owner, index) = source.into_inner();
-        unsafe { At::new(owner, index) }
-    }
-}
-
-fn node<'a, const CLEAR: bool, T: Copy, const G: usize, const N: usize>(
-    slot: &Address<'a, T, G, N>,
-) -> &'a Value<T> {
-    let (owner, index) = slot.parts();
-    let node = links::Index::resolve(unsafe { At::new(owner.block.as_ref(), index) });
-    if CLEAR && index.is_linked(node.hook()) {
-        detach(slot, node.hook(), saved(slot).get()).idle();
-    }
-    node
-}
-
-fn saved<'a, T: Copy, const G: usize, const N: usize>(
-    slot: &Address<'a, T, G, N>,
-) -> &'a Cell<links::Index> {
-    let (owner, index) = slot.parts();
-    links::Index::resolve(unsafe { At::new(owner.block.values(), index) })
-}
-
-fn detach<'a, T: Copy, const G: usize, const N: usize>(
-    slot: &Address<'a, T, G, N>,
-    hook: &'a links::Hook,
-    lane: links::Index,
-) -> links::raw::Detached<'a> {
-    let (owner, index) = slot.parts();
-    let source = Join::values(unsafe { At::new(owner, lane) });
-    Linked::<_, false, false>(source, index, hook).detach::<false>()
-}
-
 impl<'a, T: Copy, const G: usize, const N: usize> At<'a, Values<T, G, N>, Slot> {
-    pub const fn index(&self) -> links::Index {
-        self.parts().1
+    fn node<const CLEAR: bool>(&self) -> &'a Value<T> {
+        let (owner, index) = self.parts();
+        let node = links::Index::resolve(unsafe { At::new(owner.block.as_ref(), index) });
+        if CLEAR && index.is_linked(node.hook()) {
+            detach(self, node.hook(), saved(self).get()).idle();
+        }
+        node
     }
 
     pub fn get(&self) -> Option<T> {
-        node::<false, _, G, N>(self).get()
+        self.node::<false>().get()
     }
 
     pub fn write(&self, value: T) {
-        node::<true, _, G, N>(self).set(Some(value));
+        self.node::<true>().set(Some(value));
     }
 
     pub fn take(&self) -> Option<T> {
-        node::<true, _, G, N>(self).take()
+        self.node::<true>().take()
     }
 
     pub fn try_lane(&self, index: usize) -> Result<Snapshot<'a, T, G, N>, round::Bounds> {
@@ -142,7 +110,7 @@ impl<'a, T: Copy, const G: usize, const N: usize> At<'a, Values<T, G, N>, Lane> 
 }
 
 /// An admitted resident and lane whose membership may change before use.
-pub struct Snapshot<'a, T: Copy, const G: usize, const N: usize = 0> {
+pub struct Snapshot<'a, T: Copy, const G: usize, const N: usize> {
     owner: &'a Values<T, G, N>,
     position: round::Position,
 }
@@ -163,24 +131,15 @@ impl<'a, T: Copy, const G: usize, const N: usize> Snapshot<'a, T, G, N> {
         unsafe { At::new(self.owner, self.position.index) }
     }
 
-    pub fn insert(source: depot::raw::Proof<&Self, index::Initialized<Values<T, G, N>>>) {
-        let place = source.into_inner();
-        Entry {
-            place,
-            node: node::<false, _, G, N>(&place.slot()),
-        }
-        .append::<false>();
-    }
-
     pub fn attach(&self) {
-        let node = node::<false, _, G, N>(&self.slot());
+        let node = self.slot().node::<false>();
         if node.get().is_some() {
             Entry { place: self, node }.append::<false>();
         }
     }
 
     pub fn push(&self, value: T) {
-        let node = node::<false, _, G, N>(&self.slot());
+        let node = self.slot().node::<false>();
         node.set(Some(value));
         Entry { place: self, node }.append::<true>();
     }

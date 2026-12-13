@@ -229,16 +229,6 @@ impl<'a, const MAX: usize> Value<&'a [u8], MAX> {
     pub const fn as_slice(&self) -> &'a [u8] {
         self.0
     }
-
-    pub fn split_first(self) -> Option<(&'a u8, Self)> {
-        let (head, tail) = self.0.split_first()?;
-        Some((head, Self(tail)))
-    }
-
-    pub fn split_once(self, byte: u8) -> Option<(Self, Self)> {
-        let mut parts = self.0.splitn(2, |&value| value == byte);
-        Some((Self(parts.next()?), Self(parts.next()?)))
-    }
 }
 
 impl<'a, const MAX: usize> From<buffer::raw::Chunk<'a, MAX>> for Value<&'a [u8], MAX> {

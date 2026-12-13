@@ -7,11 +7,7 @@ use crate::depot::{
         fifo::{self, ends},
     },
     capacity, index,
-    queue::{
-        indexed::keyed,
-        links,
-        round::{self, phase},
-    },
+    queue::{indexed::keyed, links},
 };
 use crate::{alloc::tail, mem};
 
@@ -149,23 +145,7 @@ impl<O, const LINKED: bool> Proof<O, keyed::Membership<LINKED>> {
     }
 }
 
-impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized, P: Copy>
-    Proof<(round::Join<'a, H, L>, links::Index), phase::Ready<P>>
-where
-    phase::Ready<P>: depot::Predicate,
-{
-    /// # Safety
-    /// Retain reciprocal stores and disjoint heads. The index must satisfy P in this FIFO
-    /// through consumption (exclusive vacancy, linked membership or the current front).
-    pub const unsafe fn round(join: round::Join<'a, H, L>, index: links::Index, _: P) -> Self {
-        pack((join, index))
-    }
-}
-
 impl<S, K, P> Proof<(S, K), index::Initialized<P>> {
-    pub const fn source(&self) -> &S {
-        &self.value.0
-    }
     pub const fn key(&self) -> &K {
         &self.value.1
     }

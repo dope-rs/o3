@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     cell, marker,
-    mem::{ManuallyDrop, MaybeUninit, needs_drop, offset_of, size_of},
+    mem::{MaybeUninit, forget, needs_drop, offset_of, size_of},
     num::NonZeroU32,
     ptr,
     slice::Iter,
@@ -55,7 +55,7 @@ struct Node<'d, L: Layout, const READY: bool> {
     entry: Link<L>,
     scope: marker::PhantomData<fn(&'d L) -> &'d L>,
 }
-type Empty<'d, L> = Node<'d, L, false>;
+type Empty<'d> = Node<'d, cell::Cell<u32>, false>;
 type Ready<'d, L> = Node<'d, L, true>;
 
 /// Inactive allocation; no item or charge exists outside its private scope.
@@ -66,12 +66,12 @@ pub struct Arena<T, C = (), M: Mode<T> = cell::Cell<u32>> {
 
 type Shape<T, M> = <M as Mode<T>>::Layout;
 type Policy<T, M> = sealed::State<Shape<T, M>, <M as Mode<T>>::Free<Entry<Shape<T, M>>>>;
-type Slot<T, M> = sealed::Slot<Shape<T, M>, T>;
+type Slot<T, M = cell::Cell<u32>> = sealed::Slot<Shape<T, M>, T>;
 type Inactive<T, C, M> = sealed::Header<C, MaybeUninit<Policy<T, M>>>;
 
-pub struct Scope<'d, T: 'd, L: Layout> {
+pub struct Scope<'d, T: 'd> {
     scope: marker::PhantomData<fn(&'d ()) -> &'d ()>,
-    slots: Iter<'d, sealed::Slot<L, T>>,
+    slots: Iter<'d, Slot<T>>,
 }
 
 /// All slots are occupied or awaiting return to this arena's free list.
@@ -126,9 +126,9 @@ impl<T, C, M: Mode<T>> Allocation<T, C, M> {
 }
 
 const _: () = {
-    assert!(!needs_drop::<State<()>>());
-    assert!(size_of::<Arena<(), (), ()>>() == size_of::<usize>());
-    assert!(size_of::<Root<'_, (), (), ()>>() == size_of::<usize>());
+    assert!(!needs_drop::<State>());
+    assert!(size_of::<Arena<()>>() == size_of::<usize>());
+    assert!(size_of::<Root<'_, ()>>() == size_of::<usize>());
 };
 
 /// Borrowed access to the exact active header and slot layout.
@@ -158,42 +158,17 @@ impl<T, C, M: Mode<T>> Clone for Root<'_, T, C, M> {
 
 impl<T, C, M: Mode<T>> Copy for Root<'_, T, C, M> {}
 
-impl<'d, T, C> Root<'d, T, C> {
-    pub fn vacant(&self) -> Option<Vacant<'d, T>> {
-        self.next_free(())
-    }
-}
-
-impl<'d, T, C> Root<'d, T, C, ()> {
-    pub fn try_vacant(&self) -> Result<Vacant<'d, T, (), &'d C>, Full> {
-        self.next_free(self.context()).ok_or(Full {
-            capacity: self.capacity(),
-        })
-    }
-}
-
-type State<L> = sealed::State<L, cell::Cell<Option<Link<L>>>>;
-
-impl<L: Layout> sealed::Chain<L> for cell::Cell<Option<Link<L>>> {
-    fn link(&self, entry: Link<L>) -> MaybeUninit<Data<L>> {
-        MaybeUninit::new(Data {
-            free: self.replace(Some(entry)),
-        })
-    }
-}
+type State = Policy<(), cell::Cell<u32>>;
 
 type SlotDomain<'d, T, L> = marker::PhantomData<fn(&'d Slot<T, L>) -> &'d Slot<T, L>>;
 
-pub struct Vacant<'d, T: 'd, L: Layout = cell::Cell<u32>, C: Copy = ()> {
-    slot: &'d Slot<T, L>,
-    context: C,
+pub struct Vacant<'d, T: 'd> {
+    slot: &'d Slot<T>,
 }
 
 const _: () = {
-    assert!(offset_of!(Slot<u8, ()>, item) == size_of::<Entry<()>>());
-    assert!(offset_of!(Slot<u64, cell::Cell<u32>>, item) == size_of::<Entry>());
+    assert!(offset_of!(Slot<u64>, item) == size_of::<Entry>());
     assert!(size_of::<Vacant<'_, ()>>() == size_of::<usize>());
-    assert!(size_of::<Vacant<'_, (), (), &'_ ()>>() == 2 * size_of::<usize>());
 };
 
 /// A live edge retains the slot and its paying budget.
@@ -210,54 +185,21 @@ impl<L: Layout> buffer::Residency for Option<mem::raw::Owner<Registration<'_, L>
     }
 }
 
-impl<T, C: buffer::raw::Fixed<T>> Arena<T, C, ()> {
-    /// # Safety
-    /// Retain this inactive arena for one generative scope. End all native and
-    /// issued access before reclaiming it, while every paying budget remains live.
-    pub unsafe fn enter(&mut self, accounts: u32) -> Root<'_, T, C, ()> {
-        let resident = self.context().resident();
-        self.prepare(accounts, resident)
-    }
-}
-
-impl<T, C, M: Mode<T, Layout = ()>> Arena<T, C, M> {
-    /// # Safety
-    /// Native completion ended every projection, account and root borrow from enter.
-    /// Reclaim once before reentry or release, with the original paying budgets live.
-    pub unsafe fn refund_ended(&mut self) {
-        for slot in self.entries.as_mut_slice() {
-            // SAFETY: enter initialized every entry; the terminal ended all issued access.
-            drop(unsafe { Scope::reclaim(slot.assume_init_ref()) });
-        }
-    }
-}
-
-impl<'d, T, L: Layout> Scope<'d, T, L> {
-    unsafe fn reclaim(slot: &'d sealed::Slot<L, T>) -> Option<slot::Occupied<'d, T>> {
-        if !slot.entry.is_issued() {
-            return None;
-        }
-        if !mem::raw::Edge::is_empty(&slot.entry) {
-            // SAFETY: the terminal owns the remaining debit, including forgotten account edges.
-            unsafe { slot.entry.refund() };
-        }
-        // SAFETY: this ended generation owns the initialized item until its release.
-        Some(unsafe { slot.occupied() })
-    }
-}
-
-impl<'d, T, L: Layout> Iterator for Scope<'d, T, L> {
+impl<'d, T> Iterator for Scope<'d, T> {
     type Item = slot::Occupied<'d, T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.slots.find_map(|slot| unsafe { Self::reclaim(slot) })
+        let slot = self.slots.find(|slot| slot.entry.is_issued())?;
+        unsafe { slot.entry.refund_live() };
+        // SAFETY: this ended generation owns the initialized item until its release.
+        Some(unsafe { slot.occupied() })
     }
 }
 
 impl<T, C> Arena<T, C> {
     /// # Safety
     /// End every issued access, then fully consume the returned scope while budgets remain live.
-    pub unsafe fn enter_scope(&mut self) -> (Root<'_, T, C>, Scope<'_, T, cell::Cell<u32>>) {
+    pub unsafe fn enter_scope(&mut self) -> (Root<'_, T, C>, Scope<'_, T>) {
         let root = self.prepare(self.capacity().get(), ());
         let scope = Scope {
             slots: root.view.as_slice().iter(),
@@ -267,23 +209,23 @@ impl<T, C> Arena<T, C> {
     }
 }
 
-impl<'d, T, C, L: Layout> Root<'d, T, C, L> {
-    fn next_free<X: Copy>(&self, context: X) -> Option<Vacant<'d, T, L, X>> {
+impl<'d, T, C> Root<'d, T, C> {
+    pub fn vacant(&self) -> Option<Vacant<'d, T>> {
         let state = &self.view.header().state;
         let entry = state.free.get()?;
         // SAFETY: the free head is the complete slot from this typed arena.
-        let slot = unsafe { entry.cast::<Slot<T, L>>().as_ref() };
+        let slot = unsafe { entry.cast::<Slot<T>>().as_ref() };
         // SAFETY: a free slot contains its original free successor.
         state
             .free
             .set(unsafe { slot.entry.data.get().assume_init().free });
-        Some(Vacant { slot, context })
+        Some(Vacant { slot })
     }
     pub fn pop_returned(&self) -> Option<T> {
         let state = &self.view.header().state;
         let head = state.domain.returned.pop()?;
         // SAFETY: this domain contains only complete slots of this arena.
-        let slot = unsafe { head.cast::<Slot<T, L>>().as_ref() };
+        let slot = unsafe { head.cast::<Slot<T>>().as_ref() };
         // SAFETY: the detached slot owns its item after every external and account edge ended.
         let value = unsafe { slot.occupied() }.into_inner();
         Empty {
@@ -295,8 +237,8 @@ impl<'d, T, C, L: Layout> Root<'d, T, C, L> {
     }
 }
 
-impl<L: Layout> Node<'_, L, false> {
-    fn free(self, state: &State<L>) {
+impl Empty<'_> {
+    fn free(self, state: &State) {
         use sealed::Chain as _;
         // SAFETY: this affine vacancy retains its exact detached slot.
         unsafe { self.entry.as_ref() }
@@ -305,23 +247,15 @@ impl<L: Layout> Node<'_, L, false> {
     }
 }
 
-impl<T, L: Layout, C: Copy> Drop for Vacant<'_, T, L, C> {
+impl<T> Drop for Vacant<'_, T> {
     fn drop(&mut self) {
         // SAFETY: this typed vacancy originates in the owning item arena.
-        let state = unsafe { self.slot.entry.domain.cast::<State<L>>().as_ref() };
+        let state = unsafe { self.slot.entry.domain.cast::<State>().as_ref() };
         Empty {
             entry: ptr::NonNull::from(self.slot).cast(),
             scope: marker::PhantomData,
         }
         .free(state);
-    }
-}
-
-impl<'d, T, L: Layout, C: Copy> Vacant<'d, T, L, C> {
-    fn publish(self, view: buffer::raw::Projection<'d, '_>) -> Loan<'d, L> {
-        let slot = ManuallyDrop::new(self).slot;
-        // SAFETY: consuming this initialized vacancy transfers its sole external edge.
-        unsafe { Slice::publish(slot, view.into_inner()) }
     }
 }
 
@@ -334,31 +268,16 @@ impl<'d, T: AsMut<[u8]>> Vacant<'d, T> {
         let slot = self.slot;
         // SAFETY: this vacancy exclusively owns the detached slot throughout projection.
         let item = unsafe { (*slot.item.get()).write(item) };
-        let view = match buffer::raw::Limit::new(&resident).try_project(item.as_mut()) {
-            Ok(view) => view,
-            Err(error) => {
-                let item = unsafe { (*slot.item.get()).assume_init_read() };
-                return Err(Rejected::new(item, error));
-            }
-        };
+        let bytes = item.as_mut();
+        let len = bytes.len();
+        if len > resident as usize {
+            let item = unsafe { (*slot.item.get()).assume_init_read() };
+            return Err(Rejected::new(item, view::LengthError::new(len, resident)));
+        }
         slot.entry.resident.set(MaybeUninit::new(resident));
-        Ok(self.publish(view))
-    }
-}
-
-impl<'d, T, C> Vacant<'d, T, (), &'d C> {
-    /// # Safety
-    /// Own this context's completed item with its initialized prefix and exact fixed layout.
-    pub(in crate::buffer) unsafe fn insert_fixed(self, item: T) -> Loan<'d, ()>
-    where
-        C: buffer::raw::Fixed<T>,
-    {
-        // SAFETY: the fixed arena initialized every slot with its admitted resident ceiling.
-        let resident = unsafe { self.slot.entry.capacity() };
-        let limit = buffer::raw::Limit::new(&resident);
-        let item = unsafe { (*self.slot.item.get()).write(item) };
-        let view = unsafe { self.context.project(item, limit) };
-        self.publish(view)
+        forget(self);
+        // SAFETY: consuming this initialized vacancy transfers its sole external edge.
+        Ok(unsafe { Slice::publish(slot, bytes) })
     }
 }
 

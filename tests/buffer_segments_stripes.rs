@@ -105,7 +105,8 @@ fn scoped_receive_backing() {
             region::Seed::scope(&mut backing, |seed, source| {
                 let owner = scope::Owner::new(source, seed);
                 let end = owner.as_ref().len() - 1;
-                let range = owner.view().try_get(1..end).expect("range");
+                let range =
+                    scope::Source::select(owner.view(), &owner.as_ref()[1..end]).expect("range");
                 owner.project(range);
             });
             assert_eq!(backing.as_ref(), expected);

@@ -67,10 +67,6 @@ impl<G: Copy, I: depot::raw::Compact, V> Grants<G, I, V> {
         links::Index::within(index.into_raw() as usize, self.capacity().raw())
     }
 
-    pub fn permit(&mut self, index: I) -> Option<Permit<'_, G, V>> {
-        Some(Permit::at(&self.slots, self.selected(index)?))
-    }
-
     pub fn front(&mut self) -> Option<Head<'_, G, V>> {
         let index = self.slots.entries.state().first()?;
         Some(Head(Permit::at(&self.slots, index)))

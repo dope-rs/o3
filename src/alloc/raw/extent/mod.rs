@@ -1,6 +1,7 @@
+mod empty;
 mod sealed;
 
-pub(crate) use sealed::Empty;
+pub(crate) use empty::Empty;
 
 /// Exact allocation length retained through deallocation.
 /// # Safety

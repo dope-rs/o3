@@ -13,8 +13,8 @@ use o3::buffer::{
     Residency as _, View,
     hold::{Charge, Overflow},
     raw::Input,
-    segments::raw::Data,
-    storage::Shared,
+    segments::raw::{Data, Part},
+    storage::{Shared, range},
     write::consume::{self, Consume as _, scope},
 };
 
@@ -25,7 +25,7 @@ fn validates_at_source() {
         reads: Cell::new(Some(0)),
     };
     let error = View::new(&source).try_get(0..4).err().expect("too long");
-    assert_eq!((error.start(), error.end(), error.len()), (0, 4, 3));
+    assert_eq!(error, range::Error::new(0..4, 3));
     assert_eq!(source.reads.get(), Some(1));
     let plan = View::new(&source).try_get(0..3).expect("full range");
     assert_eq!(source.reads.get(), Some(2));
@@ -38,7 +38,7 @@ fn validates_at_source() {
     assert_eq!(head.as_ptr(), source.bytes.as_ptr());
     assert_eq!(tail.as_slice(), b"c");
     let error = tail.try_get(0..2).err().expect("short tail");
-    assert_eq!((error.start(), error.end(), error.len()), (0, 2, 1));
+    assert_eq!(error, range::Error::new(0..2, 1));
     assert_eq!(head, b"ab");
     assert_eq!(source.reads.get(), Some(2));
     let count = NonZero::<usize>::MIN.saturating_add(2);
@@ -46,9 +46,10 @@ fn validates_at_source() {
         .try_prefix::<2>(usize::MAX, count)
         .err();
     assert_eq!(error, Some(scope::Error::Maximum { count, maximum: 2 }));
+    let len = source.bytes.len();
+    let expected = range::Error::new(4..len, len);
     let error = Input::from(&mut source).try_prefix::<3>(4, count);
-    assert!(matches!(error, Err(scope::Error::Range(e))
-        if (e.start(), e.end(), e.len()) == (4, 3, 3)));
+    assert_eq!(error.err(), Some(scope::Error::Range(expected)));
     assert_eq!(source.reads.get(), Some(3));
     let pointer = source.bytes.as_ptr();
     {
@@ -96,9 +97,9 @@ fn consume_own_prefix() -> Result<(), scope::Error> {
 
     let _prefix = Input::from(&mut source).try_prefix::<6>(0, NonZero::<usize>::MIN)?;
     assert_eq!(source.as_ref(), b"def");
+    let expected = range::Error::new(0..4, 3);
     let error = Input::from(&mut source).try_prefix::<6>(0, count.saturating_add(1));
-    assert!(matches!(error, Err(scope::Error::Range(e))
-        if (e.start(), e.end(), e.len()) == (0, 4, 3)));
+    assert_eq!(error.err(), Some(scope::Error::Range(expected)));
     assert_eq!(source.as_ref(), b"def");
 
     let header = Input::from(&mut source).try_prefix::<6>(count.get(), count)?;
@@ -148,8 +149,7 @@ fn projects_retained() -> Result<(), &'static str> {
         let owner = chain.as_ref().ok_or("front")?;
         assert_eq!(*owner.write_charge(&mut MaybeUninit::uninit()), charge);
         assert_eq!(owner.front().as_ref(), bytes);
-        // SAFETY: the unchanged front above has exactly this length; no sum is retained.
-        unsafe { Data::pop_front::<0>(&mut chain, bytes.len(), []) };
+        Part::next(&mut chain).ok_or("front")?;
     }
     assert!(chain.is_none());
     Ok(())

@@ -138,12 +138,13 @@ fn mapped_prefix_reuses() {
                 let value = Counted(row.source());
                 row.insert(value);
             }
-            assert_eq!(guard.as_slice().as_ptr().cast::<()>(), pointer);
             if partial {
-                assert_eq!(guard.as_slice().len(), 2);
-                assert!(std::ptr::eq(guard.as_slice()[1].0, &counts[2]));
-                assert!(counts.iter().map(Cell::get).eq([Some(0); 4]));
                 let mut values = guard.into_iter();
+                let mapped = values.as_slice();
+                assert_eq!(mapped.as_ptr().cast::<()>(), pointer);
+                assert_eq!(mapped.len(), 2);
+                assert!(std::ptr::eq(mapped[1].0, &counts[2]));
+                assert!(counts.iter().map(Cell::get).eq([Some(0); 4]));
                 let first = values.next().expect("first mapped value");
                 drop(values);
                 assert!(counts.iter().map(Cell::get).eq([0, 0, 1, 0].map(Some)));

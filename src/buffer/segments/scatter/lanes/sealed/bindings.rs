@@ -8,7 +8,7 @@ use crate::{
         },
         write::{self, Sink as _, consume},
     },
-    depot::{self, arena::linked, array, capacity, queue::pool},
+    depot::{self, arena::linked, capacity, queue::pool},
     mem::{credit, slot},
 };
 use std::{borrow::BorrowMut, convert::Infallible, num::NonZero, ops::ControlFlow};
@@ -52,13 +52,6 @@ impl<'a, 'd> Binding<'a, 'd> {
 
     pub fn vacant(&mut self) -> Option<Vacant<'_, 'd>> {
         self.0.vacant().map(Vacant)
-    }
-
-    pub fn try_extend<const N: usize>(
-        &mut self,
-        source: &mut array::IntoIter<Member<'d>, N>,
-    ) -> Result<(), credit::Error> {
-        self.0.borrow_mut().try_extend(source)
     }
 
     pub fn seek(&mut self, offset: u64) -> Option<Spans<'_, 'd>> {

@@ -70,15 +70,9 @@ fn count_preserves_bounds() {
     let max = NonZeroUsize::<1, { usize::MAX }>::new(usize::MAX).expect("full capacity");
     assert_eq!(max.into_count().get(), usize::MAX);
     assert_eq!(Usize::<0>::ZERO.get(), 0);
-    assert_eq!(
-        [0, 7, 8].map(Usize::<7>::new),
-        [Some(Usize::ZERO), Some(Usize::MAX), None]
-    );
-    let limit = Usize::<7>::new(3).expect("prefix limit");
     for value in [0, 2, 3, usize::MAX] {
         let short = U32::<0, 7>::prefix(value, U32::exact::<7>());
         assert_eq!(short.into_usize(), value.min(7));
-        assert_eq!(Usize::prefix(value, limit).get(), value.min(3));
     }
     assert_eq!(U32::<0, 7>::prefix(usize::MAX, U32::exact::<0>()).get(), 0);
     let one = Usize::<1>::ZERO.try_add(1).expect("single capacity");

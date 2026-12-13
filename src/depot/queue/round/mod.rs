@@ -4,10 +4,10 @@ use std::cell::Cell;
 
 use crate::depot::{self, queue::links};
 
-pub mod phase;
 mod sealed;
 pub mod set;
 
+pub(super) use sealed::joins::Join;
 pub use sealed::{
     anchored::{
         Allocation, Anchored, Peek, Pick, Turn,
@@ -15,7 +15,6 @@ pub use sealed::{
         owners::{Lane, Owners},
     },
     heads::Head,
-    joins::Join,
     ranked::{
         Dual, Policy, Priority, Rotation, Table,
         entry::{Entry, Remaining},

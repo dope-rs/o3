@@ -19,7 +19,7 @@ use o3::depot::{
     map::{
         self,
         keyed::{
-            self, Key, linked,
+            self, linked,
             pool::{Owner as _, Pool, fifo::Rows},
         },
     },
@@ -217,14 +217,6 @@ fn seat(index: u32) -> NonZero<u32> {
     NonZero::new(index + 1).expect("seat")
 }
 
-fn fronts<'k>(pool: &Rows<Member<'k, '_>, 3>) -> [Option<&'k str>; 3] {
-    [
-        pool.first::<0>().map(Member::key).copied(),
-        pool.first::<1>().map(Member::key).copied(),
-        pool.first::<2>().map(Member::key).copied(),
-    ]
-}
-
 fn at<'t, 'd>(table: &'t Members<'_, 'd>, index: u32) -> Option<&'t common::Owner<'d>> {
     Some(table.pool().lodged(seat(index))?.occupied()?.get().value())
 }
@@ -279,19 +271,16 @@ fn retains_members() {
         side.plane::<2>().vacant().expect("idle").push_back(());
         ptr::from_ref(member.value())
     };
-    let pool = table.pool();
-    assert_eq!(fronts(pool), [Some("alpha"); 3]);
-    let first = pool.first::<1>().expect("first plane");
-    assert_eq!(ptr::from_ref(first.value()), address);
+    let first = Rows::front::<1, false>(&mut table).expect("first plane");
+    assert_eq!(ptr::from_ref(first.get().value()), address);
     let head = Rows::front::<2, false>(&mut table).expect("head");
     assert_eq!(head.slot(), seat(2));
     {
-        let mut row = table.occupied(alpha).expect("row by key");
+        let mut row = table.find(alpha).expect("row by key");
         let (_, side) = row.split();
         let _ = side.plane::<1>().occupied().expect("linked").unlink();
     }
     let pool = table.pool();
-    assert_eq!(fronts(pool), [Some("alpha"), None, Some("alpha")]);
     assert!(pool.is_empty::<1>() && !pool.is_empty::<2>());
     let member = table.held(seat(2)).expect("physical row").into_inner();
     assert_eq!((*member.key(), member.value().value), ("alpha", 8));
@@ -305,7 +294,6 @@ fn retains_members() {
         let _ = side.plane::<2>().occupied().expect("linked").unlink();
     }
     let pool = table.pool();
-    assert_eq!(fronts(pool), [Some("beta"), None, None]);
     assert!(!pool.is_empty::<0>() && pool.is_empty::<1>() && pool.is_empty::<2>());
     let sibling = Rows::front::<0, false>(&mut table)
         .expect("remaining head")
@@ -323,13 +311,20 @@ fn retains_members() {
             drops: common::Counted(count),
             value: 3,
         };
-        spare.push(key.make(((), owner)));
+        spare
+            .entry(key)
+            .vacant()
+            .expect("new key")
+            .insert(((), owner));
     }
     assert_eq!(ptr::from_ref(at(&table, 2).expect("same row")), address);
-    let mut row = table.occupied(reused).expect("reused key");
+    let mut row = table.find(reused).expect("reused key");
     let plane = row.split().1.plane::<1>().vacant().expect("idle");
     plane.push_back(());
-    assert_eq!(fronts(table.pool()), [Some("beta"), Some("beta"), None]);
+    assert_eq!(
+        Rows::front::<1, false>(&mut table).expect("reused").slot(),
+        seat(2)
+    );
     assert_eq!((beta.get(), gamma.get()), (Some(0), Some(0)));
     drop(table);
     assert_eq!(

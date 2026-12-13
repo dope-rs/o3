@@ -101,10 +101,7 @@ fn retains_free_links() {
         for &index in fill {
             let old = keys[index];
             let vacant = slab::raw::Vacant::at(&mut table, index as u32).expect("free");
-            let selected = vacant.stage(index as u32).commit();
-            assert_eq!(*selected.get(), index as u32);
-            keys[index] = selected.key();
-            drop(selected);
+            keys[index] = vacant.insert(index as u32);
             if remove.is_empty() {
                 assert_eq!(keys[index], old);
             } else {
@@ -157,15 +154,12 @@ fn splits_disjoint_slots() {
             (vacant.try_split(first)).expect("slab key must retain its original slot observation");
 
         let previous = held.get_mut();
-        let mut inserted = vacant.stage(17).commit();
-        assert_eq!(inserted.key().index(), 1);
-        assert!((inserted.key().generation()) == (Generation::MIN));
-        *inserted.get_mut() = 23;
+        let inserted = vacant.insert(17);
+        assert_eq!(inserted.index(), 1);
+        assert_eq!(inserted.generation(), Generation::MIN);
         *previous = 19;
         assert_eq!(held.remove(), 19);
-        let (vacant, value) = inserted.take();
-        let restored = vacant.occupy(value + 1);
-        assert_eq!(restored.remove(), 24);
+        assert_eq!(table.remove(inserted), Some(17));
     });
     assert_eq!(table.len(), o3::depot::capacity::Count::EMPTY);
 }

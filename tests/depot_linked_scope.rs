@@ -18,10 +18,7 @@ fn publishes_selected() {
         arena.vacant().expect("refund").publish(3, &mut second);
         assert_eq!(second.len(), 2);
         assert_eq!(arena.queue(&mut second).pop_front(), Some(2));
-        assert!(arena.queue(&mut second).front_entry().is_some());
-        let mut front = arena.queue(&mut second).front_entry().expect("head");
-        assert_eq!(*front.get_mut(), 3);
-        front.discard();
+        assert_eq!(arena.queue(&mut second).pop_front(), Some(3));
         assert_eq!(arena.queue(&mut second).pop_front(), None);
         assert!(second.is_empty());
         assert_eq!(arena.available(), 2);

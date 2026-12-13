@@ -48,12 +48,6 @@ pub struct Side<'a, R, const N: usize, M = (), const P: usize = 0>(
 );
 
 impl<R, const N: usize, M: Copy, const P: usize> Rows<R, N, M, P> {
-    pub fn first<const Q: usize>(&self) -> Option<&R> {
-        let head = self.nodes.queue::<Q>().head()?;
-        // SAFETY: each membership requires a live primary record until the last unlink.
-        Some(unsafe { &head.state().assume_init_ref().0 })
-    }
-
     pub fn marked(&self) -> Option<M> {
         const { assert!(P > 0 && P < N) };
         let head = self.nodes.queue::<P>().head()?;

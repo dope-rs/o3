@@ -13,7 +13,7 @@ pub use sealed::{
     loan::{Borrow, Loan},
     packed::{Pack, Packed, Place},
     phase::{
-        First, Join, Product,
+        Join, Product,
         sum::{Arm, Empty, Fork, Leaf, Left, Path, Publish, Reserve, Right, Shape, Space, Sum},
     },
     step::{Resume, Step},

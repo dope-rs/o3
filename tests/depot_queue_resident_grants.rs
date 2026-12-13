@@ -1,22 +1,26 @@
-use o3::depot::queue::resident::fifo::Grants;
+use o3::depot::{
+    queue::{
+        links::Index,
+        resident::fifo::{Grants, Permit},
+    },
+    raw::Proof,
+};
 
 #[test]
 fn parks_owned_grants() {
-    let mut queue = Grants::<_, u32, Box<u32>>::try_new(4).expect("four lanes");
+    let lanes = [0, 1, 2, 3].map(|i| Index::try_new(i).expect("lane"));
+    let mut queue = Grants::<_, u32, Box<u32>>::try_new(lanes.len()).expect("four lanes");
     let [first, second, third, last] = [(1, 9), (2, 9), (3, 9), (4, 9)];
     let revised = (1, 10);
-    assert!(queue.permit(4).is_none());
-    for (lane, key) in [(0, first), (1, second), (2, third), (3, last)] {
-        queue
-            .permit(lane)
-            .expect("lane")
+    for (lane, key) in lanes.into_iter().zip([first, second, third, last]) {
+        Permit::from(unsafe { Proof::physical(&mut queue, lane) })
             .claim(key)
             .continue_value()
             .expect("vacant")
             .arm(key);
     }
     for key in [first, revised] {
-        let claim = queue.permit(0).expect("head").claim(key);
+        let claim = Permit::from(unsafe { Proof::physical(&mut queue, lanes[0]) }).claim(key);
         assert_eq!(claim.break_value(), Some(None));
         if key == first {
             assert_eq!(queue.front().expect("unchanged").key(), first);
@@ -28,16 +32,16 @@ fn parks_owned_grants() {
     let grant = queue.front().expect("next");
     assert_eq!(grant.key(), third);
     grant.park(Box::new(23));
-    assert!(queue.permit(2).expect("stale").cancel(last).is_none());
-    let lease = queue
-        .permit(2)
-        .expect("parked")
+    let stale = Permit::from(unsafe { Proof::physical(&mut queue, lanes[2]) });
+    assert!(stale.cancel(last).is_none());
+    let lease = Permit::from(unsafe { Proof::physical(&mut queue, lanes[2]) })
         .cancel(third)
         .expect("sole lease");
     assert_eq!(*lease, 23);
-    assert!(queue.permit(2).expect("idle").cancel(third).is_none());
+    let idle = Permit::from(unsafe { Proof::physical(&mut queue, lanes[2]) });
+    assert!(idle.cancel(third).is_none());
     queue.front().expect("last").park(lease);
-    let claim = queue.permit(3).expect("recipient").claim(last);
+    let claim = Permit::from(unsafe { Proof::physical(&mut queue, lanes[3]) }).claim(last);
     assert_eq!(claim.break_value().flatten().as_deref(), Some(&23));
     let tail = queue.front().expect("revised");
     assert_eq!(tail.key(), revised);

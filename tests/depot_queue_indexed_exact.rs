@@ -4,7 +4,7 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker;
 
 use common::{alloc::system::Tracker, depot::model::Lcg};
-use o3::depot::{map::Entry::Occupied, queue::indexed::fifo, raw::Project};
+use o3::depot::{queue::indexed::fifo, raw::Project};
 
 #[test]
 fn rejects_bounds() {
@@ -45,19 +45,16 @@ fn preserves_order() {
     let mut entry = queue.try_entry(0).expect("admission");
     entry.schedule::<true>((0, 1));
     entry.unlink((0, 2));
-    assert_eq!(queue.len(), 3);
-    assert!(matches!(queue.entry(0), Some(Occupied(row)) if *row.get() == (0, 1)));
+    assert_eq!(queue.pop_front(), Some((0, 1)));
     queue
-        .try_entry(0)
+        .try_entry(1)
         .expect("admission")
-        .schedule::<true>((0, 2));
-    assert_eq!(queue.pop_front(), Some((1, 1)));
+        .schedule::<true>((1, 2));
     assert_eq!(queue.pop_front(), Some((2, 1)));
     assert_eq!(queue.len(), 1);
-    assert!(matches!(queue.entry(0), Some(Occupied(row)) if *row.get() == (0, 2)));
-    let mut entry = queue.try_entry(0).expect("admission");
-    entry.unlink((0, 2));
-    entry.unlink((0, 2));
+    let mut entry = queue.try_entry(1).expect("admission");
+    entry.unlink((1, 2));
+    entry.unlink((1, 2));
     assert!(queue.is_empty());
 }
 
@@ -120,11 +117,6 @@ fn matches_model() {
                 model.retain(|stored| *stored != value);
             }
             _ => assert_eq!(queue.pop_front(), model.pop_front()),
-        }
-        if let Some(&(head, value)) = model.front() {
-            assert!(
-                matches!(queue.entry(head), Some(Occupied(row)) if *row.get() == (head, value))
-            );
         }
         assert_eq!(queue.len(), model.len());
     }

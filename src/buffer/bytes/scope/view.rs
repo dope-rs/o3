@@ -1,6 +1,6 @@
-use std::{marker, num, ops};
+use std::{marker, num};
 
-use crate::buffer::{bytes::scope, storage::range, write::consume};
+use crate::buffer::{bytes::scope, write::consume};
 
 /// A real source borrow carrying its immutable owner's identity.
 #[derive(Clone, Copy)]
@@ -12,11 +12,6 @@ pub struct View<'a, 'id> {
 impl<'a, 'id> View<'a, 'id> {
     pub const fn as_slice(&self) -> &'a [u8] {
         self.bytes
-    }
-
-    pub fn try_get(self, bounds: ops::Range<usize>) -> Result<scope::Range<'id>, range::Error> {
-        range::Error::check(&bounds, self.bytes.len())?;
-        Ok(scope::Range::new(self, bounds))
     }
 
     /// Borrows an exact prefix and binds its remaining range to this same owner.

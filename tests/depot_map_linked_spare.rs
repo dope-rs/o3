@@ -1,121 +1,26 @@
 pub mod common;
 
-use std::{array, collections::HashMap, convert::Infallible, num::NonZero, rc::Rc};
+use std::{array, collections::HashMap, num::NonZero, rc::Rc};
 
 use common::depot::{
-    map::{Id, Record},
+    map::{Id, Record, Select},
     model::Lcg,
 };
 use o3::depot::{
-    self,
     arena::slab::key,
     capacity::Full,
-    index::Initialized,
     map::{
         Entry, Plan,
         keyed::{
-            Cell, Cells, Dense, Fixed, Key, Probe, Slab, Store, linked,
-            pool::{self, Gone, Handled, Live, Lodging, Owner as _, Pool, Room, Split},
+            Cell, Dense, Fixed, Probe, Slab, linked,
+            pool::{self, Handled, Owner as _, Pool},
         },
     },
 };
 
 type Links = Box<[Option<linked::Link>]>;
 
-struct Outside;
-
-const _: () = assert!(size_of::<Outside>() == 0);
-const _: () = assert!(size_of::<linked::Spare<'static, Rows, Links>>() == 2 * size_of::<usize>());
-const _: () = assert!(size_of::<Result<Entry<(), ()>, Outside>>() == 1);
-
 type Peer = Record<u64, 5>;
-
-struct Rows {
-    rows: Vec<Option<Peer>>,
-    sides: Vec<u32>,
-}
-
-impl Split for Rows {
-    type Side<'a> = &'a mut u32;
-
-    fn split(&mut self, slot: Live<Self>) -> (&mut Peer, &mut u32) {
-        let at = slot.slot().get() as usize - 1;
-        let peer = self.rows[at]
-            .as_mut()
-            .expect("a live token names a filled row");
-        (peer, &mut self.sides[at])
-    }
-}
-
-impl Rows {
-    fn row(&self, slot: NonZero<u32>) -> Option<&Option<Peer>> {
-        self.rows.get(slot.get() as usize - 1)
-    }
-}
-
-impl Pool for Rows {
-    type Record = Peer;
-    type Mark = Infallible;
-
-    fn limit(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn fill(room: Room<'_, Self>, record: Peer) {
-        let (owner, slot) = room.into_parts();
-        assert!(
-            owner.rows[slot.get() as usize - 1]
-                .replace(record)
-                .is_none()
-        );
-    }
-
-    fn live(&self, slot: Live<Self>) -> &Peer {
-        self.rows[slot.slot().get() as usize - 1]
-            .as_ref()
-            .expect("a live token names a filled row")
-    }
-
-    fn live_mut(&mut self, slot: Live<Self>) -> &mut Peer {
-        self.rows[slot.slot().get() as usize - 1]
-            .as_mut()
-            .expect("a live token names a filled row")
-    }
-
-    fn take(&mut self, slot: Live<Self>) -> Gone<Self> {
-        Gone {
-            record: self.rows[slot.slot().get() as usize - 1]
-                .take()
-                .expect("a live token names a filled row"),
-            moved: None,
-        }
-    }
-
-    fn seen(&self, slot: NonZero<u32>) -> Lodging {
-        match self.row(slot) {
-            Some(Some(_)) => Lodging::Listed,
-            Some(None) | None => Lodging::Absent,
-        }
-    }
-}
-
-type Place<'a, S> = Entry<pool::Held<'a, linked::Table<Rows, S>>, linked::Spare<'a, Rows, S>>;
-
-impl Rows {
-    fn at<S: Store<Option<linked::Link>>>(
-        table: &mut linked::Table<Self, S>,
-        slot: NonZero<u32>,
-    ) -> Result<Place<'_, S>, Outside> {
-        Ok(match table.pool().row(slot).ok_or(Outside)? {
-            Some(_) => Entry::Occupied(pool::Listed::hold::<(), _>(unsafe {
-                depot::raw::Proof::initialized((table, slot))
-            })),
-            None => Entry::Vacant(linked::Spare::from_room(unsafe {
-                depot::raw::Proof::vacant(table, slot)
-            })),
-        })
-    }
-}
 
 #[test]
 fn dense_spares_track_rows() {
@@ -129,10 +34,7 @@ fn dense_spares_track_rows() {
                 let gone = table.occupied(Id(id)).map(|found| found.into_inner().body);
                 assert_eq!(gone, model.remove(&id));
             }
-            1 => assert_eq!(
-                table.spare().map(|spare| spare.slot().get() as usize),
-                (model.len() < 9).then_some(model.len() + 1)
-            ),
+            1 => assert_eq!(table.spare().is_some(), model.len() < 9),
             _ => match table.entry(Id(id)) {
                 Ok(Entry::Occupied(mut found)) => {
                     assert_eq!(model.insert(id, step), Some(found.get().body));
@@ -154,37 +56,6 @@ fn dense_spares_track_rows() {
 }
 
 #[test]
-fn split_reaches_side() {
-    let pool = Rows {
-        rows: (0..3).map(|_| None).collect(),
-        sides: vec![0; 3],
-    };
-    let mut table = linked::Table::with(pool, Cells::<[Option<linked::Link>; 8]>::new(), [])
-        .expect("the plane exceeds the pool");
-    for (at, id) in [(1u32, 10u64), (3, 30)] {
-        let slot = NonZero::new(at).expect("one-based");
-        let Ok(Entry::Vacant(spare)) = Rows::at(&mut table, slot) else {
-            panic!("vacant");
-        };
-        assert_eq!(spare.push(Id(id).make(id)), slot);
-    }
-    let mut held = table
-        .held(NonZero::new(3).expect("one-based"))
-        .expect("listed");
-    let (peer, side) = held.split();
-    peer.body += 1;
-    *side += 5;
-    let mut found = table.occupied(Id(30)).expect("listed");
-    let (peer, side) = found.split();
-    assert_eq!((peer.body, *side), (31, 5));
-    *side += peer.id as u32;
-    let mut other = table.occupied(Id(10)).expect("listed");
-    let (peer, side) = other.split();
-    assert_eq!((peer.body, *side), (10, 0));
-    assert_eq!(table.pool().sides, [0, 0, 35]);
-}
-
-#[test]
 fn splits_counted_rows() {
     use o3::depot::{map::keyed::pool::fifo, queue::links};
 
@@ -197,7 +68,7 @@ fn splits_counted_rows() {
         let Some(Entry::Vacant(spare)) = Records::at(&mut table, slot) else {
             panic!("vacant");
         };
-        spare.push(Id(id).make(41));
+        spare.entry(Id(id)).vacant().expect("new").insert(41);
     }
     for slot in [other, index] {
         let mut held = table.held(slot.position()).expect("active");
@@ -208,9 +79,8 @@ fn splits_counted_rows() {
         queue.push_back(());
         record.body += 1;
     }
-    assert_eq!(table.pool().first::<1>().expect("listed").body, 42);
     let peek = Records::front::<1, false>(&mut table).expect("listed");
-    assert_eq!(peek.slot(), other.position());
+    assert_eq!((peek.slot(), peek.get().body), (other.position(), 42));
     let first = Records::front::<1, true>(&mut table).expect("first");
     assert_eq!(first.into_inner().id, 9);
     let second = Records::front::<1, true>(&mut table).expect("second");
@@ -234,7 +104,10 @@ fn splits_counted_rows() {
     let Some(Entry::Vacant(spare)) = Records::at(&mut table, index) else {
         panic!("reusable");
     };
-    assert_eq!(spare.push(Id(8).make(0)), key);
+    assert_eq!(
+        spare.entry(Id(8)).vacant().expect("new").insert(0).slot(),
+        key
+    );
 }
 
 #[test]
@@ -250,7 +123,7 @@ fn marks_counted_rows() {
         let Some(Entry::Vacant(spare)) = Records::at(&mut table, slot) else {
             panic!("vacant");
         };
-        let key = spare.push(Id(id).make(41));
+        let key = spare.entry(Id(id)).vacant().expect("new").insert(41).slot();
         let mut held = table.held(key).expect("active");
         Records::vacancy(&mut held).expect("vacant").push_back(id);
         assert!(Records::vacancy(&mut held).is_none());
@@ -278,60 +151,8 @@ fn marks_counted_rows() {
     let Some(Entry::Vacant(spare)) = Records::at(&mut table, index) else {
         panic!("reusable");
     };
-    spare.push(Id(10).make(42));
+    spare.entry(Id(10)).vacant().expect("new").insert(42);
     assert_eq!(table.pool().marked(), None);
-}
-
-#[test]
-fn named_rows_sit_as_told() {
-    let pool = Rows {
-        rows: (0..7).map(|_| None).collect(),
-        sides: Vec::new(),
-    };
-    let mut table = linked::Table::with(pool, Cells::<[Option<linked::Link>; 16]>::new(), [])
-        .expect("the plane exceeds the pool");
-    let mut rng = Lcg::new(53);
-    let mut model: HashMap<u64, (NonZero<u32>, u64)> = HashMap::new();
-    for step in 0..80_000u64 {
-        let id = rng.upper() % 19;
-        let slot = NonZero::new(rng.upper() as u32 % 9 + 1).expect("one-based");
-        let sitter = model
-            .iter()
-            .find(|(_, row)| row.0 == slot)
-            .map(|(id, _)| *id);
-        if rng.upper().is_multiple_of(3) {
-            let gone = table.held(slot).map(|held| held.into_inner().id);
-            assert_eq!(gone, sitter);
-            if let Some(id) = gone {
-                model.remove(&id);
-            }
-        } else {
-            match Rows::at(&mut table, slot) {
-                Err(Outside) => assert!(slot.get() > 7),
-                Ok(Entry::Occupied(held)) => {
-                    assert_eq!((Some(held.get().id), held.slot()), (sitter, slot));
-                }
-                Ok(Entry::Vacant(spare)) => {
-                    assert_eq!((sitter, spare.slot()), (None, slot));
-                    match spare.entry(Id(id)) {
-                        Entry::Occupied(found) => {
-                            let known = model.get(&id).expect("the model holds the same keys");
-                            assert_eq!((found.slot(), found.get().body), *known);
-                        }
-                        Entry::Vacant(place) => {
-                            assert_eq!(place.insert(step).slot(), slot);
-                            assert_eq!(model.insert(id, (slot, step)), None);
-                        }
-                    }
-                }
-            }
-        }
-        for (id, (slot, body)) in &model {
-            assert_eq!(table.get(Id(*id)).map(|peer| peer.body), Some(*body));
-            let held = table.held(*slot).expect("a named row is listed");
-            assert_eq!(held.get().id, *id);
-        }
-    }
 }
 
 type Parking = Slab<Peer, (), { u32::MAX }, false, u8>;
@@ -376,9 +197,6 @@ fn views_by_slot_and_handle() {
         (held.slot(), held.key(), held.get().id),
         (second.0, second.1, 2)
     );
-    let other =
-        unsafe { depot::raw::Proof::<_, Initialized<()>>::initialized((held.pool(), third.0)) };
-    assert_eq!(pool::Live::project(other).id, 3);
     let loose = held.unlink(7);
     assert_eq!((loose.slot(), loose.key()), second);
     let Some(Entry::Vacant((lodger, 7))) = table.pool().lodged(second.0) else {
@@ -393,9 +211,6 @@ fn views_by_slot_and_handle() {
 
     let found = table.occupied(Id(1)).expect("the first key is listed");
     assert_eq!(found.key(), first.1);
-    let other =
-        unsafe { depot::raw::Proof::<_, Initialized<()>>::initialized((found.pool(), third.0)) };
-    assert_eq!(pool::Live::project(other).id, 3);
 
     let mut ours = pool::Sight::exact(&mut table, first.1).expect("the handle is current");
     assert!(ours.evict(first.0).is_none());
@@ -430,9 +245,12 @@ fn views_by_slot_and_handle() {
     let mut dense = linked::Table::<Dense<Peer>, Links>::try_new(Plan::fixed::<4>())
         .expect("four rows are allocated");
     let slot = dense
-        .spare()
-        .expect("an empty pool has room")
-        .push(Id(5).make(50));
+        .entry(Id(5))
+        .expect("room")
+        .vacant()
+        .expect("new")
+        .insert(50)
+        .slot();
     assert!(matches!(
         dense.pool().lodged(slot),
         Some(Entry::Occupied(view)) if (view.get().id, view.get().body) == (5, 50)
@@ -666,15 +484,6 @@ fn dense_rows_drop_once() {
     }
     assert!(table.get(Id(2)).is_none());
 
-    table.clear();
-    assert_eq!((Rc::strong_count(&life), table.pool().rows().len()), (1, 0));
-    for id in 10..13u64 {
-        let Ok(Entry::Vacant(place)) = table.entry(Id(id)) else {
-            panic!("a cleared pool has room");
-        };
-        place.insert(Rc::clone(&life));
-    }
-    assert_eq!(Rc::strong_count(&life), 4);
     drop(table);
     assert_eq!(Rc::strong_count(&life), 1);
 }

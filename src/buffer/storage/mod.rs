@@ -51,7 +51,7 @@ impl buffer::View<'_, Shared<resident::State<'_>>> {
             return Ok(Some(Shared::new()));
         }
         let owner = match &self.source.owner.0 {
-            resident::Kind::Owned(owner) => Some(owner.try_clone()?),
+            resident::Kind::Owned(owner) => Some(buffer::raw::Retain::try_retain(owner)?),
             resident::Kind::Static => None,
             resident::Kind::Slice
             | resident::Kind::Resident(_)

@@ -2,8 +2,7 @@ use std::mem;
 
 use crate::{
     alloc,
-    depot::{self, Bounds, capacity, index::Initialized, queue::pool},
-    mem::credit,
+    depot::{self, Bounds, index::Initialized, queue::pool},
 };
 
 /// Owns a fixed index domain of persistent FIFO lanes.
@@ -21,21 +20,12 @@ impl<T, S, const TRACK: bool> Lanes<T, S, TRACK> {
         })
     }
 
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub const fn len(&self) -> usize {
+    pub(in crate::depot) const fn len(&self) -> usize {
         self.block.count().get()
     }
 
     pub const fn capacity(&self) -> usize {
         self.block.store().capacity().len()
-    }
-
-    pub fn get(&self, index: usize) -> Option<pool::View<'_, T, S, TRACK>> {
-        let slot = self.block.slots().get(index)?;
-        Some(pool::View::new(self.block.store(), slot))
     }
 
     pub fn try_bind_mut(&mut self, index: usize) -> Result<pool::Lane<'_, T, S, TRACK>, Bounds> {
@@ -47,11 +37,6 @@ impl<T, S, const TRACK: bool> Lanes<T, S, TRACK> {
 }
 
 impl<T, S> Lanes<T, S> {
-    /// Checks this exact store without reserving slots.
-    pub fn check(&self, count: capacity::Count) -> Result<(), credit::Error> {
-        self.block.store().check(count)
-    }
-
     pub fn available(&self) -> usize {
         self.block.store().available()
     }

@@ -94,8 +94,9 @@ fn rejects_short_selection() {
         .err()
         .expect("short selection");
         activity.finish().assert_idle();
-        assert!(
-            matches!(cause, hold::Error::Range(e) if (e.start(), e.end(), e.len()) == (0, 2, 1))
+        assert_eq!(
+            cause,
+            hold::Error::Range(storage::range::Error::new(0..2, 1))
         );
         assert_eq!(budget.resident(), 0);
         let copy = Counted::try_copy(

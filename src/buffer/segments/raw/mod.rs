@@ -42,7 +42,7 @@ use lane::{Bound, Live, Occupied, State};
 pub use part::Part;
 use part::{add_charge, charge, charge_key, release_key};
 pub(super) use progress::Progress;
-use progress::{Claim, Detached, Front, Held, Walk, into_inline};
+use progress::{Claim, Detached, Held, Walk};
 
 type Run<'d> = storage::NonEmpty<storage::Shared<resident::State<'d>>>;
 type Frozen<'a, 'd, N> =

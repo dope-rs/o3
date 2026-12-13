@@ -5,10 +5,10 @@ pub(in crate::buffer) use layout::Tally;
 pub use layout::{Layout, fixed::Fixed, width::Width};
 pub use sealed::cursor::{Cursor, fill::Fill, limit::Limit};
 pub use sealed::growing::Growing;
+pub use sealed::repair::{Repair, RepairError};
 pub use sealed::span::{
     Span,
     append::{Append, Field},
-    text::{Draft, Repair, RepairError, Text},
 };
 
 use crate::buffer::{resident, write::consume};

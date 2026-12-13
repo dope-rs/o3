@@ -5,7 +5,7 @@ use crate::{
     buffer::{
         self,
         bytes::bounded::{MAX, Value},
-        pool::{self, owners, state},
+        pool::{self, state},
         resident, storage,
         storage::sealed,
         write::{self, edit},
@@ -123,50 +123,12 @@ unsafe impl<T: Stable> buffer::raw::Target for T {
     }
 }
 
-pub struct Output<B> {
-    target: B,
+pub struct Output<R: Return> {
+    lease: Lease<R, Open>,
+    start: u32,
 }
 
-type Initialized<L = pool::Layout> = pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>;
-
-impl<'a, L> From<&'a mut Initialized<L>> for Output<&'a mut Initialized<L>>
-where
-    owners::Plain<L>: buffer::raw::Backing,
-{
-    fn from(target: &'a mut Initialized<L>) -> Self {
-        Self { target }
-    }
-}
-
-/// Exclusive initialized suffix retained through its output operation.
-impl<L> Output<&mut Initialized<L>>
-where
-    owners::Plain<L>: buffer::raw::Backing,
-{
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn len(&self) -> usize {
-        Exclusive::remaining(self.target)
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: Initialized retains all bytes of this exclusive spare suffix.
-        unsafe { self.target.spare_parts().1.assume_init_mut() }
-    }
-
-    /// # Safety
-    /// The foreign operation must prove `len` fits this unchanged output.
-    pub unsafe fn complete(self, len: NonZero<usize>) {
-        // SAFETY: the foreign operation admitted this exact completion.
-        unsafe { buffer::raw::Target::complete(self.target, len.get()) };
-    }
-}
-
-const _: () = assert!(size_of::<Output<&mut Initialized>>() == size_of::<usize>());
-
-impl<R: Return<Item: buffer::raw::Target>> Output<(Lease<R, Open>, u32)> {
+impl<R: Return<Item: buffer::raw::Target>> Output<R> {
     pub fn try_new(
         lease: Lease<R, Open>,
     ) -> Result<Self, Rejected<Lease<R, Open>, buffer::raw::SizeError>> {
@@ -179,50 +141,50 @@ impl<R: Return<Item: buffer::raw::Target>> Output<(Lease<R, Open>, u32)> {
                 buffer::raw::SizeError::Overflow(error),
             ));
         }
-        Ok(Self { target: (lease, 0) })
+        Ok(Self { lease, start: 0 })
     }
 
     pub fn try_append(&mut self) -> Result<(), Zero> {
-        let item = self.target.0.item();
+        let item = self.lease.item();
         let start = item.as_ref().len();
         if start == buffer::raw::Target::capacity(item) {
             return Err(Zero);
         }
-        self.target.1 = start as u32;
+        self.start = start as u32;
         Ok(())
     }
 
     pub fn truncate(&mut self) {
-        buffer::raw::Target::truncate(self.target.0.item_mut(), self.target.1 as usize);
+        buffer::raw::Target::truncate(self.lease.item_mut(), self.start as usize);
     }
 
     pub fn reset(&mut self) {
-        self.target.1 = 0;
+        self.start = 0;
         self.truncate();
     }
 
     pub fn initialized(&self) -> Value<&[u8]> {
-        Value(self.target.0.item().as_ref())
+        Value(self.lease.item().as_ref())
     }
 
     pub fn suffix(&mut self) -> Value<&mut write::Output> {
         Value(write::Output::from_mut(unsafe {
-            buffer::raw::Target::spare(self.target.0.item_mut())
+            buffer::raw::Target::spare(self.lease.item_mut())
         }))
     }
 
     /// # Safety
     /// Consume the matching terminal receipt for this unchanged suffix initialized through `amount`.
     pub unsafe fn complete(&mut self, amount: NonZero<usize>) {
-        unsafe { buffer::raw::Target::complete(self.target.0.item_mut(), amount.get()) };
+        unsafe { buffer::raw::Target::complete(self.lease.item_mut(), amount.get()) };
     }
 
     pub fn into_lease(self) -> Lease<R, Open> {
-        self.target.0
+        self.lease
     }
 }
 
-impl<'d, R: Return<Item = storage::Owned<resident::Budget<'d>>>> Output<(Lease<R, Open>, u32)> {
+impl<'d, R: Return<Item = storage::Owned<resident::Budget<'d>>>> Output<R> {
     pub fn try_allocate(
         sink: R,
         budget: resident::Budget<'d>,
@@ -230,7 +192,8 @@ impl<'d, R: Return<Item = storage::Owned<resident::Budget<'d>>>> Output<(Lease<R
     ) -> Result<Self, storage::AllocError<credit::Error>> {
         let item = storage::Owned::try_admitted(budget, Some(size.nonzero()))?;
         Ok(Self {
-            target: (Lease::open(sink, item), 0),
+            lease: Lease::open(sink, item),
+            start: 0,
         })
     }
 }

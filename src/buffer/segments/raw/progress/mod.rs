@@ -13,25 +13,17 @@ use std::{mem::take, num::NonZero, ops::ControlFlow, ptr};
 mod claims;
 pub(in crate::buffer::segments::raw) use claims::{Claim, Detached, Held, Walk};
 
-pub(super) struct Front<'a, 'd>(
-    pub(super) &'a mut ranges::Owned<'d>,
-    pub(super) NonZero<usize>,
-);
-
-impl Front<'_, '_> {
-    pub(super) fn pop(self) -> ControlFlow<()> {
-        let Self(owner, len) = self;
-        let next = owner.first + 1;
-        if next == owner.end {
-            return ControlFlow::Break(());
-        }
-        unsafe {
-            owner.start = owner.span(next).0;
-            owner.len = NonZero::new_unchecked(owner.len.get() - len.get());
-        }
-        owner.first = next;
-        ControlFlow::Continue(())
+fn pop_range(owner: &mut ranges::Owned<'_>, len: NonZero<usize>) -> ControlFlow<()> {
+    let next = owner.first + 1;
+    if next == owner.end {
+        return ControlFlow::Break(());
     }
+    unsafe {
+        owner.start = owner.span(next).0;
+        owner.len = NonZero::new_unchecked(owner.len.get() - len.get());
+    }
+    owner.first = next;
+    ControlFlow::Continue(())
 }
 
 struct Row<'a, L> {
@@ -70,25 +62,12 @@ pub(super) struct Head<'a, T, L> {
 }
 
 impl<'d> Head<'_, segments::raw::Run<'d>, ()> {
-    pub(super) unsafe fn pop(
-        self,
-        len: NonZero<usize>,
-    ) -> (ControlFlow<Option<segments::raw::Run<'d>>>, usize) {
+    unsafe fn pop(self, len: NonZero<usize>) -> Option<segments::raw::Run<'d>> {
         let Some(row) = self.row else {
-            let owner = self.member.take();
-            return (
-                ControlFlow::Break(None),
-                buffer::Residency::resident(&owner),
-            );
+            drop(self.member.take());
+            return None;
         };
-        let mut offset = len.get();
-        let (tail, (resident, _)) =
-            unsafe { pop_plain::<true, 0>(row, self.member, &mut offset, []) };
-        let next = match tail {
-            Some(run) => ControlFlow::Break(Some(run)),
-            None => ControlFlow::Continue(()),
-        };
-        (next, resident)
+        unsafe { pop_plain::<true, 0>(row, self.member, &mut len.get(), []).0 }
     }
 
     pub(super) unsafe fn prefix<const N: usize>(
@@ -138,51 +117,33 @@ unsafe fn pop_plain<'a, 'd, const FIRST: bool, const N: usize>(
 }
 
 impl<'d> Head<'_, segments::raw::Part<'d>, NonZero<u32>> {
-    pub(super) unsafe fn pop<const N: usize>(
-        self,
-        len: NonZero<usize>,
-        targets: &mut [&mut Charge; N],
-    ) -> (ControlFlow<Option<segments::raw::Part<'d>>>, usize) {
+    fn pop(self, len: NonZero<usize>) -> Option<segments::raw::Part<'d>> {
         let Self { row, mut member } = self;
         let item = member.get_mut();
         if let segments::raw::Part::Ranges(owner, _) = item
-            && Front(owner, len).pop().is_continue()
+            && pop_range(owner, len).is_continue()
         {
-            if N != 0 && buffer::Residency::resident(owner) != 0 {
-                for target in targets {
-                    segments::raw::add_charge(target, len.get(), 0, 0);
-                }
-            }
             let Some(mut grant) = row else {
-                return (ControlFlow::Break(Some(member.take())), 0);
+                return Some(member.take());
             };
             let row = grant.get_mut();
             row.totals.logical = unsafe { NonZero::new_unchecked(row.totals.logical.get() - 1) };
             row.totals.len = unsafe { NonZero::new_unchecked(row.totals.len.get() - len.get()) };
-            return (ControlFlow::Continue(()), 0);
+            return None;
         }
-        let resident = buffer::Residency::resident(item);
         let Some(mut grant) = row else {
             drop(member.take());
-            return (ControlFlow::Break(None), resident);
+            return None;
         };
+        let resident = buffer::Residency::resident(item);
         let nodes = member.0;
         let next = grant.retire(&member, len.get(), resident);
         drop(member.take());
-        match next {
-            ControlFlow::Break(tail) => (
-                ControlFlow::Break(Some(Claim(nodes, tail).take())),
-                resident,
-            ),
-            ControlFlow::Continue(_) => (ControlFlow::Continue(()), resident),
-        }
+        next.break_value().map(|tail| Claim(nodes, tail).take())
     }
 }
 
-pub(super) fn into_inline<'d, R: Copy>(
-    part: segments::raw::Part<'d>,
-    ranges: R,
-) -> super::Data<'d, (), R> {
+fn into_inline<'d, R: Copy>(part: segments::raw::Part<'d>, ranges: R) -> super::Data<'d, (), R> {
     match part {
         segments::raw::Part::Contiguous(owner) => super::Data::from(owner),
         segments::raw::Part::Ranges(owner, ()) => super::Data {
@@ -278,7 +239,7 @@ impl Progress {
                             ControlFlow::Continue(None) => return Ok(ControlFlow::Continue(())),
                             ControlFlow::Continue(Some(len)) => len,
                         };
-                        if let ControlFlow::Break(Some(run)) = unsafe { head.pop(len) }.0 {
+                        if let Some(run) = unsafe { head.pop(len) } {
                             unsafe {
                                 Held::replace(ptr::read(&held.root), super::Data::from(run), value)
                             };
@@ -324,8 +285,7 @@ impl Progress {
                             ControlFlow::Continue(None) => return Ok(ControlFlow::Continue(())),
                             ControlFlow::Continue(Some(len)) => len,
                         };
-                        if let ControlFlow::Break(Some(part)) = unsafe { head.pop(len, &mut []) }.0
-                        {
+                        if let Some(part) = head.pop(len) {
                             let tail = into_inline(part, *ranges);
                             unsafe { Held::replace(ptr::read(&held.root), tail, value) };
                             break (offset, output);
@@ -375,7 +335,7 @@ impl Progress {
                             ControlFlow::Break(()) => break 'done output,
                             ControlFlow::Continue(None) => return Ok(ControlFlow::Continue(())),
                             ControlFlow::Continue(Some(len)) => {
-                                let _ = Front(owner, len).pop();
+                                let _ = pop_range(owner, len);
                             }
                         }
                     }

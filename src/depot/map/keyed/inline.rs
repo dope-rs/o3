@@ -7,7 +7,7 @@ use crate::{
     depot::map::{
         Entry, Plan,
         keyed::{
-            Cell, Cells, Fixed, HasSlot, Key, Probe, Store, Uneven,
+            Cell, Cells, HasSlot, Key, Probe, Store,
             sealed::cells::{At, Spot},
         },
     },
@@ -65,10 +65,6 @@ const _: () = {
             == size_of::<u32>() + size_of::<[Option<u32>; 4]>()
     );
     assert!(
-        size_of::<Table<u32, &mut [Option<u32>]>>()
-            == size_of::<&mut [Option<u32>]>() + size_of::<usize>()
-    );
-    assert!(
         size_of::<Table<u32, Box<[Option<u32>]>>>()
             == size_of::<Box<[Option<u32>]>>() + size_of::<u64>()
     );
@@ -109,17 +105,6 @@ impl<V: Cell> Table<V, Box<[Option<V>]>> {
     }
 }
 
-impl<V: Cell, const ITEMS: usize> Table<V, Fixed<Option<V>, ITEMS, true>> {
-    pub fn try_fixed() -> Result<Self, alloc::Error> {
-        Ok(from_cells(
-            Cells {
-                rows: Fixed::try_new()?,
-            },
-            (),
-        ))
-    }
-}
-
 impl<V: Cell, const N: usize> Table<V, [Option<V>; N]> {
     pub const fn new() -> Self {
         from_cells(Cells::new(), ())
@@ -129,12 +114,6 @@ impl<V: Cell, const N: usize> Table<V, [Option<V>; N]> {
 impl<V: Cell, const N: usize> Default for Table<V, [Option<V>; N]> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl<'s, V: Cell> Table<V, &'s mut [Option<V>]> {
-    pub fn over(rows: &'s mut [Option<V>]) -> Result<Self, Uneven> {
-        Ok(from_cells(Cells::over(rows)?, ()))
     }
 }
 
@@ -181,10 +160,6 @@ impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
             held: self.cells.wide().by_slot(slot)?,
             len: &mut self.len,
         })
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.cells.values()
     }
 
     pub fn clear(&mut self) {

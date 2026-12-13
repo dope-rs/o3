@@ -72,6 +72,6 @@ impl<V, const LANES: usize> Owned<V, LANES> for Ledger<V, LANES> {
     fn pop_front(&mut self, lane: Index<LANES>, owner: u64) -> Option<V> {
         let front = self.front(lane).map(ptr::from_ref)?;
         assert_eq!(self.get(owner, lane).map(ptr::from_ref), Some(front));
-        self.bind_front(lane).map(group::Front::remove)
+        Some(self.bind_front(lane)?.unlink().remove())
     }
 }

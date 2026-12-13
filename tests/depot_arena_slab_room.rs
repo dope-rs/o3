@@ -114,16 +114,8 @@ fn parked_phase_round_trip() {
     let value = Rc::new(1);
     let mut store = Marked::try_new(Count::new(2)).expect("two slots");
     assert!(store.lodged(0).is_none());
-    assert!(Lodged::at(&mut store, 0).is_none());
     let index = fill(&mut store, &value);
-
-    let Some(Lodged::Occupied(occupied)) = Lodged::at(&mut store, index.raw()) else {
-        panic!("occupied after insert");
-    };
-    let mut parked = occupied.park(3);
-    assert!(Rc::ptr_eq(parked.get(), &value));
-    *parked.get_mut() = value.clone();
-    drop(parked);
+    drop(Occupied::from_live(proven(&mut store, index)).park(3));
     assert!(matches!(
         store.lodged(index.raw()),
         Some(Lodged::Parked(found, 3)) if Rc::ptr_eq(found, &value)
@@ -131,11 +123,7 @@ fn parked_phase_round_trip() {
     assert_eq!(store.len(), Count::new(1));
     assert_ne!(store.next(), Some(index));
 
-    let Some(Lodged::Parked(mut parked, 3)) = Lodged::at(&mut store, index.raw()) else {
-        panic!("parked with its mark");
-    };
-    parked.set(5);
-    drop(parked);
+    Parked::from_live(proven(&mut store, index)).set(5);
     assert!(matches!(
         store.lodged(index.raw()),
         Some(Lodged::Parked(_, 5))
@@ -143,15 +131,7 @@ fn parked_phase_round_trip() {
 
     let listed = Parked::from_live(proven(&mut store, index)).list();
     assert!(Rc::ptr_eq(listed.get(), &value));
-    drop(listed);
-    assert!(matches!(
-        store.lodged(index.raw()),
-        Some(Lodged::Occupied(_))
-    ));
-
-    Occupied::from_live(proven(&mut store, index))
-        .park(9)
-        .discard();
+    listed.discard();
     assert_eq!(Rc::strong_count(&value), 1);
     assert!(store.lodged(index.raw()).is_none());
     assert_eq!(store.next(), Some(index));
@@ -168,21 +148,12 @@ fn parked_values_are_owned() {
     for (index, mark) in [(first, 1), (second, 2)] {
         Occupied::from_live(proven(&mut store, index)).park(mark);
     }
-    let gone = Parked::from_live(proven(&mut store, second)).remove();
-    assert!(Rc::ptr_eq(&gone, &value));
-    drop(gone);
-    assert_eq!(Rc::strong_count(&value), 3);
-    *Parked::from_live(proven(&mut store, first)).into_mut() = Rc::new(4);
-    assert_eq!(Rc::strong_count(&value), 2);
-    assert!(matches!(
-        store.lodged(first.raw()),
-        Some(Lodged::Parked(found, 1)) if **found == 4
-    ));
+    assert_eq!(Rc::strong_count(&value), 4);
     assert!(matches!(
         store.lodged(third.raw()),
         Some(Lodged::Occupied(_))
     ));
-    assert_eq!(store.len(), Count::new(2));
+    assert_eq!(store.len(), Count::new(3));
     drop(store);
     assert_eq!(Rc::strong_count(&value), 1);
 }
@@ -205,14 +176,13 @@ fn unmarked_never_parks() {
     ));
 
     let loan = store.value_at(index.raw()).expect("first published value");
-    let mut last = Vacant::try_reserve(&store).expect("last free slot");
+    let last = Vacant::try_reserve(&store).expect("last free slot");
     let tail = last.index();
     assert!(store.lodged(tail.raw()).is_none());
     assert_eq!(Vacant::try_reserve(&store).err(), Some(Full));
     assert!(Rc::ptr_eq(loan, &value));
 
-    last.uninit().write(later.clone());
-    let last_key = Vacant::publish(unsafe { depot::raw::Proof::initialized(last) });
+    let last_key = last.insert(later.clone());
     assert_eq!(last_key.index(), tail.raw());
     assert!(Rc::ptr_eq(loan, &value));
     assert!(matches!(
@@ -223,7 +193,6 @@ fn unmarked_never_parks() {
     assert!(store.remove(key).is_some());
     assert_eq!(store.remaining(), Count::new(1));
     assert!(store.lodged(index.raw()).is_none());
-    assert!(Lodged::at(&mut store, index.raw()).is_none());
 
     assert!(store.remove(last_key).is_some());
     assert_eq!(Vacant::try_reserve(&store).err(), Some(NoIdentity));

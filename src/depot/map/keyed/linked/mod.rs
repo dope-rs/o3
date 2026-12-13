@@ -16,8 +16,8 @@ use crate::{
     depot::map::{
         Entry,
         keyed::{
-            Cell, Cells, Dense, Homes, Probe, Sealed, Store, Uneven,
-            pool::{Allot, Cut, Evict, Held, Listed, Live, Owner, Park, Planned, Pool, Steady},
+            Cell, Cells, Homes, Probe, Sealed, Store,
+            pool::{Allot, Cut, Held, Listed, Live, Owner, Park, Planned, Pool, Steady},
             sealed::cells::{Test, walk},
         },
     },
@@ -184,11 +184,6 @@ where
     }
 }
 
-impl<P: Pool, S: Store<Option<Link>>, const M: usize> Evict for Table<P, S, (), M> where
-    P::Record: Cell + Homes<M>
-{
-}
-
 impl<P: Pool, S: Store<Option<Link>>, const M: usize> Cut for Table<P, S, (), M>
 where
     P::Record: Cell + Homes<M>,
@@ -210,34 +205,6 @@ where
     fn shed(&mut self, slot: Live<P>) {
         let (pool, rows) = self.rows();
         rows.shed(pool, slot.slot());
-    }
-}
-
-impl<P: Pool, S: Store<Option<Link>>, const M: usize> Table<P, S, (), M>
-where
-    P::Record: Cell + Homes<M>,
-{
-    pub fn with(pool: P, first: Cells<S>, rest: [Cells<S>; M]) -> Result<Self, Uneven> {
-        let limit = pool.limit();
-        if first.count() <= limit || rest.iter().any(|cells| cells.count() <= limit) {
-            return Err(Uneven);
-        }
-        Ok(Self {
-            pool,
-            first,
-            rest,
-            brand: PhantomData,
-        })
-    }
-}
-
-impl<T, S: Store<Option<Link>>, const M: usize> Table<Dense<T>, S, (), M> {
-    pub fn clear(&mut self) {
-        self.pool.clear();
-        self.first.clear();
-        for cells in &mut self.rest {
-            cells.clear();
-        }
     }
 }
 
@@ -277,18 +244,6 @@ impl<P: Steady, S: Store<Option<Link>>, B: region::Sealed, const M: usize> Table
 where
     P::Record: Cell + Homes<M>,
 {
-    pub fn seated(&mut self, seat: &Seat<B>) -> &mut P::Record {
-        self.pool.live_mut(Live::new(seat.slot))
-    }
-
-    pub fn seats(&mut self, seat: &Seat<B>) -> u32 {
-        let (pool, mut rows) = self.rows();
-        let listed = Listed::new(seat.slot);
-        rows.locate(pool.live(listed.live()), &listed)
-            .as_ref()
-            .seats
-    }
-
     pub fn leave(&mut self, seat: Seat<B>) -> Option<P::Record> {
         let (pool, mut rows) = self.rows();
         let listed = Listed::new(seat.slot);
@@ -302,6 +257,18 @@ where
         first.close();
         rows.cut_rest(record, &listed);
         Some(rows.settle(pool, seat.slot))
+    }
+}
+
+impl<P: Steady, S: Store<Option<Link>>, const M: usize> Held<'_, Table<P, S, (), M>>
+where
+    P::Record: Cell + Homes<M>,
+{
+    pub fn evict(&mut self, slot: NonZero<u32>) -> Option<P::Record> {
+        if slot == self.slot {
+            return None;
+        }
+        Some(self.owner.held(slot)?.into_inner())
     }
 }
 

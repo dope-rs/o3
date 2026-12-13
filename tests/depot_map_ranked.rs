@@ -77,7 +77,7 @@ fn ranked_matches_model() {
     for _ in 0..cases.limit(80_000) {
         let key = (rng.next() % 40) as u32;
         let rank = rng.next() % 64;
-        match rng.next() % 8 {
+        match rng.next() % 7 {
             0 | 1 => match table.entry(hashed(key)) {
                 Ok(Entry::Occupied(found)) => {
                     assert_eq!(model.ranks.get(&key), Some(found.get().rank()));
@@ -112,29 +112,18 @@ fn ranked_matches_model() {
             }
             4 => {
                 let slot = model.slots.get(&key).copied();
-                if let Some(mut held) = slot.and_then(|slot| table.held(slot)) {
-                    assert_eq!(*held.get().key(), key);
-                    held.set(rank);
-                    model.remove(key);
-                    model.insert(key, rank);
-                    model.slots.insert(key, held.slot());
-                }
-            }
-            5 => {
-                let slot = model.slots.get(&key).copied();
                 let gone = slot.and_then(|slot| table.held(slot)).map(Held::into_inner);
                 assert_eq!(gone.map(|node| *node.rank()), model.remove(key));
             }
-            6 => {
-                let least = model.least();
+            5 => {
                 if !model.ranks.contains_key(&key)
                     && let Some(top) = table.peek_mut()
                 {
-                    let slot = top.slot();
                     let node = hashed(key).make((rank, Rc::new(key)));
                     let (old, was, value) = top.replace(node).into_parts();
                     assert_eq!(*value, old);
-                    assert_eq!(Some(was), least);
+                    assert_eq!(Some(was), model.least());
+                    let slot = model.slots[&old];
                     assert_eq!(model.remove(old), Some(was));
                     model.insert(key, rank);
                     model.slots.insert(key, slot);

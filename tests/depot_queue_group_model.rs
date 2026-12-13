@@ -77,7 +77,7 @@ fn models_root_changes() {
                 let expected = model[index].pop_front();
                 let (taken, counts) = Tracker::activity(|| match expected {
                     Some((owner, _)) => ledger.pop_front(lane, owner),
-                    None => ledger.bind_front(lane).map(group::Front::remove),
+                    None => ledger.bind_front(lane).map(|front| *front.get()),
                 });
                 assert_eq!(taken, expected.map(|entry| entry.1));
                 counts.assert_idle();

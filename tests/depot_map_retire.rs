@@ -117,8 +117,8 @@ fn resident_keeps_records() {
         (removed, kept)
     });
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1), Some(1), Some(0)]);
-    assert!(table.get(stale).is_none());
-    assert!(table.get(removed).is_none());
+    assert!(table.id(stale).is_none());
+    assert!(table.id(removed).is_none());
     assert_eq!(table.available(), 0);
     assert!(matches!(table.entry(first), Err(Full)));
     let owner = table

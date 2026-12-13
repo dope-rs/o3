@@ -1,12 +1,14 @@
-use core::{num::NonZero, ops::Range, ptr};
+use core::{num::NonZero, ops::Range, ptr, str};
 
-use crate::buffer::pool::{self, owners, packed, sealed::span::text};
+use crate::buffer::pool::{self, owners, packed};
 
 const JOINED: u32 = 1 << 31;
 const MARKS: usize = 2 * size_of::<[u32; 2]>();
 
 pub struct Cursor<const N: usize> {
-    draft: pool::Draft<N>,
+    span: pool::Span,
+    start: u32,
+    end: u32,
     read: usize,
     written: usize,
 }
@@ -53,20 +55,34 @@ pub struct Records<const N: usize>(pool::Span<owners::Plain, pool::Owned, pool::
 
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct Text<const N: usize>(pool::Text<N>);
+pub struct Text<const N: usize>(Records<N>);
 
 impl<const N: usize> Cursor<N> {
     pub fn new(owner: packed::Records<pool::Span, N>) -> Self {
         const { assert!(N >= MARKS) };
         Self {
-            draft: unsafe { pool::Draft::admitted(owner.0) },
+            span: owner.0,
+            start: 0,
+            end: N as u32,
             read: 0,
             written: 0,
         }
     }
 
+    fn bytes(&self) -> &[u8] {
+        unsafe { self.span.as_slice().get_unchecked(self.end as usize..) }
+    }
+
+    fn tail(&mut self) -> &mut [u8] {
+        unsafe {
+            self.span
+                .as_mut_slice()
+                .get_unchecked_mut(self.end as usize..)
+        }
+    }
+
     pub fn field(&mut self) -> Result<Option<Field<'_, N>>, Error> {
-        let bytes = self.draft.bytes();
+        let bytes = self.bytes();
         let mut cursor = packed::Iter::<0>(unsafe { bytes.get_unchecked(self.read..) });
         let Some(record) = cursor.next() else {
             return Ok(None);
@@ -84,21 +100,28 @@ impl<const N: usize> Cursor<N> {
         }))
     }
 
-    pub fn finish(self) -> Records<N> {
-        Records(self.draft.into_bytes(self.written))
+    pub fn finish(mut self) -> Records<N> {
+        self.span.len = self.end + self.written as u32;
+        Records(self.span.freeze())
     }
 
-    pub fn freeze(self) -> Text<N> {
-        Text(self.draft.freeze(self.written))
+    pub fn freeze(mut self) -> Text<N> {
+        let marks = self.span.as_mut_slice().as_mut_ptr().cast::<[u32; 2]>();
+        unsafe { marks.write_unaligned([self.start, self.end]) };
+        Text(self.finish())
     }
 }
 
 impl<'a, const N: usize> Field<'a, N> {
     pub fn parts<const M: usize>(&mut self) -> (&mut [u8; M], &[u8], &[u8]) {
         const { assert!(M <= N - MARKS) };
-        let (prefix, bytes) = self.fold.draft.parts();
         let value = self.origin + self.head;
         unsafe {
+            let (prefix, bytes) = self
+                .fold
+                .span
+                .as_mut_slice()
+                .split_at_mut_unchecked(self.fold.end as usize);
             (
                 &mut *prefix.as_mut_ptr().add(MARKS).cast(),
                 bytes.get_unchecked(self.origin + packed::LEN..value),
@@ -108,12 +131,12 @@ impl<'a, const N: usize> Field<'a, N> {
     }
 
     pub fn start(&self) -> usize {
-        self.fold.draft.offset() + self.fold.written + self.head
+        self.fold.end as usize + self.fold.written + self.head
     }
 
     fn compact(&mut self, len: usize) {
         if self.origin != self.fold.written {
-            let data = self.fold.draft.parts().1.as_mut_ptr();
+            let data = self.fold.tail().as_mut_ptr();
             unsafe { ptr::copy(data.add(self.origin), data.add(self.fold.written), len) };
         }
     }
@@ -136,16 +159,19 @@ impl<'a, const N: usize> Field<'a, N> {
     ) -> Result<(), pool::RepairError> {
         self.compact(self.head);
         let fold = self.fold;
-        let (text, before) = fold.draft.repair::<ESCAPE>(
-            self.origin + self.head..fold.read,
-            fold.written + self.head,
-            decode,
-        )?;
-        let word = before.as_mut_ptr().cast::<u32>();
+        let source = self.origin + self.head..fold.read;
+        let written = fold.written;
+        let bytes = fold.tail();
+        let text =
+            pool::Repair::try_new(bytes, source, written + self.head)?.decode::<ESCAPE>(decode);
+        let word = bytes.as_mut_ptr().cast::<u32>();
         unsafe {
-            word.byte_add(fold.written + 4)
+            word.byte_add(written + 4)
                 .write_unaligned(text.len() as u32)
         };
+        let base = fold.end;
+        fold.start = base + text.start as u32;
+        fold.end = base + text.end as u32;
         fold.read -= text.end;
         fold.written = 0;
         Ok(())
@@ -164,7 +190,12 @@ impl<'a, const N: usize> Field<'a, N> {
         if start == u32::MAX as usize {
             return Err(Error::Offset);
         }
-        let marks = self.fold.draft.parts().0.as_mut_ptr().cast::<[u32; 2]>();
+        let marks = self
+            .fold
+            .span
+            .as_mut_slice()
+            .as_mut_ptr()
+            .cast::<[u32; 2]>();
         unsafe {
             marks
                 .add(index)
@@ -187,7 +218,8 @@ impl<'a, const N: usize> Edit<'a, N> {
     fn window(&mut self) -> &mut [u8] {
         let start = self.start();
         let fold = &mut self.0.fold;
-        unsafe { fold.draft.parts().1.get_unchecked_mut(start..fold.read) }
+        let end = fold.read;
+        unsafe { fold.tail().get_unchecked_mut(start..end) }
     }
 
     pub fn parts(&mut self) -> (&mut [u8], Range<usize>) {
@@ -215,7 +247,7 @@ impl<'a, const N: usize> Edit<'a, N> {
         }
         let name = (self.0.head - packed::LEN) as u32 | tag;
         let fold = &mut *self.0.fold;
-        let data = fold.draft.parts().1.as_mut_ptr();
+        let data = fold.tail().as_mut_ptr();
         unsafe {
             data.add(fold.written)
                 .cast::<[u32; 2]>()
@@ -229,7 +261,7 @@ impl<'a, const N: usize> Chain<'a, N> {
     pub fn source(&self) -> &[u8] {
         let fold = &self.edit.0.fold;
         let offset = self.edit.start() + self.input;
-        unsafe { fold.draft.bytes().get_unchecked(offset..fold.read) }
+        unsafe { fold.bytes().get_unchecked(offset..fold.read) }
     }
 
     pub fn part(self, input: NonZero<usize>, len: usize) -> Result<Part<'a, N>, Error> {
@@ -306,11 +338,11 @@ impl<const N: usize> Tail<'_, N> {
 
 impl<const N: usize> Text<N> {
     pub fn records(&self) -> &Records<N> {
-        unsafe { &*ptr::from_ref(self.0.owner()).cast() }
+        &self.0
     }
 
     pub fn as_str(&self) -> Option<&str> {
-        self.0.as_str()
+        unsafe { Some(str::from_utf8_unchecked(self.0.present::<true>()?)) }
     }
 }
 
@@ -320,12 +352,21 @@ impl<const N: usize> Records<N> {
         unsafe { &*self.0.as_slice().as_ptr().add(MARKS).cast() }
     }
 
+    fn marked<const FIRST: bool>(&self) -> (bool, &[u8]) {
+        let bytes = self.0.as_slice();
+        let marks = bytes.as_ptr().cast::<[u32; 2]>();
+        let [start, end] = unsafe { marks.add(usize::from(!FIRST)).read_unaligned() };
+        let value = unsafe { bytes.get_unchecked(start as usize..end as usize) };
+        (start != 0, value)
+    }
+
     pub fn present<const FIRST: bool>(&self) -> Option<&[u8]> {
-        unsafe { text::present::<FIRST>(&self.0) }
+        let (present, value) = self.marked::<FIRST>();
+        present.then_some(value)
     }
 
     pub fn second(&self) -> &[u8] {
-        unsafe { text::marked::<false>(&self.0).1 }
+        self.marked::<false>().1
     }
 
     pub fn entries(owner: Option<&Self>) -> Iter<'_> {
@@ -394,4 +435,5 @@ const _: () = {
     assert!(size_of::<Records<16>>() == size_of::<pool::Span>());
     assert!(size_of::<Option<Records<16>>>() == size_of::<pool::Span>());
     assert!(size_of::<Text<16>>() == size_of::<pool::Span>());
+    assert!(size_of::<Option<Text<16>>>() == size_of::<pool::Span>());
 };

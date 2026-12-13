@@ -101,14 +101,6 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
         // SAFETY: the consumed live entry owns the unpinned value and its retirement.
         unsafe { member.take() }
     }
-
-    /// # Safety
-    /// Destruction or transfer is complete and no value or pin loan remains.
-    pub(in crate::depot::arena::slab) unsafe fn release(self) {
-        unsafe {
-            slab::raw::Retirement::new(&slab::raw::Position::recover(self)).recycle::<true>()
-        };
-    }
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
@@ -139,20 +131,6 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, const OWNED: bool>
         tag: marker::PhantomData<fn() -> Tag>,
     ) -> slab::raw::Occupied<'a, T, Tag, MAX, M, N, ROOT, OWNED> {
         slab::raw::Occupied { entry: self, tag }
-    }
-}
-
-impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
-    Written<Entry<'a, T, MAX, M, N, S, false, false>>
-{
-    pub(in crate::depot::arena::slab) fn publish_key<Tag>(
-        self,
-    ) -> (
-        key::Handle<Tag, MAX>,
-        Entry<'a, T, MAX, M, N, S, true, false>,
-    ) {
-        let key = key::Handle::new(self.0.index().raw(), self.0.generation());
-        (key, self.publish())
     }
 }
 

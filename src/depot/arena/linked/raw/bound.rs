@@ -15,6 +15,13 @@ impl<'a, T, Tag, const TRACK: bool> Bound<'a, T, Tag, TRACK> {
     pub unsafe fn new(state: &'a mut fifo::Fifo<Tag>, store: &'a linked::raw::Store<T>) -> Self {
         Self { store, state }
     }
+
+    pub fn pop_front(&mut self) -> Option<T> {
+        let index = self.state.links.head()?;
+        let front =
+            unsafe { depot::raw::Front::<_, TRACK, _, _>::new(self.store, self.state, index) };
+        Some(front.pop())
+    }
 }
 
 impl<T, Tag, const TRACK: bool> linked::Sealed<T> for Bound<'_, T, Tag, TRACK> {}
@@ -24,24 +31,6 @@ impl<T, Tag, const TRACK: bool> linked::Source<T> for Bound<'_, T, Tag, TRACK> {
 
     fn store(&self) -> &linked::raw::Store<T> {
         self.store
-    }
-}
-
-impl<T, Tag, const TRACK: bool> Bound<'_, T, Tag, TRACK> {
-    pub fn pop_front(&mut self) -> Option<T> {
-        let index = self.state.links.head()?;
-        let front =
-            unsafe { depot::raw::Front::<_, TRACK, _, _>::new(self.store, self.state, index) };
-        Some(front.pop())
-    }
-}
-
-impl<'a, T, Tag> Bound<'a, T, Tag> {
-    pub fn front_entry(
-        self,
-    ) -> Option<depot::raw::Front<'a, 'a, T, true, fifo::Fifo<Tag>, linked::raw::Index<Tag>>> {
-        let index = self.state.links.head()?;
-        Some(unsafe { depot::raw::Front::new(self.store, self.state, index) })
     }
 }
 

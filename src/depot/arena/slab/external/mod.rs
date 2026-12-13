@@ -107,9 +107,7 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
             .read();
         (stamp.generation == key.generation()).then_some(&stamp.value)
     }
-}
 
-impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PARTITIONS> {
     /// Validates an identity once and retains exclusive access to its live slot.
     pub fn try_occupied(
         &'a mut self,
@@ -119,15 +117,6 @@ impl<'a, T, G: num::Step, Tag, const PARTITIONS: usize> Exclusive<T, G, Tag, PAR
         let seen = slab::raw::Position::try_at(&self.core, key.index());
         let live = slab::raw::Position::stamped(key, seen)?;
         Ok(Occupied(slab::raw::Occupied::new(live)))
-    }
-
-    /// Borrows the current occupied owner at one physical position.
-    pub fn occupied_at(
-        &'a mut self,
-        index: u32,
-    ) -> Option<Occupied<'a, T, G, Tag, entries::Exclusive<true>, PARTITIONS>> {
-        let live = slab::raw::Position::try_at(&self.core, index).ok()?;
-        Some(Occupied(slab::raw::Occupied::new(live)))
     }
 }
 

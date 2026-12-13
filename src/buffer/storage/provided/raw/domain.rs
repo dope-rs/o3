@@ -137,6 +137,13 @@ impl<L: provided::raw::Layout> Entry<L> {
         // SAFETY: terminal or last-edge ownership retains the original initialized budget and capacity.
         unsafe { self.payer().release(self.capacity() as usize) };
     }
+
+    pub(in crate::buffer::storage::provided) unsafe fn refund_live(&self) {
+        if !mem::raw::Edge::is_empty(self) {
+            // SAFETY: the terminal owns the remaining debit, including forgotten account edges.
+            unsafe { self.refund() };
+        }
+    }
 }
 
 // SAFETY: an Entry's count is embedded for the entire same-owner scope.

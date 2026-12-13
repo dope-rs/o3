@@ -133,12 +133,6 @@ impl<K: crate::depot::raw::Address, P, R, C: alloc::raw::Extent, const INDEXED: 
 {
     /// # Safety
     /// Key belongs to this block's admitted, initialized resident plane.
-    pub unsafe fn resident(&self, key: K) -> &R {
-        unsafe { self.values().get_unchecked(key.index()) }
-    }
-
-    /// # Safety
-    /// Key belongs to this block's admitted, initialized resident plane.
     pub unsafe fn resident_mut(&mut self, key: K) -> &mut R {
         unsafe { self.values_mut().get_unchecked_mut(key.index()) }
     }

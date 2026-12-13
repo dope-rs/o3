@@ -68,7 +68,7 @@ fn destinations_are_exact() {
 #[test]
 fn due_owns_row() {
     use o3::depot::{
-        heap::keyed::raw::Table,
+        heap::keyed::Table,
         queue::{indexed::lanes::entry, links},
         raw::{Address, Proof},
     };
@@ -79,8 +79,7 @@ fn due_owns_row() {
         let key = Id::try_new(index, 7).expect("key");
         let slot = rows.try_vacant(key).expect("vacant");
         slot.insert(index as u8).move_to_back(Index::at::<0>());
-        let map::Entry::Vacant(entry) = (unsafe { Table::entry(Proof::physical(&mut heap, key)) })
-        else {
+        let Ok(map::Entry::Vacant(entry)) = heap.try_entry(key) else {
             panic!("vacant")
         };
         entry.insert(3);
