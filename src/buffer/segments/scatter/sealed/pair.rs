@@ -2,7 +2,6 @@ use std::num::NonZero;
 
 use crate::buffer::segments::scatter::sealed::{Bound, MAX, Overflow};
 use crate::{
-    alloc,
     buffer::{
         self,
         segments::{self, scatter},
@@ -18,18 +17,6 @@ pub struct Pair<'a, C> {
 }
 
 const _: () = assert!(size_of::<Pair<'static, &'static [u8]>>() == 4 * size_of::<usize>());
-
-impl<'a, C: buffer::raw::Scatter<'a>> Pair<'a, C> {
-    pub fn try_new(
-        prefix: &'a [u8],
-        body: C,
-    ) -> Result<Self, Rejected<(&'a [u8], C), alloc::Overflow>> {
-        if prefix.len().checked_add(body.remaining()).is_none() {
-            return Err(Rejected::new((prefix, body), alloc::Overflow));
-        }
-        Ok(Self { prefix, body })
-    }
-}
 
 // SAFETY: each positive step debits only the current member. Its immutable
 // bytes survive subsequent advances, and the admitted sum only decreases.

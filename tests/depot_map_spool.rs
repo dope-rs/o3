@@ -1,29 +1,18 @@
 pub mod common;
 
-use common::depot::{
-    map::{self, Odd},
-    model::Lcg,
-};
-use std::{collections::BTreeMap, convert::Infallible, num::NonZero};
+use common::depot::{map::Odd, model::Lcg};
+use std::{collections::BTreeMap, num::NonZero};
 
-use o3::{
-    base::cell::region,
-    depot::{
-        capacity::Full,
-        index::Initialized,
-        map::{
-            Entry, Plan,
-            keyed::{
-                Cells, Slab, inline,
-                pool::{Held, Listed, Live, Lodging, Owner as _, Planned, Pool, Sight},
-                raw,
-                spool::{
-                    Spool, Tie, Vacant,
-                    scope::{Fresh, Lease, Retire, Scope},
-                },
-            },
+use o3::depot::{
+    capacity::Full,
+    map::{
+        Entry, Plan,
+        keyed::{
+            Cells, Slab, inline,
+            pool::{Held, Lodging, Owner as _, Planned, Pool, Sight},
+            raw,
+            spool::{Spool, Tie, Vacant},
         },
-        raw::Proof,
     },
 };
 
@@ -33,20 +22,15 @@ const LIMIT: u32 = 12;
 
 type Ties = [Option<Tie<Odd>>; FRONT];
 type Spare = [Option<Tie<Odd>>; REST];
-type Streams = Spool<Slots, Odd, Ties, Spare>;
+type Streams = Spool<Marked, Odd, Ties, Spare>;
 type Marked = Slab<Row, (), { u32::MAX }, false, u8>;
-type Parks = Spool<Marked, Odd, Ties, Spare>;
 
 const _: () = assert!(size_of::<Option<Tie<Odd>>>() == 2 * size_of::<u32>());
-const _: () = assert!(size_of::<Held<'static, Parks, false>>() == 2 * size_of::<usize>());
-const _: () = assert!(size_of::<Option<Held<'static, Parks>>>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Held<'static, Streams, false>>() == 2 * size_of::<usize>());
+const _: () = assert!(size_of::<Option<Held<'static, Streams>>>() == 2 * size_of::<usize>());
 const _: () = assert!(size_of::<Held<'static, Streams>>() == 2 * size_of::<usize>());
-const _: () = assert!(size_of::<Scope<'static, 'static, Streams>>() == size_of::<usize>());
-const _: () = assert!(size_of::<Retire<'static, 'static, Streams>>() == size_of::<usize>());
-const _: () = assert!(size_of::<Option<Lease<'static, Slots>>>() == size_of::<u32>());
-const _: () = assert!(size_of::<Option<Fresh<'static, Slots>>>() == size_of::<u32>());
 const _: () =
-    assert!(size_of::<Vacant<'static, Slots, Odd, Ties, Spare>>() == 4 * size_of::<usize>());
+    assert!(size_of::<Vacant<'static, Marked, Odd, Ties, Spare>>() == 4 * size_of::<usize>());
 
 #[derive(Debug, PartialEq, Eq)]
 struct Row {
@@ -55,10 +39,9 @@ struct Row {
     body: u64,
 }
 
-type Slots = map::Slots<Row, Infallible>;
-
 fn streams() -> Streams {
-    Spool::new(Slots::new(LIMIT), Cells::new(), inline::Table::new())
+    let pool = Marked::try_new(Plan::new(LIMIT as usize).expect("plan")).expect("memory");
+    Spool::new(pool, Cells::new(), inline::Table::new())
 }
 
 fn open(table: &mut Streams, id: Odd, body: u64) -> Result<Option<NonZero<u32>>, Full> {
@@ -105,17 +88,16 @@ fn matches_model() {
                 assert_eq!(found, model.remove(&id));
             }
             _ => {
-                if let Some(row) = table.get_mut(id) {
-                    row.body = step;
+                if let Some(mut held) = table.occupied(id) {
+                    held.get_mut().body = step;
                     model.get_mut(&id).expect("model").1 = step;
                 }
             }
         }
         assert_eq!(Odd::listed(&table, 64), model.len());
-        assert_eq!(table.pool().held(), model.len());
+        assert_eq!(table.pool().rows().len().get(), model.len());
         let wanted = model.get(&id).copied();
         assert_eq!(table.get(id).map(|row| (row.slot, row.body)), wanted);
-        assert_eq!(table.slot(id), wanted.map(|(slot, _)| slot));
         if let Some((slot, body)) = wanted {
             let held = table
                 .held(slot)
@@ -128,7 +110,7 @@ fn matches_model() {
 #[test]
 fn resumes_parked_row() {
     let pool = Marked::try_new(Plan::new(1).expect("plan")).expect("memory");
-    let mut table: Parks = Spool::new(pool, Cells::new(), inline::Table::new());
+    let mut table: Streams = Spool::new(pool, Cells::new(), inline::Table::new());
     let id = Odd::nth(1);
     let Ok(Entry::Vacant(room)) = table.entry(id) else {
         unreachable!("room")
@@ -144,8 +126,7 @@ fn resumes_parked_row() {
 
 #[test]
 fn parking_matches_model() {
-    let pool = Marked::try_new(Plan::new(LIMIT as usize).expect("plan")).expect("memory");
-    let mut table: Parks = Spool::new(pool, Cells::new(), inline::Table::new());
+    let mut table = streams();
     let mut model = BTreeMap::<Odd, (NonZero<u32>, u64)>::new();
     let mut parked: Vec<(NonZero<u32>, Odd, u64, u8)> = Vec::new();
     let mut rng = Lcg::new(11);
@@ -174,11 +155,7 @@ fn parking_matches_model() {
             3 => {
                 if let Some((slot, body)) = model.get_mut(&id) {
                     let mut found = table.occupied(id).expect("listed");
-                    let key = found.key();
-                    assert_eq!(
-                        (found.slot(), found.get().body, found.key()),
-                        (*slot, *body, key)
-                    );
+                    assert_eq!((found.slot(), found.get().body), (*slot, *body));
                     found.get_mut().body = step;
                     assert_eq!(found.get().body, step);
                     *body = step;
@@ -187,8 +164,9 @@ fn parking_matches_model() {
             4 | 5 => {
                 if let Some((slot, body)) = model.remove(&id) {
                     let mark = step as u8;
-                    let key = table.found(id).expect("listed").0;
-                    let loose = table.occupied(id).expect("listed").unlink(mark);
+                    let found = table.occupied(id).expect("listed");
+                    let key = found.key();
+                    let loose = found.unlink(mark);
                     assert_eq!(
                         (loose.get().id, loose.get().body, loose.slot()),
                         (id, body, slot)
@@ -234,17 +212,10 @@ fn parking_matches_model() {
         assert_eq!(table.pool().rows().len().get(), model.len() + parked.len());
         let wanted = model.get(&id).copied();
         assert_eq!(table.get(id).map(|row| (row.slot, row.body)), wanted);
-        assert_eq!(
-            table.found(id).map(|pair| pair.1.body),
-            wanted.map(|pair| pair.1)
-        );
         if let Some((slot, body)) = wanted {
-            let key = table.found(id).expect("listed").0;
             let held = table.held(slot).expect("listed");
-            assert_eq!(
-                (held.get().id, held.get().body, held.key()),
-                (id, body, key)
-            );
+            let key = held.key();
+            assert_eq!((held.get().id, held.get().body), (id, body));
             let Some(Entry::Occupied(held)) = Sight::lodged(&mut table, slot) else {
                 panic!("a listed slot is held");
             };
@@ -274,7 +245,7 @@ fn collision_keeps_resident() {
     assert!(table.held(first).is_none());
     assert_eq!(table.remove(new).map(|row| row.body), Some(2));
     assert_eq!(Odd::listed(&table, 64), 0);
-    assert_eq!(table.pool().held(), 0);
+    assert_eq!(table.pool().rows().len().get(), 0);
 }
 
 #[test]
@@ -286,7 +257,7 @@ fn vacancy_drop_is_inert() {
         _ => panic!("vacant"),
     };
     assert_eq!(Odd::listed(&table, 64), 0);
-    assert_eq!(table.pool().held(), 0);
+    assert_eq!(table.pool().rows().len().get(), 0);
     assert_eq!(table.get(id), None);
     assert_eq!(open(&mut table, id, 9), Ok(Some(slot)));
 }
@@ -303,115 +274,6 @@ fn full_pool_refuses() {
     assert_eq!(open(&mut table, Odd::nth(LIMIT), 0), Err(Full));
     assert_eq!(open(&mut table, Odd::nth(0), 0), Ok(None));
     assert_eq!(Odd::listed(&table, 64), LIMIT as usize);
-}
-
-#[test]
-fn proof_reaches_slot() {
-    let mut table = streams();
-    let near = open(&mut table, Odd::nth(1), 10)
-        .expect("room")
-        .expect("vacant");
-    let far = open(&mut table, Odd::nth(2), 20)
-        .expect("room")
-        .expect("vacant");
-    let live = unsafe { Proof::<_, Initialized<()>>::initialized((&mut table, near)) };
-    let mut held = Listed::hold(live);
-    assert_eq!(held.slot(), near);
-    held.get_mut().body += 1;
-    assert_eq!(held.get().body, 11);
-    let peer = unsafe { Proof::<_, Initialized<()>>::initialized((held.pool(), far)) };
-    assert_eq!(Live::project(peer).body, 20);
-    held.detach().body += 1;
-    let found = table.occupied(Odd::nth(2)).expect("listed");
-    let peer = unsafe { Proof::<_, Initialized<()>>::initialized((found.pool(), near)) };
-    assert_eq!(Live::project(peer).body, 12);
-    assert_eq!(found.detach().body, 20);
-}
-
-fn stage<'id>(
-    scope: &mut Scope<'_, 'id, Streams>,
-    id: Odd,
-    body: u64,
-) -> (Lease<'id, Slots>, Fresh<'id, Slots, Streams>) {
-    match scope.entry(id) {
-        Ok(Entry::Vacant(vacant)) => {
-            assert_eq!(vacant.key(), id);
-            let slot = vacant.slot();
-            let mut staged = vacant.insert(Row { id, slot, body });
-            staged.get_mut().body += 1;
-            assert_eq!(staged.get().body, body + 1);
-            staged.publish()
-        }
-        _ => panic!("vacant"),
-    }
-}
-
-#[test]
-fn scope_then_retire() {
-    let mut table = streams();
-    let resident = Odd::nth(1);
-    let collider = Odd::nth(1 + FRONT as u32);
-    let first = open(&mut table, resident, 1)
-        .expect("room")
-        .expect("vacant");
-    let kept = region::Seed::scope(&mut table, |seed, table| {
-        let mut scope = Scope::new(table, seed);
-        let old = scope.find(resident).expect("listed");
-        assert_eq!(old.slot(), first);
-        scope.get_mut(&old).body = 5;
-        assert_eq!(scope.get(&old).body, 5);
-        assert!(matches!(scope.entry(resident), Ok(Entry::Occupied(_))));
-        let id = Odd::nth(2);
-        assert!(scope.find(id).is_none());
-        for take in [true, false] {
-            let Ok(Entry::Vacant(vacant)) = scope.entry(id) else {
-                panic!("vacant")
-            };
-            let slot = vacant.slot();
-            let staged = vacant.insert(Row { id, slot, body: 2 });
-            if take {
-                assert_eq!(staged.into_inner().body, 2);
-            } else {
-                staged.discard();
-            }
-            assert!(scope.find(id).is_none());
-        }
-        let (near, front) = stage(&mut scope, Odd::nth(3), 30);
-        let (far, spare) = stage(&mut scope, collider, 40);
-        scope.get_mut(&near).body += 10;
-        assert_eq!(scope.get(&far).body, 41);
-        let mut retire = scope.retire();
-        let found = retire.occupied(spare);
-        assert_eq!(found.get().id, collider);
-        assert_eq!(found.into_inner().body, 41);
-        let found = retire.occupied(front);
-        assert_eq!(found.get().body, 41);
-        found.slot()
-    });
-    assert_eq!(Odd::listed(&table, 64), 2);
-    assert_eq!(table.pool().held(), 2);
-    assert_eq!(table.get(collider), None);
-    assert_eq!(table.get(resident).map(|row| row.body), Some(5));
-    assert_eq!(
-        table.held(kept).map(|held| held.get().id),
-        Some(Odd::nth(3))
-    );
-}
-
-#[test]
-fn evict_fresh() {
-    let mut table = streams();
-    let first = Odd::nth(1);
-    let second = Odd::nth(2);
-    region::Seed::scope(&mut table, |seed, table| {
-        let mut scope = Scope::new(table, seed);
-        let (_, _first) = stage(&mut scope, first, 1);
-        let (_, second) = stage(&mut scope, second, 2);
-        let mut retire = scope.retire();
-        assert_eq!(retire.evict(second).body, 3);
-    });
-    assert!(table.get(second).is_none());
-    assert_eq!(table.get(first).map(|row| row.body), Some(2));
 }
 
 fn seat_spill(table: &mut Streams) -> (Odd, Odd, NonZero<u32>, NonZero<u32>) {
@@ -434,18 +296,24 @@ fn seat_spill(table: &mut Streams) -> (Odd, Odd, NonZero<u32>, NonZero<u32>) {
 fn cut_seated() {
     let mut table = streams();
     let (first, second, kept, slot) = seat_spill(&mut table);
-    assert_eq!(table.get(second).map(|row| row.body), Some(9));
+    assert_eq!(table.get(second).map(|row| row.id), Some(first));
     assert_eq!(table.held(slot).expect("listed").into_inner().body, 9);
-    assert_eq!(table.slot(first), Some(kept));
+    assert_eq!(table.occupied(first).map(|row| row.slot()), Some(kept));
     assert!(table.get(second).is_none());
     assert!(table.held(slot).is_none());
-    assert_eq!(table.remove(first).map(|row| row.body), Some(7));
+    assert_eq!(table.get(first).map(|row| row.body), Some(7));
 }
 
 #[test]
 fn cut_seated_discard() {
     let mut table = streams();
-    let (_, second, _, slot) = seat_spill(&mut table);
+    let (first, second, kept, slot) = seat_spill(&mut table);
+    table.held(kept).expect("front").get_mut().id = second;
+    table.held(kept).expect("front").discard();
+    assert!(table.get(first).is_none());
+    assert!(table.held(kept).is_none());
+    assert_eq!(table.occupied(second).map(|row| row.slot()), Some(slot));
+    assert_eq!(table.get(second).map(|row| row.body), Some(9));
     table.held(slot).expect("listed").discard();
     assert!(table.get(second).is_none());
     assert!(table.held(slot).is_none());
@@ -473,7 +341,7 @@ fn tie_by_slot() {
             assert!(model.insert(id, (slot, step)).is_none());
         }
         for (&key, &(slot, _)) in &model {
-            assert_eq!(table.slot(key), Some(slot), "the key names its seat");
+            assert_eq!(table.occupied(key).map(|row| row.slot()), Some(slot));
         }
         let mut seated = 0;
         for at in 1..=LIMIT {
@@ -491,7 +359,7 @@ fn tie_by_slot() {
         assert_eq!(seated, model.len(), "every listed row is seated once");
         for key in 0..64 {
             let key = Odd::nth(key);
-            assert_eq!(table.slot(key).is_some(), model.contains_key(&key));
+            assert_eq!(table.get(key).is_some(), model.contains_key(&key));
         }
     }
     for key in 0..64 {
@@ -505,6 +373,6 @@ fn tie_by_slot() {
         );
     }
     for key in 0..64 {
-        assert!(table.slot(Odd::nth(key)).is_none());
+        assert!(table.get(Odd::nth(key)).is_none());
     }
 }

@@ -31,14 +31,6 @@ pub struct Join<'p, 'i, H: 'p, B: 'p, G = (), P = (), R: 'p = (H, B)> {
 }
 
 impl<'p, 'i, H, B, G, P, R> Join<'p, 'i, H, B, G, P, R> {
-    fn new(pair: ptr::NonNull<MaybeUninit<R>>, bound: ThreadBound) -> Self {
-        Self {
-            pair,
-            bound,
-            loan: PhantomData,
-        }
-    }
-
     pub(super) unsafe fn fields(
         pair: ptr::NonNull<MaybeUninit<R>>,
         head: &'p mut MaybeUninit<H>,
@@ -48,7 +40,11 @@ impl<'p, 'i, H, B, G, P, R> Join<'p, 'i, H, B, G, P, R> {
         (
             Vacant::place(head, bound),
             Vacant::place(body, bound),
-            Self::new(pair, bound),
+            Self {
+                pair,
+                bound,
+                loan: PhantomData,
+            },
         )
     }
 
@@ -97,44 +93,6 @@ impl<'p, T: Copy, M, H, B, G> Vacant<'p, Product<T, M, H, B>, G> {
             let head = (&raw mut (*base).head).cast::<MaybeUninit<H>>();
             let body = (&raw mut (*base).body).cast::<MaybeUninit<B>>();
             Join::fields(whole, &mut *head, &mut *body, self.bound)
-        }
-    }
-}
-
-#[repr(transparent)]
-pub struct First<'p, 'i, T, M, H, B, G, P>(Join<'p, 'i, T, (), G, P, Product<T, M, H, B>>);
-
-type Leading<'p, 'i, T, M, H, B, G, P> = (
-    Vacant<'p, T, Identity<'i, 0, P>>,
-    First<'p, 'i, T, M, H, B, G, P>,
-);
-
-impl<'p, T, M, H, B, G> Vacant<'p, Product<T, M, H, B>, G> {
-    pub fn first<'i, P, N>(self, _seed: Seed<'i, P, N>) -> Leading<'p, 'i, T, M, H, B, G, P> {
-        let whole = ptr::NonNull::from_mut(self.value);
-        let field = unsafe { &mut *whole.as_ptr().cast::<MaybeUninit<T>>() };
-        (
-            Vacant::place(field, self.bound),
-            First(Join::new(whole, self.bound)),
-        )
-    }
-}
-
-impl<'p, 'i, T, M, H, B, G, P> First<'p, 'i, T, M, H, B, G, P> {
-    pub fn insert(
-        self,
-        first: Occupied<'p, T, Identity<'i, 0, P>>,
-        prefix: M,
-        head: H,
-        body: B,
-    ) -> Occupied<'p, Product<T, M, H, B>, G> {
-        forget(first);
-        let base = self.0.pair.as_ptr().cast::<Product<T, M, H, B>>();
-        unsafe {
-            (&raw mut (*base).prefix).write(prefix);
-            (&raw mut (*base).head).write(head);
-            (&raw mut (*base).body).write(body);
-            self.0.finish()
         }
     }
 }

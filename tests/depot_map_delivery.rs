@@ -1,10 +1,14 @@
-use std::num::NonZero;
+use std::{
+    cell::{Ref, RefCell},
+    num::NonZero,
+};
 
 use o3::{
     base::num::Generation,
     depot::{
+        arena::slab::external::Key,
         array::Index,
-        capacity::Count,
+        capacity::{Count, Reason},
         map::keyed::{Buckets, Grouped},
     },
 };
@@ -53,10 +57,15 @@ fn delivery_lanes() {
     let Ok(ack) = rows.occupied(first) else {
         panic!("ack")
     };
-    assert_eq!(ack.remove(), 11);
-    let vacancy = rows.vacant(()).expect("recycle");
-    assert_eq!(vacancy.index().raw(), first.index());
-    let fresh = vacancy.insert(30, None).view().key();
+    assert_eq!(*ack.view().get(), 11);
+    ack.discard();
+    let fresh = rows
+        .vacant(())
+        .expect("recycle")
+        .insert(30, None)
+        .view()
+        .key();
+    assert_eq!(fresh.index(), first.index());
     assert!(rows.occupied(first).is_err());
     let Ok(mut row) = rows.occupied(fresh) else {
         panic!("fresh")
@@ -151,23 +160,91 @@ fn delivery_groups() {
     let mut sent = groups.select(first).expect("resend");
     sent.transfer::<true>();
     let acked = sent.discard_next().expect("ordered");
-    assert_eq!(acked.key(), second);
+    assert_eq!(*acked.node(), 20);
     assert!(!acked.is_linked());
     assert!(acked.discard_next().is_none());
     assert!(groups.group(parent).is_err());
     assert!(groups.select(first).is_none());
-    groups.select(third).expect("cancel").group().cancel();
+    groups.group(other).ok().expect("cancel").cancel();
     let (reuse, last) = groups.insert(3, 40).expect("reuse");
     assert_ne!(reuse, parent);
     groups.arm();
     let mut reclaim = groups.reclaim().expect("reclaim");
     assert_eq!(reclaim.push(50), Err(50));
     let old = reclaim.first();
-    assert_eq!(old.key(), third);
+    assert_eq!(*old.node(), 30);
     assert!(old.discard_next().is_none());
     assert!(groups.reclaim().is_none());
-    groups.select(last).expect("one").group().cancel();
+    groups.group(reuse).ok().expect("one").cancel();
     assert!(groups.probe().is_none());
     assert!(groups.select(last).is_none());
     assert_eq!(groups.node_room(), 3);
+}
+
+#[test]
+fn compact_growth() {
+    type Rows<'a> = Buckets<Ref<'a, ()>, Generation<1>, (), 1, 1, 0, ()>;
+    let kept = RefCell::new(());
+    let freed = RefCell::new(());
+    let three = Count::new(3);
+    let floor = NonZero::<u32>::MIN;
+    let mut groups = Rows::try_new(2).expect("initial");
+    let mut nodes = Rows::empty();
+    let _ = groups.vacant(()).expect("abandon");
+    let live = groups
+        .vacant(())
+        .expect("first")
+        .insert(kept.borrow(), None)
+        .view()
+        .key();
+    let hole = groups
+        .vacant(())
+        .expect("second")
+        .insert(freed.borrow(), None);
+    let old = hole.view().key();
+    hole.discard();
+    assert!(freed.try_borrow_mut().is_ok());
+    let pending = groups
+        .try_grow(three, 4, floor)
+        .expect("room")
+        .expect("block");
+    assert!(matches!(nodes.try_grow(three, 2, floor), Err(Reason::Full)));
+    drop(pending);
+    assert_eq!(groups.capacity(), Count::new(2));
+    assert_eq!(nodes.capacity(), Count::EMPTY);
+    let pending = groups
+        .try_grow(three, 4, floor)
+        .expect("retry")
+        .expect("groups");
+    let ready = nodes
+        .try_grow(three, 3, floor)
+        .expect("retry")
+        .expect("nodes");
+    pending.commit();
+    ready.commit();
+    assert_eq!(groups.available(), three);
+    assert_eq!(nodes.available(), three);
+    assert!(matches!(nodes.try_grow(three, 2, floor), Err(Reason::Full)));
+    assert!(nodes.try_grow(three, 3, floor).expect("room").is_none());
+    assert_eq!(groups.get(live).expect("relocated").key(), live);
+    assert!(groups.get(Key::new(u32::MAX, live.generation())).is_none());
+    let hole = groups
+        .vacant(())
+        .expect("hole")
+        .insert(freed.borrow(), None);
+    let last = hole.view().key();
+    assert_eq!(last.index(), old.index());
+    assert!(groups.occupied(old).is_err());
+    groups.occupied(last).ok().expect("reused").discard();
+    assert!(freed.try_borrow_mut().is_ok());
+    assert!(groups.get(last).is_none());
+    assert_eq!(groups.available(), Count::new(2));
+    let next = groups
+        .vacant(())
+        .expect("virgin")
+        .insert(freed.borrow(), None);
+    assert_ne!(next.view().key().index(), last.index());
+    assert!(kept.try_borrow_mut().is_err());
+    drop(groups);
+    assert!(kept.try_borrow_mut().is_ok());
 }

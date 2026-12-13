@@ -6,7 +6,6 @@ static ALLOCATOR: Tracker = Tracker;
 use std::{array, cell::Cell, hint, mem, num::NonZero, pin::pin, ptr};
 
 use common::{Counted, alloc::system::Tracker, depot::arena::slab::external::Slots};
-use o3::depot::arena::slab::entries::Interior;
 use o3::depot::{
     arena::slab::{
         self, external,
@@ -15,32 +14,6 @@ use o3::depot::{
     },
     capacity::{self, Count},
 };
-
-#[test]
-fn staging_is_unpublished() {
-    let slab = (slab::Store::<u32, (), { u32::MAX }, 1, Interior>::try_new(Count::new(1)))
-        .expect("the cell slab must admit one slot");
-    assert_eq!(slab.capacity(), 1);
-    let vacancy = slab::raw::Vacant::try_from(&slab).expect("the initial slot is vacant");
-    let mut staged = vacancy.stage(3);
-    let key = staged.key();
-    assert!(slab.entry(key.parts()).is_none());
-    *staged.get_mut() = 5;
-    staged.publish();
-    let entry = (slab.entry(key.parts())).expect("publishing exposes the exact generation");
-    assert_eq!(*entry.get(), 5);
-    entry.discard();
-    let vacancy = slab::raw::Vacant::try_from(&slab).expect("discard restores the physical slot");
-    let key = {
-        let mut staged = vacancy.stage(11);
-        assert_eq!(*staged.get_mut(), 11);
-        staged.key()
-    };
-    assert!(slab.entry(key.parts()).is_none());
-    assert_eq!(slab.len(), o3::depot::capacity::Count::EMPTY);
-    let vacancy = slab::raw::Vacant::try_from(&slab).expect("cancelled staging restores capacity");
-    assert!((vacancy.insert(13).generation()) != (key.generation()));
-}
 
 #[test]
 fn reuse_and_capacity() {
@@ -57,12 +30,9 @@ fn reuse_and_capacity() {
     assert!(slab.is_full());
     assert_eq!(next.index(), old.index());
     assert!(next.generation() != old.generation());
-    assert!(slab.try_position(old).is_err());
     assert_eq!(slab.remove(old), None);
-    let position = slab.try_position(next);
-    assert_eq!(position.map(|position| *position.read()).ok(), Some("B"));
     {
-        let mut entry = Occupied::try_at(&mut slab, last.index()).expect("last slot");
+        let mut entry = Occupied::try_new(&mut slab, last).expect("last slot");
         assert_eq!(entry.key(), last);
         *entry.get_mut() = "C";
     }
@@ -181,12 +151,9 @@ fn retains_detached_owner() {
         vacant.stage((1, Counted(&drops))).publish();
         let entry = slab.try_occupied(first).expect("initialized slot");
         let address = ptr::from_ref(entry.get());
-        let mut retired = entry.retire();
-        assert_eq!(ptr::from_mut(retired.get_mut()).cast_const(), address);
-        retired.get_mut().0 = 5;
-        retired.split(|value| {
+        entry.retire().split(|value| {
             assert_eq!(ptr::from_ref(&*value), address);
-            assert_eq!(value.0, 5);
+            assert_eq!(value.0, 1);
         });
         assert_eq!(drops.get(), Some(1));
         assert_eq!(slab.len(), capacity::Count::EMPTY);
@@ -261,12 +228,9 @@ fn drops_before_recycle() {
         .expect("vacant slot")
         .occupy(Counted(&drops))
         .0;
-    let mut entry = slab::raw::Anchored::at(owner.as_mut(), key.parts()).expect("pinned value");
-    // SAFETY: the pinned value is destroyed in place; its loan ends before recycling.
-    unsafe {
-        ptr::drop_in_place(entry.value().get_unchecked_mut());
-        entry.release();
-    }
+    slab::raw::Anchored::at(owner.as_mut(), key.parts())
+        .expect("pinned value")
+        .discard();
     assert_eq!(drops.get(), Some(1));
     assert!(slab::raw::Anchored::at(owner.as_mut(), key.parts()).is_none());
     let next = slab::raw::Anchored::vacant(owner.as_mut())
@@ -291,7 +255,7 @@ fn allocated_tracks_state() {
         stored.try_entry(initial),
         Err(Lookup::Physical { key, cause: lookup::Error::Free { index: 0 } }) if key == initial
     ));
-    let vacant = stored.vacancy().expect("initial reservation");
+    let vacant = stored.vacancy_at(0).expect("initial reservation");
     assert!(matches!(
         stored.try_entry_at(0),
         Err(lookup::Error::Reserved { index: 0 })

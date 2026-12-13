@@ -32,7 +32,7 @@ fn rotates_lanes() {
         let second = first.skip().expect("skip suspended");
         assert_eq!(second.get(), (0, &2, &0));
         let front = second.retain();
-        assert_eq!((front.index(), *front.get()), (0, 2));
+        assert_eq!(*front.get(), 2);
     }
     let (item, state) = lanes.front().expect("retained").retain().remove();
     assert_eq!(item, 2);

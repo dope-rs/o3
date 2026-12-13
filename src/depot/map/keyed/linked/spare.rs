@@ -30,18 +30,6 @@ where
         Self { table, slot }
     }
 
-    pub fn slot(&self) -> NonZero<u32> {
-        self.slot
-    }
-
-    pub fn push(self, record: P::Record) -> NonZero<u32> {
-        let slot = self.slot;
-        self.table.first.wide().bind(Link::new(record.home(), slot));
-        Link::bind_rest(&mut self.table.rest, &record, slot);
-        P::fill(Room::new(&mut self.table.pool, slot), record);
-        slot
-    }
-
     pub fn entry<Q: Probe<P::Record>>(self, key: Q) -> Found<'a, P, S, Q, B, M> {
         match Gap::seek(self.table, key) {
             Entry::Occupied(found) => Entry::Occupied(found),

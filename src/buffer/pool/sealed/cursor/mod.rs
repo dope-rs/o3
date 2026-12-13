@@ -76,13 +76,6 @@ where
             input,
         }
     }
-
-    /// Copies the largest source prefix admitted by this cursor.
-    pub fn write(&mut self, source: &[u8]) -> usize {
-        let len = source.len().min(self.spare_len());
-        self.admit(&source[..len]).commit();
-        len
-    }
 }
 
 const _: () = {

@@ -5,7 +5,7 @@ use crate::{
         self, native,
         native::timer::{Clock, Start},
     },
-    depot::heap::leased::{self, State, sealed},
+    depot::heap::leased::{self, State},
     mem::{self, lease, quota},
 };
 
@@ -42,7 +42,7 @@ impl<'d, C, W: Copy> Active<'d, C, W> {
     fn release(self, key: leased::Key) -> Option<Instant> {
         // SAFETY: only the issuing lease returns this key, once. Neither the
         // priority nor the wake has a destructor that could reenter the clock.
-        unsafe { sealed::remove(&mut *self.context().timers.get(), key).1 }
+        unsafe { (&mut *self.context().timers.get()).release(key) }
     }
 
     pub fn earliest(self) -> Option<Instant> {
@@ -91,7 +91,7 @@ impl<'d, C, W: Copy> Ticket<'d, C, W> {
     unsafe fn select(&self) -> leased::Selected<'_, Instant, Wake<W>> {
         let timers = self.owner().context().timers.get();
         // SAFETY: the private lease retains its issuing root and live key together.
-        unsafe { sealed::select(&mut *timers, self.0.item()) }
+        unsafe { (&mut *timers).select(self.0.item()) }
     }
 
     pub fn is_armed(&self) -> bool {

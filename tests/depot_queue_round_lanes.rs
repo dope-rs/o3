@@ -7,7 +7,6 @@ use o3::base::num::bounded;
 use o3::depot::{
     Bounds,
     queue::round::{self, values},
-    raw::Proof,
 };
 
 #[global_allocator]
@@ -19,8 +18,7 @@ const RIGHT: Lane = Lane::exact::<1>();
 
 #[test]
 fn rejects_bounds() {
-    let queue = values::Values::<u64, 2>::try_new(2, num::NonZero::new(2).expect("lanes"))
-        .expect("queue allocation");
+    let queue = values::Values::<u64, 2, 2>::try_fixed(2).expect("queue allocation");
     Tracker::assert_idle(|| {
         let slot = queue.try_slot(1).expect("resident");
         for index in [2, usize::MAX] {
@@ -36,8 +34,7 @@ fn rejects_bounds() {
         assert_eq!(lane.pop_front(), Some(0));
         assert!(lane.front().is_none());
     });
-    let empty = values::Values::<u64, 1>::try_new(0, num::NonZero::<usize>::MIN)
-        .expect("empty domain allocation");
+    let empty = values::Values::<u64, 1, 1>::try_fixed(0).expect("empty domain allocation");
     let bounds = Bounds {
         index: 0,
         capacity: 0,
@@ -63,7 +60,6 @@ fn interleaves_lanes() {
 fn values_retain_detached() {
     let queue = values::Values::<num::NonZero<u64>, 2, 2>::try_fixed(1).expect("value owner");
     let slot = queue.try_slot(0).expect("resident");
-    let slot = values::Values::slot(unsafe { Proof::physical(&queue, slot.index()) });
     let [left, right] = [LEFT, RIGHT].map(|lane| queue.lane(lane));
     let [first, second] = [LEFT, RIGHT].map(|lane| slot.lane(lane));
     let value = num::NonZero::<u64>::MIN;
@@ -74,7 +70,7 @@ fn values_retain_detached() {
     assert_eq!(slot.get(), Some(value.saturating_add(1)));
     assert_eq!((left.front(), right.front()), (None, None));
     for place in [&first, &first, &second] {
-        values::Snapshot::insert(unsafe { Proof::initialized(place) });
+        place.attach();
     }
     let updated = Some(value.saturating_add(1));
     assert_eq!((left.front(), right.front()), (None, updated));

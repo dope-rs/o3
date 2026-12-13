@@ -222,14 +222,8 @@ fn split_columns() -> Result<(), LayoutError> {
         let layout = layout.pad_to_align();
         assert_eq!(plan.layout(), layout);
         let ((), activity) = Tracker::measure(|| {
-            let mut block = alloc::raw::Uninit::try_new(plan)
-                .expect("one block")
-                .fill::<plane::Extra>()
-                .blank()
-                .fill::<plane::Tail>()
-                .blank()
-                .finish(0);
-            let (state, pairs, links, free) = block.split_mut();
+            let mut memory = alloc::raw::Uninit::try_new(plan).expect("one block");
+            let (pairs, links, free, _) = memory.planes_mut();
             assert_eq!(
                 [pairs.len(), links.len(), free.len()],
                 [rows, buckets, rows]
@@ -237,18 +231,6 @@ fn split_columns() -> Result<(), LayoutError> {
             let base = pairs.as_ptr().addr();
             assert_eq!(links.as_ptr().addr(), base + tail);
             assert_eq!(free.as_ptr().addr(), base + extra);
-            if rows != 0 && buckets != 0 {
-                let link = &mut links[buckets - 1];
-                assert_eq!(*link, None);
-                let pair = pairs[0].write(7);
-                let slot = free[0].write(3);
-                *link = num::NonZero::new(1);
-                *state = 2;
-                assert_eq!(
-                    (*state, *pair, *slot, link.expect("linked").get()),
-                    (2, 7, 3, 1)
-                );
-            }
         });
         let bytes = layout.size();
         let count = usize::from(bytes != 0);

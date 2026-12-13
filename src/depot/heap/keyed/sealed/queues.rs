@@ -36,7 +36,7 @@ pub struct Queues<P: Copy + Ord, T, const MAX: usize> {
 }
 
 pub struct Selected<'a, P, T, const MAX: usize, I = PhantomData<Physical>> {
-    row: keyed::raw::Row<'a, links::Index, P, Node<T>, NonNull<Node<T>>, I, Limit<MAX>, false>,
+    row: keyed::Row<'a, links::Index, P, Node<T>, NonNull<Node<T>>, I, Limit<MAX>, false>,
     heads: &'a Heads,
 }
 
@@ -90,8 +90,7 @@ impl<P: Copy + Ord, T, const MAX: usize> Queues<P, T, MAX> {
     }
 
     pub fn occupied(&mut self, key: links::Index) -> Option<Selected<'_, P, T, MAX, u32>> {
-        let Entry::Occupied(row) = keyed::raw::Row::select::<true>(&mut self.rows, key).ok()?
-        else {
+        let Entry::Occupied(row) = keyed::Row::select::<true>(&mut self.rows, key).ok()? else {
             return None;
         };
         Some(Selected {
@@ -101,7 +100,7 @@ impl<P: Copy + Ord, T, const MAX: usize> Queues<P, T, MAX> {
     }
 
     pub fn vacant(&mut self, key: links::Index) -> Option<Selected<'_, P, T, MAX, ()>> {
-        let Entry::Vacant(row) = keyed::raw::Row::select::<true>(&mut self.rows, key).ok()? else {
+        let Entry::Vacant(row) = keyed::Row::select::<true>(&mut self.rows, key).ok()? else {
             return None;
         };
         Some(Selected {
@@ -112,7 +111,7 @@ impl<P: Copy + Ord, T, const MAX: usize> Queues<P, T, MAX> {
 
     unsafe fn physical(&mut self, key: links::Index) -> Selected<'_, P, T, MAX> {
         Selected {
-            row: keyed::raw::Row {
+            row: keyed::Row {
                 block: &mut self.rows,
                 key,
                 index: PhantomData,

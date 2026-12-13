@@ -30,14 +30,14 @@ pub(super) fn next<'data, C: buffer::raw::Scatter<'data>, const MAX: usize>(
 /// A movable traversal checkpoint containing no borrowed addresses.
 /// Prefix removal requires rebasing before the same source is resumed.
 #[derive(Clone, Copy, Debug)]
-pub struct Position {
-    pub(in crate::buffer) index: linked::raw::Index,
-    pub(in crate::buffer) range: u32,
-    pub(in crate::buffer) start: usize,
+pub(in crate::buffer::segments) struct Position {
+    pub(in crate::buffer::segments) index: linked::raw::Index,
+    pub(in crate::buffer::segments) range: u32,
+    pub(in crate::buffer::segments) start: usize,
 }
 
 impl Position {
-    pub const fn new() -> Self {
+    pub(in crate::buffer::segments) const fn new() -> Self {
         Self {
             index: linked::raw::Index::NONE,
             range: u32::MAX,
@@ -45,17 +45,11 @@ impl Position {
         }
     }
 
-    pub fn rebase(&mut self, removed: NonZero<usize>) {
+    fn rebase(&mut self, removed: NonZero<usize>) {
         match self.start.checked_sub(removed.get()) {
             Some(start) => self.start = start,
             None => *self = Self::new(),
         }
-    }
-}
-
-impl Default for Position {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

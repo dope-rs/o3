@@ -5,7 +5,7 @@ use std::{cell, fmt::Debug, mem::MaybeUninit, num::NonZero};
 pub trait Layout: Sealed + Debug + Unpin {
     type Slot;
     type Shared;
-    type Ordinal: Copy + crate::alloc::Blank;
+    type Ordinal;
     /// # Safety
     /// This slot holds its admitted live projection.
     unsafe fn resident(slot: &cell::Cell<MaybeUninit<Self::Slot>>, shared: &Self::Shared) -> u32;

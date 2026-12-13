@@ -3,10 +3,9 @@ use crate::depot::{
     arena::slab::{
         self, entries,
         key::{self, cycle, cycle::Policy},
-        lookup,
     },
     capacity::Physical,
-    index::{Initialized, Unborrowed},
+    index::Unborrowed,
     queue::links,
 };
 use crate::mem::Rejected;
@@ -104,21 +103,6 @@ where
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
-    Occupied<'a, T, Tag, MAX, entries::Exclusive, N, ROOT>
-{
-    pub fn take(
-        self,
-    ) -> (
-        slab::raw::Vacant<'a, T, Tag, MAX, entries::Exclusive, N, ROOT, true>,
-        T,
-    ) {
-        // SAFETY: this exclusive live loan owns the value's sole take authority.
-        let value = unsafe { self.entry.slot().take_value() };
-        (slab::raw::Vacant::new(self.entry.withdraw()), value)
-    }
-}
-
 impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entries::Exclusive, N> {
     pub fn try_new(
         owner: &'a mut slab::Store<T, Tag, MAX, N>,
@@ -126,19 +110,6 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
     ) -> Result<Self, Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>>
     {
         Ok(Self::new(slab::raw::Position::try_key(&owner.core, key)?))
-    }
-
-    pub fn try_at(
-        owner: &'a mut slab::Store<T, Tag, MAX, N>,
-        index: u32,
-    ) -> Result<Self, lookup::Error<convert::Infallible, ()>> {
-        Ok(Self::new(slab::raw::Position::try_at(&owner.core, index)?))
-    }
-
-    pub fn project<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>) -> &T {
-        let (owner, index) = live.into_inner();
-        // SAFETY: this initialized neighbor stays in the same exclusive root loan.
-        unsafe { owner.entry.core().read(index) }
     }
 }
 
@@ -228,23 +199,5 @@ impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: b
 
     pub fn discard(self) {
         self.entry.issue();
-    }
-}
-
-impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
-    Occupied<'_, T, Tag, MAX, M, N, ROOT, true>
-{
-    pub fn publish(self) {
-        self.entry.commit();
-    }
-}
-
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const N: usize, const ROOT: bool>
-    Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE>, N, ROOT, true>
-where
-    cycle::Mode<RECYCLE>: Policy,
-{
-    pub fn commit(self) -> Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE>, N, ROOT> {
-        self.entry.commit().occupied(self.tag)
     }
 }

@@ -71,7 +71,7 @@ impl<'a, 'id, const N: usize> TryFrom<scope::View<'a, 'id>> for Trailer<'a, 'id,
             let need = NonZero::<usize>::MIN.saturating_add(N.saturating_sub(1));
             return Err(consume::Error::new(need, bytes.len()));
         };
-        let Ok(range) = view.try_get(0..prefix.len()) else {
+        let Some(range) = scope::Source::select(view, prefix) else {
             unreachable!("prefix")
         };
         Ok(Self(tail, range))

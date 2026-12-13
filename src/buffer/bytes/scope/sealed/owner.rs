@@ -3,8 +3,7 @@ use std::marker;
 use crate::{
     base::cell::region,
     buffer,
-    buffer::{bytes::scope, pool, pool::owners, resident, storage},
-    mem::rc,
+    buffer::{bytes::scope, pool, pool::owners, storage},
 };
 
 /// Immutable storage whose selections retain this exact owner's identity.
@@ -30,26 +29,6 @@ impl<'id, S: buffer::raw::Store> Owner<'id, S> {
     pub fn project(mut self, range: scope::Range<'id>) -> S {
         S::project(unsafe { buffer::raw::Input::from_parts(&mut self.storage, range.bounds) });
         self.storage
-    }
-}
-
-impl<'a, 'id, S: buffer::raw::Source + ?Sized> Owner<'id, &'a S> {
-    /// Preserves the original shared borrow beyond this temporary scope owner.
-    pub fn borrow(&self) -> scope::View<'a, 'id> {
-        scope::View {
-            bytes: self.storage.as_ref(),
-            brand: self.brand,
-        }
-    }
-}
-
-impl Owner<'_, storage::Shared<resident::State<'_>>> {
-    /// Retains this same immutable extent and identity through the exact clone.
-    pub fn try_clone(&self) -> Result<Self, rc::Error> {
-        Ok(Self {
-            storage: self.storage.try_clone()?,
-            brand: self.brand,
-        })
     }
 }
 

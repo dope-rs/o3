@@ -106,10 +106,6 @@ impl Used {
 }
 
 impl<H, R: Copy, T: Copy> Journal<H, R, T> {
-    pub fn header(&self) -> &H {
-        &self.planes.view().header().value
-    }
-
     pub fn header_mut(&mut self) -> &mut H {
         &mut self.planes.header_mut().value
     }
@@ -223,12 +219,8 @@ impl<'a, R: Copy, T> Append<'a, R, T> {
 }
 
 impl<'a, R> Lines<'a, R> {
-    pub fn len(&self) -> usize {
+    pub(in crate::depot::map) fn len(&self) -> usize {
         self.records.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
     }
 
     pub(in crate::depot::map) fn issued(

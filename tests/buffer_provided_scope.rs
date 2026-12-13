@@ -2,7 +2,7 @@ pub mod common;
 
 use std::{cell::Cell, mem, num::NonZero};
 
-use common::{Order, buffer::provided::scope::Item};
+use common::{Order, buffer::provided::Inline};
 use o3::buffer::{
     resident,
     storage::provided::{
@@ -24,7 +24,7 @@ fn nested_arenas() {
     let result = arenas.scope(&mut domain, |seed, Roots((left, ((), right))), domain| {
         let budget = domain.try_budget(8, seed).expect("budget");
         for root in [left, right] {
-            let item = Item(*b"held", Order(&order, *root.context()));
+            let item = Inline(*b"held", Order(&order, *root.context()));
             let owner = root
                 .vacant()
                 .expect("vacant")

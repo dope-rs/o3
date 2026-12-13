@@ -1,14 +1,11 @@
 pub use error::Error;
-pub use frame::Frame;
 pub use sealed::{
-    framing::Framing,
-    frozen::Frozen,
+    framing::{Frame, Framing},
     sections::{Buf, Open, Section, Sections, Tag},
-    slice::Slice,
+    slice::{Frozen, Slice},
 };
 pub use source::Source;
 
 mod error;
-mod frame;
 mod sealed;
 mod source;

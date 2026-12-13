@@ -8,7 +8,8 @@ use o3::{
     buffer::{
         bytes::bounded::{MAX, Value},
         raw::{Chunks as _, Scatter as _},
-        segments::scatter::{Pair, Progress, Storage, Stream as _},
+        segments::scatter::{Member, Progress, Storage, Stream as _, Tail},
+        storage::Shared,
     },
 };
 
@@ -42,7 +43,8 @@ fn scatter_vectors_limits() {
 fn scatter_vectors_direct() {
     let bytes = *b"abcd";
     let mut storage = Storage::<2>::default();
-    let mut pair = Pair::try_new(&bytes[..1], &bytes[1..]).expect("pair");
+    let (tail, _) = Tail::try_new(Shared::from(&bytes[1..])).expect("bounded");
+    let mut pair = Shared::pair(&tail, &bytes[..1], 0).expect("pair");
     let mut prefix = storage.prefix(Bound::exact::<4>());
     assert!(prefix.body(&mut pair, true).is_none());
     let mut split = prefix.finish().chunks();

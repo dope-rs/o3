@@ -14,7 +14,7 @@ fn publishes_prefixes() {
     let key = Query::new(7, 1);
     let mut first = book.try_append([b"a", b"bc"]).expect("first");
     let (prior, cells) = first.parts_mut();
-    assert!(prior.is_empty());
+    assert_eq!(prior.iter().len(), 0);
     let [mut names, _] = cells.split();
     names.entry(key).vacant().expect("name").insert(1);
     first.commit(9);

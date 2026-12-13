@@ -3,16 +3,17 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, mem, num, pin};
+use std::{cell::Cell, mem, num};
 
 use common::{
     Counted,
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
-        provided::scope::{Context, Item, Scoped as _},
+        provided::{Inline, Native},
     },
 };
+use o3::buffer::storage::provided::Arenas as _;
 use o3::{
     alloc,
     base::{Zero, cell::region},
@@ -37,11 +38,7 @@ fn preserves_nonempty_owner() {
         .into_parts();
     assert_eq!(cause, Zero);
     assert_eq!((bytes.as_ptr(), bytes.capacity()), (pointer, 4));
-    let mut out = write::Append::new(&mut bytes);
-    assert_eq!(out.try_fill(usize::MAX, 0), Err(alloc::Error::Overflow));
-    out.write_byte(1).expect("reserved byte");
-    out.try_fill(1, 2).expect("reserved extent");
-    out.write_byte(3).expect("reserved suffix");
+    bytes.extend_from_slice(&[1, 2, 3]);
     let mut bytes = NonEmpty::try_new(bytes).expect("initialized owner");
     bytes[1] = 5;
     assert_eq!(bytes.len(), num::NonZero::<usize>::MIN.saturating_add(2));
@@ -99,18 +96,17 @@ fn rewrites_suffix() {
     owner.write_slice(b"abc").expect("initial prefix");
     let end = num::NonZero::<u32>::MIN.saturating_add(6);
     let mut rewrite = storage::Rewrite::try_new(&mut owner, end).expect("grow to seven");
-    rewrite.prefix()[0] = b'A';
     rewrite.try_move(1..3).expect("move to the end");
     rewrite.try_keep(0).expect("empty range");
     assert!(rewrite.try_keep(2).is_err());
     assert_eq!(rewrite.try_commit(), consume::Error::check(5usize, 3));
-    assert_eq!(owner.as_ref(), b"Abc");
+    assert_eq!(owner.as_ref(), b"abc");
 
     let mut rewrite = storage::Rewrite::try_new(&mut owner, end).expect("reuse reserve");
     rewrite.try_move(1..3).expect("move to the end");
     rewrite.try_prepend(b"XY").expect("close the gap");
     rewrite.try_commit().expect("contiguous result");
-    let complete = b"AbcXYbc";
+    let complete = b"abcXYbc";
     assert_eq!(owner.as_ref(), complete);
 
     let mut rewrite = storage::Rewrite::try_new(&mut owner, end).expect("same extent");
@@ -227,21 +223,20 @@ fn freezes_in_place() {
 }
 
 #[test]
-fn fixed_scope() {
+fn keeps_separate_charge() {
     let drops = Cell::new(Some(0));
     let mut domain = resident::Domain::new();
     let mut arena =
-        provided::raw::Arena::<_, _, ()>::try_allocate(num::NonZero::<u32>::MIN.saturating_add(2))
-            .expect("three fixed slots must allocate")
-            .initialize(Context);
+        provided::raw::Arena::<_>::try_allocate(num::NonZero::<u32>::MIN.saturating_add(2))
+            .expect("three slots")
+            .initialize(());
     let measured = Tracker::begin();
-    arena.scope(pin::Pin::new(&mut domain), |seed, root, domain| {
-        let budget = domain.get_mut().try_budget(32, seed).expect("budget");
+    arena.scope(&mut domain, |seed, provided::Roots(root), domain| {
+        let budget = domain.try_budget(32, seed).expect("budget");
         let other = budget.any().try_charge(7).expect("separate charge");
-        let vacant = root.try_vacant().expect("first");
-        let item = Item(*b"data", Counted(&drops));
-        // SAFETY: Context's fixed layout is exactly this item's initialized four bytes.
-        let source = unsafe { buffer::raw::Fixed::insert(vacant, item) };
+        let vacant = root.vacant().expect("first");
+        let item = Inline(*b"data", Counted(&drops));
+        let source = vacant.try_insert(item, 4).expect("four bytes");
         let shared = source.bill::<provided::raw::Paid<()>>().into_shared();
         let first = shared.try_account(budget).expect("account");
         let second = first.try_clone().expect("retain");
@@ -253,18 +248,16 @@ fn fixed_scope() {
             second.as_ref().as_ptr_range()
         );
         mem::forget((first, second, shared, other));
-        let vacant = root.try_vacant().expect("second");
-        let item = Item(*b"more", Counted(&drops));
-        // SAFETY: the same context retains this complete four-byte item's fixed layout.
-        mem::forget(unsafe { buffer::raw::Fixed::insert(vacant, item) });
-        mem::forget(root.try_vacant().expect("third"));
+        let vacant = root.vacant().expect("second");
+        let item = Inline(*b"more", Counted(&drops));
+        mem::forget(vacant.try_insert(item, 4).expect("second item"));
+        mem::forget(root.vacant().expect("third"));
     });
     measured.finish().assert_idle();
     assert_eq!(drops.get(), Some(2));
     region::Seed::scope(&mut domain, |seed, domain| {
         assert!(matches!(domain.try_budget(32, seed), Err(error) if error.retained.get() == 7));
     });
-    let &Context = arena.context();
     assert_eq!(Tracker::counts(|| drop(arena)).1, [0, 1]);
 }
 
@@ -277,9 +270,9 @@ fn exact_scope() {
         .initialize(());
     for _ in 0..2 {
         let measured = Tracker::begin();
-        arena.scope(pin::Pin::new(&mut domain), |seed, root, domain| {
-            let budget = domain.get_mut().try_budget(4, seed).expect("budget");
-            let mut item = Item(*b"data", Counted(&drops));
+        arena.scope(&mut domain, |seed, provided::Roots(root), domain| {
+            let budget = domain.try_budget(4, seed).expect("budget");
+            let mut item = Inline(*b"data", Counted(&drops));
             for forget in [false, true] {
                 let vacant = root.vacant().expect("vacancy");
                 let source = vacant.try_insert(item, 4).expect("insert");
@@ -313,41 +306,48 @@ fn full_width() {
     let drops = Cell::new(Some(0));
     let cases = common::Cases::try_read().expect("O3_TEST_CASES");
     let capacity = num::NonZero::new(cases.limit(65537) as u32).expect("capacity");
-    let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(capacity)
-        .expect("fixed arena")
-        .initialize(Context);
-    arena.scope(pin::Pin::new(&mut ()), |_, root, _| {
+    let mut arena = provided::raw::Arena::<_>::try_allocate(capacity)
+        .expect("arena")
+        .initialize(());
+    arena.scope(&mut (), |_, provided::Roots(root), _| {
         for _ in 0..capacity.get() {
-            let vacant = root.try_vacant().expect("admitted slot");
-            let item = Item(*b"wide", Counted(&drops));
-            drop(unsafe { buffer::raw::Fixed::insert(vacant, item) });
+            let vacant = root.vacant().expect("admitted slot");
+            let item = Inline(*b"wide", Counted(&drops));
+            drop(vacant.try_insert(item, 4).expect("wide index"));
         }
-        assert!(matches!(root.try_vacant(), Err(full) if full.capacity == capacity));
+        assert!(root.vacant().is_none());
     });
     assert_eq!(drops.get(), Some(capacity.get() as usize));
 }
 
 #[test]
 fn terminal_scope() {
+    use provided::native::raw::Ring;
+    use std::cell::UnsafeCell;
+
+    let mut arena = provided::raw::Arena::<(), _, Ring>::try_allocate(
+        num::NonZero::<u16>::MIN.saturating_add(1),
+    )
+    .expect("two native slots")
+    .initialize(Native([
+        UnsafeCell::new(*b"held"),
+        UnsafeCell::new(*b"live"),
+    ]));
+    let mut domain = resident::Domain::new();
     for limit in [0, 1, 2] {
-        let drops = Cell::new(Some(0));
-        let mut domain = resident::Domain::new();
-        let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(
-            num::NonZero::<u32>::MIN.saturating_add(1),
-        )
-        .expect("test precondition")
-        .initialize(Context);
         let measured = Tracker::begin();
         let mut state = (&mut arena, &mut domain);
         let result = region::Seed::scope(&mut state, |seed, (arena, domain)| {
             let budget = domain.try_budget(8, seed).expect("fresh budget");
-            // SAFETY: this generation retains both the arena and its paying domain.
+            // SAFETY: both native cells stay exclusive to this generation until refund.
             let root = unsafe { arena.enter(limit) };
-            for bytes in [*b"held", *b"live"] {
-                let vacant = root.try_vacant().expect("two resident slots");
-                let item = Item(bytes, Counted(&drops));
-                // SAFETY: Context projects this item's initialized four-byte extent.
-                let owner = unsafe { buffer::raw::Fixed::insert(vacant, item) };
+            for bid in 0..2 {
+                let pending = unsafe { root.select(bid, 4) }.expect("native slot");
+                let owner = pending
+                    .publish()
+                    .map_err(|(_, error)| error)
+                    .expect("four bytes")
+                    .into_inner();
                 let held = owner
                     .bill::<provided::raw::Paid<()>>()
                     .into_shared()
@@ -356,7 +356,6 @@ fn terminal_scope() {
             }
             Ok::<_, account::Cause>(budget.resident())
         });
-        assert_eq!(drops.get(), Some(0));
         // SAFETY: all generation loans ended; this exact paying domain remains live.
         unsafe { arena.refund_ended() };
         measured.finish().assert_idle();
@@ -368,7 +367,6 @@ fn terminal_scope() {
             _ => Ok(8),
         };
         assert_eq!(result, expected);
-        assert_eq!(drops.get(), Some((limit + 1).min(2) as usize));
         region::Seed::scope(&mut domain, |seed, domain| {
             domain.try_budget(8, seed).expect("refunded");
         });
@@ -394,7 +392,7 @@ fn joined_scopes() {
             for root in [first, second] {
                 let vacant = root.vacant().expect("one slot per arena");
                 let owner = vacant
-                    .try_insert(Item(*b"held", Counted(&drops)), 4)
+                    .try_insert(Inline(*b"held", Counted(&drops)), 4)
                     .expect("buffer transition accepted");
                 let held = owner
                     .bill::<provided::raw::Paid<()>>()

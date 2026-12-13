@@ -37,3 +37,18 @@ unsafe impl<const MIN: u32, const MAX: u32> alloc::raw::Extent
         self.into_usize()
     }
 }
+
+// SAFETY: `0..self` yields exactly `self` ordered indices.
+unsafe impl alloc::raw::TailExtent for usize {
+    type Index = usize;
+}
+
+// SAFETY: the nonzero count is retained; the range yields every u32 index once.
+unsafe impl alloc::raw::TailExtent for NonZero<u32> {
+    type Index = u32;
+}
+
+// SAFETY: the retained count yields every u16 index once in order.
+unsafe impl alloc::raw::TailExtent for NonZero<u16> {
+    type Index = u16;
+}

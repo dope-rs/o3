@@ -113,14 +113,6 @@ impl<'d, L: super::Layout> Slice<&'d mut [u8], super::Owner<'d, super::Open, L>>
 }
 
 impl<'d, A, L: super::Layout> Slice<&'d mut [u8], super::Owner<'d, A, L>> {
-    pub fn as_slice(&self) -> &[u8] {
-        self.bytes
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.bytes
-    }
-
     pub fn try_take(
         &mut self,
         amount: NonZero<usize>,

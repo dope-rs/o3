@@ -3,15 +3,13 @@ pub mod common;
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, mem, num::NonZero, pin};
+use std::{cell::Cell, mem, num::NonZero};
 
 use common::{
     alloc::system::Tracker,
-    buffer::{
-        domain::Capacity,
-        provided::{Fixed, Item, scope::Scoped as _},
-    },
+    buffer::{domain::Capacity, provided::Item},
 };
+use o3::buffer::storage::provided::Arenas as _;
 use o3::{
     alloc,
     buffer::{
@@ -77,14 +75,13 @@ fn retries_text_admission() {
 fn admits_text() {
     use o3::buffer::bytes::bounded::{Text, Value};
 
-    let input = Value::from(b"\xc3\xa9\0abc\0\xff");
-    let (left, right) = input.split_once(0).expect("first delimiter");
-    assert!(left.split_once(0).is_none());
-    let text = Text::try_from(left).expect("valid field");
+    let text = Text::try_from(Value::from(b"\xc3\xa9")).expect("valid field");
     assert_eq!(text.as_str(), "é");
     assert!(Text::<2>::try_str(text.as_str()).is_some());
     assert!(Text::<1>::try_str(text.as_str()).is_none());
-    let error = Text::try_from(right).err().expect("invalid second field");
+    let error = Text::try_from(Value::from(b"abc\0\xff"))
+        .err()
+        .expect("invalid field");
     assert_eq!((error.valid_up_to(), error.error_len()), (4, Some(1)));
 }
 
@@ -338,37 +335,12 @@ fn compact_retries() {
 }
 
 #[test]
-fn fixed_drop() {
-    let drops = Cell::new(Some(0));
-    let one = NonZero::<u32>::MIN;
-    let mut arena = provided::raw::Arena::<_, _, ()>::try_allocate(one)
-        .expect("fixed arena")
-        .initialize(Fixed {
-            len: 1,
-            resident: one,
-        });
-    arena.scope(pin::Pin::new(&mut ()), |_, root, _| {
-        let vacant = root.try_vacant().expect("vacancy");
-        let item = Item::try_new(b"x", &drops).expect("item");
-        // SAFETY: the item matches the fixed context's one-byte extent and ceiling.
-        mem::forget(unsafe { buffer::raw::Fixed::insert(vacant, item) });
-        assert_eq!(drops.get(), Some(0));
-    });
-    assert_eq!(drops.get(), Some(1));
-    let context = arena.context();
-    assert_eq!((context.len, context.resident), (1, one));
-    assert_eq!(arena.capacity(), one);
-    drop(arena);
-    assert_eq!(drops.get(), Some(1));
-}
-
-#[test]
 fn exact_drop() {
     let drops = Cell::new(Some(0));
     let mut arena = provided::raw::Arena::<Item>::try_allocate(NonZero::<u32>::MIN)
         .expect("exact arena")
         .initialize(());
-    arena.scope(pin::Pin::new(&mut ()), |_, root, _| {
+    arena.scope(&mut (), |_, provided::Roots(root), _| {
         let vacant = root.vacant().expect("vacancy");
         let item = Item::try_new(b"x", &drops).expect("item");
         mem::forget(vacant.try_insert(item, 1).expect("insert"));
@@ -410,7 +382,7 @@ fn nonempty_split_bounds() {
 #[test]
 fn joins_text_fields() {
     use buffer::{
-        bytes::bounded::{Text, Value},
+        bytes::bounded::Text,
         storage::{alloc::Error::Budget, text::Fields},
     };
 
@@ -426,24 +398,14 @@ fn joins_text_fields() {
         assert_eq!((need.get(), spare), (6, 5));
         assert_eq!(budget.resident(), 0);
 
-        for (input, first, last) in [
-            ("é\0글", "é", "글"),
-            ("\0글", "", "글"),
-            ("é\0", "é", ""),
-            ("\0", "", ""),
-        ] {
-            let bytes = Value::<&[u8]>::prefix(input.as_bytes());
-            let (left, right) = bytes.split_once(0).expect("delimiter");
-            let values = [left, right].map(|field| Text::try_from(field).expect("text"));
-            let fields = Fields::new(values);
+        for (first, last) in [("é", "글"), ("", "글"), ("é", ""), ("", "")] {
+            let fields = Fields::new([first, last].map(|s| Text::<3>::try_str(s).expect("text")));
             let len = first.len() + last.len();
             assert_eq!(fields.len() as usize, len);
-            assert_eq!(fields.is_empty(), len == 0);
             let joined = fields.try_join(budget, 42u32).expect("resident join");
             assert_eq!(joined.parts(), (first, last));
             assert_eq!(*joined.data(), 42);
             assert_eq!(joined.len(), len);
-            assert_eq!(joined.is_empty(), len == 0);
             assert_eq!(budget.resident(), len);
             drop(joined);
             assert_eq!(budget.resident(), 0);

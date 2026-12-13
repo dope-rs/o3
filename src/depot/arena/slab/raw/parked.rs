@@ -21,26 +21,6 @@ pub struct Parked<
     const ROOT: bool = true,
 >(pub(in crate::depot::arena::slab) slab::raw::Occupied<'a, T, Tag, MAX, M, N, ROOT>);
 
-impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
-    Parked<'a, T, Tag, MAX, M, N, ROOT>
-{
-    pub fn get(&self) -> &T {
-        self.0.get()
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut()
-    }
-
-    pub fn remove(self) -> T {
-        self.0.remove()
-    }
-
-    pub fn discard(self) {
-        self.0.discard();
-    }
-}
-
 impl<
     'a,
     T,
@@ -54,10 +34,6 @@ impl<
 where
     cycle::Mode<RECYCLE>: Policy,
 {
-    pub fn into_mut(self) -> &'a mut T {
-        self.0.into_mut()
-    }
-
     pub fn set(&mut self, mark: L) {
         self.0
             .entry

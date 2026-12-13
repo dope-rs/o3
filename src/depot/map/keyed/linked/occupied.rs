@@ -5,7 +5,7 @@ use crate::{
     depot::map::keyed::{
         Cell, Cells, Homes, Store,
         linked::{Link, Seat, Table, link::Rows},
-        pool::{Handled, Live, Pool, Split, Steady},
+        pool::{Handled, Live, Pool, Steady},
         sealed::cells::Spot,
     },
 };
@@ -45,16 +45,6 @@ impl<'a, P: Pool, S, B, const M: usize> Occupied<'a, P, S, B, M> {
 
     pub fn detach(self) -> &'a mut P::Record {
         self.pool.live_mut(Live::new(self.slot()))
-    }
-
-    pub fn pool(&self) -> &P {
-        self.pool
-    }
-}
-
-impl<P: Split, S, B, const M: usize> Occupied<'_, P, S, B, M> {
-    pub fn split(&mut self) -> (&mut P::Record, P::Side<'_>) {
-        self.pool.split(Live::new(self.slot()))
     }
 }
 

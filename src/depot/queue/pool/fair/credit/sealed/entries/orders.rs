@@ -371,13 +371,6 @@ pub struct Settling<'a, 'p, 'd, P, K, S, D, H, I> {
 }
 
 impl<'p, 'd, P, K, S, D, H, I> Settling<'_, 'p, 'd, P, K, S, D, H, I> {
-    pub fn route(&self) -> Route<'p, 'd, P, Record<K, S, D>, H, I> {
-        Route {
-            owner: self.owner,
-            index: self.debt.key().lane(),
-        }
-    }
-
     pub fn defer(self) {
         self.debt.defer();
     }

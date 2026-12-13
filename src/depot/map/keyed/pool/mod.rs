@@ -6,24 +6,16 @@ pub use sight::Sight;
 
 use crate::{
     alloc,
-    depot::{
-        self,
-        index::Initialized,
-        map::{Entry, Plan},
-    },
+    depot::map::{Entry, Plan},
 };
 
 mod cut;
-mod evict;
 pub mod fifo;
 mod held;
 mod sided;
 mod sight;
 
 pub(in crate::depot::map::keyed) use cut::Cut;
-pub(in crate::depot::map::keyed) use evict::Evict;
-
-type Slotted<O, X> = depot::raw::Proof<(O, NonZero<u32>), Initialized<X>>;
 
 type Record<O> = <<O as Owner>::Pool as Pool>::Record;
 type Mark<O> = <<O as Owner>::Pool as Pool>::Mark;
@@ -114,7 +106,6 @@ pub trait Handled: Steady {
 }
 
 pub trait Park: Steady {
-    fn mark(&self, slot: Live<Self>) -> Option<Self::Mark>;
     fn park(&mut self, slot: Live<Self>, mark: Self::Mark);
     fn list(&mut self, slot: Live<Self>);
     fn set(&mut self, slot: Live<Self>, mark: Self::Mark);
@@ -150,11 +141,6 @@ impl<P> Slot<P> {
 }
 
 impl<P: Pool> Live<P> {
-    pub fn project<X>(live: Slotted<&P, X>) -> &P::Record {
-        let (pool, slot) = live.into_inner();
-        pool.live(Self::new(slot))
-    }
-
     pub(in crate::depot::map::keyed) const fn new(slot: NonZero<u32>) -> Self {
         Self(Slot::new(slot))
     }
@@ -190,11 +176,6 @@ impl<'a, P: Handled> Lodger<'a, P> {
 }
 
 impl<P: Pool> Listed<P> {
-    pub fn hold<X, O: Owner<Pool = P>>(live: Slotted<&mut O, X>) -> Held<'_, O> {
-        let (owner, slot) = live.into_inner();
-        Held::of(owner, slot)
-    }
-
     pub(in crate::depot::map::keyed) const fn new(slot: NonZero<u32>) -> Self {
         Self(Slot::new(slot))
     }

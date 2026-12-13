@@ -1,4 +1,4 @@
-use std::{array::from_fn, mem, num, pin::Pin};
+use std::{array::from_fn, mem, num};
 
 use crate::depot::{
     Bounds,
@@ -33,7 +33,6 @@ impl<const N: usize> Len<N> {
     }
 
     pub const ZERO: Self = Self::exact::<0>();
-    pub const ONE: Self = Self::exact::<1>();
     pub const MAX: Self = Self::exact::<N>();
 
     /// Constructs the length from a compile-time value within the capacity.
@@ -77,19 +76,6 @@ impl<const N: usize> Len<N> {
     pub fn prefix_mut<T>(self, values: &mut [T; N]) -> &mut [T] {
         // SAFETY: the exclusive borrow retains the same bounded prefix.
         Region(values.as_mut_slice(), ..self.get()).write()
-    }
-
-    /// Yields disjoint pins into the bounded prefix.
-    pub fn pins<'a, T>(
-        self,
-        items: Pin<&'a mut [T; N]>,
-    ) -> impl ExactSizeIterator<Item = Pin<&'a mut T>> + 'a {
-        // SAFETY: only the bounded prefix is reborrowed, without moving any element.
-        let prefix = self.prefix_mut(unsafe { items.get_unchecked_mut() });
-        // SAFETY: each disjoint element remains pinned by the array for its entire loan.
-        prefix
-            .iter_mut()
-            .map(|item| unsafe { Pin::new_unchecked(item) })
     }
 }
 
@@ -146,12 +132,6 @@ impl<const N: usize> Vacancy<N> {
     pub fn get_mut<'a, T>(&self, values: &'a mut [T; N]) -> &'a mut T {
         // SAFETY: the same affine position selects one element of the exclusive array.
         Region(values.as_mut_slice(), offset(self.0)).write()
-    }
-
-    /// Projects the pinned element at this admitted position.
-    pub fn pin_mut<'a, T>(&self, items: Pin<&'a mut [T; N]>) -> Pin<&'a mut T> {
-        // SAFETY: the selected element stays in the pinned array through destruction.
-        unsafe { items.map_unchecked_mut(|values| self.get_mut(values)) }
     }
 
     /// Commits this vacancy and returns the resulting initialized length.

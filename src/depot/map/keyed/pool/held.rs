@@ -2,9 +2,7 @@ use std::num::NonZero;
 
 use crate::depot::map::keyed::{
     Dense,
-    pool::{
-        Cut, Evict, Handle, Handled, Listed, Live, Mark, Owner, Park, Pool, Record, Split, Steady,
-    },
+    pool::{Cut, Handle, Handled, Listed, Live, Mark, Owner, Park, Pool, Record, Split},
 };
 
 pub struct Held<'a, O, const LISTED: bool = true> {
@@ -89,18 +87,6 @@ impl<'a, O: Cut> Held<'a, O> {
         let slot = live.slot();
         owner.pool_mut().park(live, mark);
         Held::of(owner, slot)
-    }
-}
-
-impl<'a, O: Cut + Evict> Held<'a, O> {
-    pub fn evict(&mut self, slot: NonZero<u32>) -> Option<Record<O>>
-    where
-        O::Pool: Steady,
-    {
-        if slot == self.slot {
-            return None;
-        }
-        Some(self.owner.held(slot)?.into_inner())
     }
 }
 

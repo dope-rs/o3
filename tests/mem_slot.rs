@@ -105,35 +105,6 @@ fn splits_field_ownership() {
 }
 
 #[test]
-fn product_source() {
-    type Inner<'a> = slot::Product<Order<'a>, Order<'a>, usize, Order<'a>>;
-    for (refuse, expected) in [(true, 4321), (false, 1234)] {
-        let drops = Cell::new(Some(0));
-        let mut backing = MaybeUninit::<slot::Product<u8, (), Order<'_>, Inner<'_>>>::uninit();
-        let result = Seed::scope(&mut (), |seed, ()| {
-            let (outer, inner) = seed.split();
-            let (head, body, join) = slot::Vacant::new(&mut backing).fields(outer);
-            let head = head.insert(Order(&drops, 1));
-            let (mut first, rest) = body.first(inner);
-            let address = first.as_mut_ptr().cast_const();
-            let first = first.insert(Order(&drops, 2));
-            let prefix = Order(&drops, 3);
-            let tail = Order(&drops, 4);
-            if refuse {
-                return Err(7);
-            }
-            let owner = join.insert(1, (), head, rest.insert(first, prefix, 9, tail));
-            assert!(ptr::eq(&owner.body.tag, address));
-            assert_eq!(owner.body.head, 9);
-            assert_eq!(drops.get(), Some(0));
-            Ok(owner)
-        });
-        assert_eq!(result.err(), refuse.then_some(7));
-        assert_eq!(drops.get(), Some(expected));
-    }
-}
-
-#[test]
 fn product_fields() {
     for (stage, expected) in [(0, 0), (1, 2), (2, 12), (3, 312)] {
         let drops = Cell::new(Some(0));

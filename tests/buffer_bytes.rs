@@ -11,7 +11,7 @@ use o3::{
     base::num::bounded::raw::U32,
     buffer::{
         self,
-        bytes::{Source, TryRetain, bounded, bounded::raw::Input, window::reserve},
+        bytes::{Source, TryRetain, bounded, window::reserve},
         hold::{self, ranges},
         resident, segments,
         storage::{self, Shared, alloc::Error},
@@ -110,24 +110,13 @@ fn empty_copy() {
 }
 
 #[test]
-fn init_range() {
-    use std::mem::MaybeUninit;
-
-    let mut storage = [MaybeUninit::uninit(); 4];
-    storage[..3].write_copy_of_slice(b"abc");
-    for (start, len) in [(1, U32::exact::<2>()), (3, U32::exact::<0>())] {
-        let input = unsafe { Input::initialized(&storage, start, len) };
-        let bytes = input.into_prefix().as_slice();
-        assert_eq!(bytes.as_ptr(), storage.as_ptr().wrapping_add(start).cast());
-        assert_eq!(bytes, &b"abc"[start..]);
-    }
-}
-
-#[test]
 fn prefix_length_bound() {
     use o3::buffer::segments::scatter::Take;
 
+    const PREFIX: bounded::Value<&'static [u8], 5> =
+        unsafe { bounded::raw::Input::<&[u8], 5>::new(b"bytes") }.into_prefix();
     let prefix = bounded::Value::from(b"bytes");
+    assert_eq!(prefix.as_slice(), PREFIX.as_slice());
     let exact: U32<0, 5> = prefix.len();
     let wider: U32<0, 31> = prefix.len();
     assert_eq!(exact.get(), 5);
@@ -140,29 +129,6 @@ fn prefix_length_bound() {
     assert!(ptr::eq(value.as_slice(), clipped.as_slice()));
     let empty = bounded::Value::<&[u8], 0>::prefix(prefix.as_slice());
     assert_eq!(empty.len::<0>().get(), 0);
-}
-
-#[test]
-fn splits_admitted_prefix() {
-    // SAFETY: this unchanged literal has exactly the admitted five bytes.
-    const PREFIX: bounded::Value<&'static [u8], 5> =
-        unsafe { Input::<&[u8], 5>::new(b"bytes") }.into_prefix();
-    let (first, rest) = PREFIX.split_first().expect("first byte");
-    assert_eq!(*first, b'b');
-    assert_eq!(rest.as_slice(), b"ytes");
-    assert_eq!(rest.len::<5>().get(), 4);
-    assert_eq!(
-        rest.as_slice().as_ptr(),
-        PREFIX.as_slice().as_ptr().wrapping_add(1)
-    );
-    let mut tail = rest;
-    for expected in *b"ytes" {
-        let (byte, next) = tail.split_first().expect("admitted byte");
-        assert_eq!(*byte, expected);
-        tail = next;
-    }
-    assert_eq!(tail.len::<5>().get(), 0);
-    assert!(tail.split_first().is_none());
 }
 
 #[test]

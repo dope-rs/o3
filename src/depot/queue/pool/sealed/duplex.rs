@@ -146,10 +146,6 @@ impl<I> Inbox<'_, I> {
 }
 
 impl<'a, S, I> Arrival<'a, S, I> {
-    pub fn index(&self) -> usize {
-        self.front.get().0
-    }
-
     pub fn get(&self) -> &I {
         &self.front.get().1
     }

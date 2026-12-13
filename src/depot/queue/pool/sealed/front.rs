@@ -7,7 +7,7 @@ use crate::{
         index::Initialized,
         queue::pool,
     },
-    mem::{Lease, lease, slot},
+    mem::slot,
 };
 
 /// The retained lane owns its current initialized head until projection.
@@ -37,11 +37,6 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
         Self { lane, index }
     }
 
-    pub fn get(&self) -> &T {
-        // SAFETY: Front retains this initialized slot through its exact lane.
-        unsafe { self.lane.store.value(self.index) }
-    }
-
     pub fn get_mut(&mut self) -> &mut T {
         self.parts_mut().0
     }
@@ -64,12 +59,6 @@ impl<'a, T, S, const TRACK: bool> Front<'a, T, S, TRACK> {
     pub fn pop(self) -> T {
         self.take().0
     }
-
-    /// Removes this front without reading or destroying its payload.
-    pub fn forget(mut self) -> pool::Lane<'a, T, S, TRACK> {
-        self.head().forget_ptr();
-        self.lane
-    }
 }
 
 impl<'a, T, S> Front<'a, T, S> {
@@ -78,15 +67,6 @@ impl<'a, T, S> Front<'a, T, S> {
         // SAFETY: the original exclusive pool loan prevents reuse of this refunded
         // slot through the guard's last use. Its unpinned payload is still live.
         unsafe { slot::raw::Guard::occupied(value) }
-    }
-
-    /// Retains this exact slot while its front owner is transformed or returned.
-    pub fn remove(self) -> Lease<linked::raw::Vacant<T, linked::raw::Bound<'a, T>>, lease::Open> {
-        let lane = self.lane;
-        // SAFETY: Front owns this initialized slot and its exact counted store and lane.
-        let front = unsafe { depot::raw::Front::new(lane.store, &mut lane.slot.queue, self.index) };
-        let (value, claim) = front.remove();
-        Lease::open(claim, value)
     }
 }
 

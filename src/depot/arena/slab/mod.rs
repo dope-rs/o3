@@ -36,7 +36,9 @@ const _: () = {
     assert!(size_of::<Option<slab::raw::Vacant<'_, u64>>>() == 2 * size_of::<usize>());
     assert!(
         size_of::<
-            Option<raw::Occupied<'_, u64, (), { u32::MAX }, entries::Exclusive, 1, true, true>>,
+            Option<
+                external::Occupied<'_, u64, key::Generation, (), entries::Exclusive<true>, 1, true>,
+            >,
         >() == 2 * size_of::<usize>()
     );
     assert!(
@@ -103,30 +105,6 @@ pub enum Entry<'a, T, Tag = (), const MAX: u32 = { u32::MAX }> {
 pub enum Lodged<O, P, L> {
     Occupied(O),
     Parked(P, L),
-}
-
-type Held<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L> = Lodged<
-    raw::Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>>,
-    raw::Parked<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>>,
-    L,
->;
-
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq>
-    Held<'a, T, Tag, MAX, RECYCLE, L>
-where
-    cycle::Mode<RECYCLE>: cycle::Policy,
-{
-    pub fn at(
-        owner: &'a mut Store<T, Tag, MAX, 1, entries::Exclusive<RECYCLE, L>>,
-        index: u32,
-    ) -> Option<Self> {
-        let (live, mark) = raw::Parked::<T, Tag, MAX, _>::seen(&owner.core, index)?;
-        let held = raw::Occupied::new(live);
-        Some(match mark {
-            None => Lodged::Occupied(held),
-            Some(mark) => Lodged::Parked(raw::Parked(held), mark),
-        })
-    }
 }
 
 type Lookup<T, Tag, const MAX: u32, M, I = u32> = Result<

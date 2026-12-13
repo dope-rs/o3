@@ -12,7 +12,6 @@ use crate::{
 };
 
 pub(in crate::buffer::pool) mod append;
-pub(in crate::buffer::pool) mod text;
 
 /// Owns one live slot edge and its initialized prefix. The backing and prefix
 /// cannot be replaced independently through this capability.

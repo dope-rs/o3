@@ -13,7 +13,7 @@ fn pop_pinned_head() {
     let last = pin!(Entry::new(2));
     let left = pin!(Entry::new(3));
     let right = pin!(Entry::new(4));
-    let mut links = Links::new();
+    let links = Links::new();
     unsafe {
         for entry in [first.as_ref(), left.as_ref(), right.as_ref(), last.as_ref()] {
             links.push_back(entry);
@@ -21,10 +21,10 @@ fn pop_pinned_head() {
         links.remove::<false>(left.as_ref());
         links.remove::<false>(right.as_ref());
     }
-    assert_eq!(*links.head().expect("head").get().value(), 1);
-    assert_eq!(*links.head().expect("retained").remove().value(), 1);
+    assert_eq!(*links.front().expect("head").value(), 1);
+    assert_eq!(*links.pop_front().expect("retained").value(), 1);
     assert_eq!(*links.pop_front().expect("successor").value(), 2);
-    assert!(links.head().is_none());
+    assert!(links.front().is_none());
 
     unsafe {
         links.push_back(first.as_ref());
@@ -117,15 +117,13 @@ fn ring_progress() {
                 ring.push(hooks, Detached::new(node.hook(), index));
             }
             assert_eq!(ring.first(), Some(first));
-            if count == 2 {
-                assert_eq!(ring.advance(hooks, first), second);
-            } else {
+            if count == 3 {
                 ring.unlink::<true, 0>(hooks, first);
+                assert_eq!(ring.first(), Some(second));
                 assert_eq!(hooks[1].hook().next_index(), Some(third));
                 assert_eq!(hooks[2].hook().prev_index(), Some(second));
             }
         }
-        assert_eq!(ring.first(), Some(second));
         let old = View::new(unsafe { Proof::initialized((hooks, removed)) });
         let only = View::new(unsafe { Proof::initialized((hooks, survivor)) });
         assert!(old.try_unpark().is_none());
@@ -137,8 +135,6 @@ fn ring_progress() {
         assert!(only.hook().is_linked(survivor.get()));
         assert!(only.try_unpark().is_none());
         assert!(old.hook().is_vacant(removed.get()));
-        assert_eq!(unsafe { ring.advance(hooks, survivor) }, survivor);
-        assert_eq!(ring.first(), Some(survivor));
         unsafe { ring.unlink::<true, 0>(hooks, survivor) };
         assert!(ring.is_empty());
         assert!(only.hook().is_vacant(survivor.get()));

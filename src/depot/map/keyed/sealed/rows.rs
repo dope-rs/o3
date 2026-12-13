@@ -3,20 +3,11 @@ use crate::{
     base::num::{Generation, Step, bounded},
     depot::{
         capacity::{Count, Reason},
-        map::{
-            Plan,
-            keyed::{
-                Sealed, Selected,
-                pool::{
-                    Allot, Gone, Handled, Listed, Live, Lodging, Planned, Pool, Room, Sight, Steady,
-                },
-            },
-        },
+        map::keyed::{Sealed, Selected},
         queue::links::Index,
     },
 };
 use std::{
-    convert::Infallible,
     marker::PhantomData,
     mem::{self, MaybeUninit},
     num::NonZero,
@@ -276,10 +267,6 @@ const _: () = {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Grip<const MAX: u32>(NonZero<u64>);
 
-pub struct Chain<T, const MAX: u32> {
-    rows: Rows<T, Generation<MAX>>,
-}
-
 impl<const MAX: u32> Grip<MAX> {
     pub(in crate::depot::map::keyed) fn new(slot: NonZero<u32>, epoch: Generation<MAX>) -> Self {
         Self(NonZero::<u64>::from(slot) | (u64::from(epoch.get()) << 32))
@@ -302,100 +289,9 @@ impl<const MAX: u32> Grip<MAX> {
     }
 }
 
-impl<T, const MAX: u32> Chain<T, MAX> {
-    pub const fn spare(&self) -> usize {
-        self.rows.available().get()
-    }
-}
-
-impl<T, const MAX: u32> Planned for Chain<T, MAX> {
-    fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            rows: Rows::try_new(plan.capacity())?,
-        })
-    }
-}
-
-impl<T, const MAX: u32> Pool for Chain<T, MAX> {
-    type Record = T;
-    type Mark = Infallible;
-
-    fn limit(&self) -> usize {
-        self.rows.capacity().get()
-    }
-
-    fn fill(room: Room<'_, Self>, record: T) {
-        let (owner, slot) = room.into_parts();
-        Vacancy(slot.into()).store(&mut owner.rows, (), record);
-    }
-
-    fn live(&self, slot: Live<Self>) -> &T {
-        Rows::project(Selected(&self.rows, slot.slot().into())).1
-    }
-
-    fn live_mut(&mut self, slot: Live<Self>) -> &mut T {
-        Rows::update(Selected(&mut self.rows, slot.slot().into()))
-    }
-
-    fn take(&mut self, slot: Live<Self>) -> Gone<Self> {
-        let record = Rows::take(Selected(&mut self.rows, slot.slot().into()));
-        Gone {
-            record,
-            moved: None,
-        }
-    }
-
-    fn seen(&self, slot: NonZero<u32>) -> Lodging {
-        match self.rows.at(slot.into(), None) {
-            Some(_) => Lodging::Listed,
-            None => Lodging::Absent,
-        }
-    }
-}
-
-impl<T, const MAX: u32> Steady for Chain<T, MAX> {}
-
-impl<T, const MAX: u32> Allot for Chain<T, MAX> {
-    fn room(&self) -> Option<NonZero<u32>> {
-        Some(self.rows.probe()?.index().position())
-    }
-}
-
-impl<T, const MAX: u32> Handled for Chain<T, MAX> {
-    type Handle = Grip<MAX>;
-
-    fn slot(key: Grip<MAX>) -> Option<NonZero<u32>> {
-        Some(key.slot())
-    }
-
-    fn key(&self, slot: Live<Self>) -> Grip<MAX> {
-        let index = slot.slot();
-        let stamp = Rows::project(Selected(&self.rows, index.into())).0;
-        Grip::new(index, stamp)
-    }
-
-    fn exact(&self, key: Grip<MAX>) -> Option<Listed<Self>> {
-        let slot = key.slot();
-        let (stamp, _, _) = self.rows.at(slot.into(), None)?;
-        if stamp.get() == (key.0.get() >> 32) as u32 {
-            Some(Listed::new(slot))
-        } else {
-            None
-        }
-    }
-
-    fn found(&self, key: Grip<MAX>) -> Option<Sight<Self>> {
-        Some(Sight {
-            live: self.exact(key)?.live(),
-            mark: None,
-        })
-    }
-}
-
 const _: () = {
     assert!(Rows::<[u64; 3], Generation>::SLOT_SIZE == 32);
     assert!(size_of::<Option<Grip<{ u32::MAX >> 1 }>>>() == 8);
-    assert!(size_of::<Sight<Chain<u64, 1>>>() == 4);
 };
 
 #[must_use]

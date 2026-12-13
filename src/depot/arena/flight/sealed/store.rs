@@ -11,8 +11,7 @@ use crate::{
     base::cell::region,
     depot::arena::{
         flight::sealed::{
-            Brand, Directory, Entry, LEASED, Live, Port, Preparation, Slots, Wire, backing::Key,
-            builder::Builder,
+            Brand, Directory, Entry, LEASED, Live, Port, Preparation, Slots, Wire, builder::Builder,
         },
         linked::chain::{self, List},
     },
@@ -339,15 +338,6 @@ impl<'d, P, T: Copy, const I: u32, const G: u32> Drain<'d, P, T, I, G> {
             .directory()
             .iter()
             .any(|entry| unsafe { entry.as_ref() }.is_pending())
-    }
-
-    pub fn pending(&self, key: &Key<'d, P, T, I, G>) -> Option<T> {
-        let wire = key.wire();
-        let dir = self.arena.directory();
-        // SAFETY: Only a staged entry in this installation can issue the branded key.
-        // The directory retains every published index and its stable entry until reset.
-        let entry = unsafe { dir.get_unchecked(wire.index() as usize).as_ref() };
-        entry.pending(wire)
     }
 }
 

@@ -3,7 +3,7 @@ pub mod common;
 use common::Order;
 use o3::{
     base::cell::region,
-    depot::queue::pool::{self, fair::raw},
+    depot::queue::pool::{self, fair},
 };
 use std::{cell::Cell, num::NonZero, ptr};
 
@@ -17,7 +17,7 @@ fn shares_member_tail() {
         let mut token = seed.token();
         let trace = Cell::new(Some(0));
         let plan = pool::Plan::fair(3, 2).expect("one shared slot");
-        let table = raw::Table::<_, Cell<Option<Order<'_>>>>::try_new(plan, &token)
+        let table = fair::Table::<_, Cell<Option<Order<'_>>>>::try_new(plan, &token)
             .expect("member allocation");
         let [a, b] = [0, 1].map(|i| table.get(i).expect("member"));
         assert!(table.get(2).is_none());
@@ -29,9 +29,9 @@ fn shares_member_tail() {
         }
         let mut item = Order(&trace, 3);
         for (weight, count, expected) in [
-            (MAX, TWO, raw::Error::Count(3)),
-            (MAX, MAX, raw::Error::Weight(u64::from(MAX.get()) + 2)),
-            (ONE, MAX, raw::Error::Full),
+            (MAX, TWO, fair::PushError::Count(3)),
+            (MAX, MAX, fair::PushError::Weight(u64::from(MAX.get()) + 2)),
+            (ONE, MAX, fair::PushError::Full),
         ] {
             let result = a.try_push(&mut token, item, weight, count, MAX);
             let (returned, error) = result.err().expect("full");

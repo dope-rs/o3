@@ -1,4 +1,4 @@
-use std::{convert::Infallible, marker, mem::MaybeUninit, num::NonZero, ops};
+use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops};
 
 use crate::{
     base::num::bounded::{self, sealed::nonzero_usize},
@@ -11,7 +11,7 @@ use crate::{
             self,
             scatter::{self, Take},
         },
-        storage::{self, provided, range::Error, sealed},
+        storage::{self, range::Error, sealed},
         write::{self, consume::scope},
     },
     mem::{self, Rejected, rc},
@@ -20,7 +20,6 @@ use crate::{
 mod chunks;
 mod input;
 mod length;
-mod limit;
 mod output;
 mod policy;
 mod retained;
@@ -29,7 +28,6 @@ mod slices;
 pub use chunks::Chunks;
 pub use input::Input;
 pub use length::Length;
-pub use limit::Limit;
 pub use output::Output;
 pub(in crate::buffer) use output::{Exclusive, Prefix};
 pub use policy::Policy;
@@ -240,44 +238,6 @@ pub(in crate::buffer) fn strict_prefix<S: Retained>(
         });
     }
     left
-}
-
-/// Projects fixed-residency items admitted by their original native context.
-pub trait Fixed<T> {
-    fn resident(&self) -> NonZero<u32>;
-
-    /// # Safety
-    /// Own this context's unique item; its full retained backing fits `resident()`.
-    /// Its prefix is initialized; `limit` is that ceiling and backing/layout live for `'a`.
-    unsafe fn project<'a, 'id>(&'a self, item: &'a mut T, limit: Limit<'id>)
-    -> Projection<'a, 'id>;
-
-    /// # Safety
-    /// Own its context's unique initialized item; full backing fits `resident()` and lives for `'d`.
-    /// Its layout and `resident()` match this arena's unchanged layout and resident ceiling.
-    unsafe fn insert<'d>(
-        vacant: provided::raw::Vacant<'d, T, (), &'d Self>,
-        item: T,
-    ) -> provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, provided::raw::Open, ()>>
-    where
-        Self: Sized,
-    {
-        // SAFETY: the caller admitted this unique item for the vacancy's fixed context.
-        unsafe { vacant.insert_fixed(item) }
-    }
-}
-
-/// A mutable projection proven to fit its resident byte ceiling.
-#[repr(transparent)]
-pub struct Projection<'a, 'id> {
-    bytes: &'a mut [u8],
-    operation: marker::PhantomData<fn(&'id mut ()) -> &'id mut ()>,
-}
-
-impl<'a> Projection<'a, '_> {
-    pub(in crate::buffer) const fn into_inner(self) -> &'a mut [u8] {
-        self.bytes
-    }
 }
 
 /// Copies a finite sequence into one admitted exclusive destination.

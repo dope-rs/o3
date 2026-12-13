@@ -5,10 +5,10 @@ use crate::{
         arena::slab::external::Key,
         array,
         map::keyed::{
-            Selected, Vacant,
+            Selected,
             sealed::{
-                buckets::{Heads, Preview, Record, Root, Seed, Store},
-                rows::Rows,
+                buckets::{Heads, Preview, Record, Root, Store},
+                rows::{Rows, Vacancy},
             },
         },
         queue::{links, tagged},
@@ -108,7 +108,8 @@ unsafe impl<R: Linked<A>, G: Step, const N: usize, const A: usize> depot::raw::H
 }
 
 pub struct Reservation<'a, T, G: Step, Tag, K, const N: usize, const A: usize> {
-    pub(super) slot: Vacant<'a, Record<T, K, A>, G, Tag>,
+    pub(super) slot: Vacancy,
+    pub(super) rows: &'a mut Store<T, G, Tag, K, A>,
     pub(super) root: Root<'a, N, A>,
     pub(super) route: K,
 }
@@ -116,8 +117,14 @@ pub struct Reservation<'a, T, G: Step, Tag, K, const N: usize, const A: usize> {
 impl<'a, T, G: Step, Tag, K: Copy, const N: usize, const A: usize>
     Reservation<'a, T, G, Tag, K, N, A>
 {
-    pub fn index(&self) -> links::Index {
-        self.slot.index()
+    fn store(self, value: T) -> Dispatch<'a, T, G, Tag, K, N, A> {
+        let record = Record::new(self.slot.index(), value, self.route);
+        let at = self.slot.store(&mut self.rows.rows, (), record);
+        Dispatch {
+            rows: self.rows,
+            root: self.root,
+            at,
+        }
     }
 
     pub fn insert(
@@ -125,14 +132,8 @@ impl<'a, T, G: Step, Tag, K: Copy, const N: usize, const A: usize>
         value: T,
         lane: Option<array::Index<N>>,
     ) -> Dispatch<'a, T, G, Tag, K, N, A> {
-        let row = self.slot.insert(Seed(value, self.route));
-        let at = row.index();
-        let entry = Dispatch {
-            rows: row.release(),
-            root: self.root,
-            at,
-        };
-        entry.plane().publish(at, lane);
+        let entry = self.store(value);
+        entry.plane().publish(entry.at, lane);
         entry
     }
 }
@@ -196,13 +197,6 @@ impl<'a, T, G: Step, Tag, K: Copy, const N: usize, const A: usize>
         self.moving().detach(self.at, true).copied()
     }
 
-    pub fn remove(self) -> T {
-        self.moving().unlink(self.at);
-        Rows::take(Selected(&mut self.rows.rows, self.at))
-            .node
-            .value
-    }
-
     pub fn discard(self) {
         self.moving().unlink(self.at);
         Rows::discard(Selected(&mut self.rows.rows, self.at));
@@ -218,30 +212,23 @@ impl<'a, T, G: Step, Tag, K: Copy, const N: usize> Dispatch<'a, T, G, Tag, K, N,
     }
 
     pub fn split(self) -> Result<Split<'a, T, G, Tag, K, N>, Self> {
-        let route = self.view().route();
-        let slot = match self.rows.reserve() {
-            Ok(slot) => slot,
-            Err(rows) => {
-                return Err(Self {
-                    rows,
-                    root: self.root,
-                    at: self.at,
-                });
-            }
+        let Some(slot) = self.rows.rows.probe() else {
+            return Err(self);
         };
         Ok(Split {
-            slot,
-            root: self.root,
-            route,
+            vacancy: Reservation {
+                slot,
+                route: self.view().route(),
+                rows: self.rows,
+                root: self.root,
+            },
             at: self.at,
         })
     }
 }
 
 pub struct Split<'a, T, G: Step, Tag, K, const N: usize> {
-    slot: Vacant<'a, Record<T, K, 1>, G, Tag>,
-    root: Root<'a, N, 1>,
-    route: K,
+    vacancy: Reservation<'a, T, G, Tag, K, N, 1>,
     at: links::Index,
 }
 
@@ -251,14 +238,10 @@ impl<'a, T, G: Step, Tag, K: Copy, const N: usize> Split<'a, T, G, Tag, K, N> {
         value: T,
         lane: array::Index<N>,
     ) -> (Dispatch<'a, T, G, Tag, K, N, 1>, Key<G, Tag>) {
-        let row = self.slot.insert(Seed(value, self.route));
-        let key = row.key();
-        let new = row.index();
-        let entry = Dispatch {
-            rows: row.release(),
-            root: self.root,
-            at: self.at,
-        };
+        let mut entry = self.vacancy.store(value);
+        let new = entry.at;
+        let key = entry.rows.key_at(new);
+        entry.at = self.at;
         let plane = entry.plane();
         let left = plane.order(self.at);
         let link = plane.order(new);
@@ -267,7 +250,7 @@ impl<'a, T, G: Step, Tag, K: Copy, const N: usize> Split<'a, T, G, Tag, K, N> {
         if let Some(next) = link.next_index() {
             plane.order(next).previous.set(new.raw());
         } else {
-            self.root.heads.order[0].set_last(Some(new));
+            entry.root.heads.order[0].set_last(Some(new));
         }
         plane.push(new, lane);
         (entry, key)

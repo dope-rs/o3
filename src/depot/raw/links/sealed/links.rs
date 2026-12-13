@@ -30,14 +30,6 @@ impl<T> Links<T> {
         Some(unsafe { Pin::new_unchecked(self.next.get()?.as_ref()) })
     }
 
-    /// Selects the head for a conditional removal under the same exclusive loan.
-    pub fn head(&mut self) -> Option<depot::raw::Current<'_, T>> {
-        Some(depot::raw::Current {
-            owner: self,
-            entry: self.front()?,
-        })
-    }
-
     pub fn is_empty(&self) -> bool {
         self.next.get().is_none()
     }

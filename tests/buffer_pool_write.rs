@@ -33,8 +33,6 @@ fn preserves_rejected_tail() {
     Capacity(6).rejects(cursor.try_append(b"1234567"), 7);
     assert_eq!(cursor.as_ref(), b"ef");
     assert_eq!(cursor.as_ref().as_ptr(), position);
-    assert_eq!(cursor.write(b"1234567"), 6);
-    assert_eq!(cursor.as_ref(), b"ef123456");
 }
 
 #[test]
@@ -114,7 +112,6 @@ fn admits_before_acquiring() {
     let (required, room) = error.into_parts();
     assert_eq!((required.get(), room), (9, 8));
     let bound = Limit::try_bind(&pool, 8, identity).expect("full slot");
-    assert_eq!(bound.remaining(), 8);
     assert!(bound.acquire().is_none());
     let (_, identity) = bound.into_parts();
     assert_eq!(identity.as_ptr(), name.as_ptr());

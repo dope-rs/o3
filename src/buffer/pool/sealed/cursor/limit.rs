@@ -29,10 +29,6 @@ impl<'pool, L, B> Limit<&'pool pool::Pool<state::Uninit, owners::Plain<L>>, B>
 where
     owners::Plain<L>: crate::buffer::raw::Backing,
 {
-    pub const fn remaining(&self) -> usize {
-        self.end as usize
-    }
-
     pub fn try_bind(
         target: &'pool pool::Pool<state::Uninit, owners::Plain<L>>,
         bytes: usize,
