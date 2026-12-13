@@ -1,6 +1,26 @@
 use std::num::NonZero;
 
 pub mod raw;
+pub(crate) mod sealed;
+
+const fn nonzero(min: usize, max: usize) {
+    assert!(
+        1 <= min && min <= max,
+        "nonzero bound requires 1 <= MIN <= MAX"
+    );
+}
+
+const fn contains(value: usize, min: usize, max: usize) -> bool {
+    min <= value && value <= max
+}
+
+const fn prefix(value: usize, limit: usize) -> usize {
+    if value > limit { limit } else { value }
+}
+
+const fn clamp(value: usize, min: usize, max: usize) -> usize {
+    if value < min { min } else { prefix(value, max) }
+}
 
 /// An extent beyond the inclusive `0..=MAX` range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,14 +46,12 @@ impl<const MAX: u32> Overflow<MAX> {
 pub struct U64<const MIN: u64, const MAX: u64>(u64);
 
 impl<const MIN: u64, const MAX: u64> U64<MIN, MAX> {
-    const NONEMPTY: () = assert!(MIN <= MAX, "bounded U64 clamp requires MIN <= MAX");
-
     pub const fn new(value: u64) -> Option<Self> {
         Self::from_usize(value as usize)
     }
 
     pub const fn from_usize(value: usize) -> Option<Self> {
-        if value >= MIN as usize && value <= MAX as usize {
+        if contains(value, MIN as usize, MAX as usize) {
             Some(Self(value as u64))
         } else {
             None
@@ -42,14 +60,8 @@ impl<const MIN: u64, const MAX: u64> U64<MIN, MAX> {
 
     /// Clamps to the inclusive bounds.
     pub const fn clamp(value: u64) -> Self {
-        let () = Self::NONEMPTY;
-        if value < MIN {
-            Self(MIN)
-        } else if value > MAX {
-            Self(MAX)
-        } else {
-            Self(value)
-        }
+        const { assert!(MIN <= MAX, "bounded U64 clamp requires MIN <= MAX") };
+        Self(clamp(value as usize, MIN as usize, MAX as usize) as u64)
     }
 
     pub const fn get(self) -> u64 {
@@ -88,15 +100,12 @@ pub struct Usize<const MAX: usize>(usize);
 pub struct NonZeroUsize<const MIN: usize, const MAX: usize>(NonZero<usize>);
 
 impl<const MIN: usize, const MAX: usize> NonZeroUsize<MIN, MAX> {
-    const RANGE: () = assert!(
-        1 <= MIN && MIN <= MAX,
-        "nonzero bound requires 1 <= MIN <= MAX"
-    );
+    const RANGE: () = nonzero(MIN, MAX);
 
     pub const fn new(value: usize) -> Option<Self> {
         let () = Self::RANGE;
         match NonZero::new(value) {
-            Some(value) if value.get() >= MIN && value.get() <= MAX => Some(Self(value)),
+            Some(n) if contains(value, MIN, MAX) => Some(Self(n)),
             _ => None,
         }
     }
@@ -121,6 +130,19 @@ pub struct Error {
 
 impl<const MAX: usize> Usize<MAX> {
     pub const ZERO: Self = Self(0);
+    pub const MAX: Self = Self(MAX);
+
+    pub const fn new(value: usize) -> Option<Self> {
+        if value <= MAX {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    pub const fn prefix(value: usize, limit: Self) -> Self {
+        Self(prefix(value, limit.0))
+    }
 
     pub const fn get(self) -> usize {
         self.0

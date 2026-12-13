@@ -1,22 +1,22 @@
 use crate::{
-    buffer::{self, hold::Charge, segments, storage},
+    buffer::{self, hold::Charge, segments},
     depot::{arena::linked, capacity},
-    mem::slot,
+    mem::{self, slot},
 };
-use std::{convert::Infallible, mem::ManuallyDrop, num::NonZero, ptr};
+use std::{convert::Infallible, mem::replace, num::NonZero};
 
 mod prefix;
-pub(super) use prefix::{Boundary, Selection, Split};
+pub(in crate::buffer::segments::raw) use prefix::{Boundary, Prefix, Selection};
 
 pub struct Cut<'a, 'd, const N: usize> {
     source: &'a mut super::Data<'d, (), Infallible>,
     charge: [Charge; N],
-    detail: Detail<'d>,
+    detail: Detail<'a, 'd>,
 }
 
-union Detail<'d> {
-    contiguous: NonZero<usize>,
-    plain: ManuallyDrop<prefix::Selection<'d>>,
+enum Detail<'a, 'd> {
+    Contiguous(NonZero<usize>),
+    Plain(Selection<'a, 'd>),
 }
 
 impl<const N: usize> Cut<'_, '_, N> {
@@ -26,26 +26,25 @@ impl<const N: usize> Cut<'_, '_, N> {
 
     pub fn resident(&self) -> usize {
         if const { N == 1 } {
-            return self.charge[0].resident_bytes;
+            return self.charge[0].resident;
         }
-        match &self.source.state {
-            super::State::Contiguous { owner, .. } => buffer::Residency::resident(owner),
-            super::State::Plain(_) => unsafe { self.detail.plain.prefix.total.resident },
-            super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
-                match *ranges {}
+        match &self.detail {
+            Detail::Contiguous(_) => {
+                let super::State::Contiguous { owner, .. } = &self.source.state else {
+                    unreachable!("state")
+                };
+                buffer::Residency::resident(owner)
             }
+            Detail::Plain(selected) => selected.prefix.total.resident,
         }
     }
 
     pub fn split(&self) -> [Charge; N] {
         let mut output = [Charge::default(); N];
         if N == 1 {
-            let resident = match &self.source.state {
-                super::State::Contiguous { .. } => self.charge[0].resident_bytes,
-                super::State::Plain(_) => unsafe { self.detail.plain.prefix.edge_mem },
-                super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
-                    match *ranges {}
-                }
+            let resident = match &self.detail {
+                Detail::Contiguous(_) => self.charge[0].resident,
+                Detail::Plain(selected) => selected.prefix.edge_mem,
             };
             for item in &mut output {
                 *item = Charge::from_split(resident);
@@ -57,7 +56,7 @@ impl<const N: usize> Cut<'_, '_, N> {
     pub fn released(&self) -> [Charge; N] {
         let mut output = self.charge;
         for (charge, split) in output.iter_mut().zip(self.split()) {
-            charge.resident_bytes -= split.resident_bytes;
+            charge.resident -= split.resident;
             charge.owners -= split.owners;
         }
         output
@@ -70,7 +69,18 @@ impl<'d, const N: usize> AsRef<super::Data<'d, (), Infallible>> for Cut<'_, 'd, 
     }
 }
 
-impl<'d, const N: usize> Cut<'_, 'd, N> {
+impl<'a, 'd, const N: usize> Cut<'a, 'd, N> {
+    fn demote(
+        source: &mut super::Data<'d, (), Infallible>,
+        owner: super::Run<'d>,
+    ) -> mem::raw::Owner<super::Plain<'d>> {
+        let state = super::State::Contiguous { owner, inline: () };
+        let super::State::Plain(held) = replace(&mut source.state, state) else {
+            unreachable!("state")
+        };
+        held.into_parts().0
+    }
+
     pub fn write<'p, B>(
         self,
         out: slot::Vacant<'p, super::Data<'d, (), Infallible>, B>,
@@ -80,84 +90,61 @@ impl<'d, const N: usize> Cut<'_, 'd, N> {
             detail,
             charge: _,
         } = self;
-        let place = ptr::addr_of_mut!(source.state);
-        let state = match &mut source.state {
-            super::State::Contiguous { owner, .. } => {
-                let amount = unsafe { detail.contiguous };
-                let edge = buffer::raw::Retain::try_retain(owner.as_inner().owner())
-                    .map_err(segments::Error::Retain)?;
-                // SAFETY: the original exclusive loan retains this strict prefix.
-                let owner = unsafe { storage::raw::split(owner, amount, edge) };
+        let state = match detail {
+            Detail::Contiguous(amount) => {
+                let boundary = Boundary::contiguous(super::Proper { source, amount });
+                let owner = boundary.retain()?.take();
                 super::State::Contiguous { owner, inline: () }
             }
-            super::State::Plain(super::Held { root, key }) => 'plain: {
-                let selected = unsafe { ManuallyDrop::into_inner(detail.plain) };
+            Detail::Plain(selected) => 'plain: {
+                let super::State::Plain(super::Held { root, key }) = &mut source.state else {
+                    unreachable!("state")
+                };
 
-                let pointer = ptr::from_ref(&**root);
-                let input = unsafe { &*pointer };
+                let input = &**root;
                 let cut = selected
                     .boundary
                     .map(prefix::Boundary::retain)
                     .transpose()?;
                 if selected.prefix.total.nodes.get() == 1 {
-                    let owner = match cut {
-                        Some(split) => split.take(),
-                        None => unsafe { input.nodes.take::<_, true>(selected.prefix.first) },
-                    };
-                    unsafe { selected.prefix.suffix(input, key, None) };
-                    if selected.prefix.rest.get() == 1 {
-                        let rest = unsafe { input.nodes.take::<_, true>(selected.prefix.next) };
-                        let original = unsafe { ptr::read(root) };
-                        unsafe {
-                            ptr::write(
-                                place,
-                                super::State::Contiguous {
-                                    owner: rest,
-                                    inline: (),
-                                },
-                            )
-                        };
-                        drop(original);
+                    let rest = selected.prefix.rest;
+                    let next = selected.prefix.next;
+                    let owner = unsafe { selected.prefix.single(input, key, cut) };
+                    if rest.get() == 1 {
+                        let tail = super::Claim(&input.nodes, next).take();
+                        drop(Self::demote(source, tail));
                     }
                     break 'plain super::State::Contiguous { owner, inline: () };
                 }
                 if selected.prefix.rest.get() == 1 {
-                    let row = selected.prefix.row;
                     let split = cut.map(prefix::Split::take);
-                    let (rest, vacancy) =
-                        unsafe { linked::raw::Live::detached(&input.nodes, selected.prefix.next) }
-                            .take();
-                    let original = unsafe { ptr::read(root) };
-                    unsafe {
-                        ptr::write(
-                            place,
-                            super::State::Contiguous {
-                                owner: rest,
-                                inline: (),
-                            },
-                        )
-                    };
+                    let (rest, vacancy) = super::Claim(&input.nodes, selected.prefix.next)
+                        .live()
+                        .take();
                     let split = match split {
-                        Some(owner) => unsafe { vacancy.insert(owner).into_index() },
+                        Some(owner) => Some(vacancy.insert(owner)),
                         None => {
                             drop(vacancy);
-                            linked::raw::Index::NONE
+                            None
                         }
                     };
-                    let key = unsafe { selected.prefix.publish(input, split, Some(row)) };
-                    break 'plain super::State::Plain(super::Held {
-                        root: original,
-                        key,
-                    });
+                    let row =
+                        super::Row::Held(super::Claim(&input.rows, selected.prefix.row).live());
+                    let key = unsafe { selected.prefix.publish(input, split, row) };
+                    let root = Self::demote(source, rest);
+                    break 'plain super::State::Plain(super::Held { root, key });
                 }
                 let root = input.try_hold().map_err(segments::Error::Retain)?;
                 input.admit(capacity::Count::new(u32::from(cut.is_some())), true)?;
-                let split = unsafe { prefix::Split::insert(cut, input) };
-                let key = unsafe { selected.prefix.partition(input, key, split, None) };
+                let split = match cut {
+                    Some(split) => {
+                        let slot = unsafe { linked::raw::Vacant::reserve(&input.nodes) };
+                        Some(slot.insert(split.take()))
+                    }
+                    None => None,
+                };
+                let key = unsafe { selected.prefix.partition(input, key, split) };
                 super::State::Plain(super::Held { root, key })
-            }
-            super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
-                match *ranges {}
             }
         };
         Ok(out.insert(super::Data { state }))
@@ -171,41 +158,40 @@ impl<const N: usize> Cut<'_, '_, N> {
             detail,
             charge: _,
         } = self;
-        let output = ptr::addr_of_mut!(source.state);
-        match &mut source.state {
-            super::State::Contiguous { owner, .. } => unsafe {
-                storage::raw::consume(owner, detail.contiguous)
-            },
-            super::State::Plain(super::Held { root, key }) => {
-                let selected = unsafe { ManuallyDrop::into_inner(detail.plain) };
-                if let Some(boundary) = selected.boundary {
-                    unsafe { boundary.discard() };
-                }
-                let input = unsafe { &*ptr::from_ref(&**root) };
-                unsafe { selected.prefix.suffix(input, key, None) };
-                let original = if selected.prefix.rest.get() == 1 {
-                    let owner = unsafe { input.nodes.take::<_, true>(selected.prefix.next) };
-                    let original = unsafe { ptr::read(root) };
-                    unsafe { ptr::write(output, super::State::Contiguous { owner, inline: () }) };
-                    Some(original)
+        match detail {
+            Detail::Contiguous(amount) => {
+                let boundary = Boundary::contiguous(super::Proper { source, amount });
+                unsafe { boundary.discard() }
+            }
+            Detail::Plain(selected) => {
+                let super::State::Plain(super::Held { root, key }) = &mut source.state else {
+                    unreachable!("state")
+                };
+                let rest = selected.prefix.rest;
+                let next = selected.prefix.next;
+                let input = &**root;
+                let detached = unsafe { selected.discard(input, key) };
+                let tail = if rest.get() == 1 {
+                    Some(super::Claim(&input.nodes, next).take())
                 } else {
                     None
                 };
-                unsafe { selected.prefix.retire(input) };
-                drop(original);
-            }
-            super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
-                match *ranges {}
+                if let Some(detached) = detached {
+                    drop(detached.drain());
+                }
+                if let Some(owner) = tail {
+                    drop(Self::demote(source, owner));
+                }
             }
         }
     }
 }
 
 impl<'a, 'd, const N: usize> Cut<'a, 'd, N> {
-    pub(super) unsafe fn new(
-        source: &'a mut super::Data<'d, (), Infallible>,
-        amount: NonZero<usize>,
+    pub(in crate::buffer::segments::raw) unsafe fn new(
+        proper: super::Proper<&'a mut super::Data<'d, (), Infallible>>,
     ) -> Self {
+        let super::Proper { source, amount } = proper;
         let mut charge = [Charge::default(); N];
         let detail = match &mut source.state {
             super::State::Contiguous { owner, .. } => {
@@ -215,15 +201,17 @@ impl<'a, 'd, const N: usize> Cut<'a, 'd, N> {
                         buffer::Residency::resident(owner),
                     ));
                 }
-                Detail { contiguous: amount }
+                Detail::Contiguous(amount)
             }
             super::State::Plain(held) => {
-                let (selected, value) =
-                    unsafe { Selection::new::<N>(super::Bound::from(&*held), amount) };
+                let (selected, value) = unsafe {
+                    Selection::new::<N>(super::Proper {
+                        source: super::Bound::from(&*held),
+                        amount,
+                    })
+                };
                 charge = value;
-                Detail {
-                    plain: ManuallyDrop::new(selected),
-                }
+                Detail::Plain(selected)
             }
             super::State::Ranges { ranges, .. } | super::State::Ranged(_, ranges) => {
                 match *ranges {}

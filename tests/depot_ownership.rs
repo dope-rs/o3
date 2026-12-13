@@ -2,9 +2,9 @@ pub mod common;
 
 use std::{cell::Cell, num::NonZero};
 
-use common::{Counted, alloc::system::Tracker};
+use common::{Counted, alloc::system::Tracker, depot::queue::indexed::slab::layout::Aligned};
 use o3::depot::{
-    map,
+    capacity, map,
     queue::{indexed::fifo, pool},
 };
 
@@ -36,27 +36,52 @@ fn drops_fifo_values_once() {
     {
         let mut queue = fifo::List::try_new(2).expect("two indexed slots");
         for (index, drops) in drops.iter().enumerate() {
-            queue
-                .vacant_entry(index as u32)
-                .expect("vacant slot")
-                .push_back(Counted(drops));
+            let Some(map::Entry::Vacant(slot)) = queue.entry(index as u32) else {
+                panic!("vacant slot")
+            };
+            slot.push_back(Counted(drops));
         }
     }
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
 }
 
 #[test]
+fn drops_planes() {
+    let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
+    let store = fifo::raw::Store::<_, (), 2>::try_count(capacity::Count::new(1)).expect("row");
+    let row = store.get(0).expect("first row");
+    let member = unsafe {
+        row.write_back::<0, false>(Counted(&drops[0]));
+        row.write_back::<1, false>(Counted(&drops[1]));
+        row.classify::<0>()
+    };
+    let map::Entry::Occupied(plane) = member else {
+        panic!("linked plane")
+    };
+    let (_, value) = plane.remove();
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(0); 2]);
+    drop(store);
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(0), Some(1)]);
+    drop(value);
+    assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
+}
+
+#[test]
 fn drops_pool_values_once() {
+    let tail = Cell::new(Some(0usize));
     let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
     {
-        let plan = pool::Plan::new(2, 1).expect("one two-slot lane");
-        let mut arena = pool::Lanes::<_, ()>::try_new(plan).expect("lane allocation");
+        let plan = pool::Plan::new(2, 2).expect("two slots and lanes");
+        let mut arena =
+            pool::Lanes::<_, Option<Aligned<'_>>>::try_new(plan).expect("lane allocation");
         let mut lane = arena.try_bind_mut(0).expect("configured lane");
         for drops in &drops {
             lane.vacant()
                 .expect("available slot")
                 .append(Counted(drops));
         }
+        *arena.try_bind_mut(1).expect("last lane").into_state() = Some(Aligned(Counted(&tail)));
     }
+    assert_eq!(tail.get(), Some(1));
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
 }

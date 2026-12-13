@@ -7,7 +7,7 @@ pub enum Error<Tag = (), const MAX: u32 = { u32::MAX }, C = capacity::Count> {
         key: key::Handle<Tag, MAX, links::Index>,
         capacity: C,
     },
-    Uninitialized {
+    Uninit {
         key: key::Handle<Tag, MAX, links::Index>,
         initialized: u32,
     },

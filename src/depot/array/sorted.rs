@@ -1,6 +1,6 @@
 //! Fixed-capacity sets that retain their ordering through every insertion.
 
-use crate::depot::array::{self, copy};
+use crate::depot::array::{copy, sealed};
 
 /// An ordered inline set with no allocation or drop glue.
 #[repr(transparent)]
@@ -30,6 +30,6 @@ impl<T: Copy + Ord, const N: usize> Set<T, N> {
 
     /// Searches once and consumes the resulting position in this same owner.
     pub fn try_insert(&mut self, value: T) -> Result<(), Error<T>> {
-        array::raw::ordered(&mut self.prefix, value)
+        sealed::ordered(&mut self.prefix, value)
     }
 }

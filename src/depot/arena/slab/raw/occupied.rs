@@ -24,7 +24,13 @@ pub struct Occupied<
     const OWNED: bool = false,
 > {
     pub(in crate::depot) entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>,
-    tag: marker::PhantomData<fn() -> Tag>,
+    pub(in crate::depot::arena::slab) tag: marker::PhantomData<fn() -> Tag>,
+}
+
+impl<T, Tag, const MAX: u32> From<&Occupied<'_, T, Tag, MAX>> for links::Index {
+    fn from(held: &Occupied<'_, T, Tag, MAX>) -> Self {
+        held.entry.index()
+    }
 }
 
 impl<
@@ -38,15 +44,6 @@ impl<
     const OWNED: bool,
 > Occupied<'a, T, Tag, MAX, M, N, ROOT, OWNED>
 {
-    pub(in crate::depot::arena::slab) fn new(
-        entry: slab::raw::Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>,
-    ) -> Self {
-        Self {
-            entry,
-            tag: marker::PhantomData,
-        }
-    }
-
     pub fn key(&self) -> key::Handle<Tag, MAX> {
         key::Handle::new(self.entry.index().raw(), self.entry.generation())
     }
@@ -60,8 +57,16 @@ impl<
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq, const N: usize, const ROOT: bool>
-    Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>, N, ROOT>
+impl<
+    'a,
+    T,
+    Tag,
+    const MAX: u32,
+    const RECYCLE: bool,
+    L: Copy + Eq,
+    const N: usize,
+    const ROOT: bool,
+> Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE, L>, N, ROOT>
 where
     cycle::Mode<RECYCLE>: Policy,
 {
@@ -79,8 +84,9 @@ where
                     == size_of::<slab::Slot<T, MAX, entries::Exclusive<RECYCLE>>>()
             )
         };
-        self.entry.slot().metadata.state.set(slab::State::Busy(mark));
-        slab::raw::Parked::new(self.entry)
+        let mut parked = slab::raw::Parked(self);
+        parked.set(mark);
+        parked
     }
 }
 
@@ -94,7 +100,7 @@ where
     ) -> Self {
         let (owner, index) = live.into_inner();
         // SAFETY: the original proof retains this exclusive initialized slot.
-        Self::new(unsafe { owner.core.project(index) })
+        Self::new(unsafe { slab::raw::Position::new(&owner.core, index) })
     }
 }
 
@@ -119,24 +125,14 @@ impl<'a, T, Tag, const MAX: u32, const N: usize> Occupied<'a, T, Tag, MAX, entri
         key: key::Handle<Tag, MAX>,
     ) -> Result<Self, Rejected<key::Handle<Tag, MAX>, key::Observation<MAX, convert::Infallible, ()>>>
     {
-        Ok(Self::new(
-            slab::raw::Position::try_key(&owner.core, key)?.take(),
-        ))
-    }
-
-    pub fn at(owner: &'a mut slab::Store<T, Tag, MAX, N>, index: u32) -> Option<Self> {
-        Some(Self::new(
-            slab::raw::Position::at(&owner.core, index)?.take(),
-        ))
+        Ok(Self::new(slab::raw::Position::try_key(&owner.core, key)?))
     }
 
     pub fn try_at(
         owner: &'a mut slab::Store<T, Tag, MAX, N>,
         index: u32,
     ) -> Result<Self, lookup::Error<convert::Infallible, ()>> {
-        Ok(Self::new(
-            slab::raw::Position::try_at(&owner.core, index)?.take(),
-        ))
+        Ok(Self::new(slab::raw::Position::try_at(&owner.core, index)?))
     }
 
     pub fn project<P>(live: crate::depot::raw::Proof<(&Self, links::Index), Initialized<P>>) -> &T {
@@ -160,9 +156,7 @@ impl<'a, T, Tag, const MAX: u32, I: depot::raw::Compact>
             key::Handle<Tag, MAX, I>,
         ),
     ) -> Result<Self, Self::Error> {
-        Ok(Self::new(
-            slab::raw::Position::try_key(&owner.core, key)?.take(),
-        ))
+        Ok(Self::new(slab::raw::Position::try_key(&owner.core, key)?))
     }
 }
 
@@ -188,8 +182,7 @@ impl<'a, T, Tag, const MAX: u32, P>
     ) -> Self {
         let (owner, index) = live.into_inner();
         // SAFETY: the retained unborrowed proof admits exactly this initialized slot.
-        let position = unsafe { slab::raw::Position::new(&owner.core, index) };
-        Self::new(position.take())
+        Self::new(unsafe { slab::raw::Position::new(&owner.core, index) })
     }
 }
 
@@ -216,13 +209,19 @@ impl<'a, T, Tag, const MAX: u32>
         // SAFETY: the original physical proof bounds this key in the same owner.
         let entry = unsafe { slab::raw::Position::try_bound(&owner.core, key.parts()) }
             .map_err(|seen| (key, seen))?;
-        Ok(Self::new(entry.take()))
+        Ok(Self::new(entry))
     }
 }
 
-impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
-    Occupied<'_, T, Tag, MAX, M, N, ROOT>
+impl<'a, T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
+    Occupied<'a, T, Tag, MAX, M, N, ROOT>
 {
+    pub(in crate::depot::arena::slab) fn new(
+        position: slab::raw::Position<'a, T, MAX, M, N>,
+    ) -> Self {
+        position.take().occupied(marker::PhantomData)
+    }
+
     pub fn remove(self) -> T {
         self.entry.remove()
     }
@@ -240,10 +239,12 @@ impl<T, Tag, const MAX: u32, M: entries::Mode, const N: usize, const ROOT: bool>
     }
 }
 
-impl<'a, T, Tag, const MAX: u32, const N: usize, const ROOT: bool>
-    Occupied<'a, T, Tag, MAX, entries::Exclusive, N, ROOT, true>
+impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const N: usize, const ROOT: bool>
+    Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE>, N, ROOT, true>
+where
+    cycle::Mode<RECYCLE>: Policy,
 {
-    pub fn commit(self) -> Occupied<'a, T, Tag, MAX, entries::Exclusive, N, ROOT> {
-        Occupied::new(self.entry.commit())
+    pub fn commit(self) -> Occupied<'a, T, Tag, MAX, entries::Exclusive<RECYCLE>, N, ROOT> {
+        self.entry.commit().occupied(self.tag)
     }
 }

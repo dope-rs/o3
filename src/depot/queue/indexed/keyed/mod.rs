@@ -6,7 +6,13 @@ mod link;
 mod sealed;
 
 pub use link::Link;
-pub use sealed::{fifo::Fifo, slot::Slot};
+pub use sealed::{
+    fifo::Fifo,
+    order::{Entry, Member, Order, Ready, Vacant},
+    parts::{Batch, Edit, Lane, Parts, Taken, View, Write},
+    rows::{Row, Rows, Scan, Schedule},
+    slot::Slot,
+};
 
 type Domain<K, P> = PhantomData<fn(K, P) -> (K, P)>;
 

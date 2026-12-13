@@ -1,11 +1,7 @@
-use std::{iter, mem, num::NonZero};
-
 use crate::buffer::storage;
-pub use prefix::Prefix;
 pub(crate) use retain::Retain;
 
 pub mod bounded;
-mod prefix;
 mod retain;
 pub mod scope;
 pub mod window;
@@ -39,48 +35,3 @@ impl<R: TryRetain> TryRetain for Source<'_, R> {
         }
     }
 }
-
-/// Disjoint mutable chunks retaining their admitted nonzero width.
-#[derive(Debug)]
-pub struct ChunksMut<'a> {
-    remaining: &'a mut [u8],
-    size: NonZero<usize>,
-}
-
-impl<'a> ChunksMut<'a> {
-    pub fn new(bytes: &'a mut [u8], size: NonZero<usize>) -> Self {
-        Self {
-            remaining: bytes,
-            size,
-        }
-    }
-}
-
-impl<'a> Iterator for ChunksMut<'a> {
-    type Item = &'a mut [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining.is_empty() {
-            return None;
-        }
-        let end = self.size.get().min(self.remaining.len());
-        let (chunk, tail) = mem::take(&mut self.remaining).split_at_mut(end);
-        self.remaining = tail;
-        Some(chunk)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.len();
-        (len, Some(len))
-    }
-}
-
-impl ExactSizeIterator for ChunksMut<'_> {
-    fn len(&self) -> usize {
-        self.remaining.len().div_ceil(self.size.get())
-    }
-}
-
-impl iter::FusedIterator for ChunksMut<'_> {}
-
-const _: () = assert!(size_of::<ChunksMut<'static>>() == 3 * size_of::<usize>());

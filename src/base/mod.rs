@@ -5,6 +5,9 @@ pub mod marker;
 pub mod num;
 pub mod time;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zero;
+
 /// One of two owned values.
 #[derive(Debug)]
 pub enum Either<L, R> {

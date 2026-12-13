@@ -1,18 +1,24 @@
-use crate::{alloc, alloc::array};
-use std::{cell, marker, mem, num};
+use std::{marker, num};
 
-pub use cursor::{Cursor, fill::Fill, limit::Limit};
 use layout::NonEmpty;
 pub(in crate::buffer) use layout::Tally;
 pub use layout::{Layout, fixed::Fixed, width::Width};
-pub use span::{Span, append::Append};
+pub use sealed::cursor::{Cursor, fill::Fill, limit::Limit};
+pub use sealed::growing::Growing;
+pub use sealed::span::{
+    Span,
+    append::{Append, Field},
+    text::{Draft, Repair, RepairError, Text},
+};
 
 use crate::buffer::{resident, write::consume};
 
 pub mod borrowed;
 mod layout;
 pub mod owners;
-pub(in crate::buffer) mod raw;
+pub mod packed;
+pub mod pattern;
+mod sealed;
 pub mod state;
 
 #[repr(transparent)]
@@ -38,30 +44,16 @@ where
     }
 }
 
-struct EqualWidth<const PARTS: usize, const WIDTH: usize, const CAPACITY: usize>(());
-
-impl<const PARTS: usize, const WIDTH: usize, const CAPACITY: usize>
-    EqualWidth<PARTS, WIDTH, CAPACITY>
-{
-    const VALUE: Self = {
-        assert!(matches!(PARTS.checked_mul(WIDTH), Some(bytes) if bytes == CAPACITY));
-        Self(())
-    };
-}
-
 pub struct Fragments<'a, const PARTS: usize, const WIDTH: usize, const CAPACITY: usize> {
     parts: [&'a [u8; WIDTH]; PARTS],
-    shape: EqualWidth<PARTS, WIDTH, CAPACITY>,
 }
 
 impl<'a, const PARTS: usize, const WIDTH: usize, const CAPACITY: usize>
     Fragments<'a, PARTS, WIDTH, CAPACITY>
 {
     pub const fn new(parts: [&'a [u8; WIDTH]; PARTS]) -> Self {
-        Self {
-            parts,
-            shape: EqualWidth::VALUE,
-        }
+        const { assert!(matches!(PARTS.checked_mul(WIDTH), Some(bytes) if bytes == CAPACITY)) }
+        Self { parts }
     }
 }
 
@@ -70,32 +62,27 @@ impl<S: state::State, const CAPACITY: usize> Pool<S, owners::Plain<Width<CAPACIT
         &self,
         parts: Fragments<'_, PARTS, WIDTH, CAPACITY>,
     ) -> Option<Span<owners::Plain<Width<CAPACITY>>, Owned, S>> {
-        let span = self.acquire()?;
-        Some(raw::copy_in(span, owners::Measured::fragments(parts)))
+        Some(sealed::copy_in(self.acquire()?, &parts.parts))
     }
 }
 
 impl<S: state::State, K: crate::buffer::raw::Backing> Pool<S, K> {
     pub fn acquire(&self) -> Option<Span<K, Owned, S>> {
-        self.core.acquire()
+        owners::raw::Ptr::acquire(self, Owned)
     }
 
     /// Acquires a slot whose lifetime is tied to this pool borrow.
     /// Like [`acquire`](Self::acquire), the active slot keeps its allocation alive.
     pub fn borrow(&self) -> Option<Span<K, Borrowed<'_>, S>> {
-        Some(
-            self.core
-                .acquire()?
-                .with_root(Borrowed(marker::PhantomData)),
-        )
+        owners::raw::Ptr::acquire(self, Borrowed(marker::PhantomData))
     }
 
     pub fn capacity(&self) -> num::NonZero<u32> {
-        self.core.capacity()
+        self.core.shape().capacity()
     }
 
     pub fn slots(&self) -> usize {
-        self.core.slots()
+        self.core.shape().slots() as usize
     }
 
     pub fn available(&self) -> usize {
@@ -115,7 +102,7 @@ where
         let Some(span) = self.acquire() else {
             return Ok(None);
         };
-        Ok(Some(raw::copy_in(span, bytes)))
+        Ok(Some(sealed::copy_in(span, bytes)))
     }
 
     #[must_use]
@@ -126,12 +113,6 @@ where
     #[must_use]
     pub fn view(&self) -> Option<Cursor<L, Borrowed<'_>>> {
         self.borrow().map(Cursor::from)
-    }
-}
-
-impl<S: state::State, K: crate::buffer::raw::Backing> Drop for Pool<S, K> {
-    fn drop(&mut self) {
-        self.core.release_root();
     }
 }
 
@@ -149,7 +130,7 @@ impl<'d> Pool<state::Uninit, owners::Resident<'d>> {
         &self,
         src: &I,
     ) -> Option<Span<owners::Resident<'d>>> {
-        Some(raw::copy_in(self.acquire()?, src))
+        Some(sealed::copy_in(self.acquire()?, src))
     }
 }
 
@@ -174,9 +155,9 @@ pub enum CreateError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutError {
     ZeroCapacity,
-    SlotsTooLarge,
-    CapacityTooLarge,
-    PlainDataArray {
+    SlotsTooWide,
+    CapTooWide,
+    PlainArray {
         slots: u32,
         capacity: u32,
     },
@@ -184,7 +165,7 @@ pub enum LayoutError {
         slots: u32,
         capacity: u32,
     },
-    AccountedData {
+    ChargedData {
         slots: u32,
         capacity: u32,
         tally: u32,
@@ -209,71 +190,3 @@ pub struct Frozen;
 /// One slot edge whose allocation remains live through an exact pool borrow.
 #[derive(Clone, Copy, Debug)]
 pub struct Borrowed<'pool>(pub(in crate::buffer::pool) marker::PhantomData<&'pool ()>);
-
-mod cursor;
-
-mod span;
-
-/// A pool that allocates bounded geometric groups on demand.
-/// Groups stay at stable addresses, preserving both owned and borrowed slots
-/// across later growth.
-pub struct Growing {
-    groups: array::raw::Block<cell::Cell<mem::MaybeUninit<Pool>>, usize>,
-    plan: Layout,
-    allocated: cell::Cell<u32>,
-    initialized: cell::Cell<u8>,
-    hint: cell::Cell<u8>,
-}
-
-impl Growing {
-    /// Creates the first slot group eagerly and reserves every group pointer.
-    pub fn try_new(plan: Layout) -> Result<Self, alloc::Exhausted> {
-        raw::try_groups(plan, plan.next(0))
-    }
-
-    /// Allocates exactly `warm` initial slots without reducing the growth bound.
-    /// Rejects a warm group larger than the plan before allocating anything.
-    pub fn try_warm(plan: Layout, warm: num::NonZero<u32>) -> Result<Self, GrowingError> {
-        let first = plan.try_prefix(warm)?;
-        raw::try_groups(plan, Some(first)).map_err(GrowingError::Exhausted)
-    }
-
-    /// Returns whether every configured slot is already claimed.
-    pub fn is_full(&self) -> bool {
-        self.plan.slots() == self.allocated.get()
-            && raw::groups(self).iter().all(|pool| pool.available() == 0)
-    }
-
-    /// Acquires a slot tied to this pool borrow, retaining it through growth.
-    pub fn try_borrow(
-        &self,
-    ) -> Result<Option<Span<owners::Plain, Borrowed<'_>>>, alloc::Exhausted> {
-        Ok(self
-            .try_acquire()?
-            .map(|span| span.with_root(Borrowed(marker::PhantomData))))
-    }
-
-    /// Acquires an owned lease, growing only after every published group is full.
-    pub fn try_acquire(&self) -> Result<Option<Span>, alloc::Exhausted> {
-        raw::acquire_group(self)
-    }
-
-    fn count(plan: Layout, first: Option<NonEmpty>) -> u8 {
-        first.map_or(0, |first| {
-            let warm = first.into_layout().slots();
-            let shift = (plan.slots().bit_width() - warm.bit_width()) & 31;
-            (1 + shift + u32::from((warm << shift) < plan.slots())) as u8
-        })
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Growing>() == 4 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Result<Growing, alloc::Exhausted>>() == mem::size_of::<Growing>());
-};
-
-impl Drop for Growing {
-    fn drop(&mut self) {
-        raw::clear_groups(self);
-    }
-}

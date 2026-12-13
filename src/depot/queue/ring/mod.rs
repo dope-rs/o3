@@ -5,11 +5,16 @@ use std::{iter, mem, num::NonZero, slice};
 pub use full::Full;
 pub use pool::Pool;
 
-use crate::{alloc, depot::capacity};
+use crate::{
+    alloc::{self, array},
+    depot::capacity,
+};
 
 mod full;
 mod pool;
 pub mod raw;
+
+type Storage<T, S = ()> = array::raw::Block<mem::MaybeUninit<T>, capacity::Count, S>;
 
 #[must_use = "publish the reserved value or drop the permit"]
 pub struct Permit<'a, T> {
@@ -18,13 +23,13 @@ pub struct Permit<'a, T> {
 
 impl<T> Permit<'_, T> {
     pub fn push_back(self, value: T) {
-        raw::Storage::publish(self, value);
+        raw::publish(self, value);
     }
 }
 
 impl<T> Drop for Permit<'_, T> {
     fn drop(&mut self) {
-        let free = self.pool.storage.free();
+        let free = self.pool.storage.state();
         free.set(free.get() + 1);
     }
 }
@@ -36,14 +41,14 @@ const _: () = {
 
 /// An exclusive FIFO with one exact, fixed backing allocation.
 pub struct Fifo<T> {
-    storage: raw::Storage<T>,
+    storage: Storage<T>,
     state: raw::State<u32>,
 }
 
 impl<T> Fifo<T> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            storage: raw::Storage::try_new(capacity, ())?,
+            storage: Storage::try_new(capacity, ())?,
             state: raw::State::EMPTY,
         })
     }
@@ -61,7 +66,7 @@ impl<T> Fifo<T> {
     }
 
     pub fn try_vacant(&mut self) -> Result<raw::Vacant<'_, T>, Full> {
-        let capacity = self.storage.extent();
+        let capacity = *self.storage.extent();
         if self.len() == capacity.get() {
             return Err(Full { capacity });
         }
@@ -81,11 +86,8 @@ impl<T> Fifo<T> {
 
     pub fn clear(&mut self) {
         if !self.is_empty() {
-            if mem::needs_drop::<T>() {
-                raw::Storage::retire(self);
-            } else {
-                self.state = raw::State::EMPTY;
-            }
+            let state = mem::replace(&mut self.state, raw::State::EMPTY);
+            raw::retire(&mut self.storage, state);
         }
     }
 
@@ -110,11 +112,11 @@ impl<T> Fifo<T> {
     }
 
     pub fn front(&self) -> Option<&T> {
-        raw::Storage::front(self)
+        raw::edge::<false, _>(&self.storage, self.state)
     }
 
     pub fn as_slices(&self) -> (&[T], &[T]) {
-        raw::Storage::slices(self)
+        raw::slices(&self.storage, self.state)
     }
 }
 
@@ -133,16 +135,14 @@ impl<'a, T> IntoIterator for &'a mut Fifo<T> {
     type IntoIter = iter::Chain<slice::IterMut<'a, T>, slice::IterMut<'a, T>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let (front, back) = raw::Storage::slices_mut(self);
+        let (front, back) = raw::slices_mut(self);
         front.iter_mut().chain(back)
     }
 }
 
 impl<T> Drop for Fifo<T> {
     fn drop(&mut self) {
-        if mem::needs_drop::<T>() {
-            raw::Storage::retire(self);
-        }
+        raw::retire(&mut self.storage, self.state);
     }
 }
 

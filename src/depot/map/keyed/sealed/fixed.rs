@@ -1,36 +1,58 @@
 use crate::{
-    alloc::{self, BoxSliceExt},
-    depot::map::keyed::{Rows, Sealed, Store},
+    alloc,
+    depot::map::{
+        Plan,
+        keyed::{Rows, Sealed, Store},
+    },
 };
 
-pub struct Fixed<T, const N: usize> {
+pub struct Fixed<T, const N: usize, const BY_ITEMS: bool = false> {
     rows: Box<[T]>,
 }
 
-impl<T: alloc::Blank, const N: usize> Fixed<T, N> {
-    pub(in crate::depot::map::keyed) fn try_new() -> Result<Self, alloc::Error> {
+impl<T, const N: usize, const BY_ITEMS: bool> Fixed<T, N, BY_ITEMS> {
+    const SHAPE: (usize, u32) = if BY_ITEMS {
+        let plan = Plan::fixed::<N>();
+        (plan.cells(), plan.capacity().raw())
+    } else {
+        assert!(N.is_power_of_two());
+        (N, (N / 2) as u32)
+    };
+
+    pub(in crate::depot::map::keyed) fn try_new() -> Result<Self, alloc::Error>
+    where
+        T: alloc::Blank,
+    {
         Ok(Self {
-            rows: Box::try_blank(N)?,
+            rows: alloc::Global.try_blank(Self::SHAPE.0)?,
         })
     }
 }
 
-impl<T, const N: usize> Sealed for Fixed<T, N> {}
+impl<T, const N: usize, const BY_ITEMS: bool> Sealed for Fixed<T, N, BY_ITEMS> {}
 
-impl<T, const N: usize> Rows<T> for Fixed<T, N> {
-    fn rows(&self) -> &[T] {
+impl<T, const N: usize, const BY_ITEMS: bool> AsRef<[T]> for Fixed<T, N, BY_ITEMS> {
+    fn as_ref(&self) -> &[T] {
         &self.rows
-    }
-
-    fn count(&self) -> usize {
-        N
     }
 }
 
-impl<T, const N: usize> Store<T> for Fixed<T, N> {
+impl<T, const N: usize, const BY_ITEMS: bool> AsMut<[T]> for Fixed<T, N, BY_ITEMS> {
+    fn as_mut(&mut self) -> &mut [T] {
+        &mut self.rows
+    }
+}
+
+impl<T, const N: usize, const BY_ITEMS: bool> Rows<T> for Fixed<T, N, BY_ITEMS> {
+    fn count(&self) -> usize {
+        Self::SHAPE.0
+    }
+}
+
+impl<T, const N: usize, const BY_ITEMS: bool> Store<T> for Fixed<T, N, BY_ITEMS> {
     type Limit = ();
 
-    fn rows_mut(&mut self) -> &mut [T] {
-        &mut self.rows
+    fn limit((): (), _: usize) -> u32 {
+        Self::SHAPE.1
     }
 }

@@ -2,7 +2,7 @@ use crate::alloc;
 use crate::depot::{
     arena::slab::{
         self, Plane, entries,
-        key::{self, cycle::Policy},
+        key::{self, cycle, cycle::Policy},
     },
     capacity::Count,
     queue::links,
@@ -20,15 +20,6 @@ pub struct Slots<T, const MAX: u32, M: entries::Mode, P> {
 impl<T, const MAX: u32, M: entries::Mode, P> entries::Sealed for Slots<T, MAX, M, P> {}
 
 impl<T, const MAX: u32, M: entries::Mode, P> Slots<T, MAX, M, P> {
-    fn allocate(cap: Count) -> Result<Memory<T, MAX, M>, alloc::Error> {
-        const { assert!(!mem::needs_drop::<slab::Slot<T, MAX, M>>()) };
-        let _ = const { key::Generation::<MAX>::MIN };
-        let memory = alloc::raw::Uninit::try_new(slab::Shape::<T, MAX, M>::new(cap)?)?;
-        // SAFETY: the root is MaybeUninit<Slot>, the tail is Cell<MaybeUninit<u32>>,
-        // and both auxiliary planes are unit. None require initialization writes.
-        Ok(unsafe { memory.finish(Cell::new(0), ()) })
-    }
-
     pub(in crate::depot::arena::slab) fn remaining(&self) -> Count {
         Count::new(
             self.memory
@@ -42,40 +33,67 @@ impl<T, const MAX: u32, M: entries::Mode, P> Slots<T, MAX, M, P> {
     pub(in crate::depot::arena::slab) fn refusal(&self) -> slab::Vacancy {
         let retired = self.memory.state.get();
         if retired != 0 && retired == self.memory.extent().count.raw() {
-            slab::Vacancy::IdentityExhausted
+            slab::Vacancy::NoIdentity
         } else {
             slab::Vacancy::Full
         }
     }
 }
 
-impl<T, const MAX: u32, M: entries::Mode> slab::HeapPlane<T, MAX, M> for Slots<T, MAX, M, ()> {
-    fn try_alloc<const N: usize>(cap: Count) -> Result<Self, alloc::Error> {
-        let mut memory = Self::allocate(cap)?;
-        let epoch: <M::Cycle as Policy>::Stored<MAX> = Default::default();
-        for (index, slot) in memory.as_mut().iter_mut().enumerate() {
-            slot.write(slab::raw::Core::<T, MAX, M, N>::slot(
-                index,
-                cap.get(),
-                epoch,
-            ));
-        }
-        Ok(Self { memory, prefix: () })
+impl<T, const MAX: u32, const RECYCLE: bool, L: Copy + Eq>
+    Slots<T, MAX, entries::Exclusive<RECYCLE, L>, ()>
+where
+    cycle::Mode<RECYCLE>: Policy,
+{
+    pub(in crate::depot::arena::slab) fn value_at<Tag, const N: usize>(
+        owner: &slab::Store<T, Tag, MAX, N, entries::Exclusive<RECYCLE, L>>,
+        index: u32,
+    ) -> Option<&T> {
+        // SAFETY: the shared owner loan retains this physical slot's value when occupied.
+        unsafe { owner.core.slots.get(index)?.occupied() }
+    }
+
+    pub(in crate::depot::arena::slab) fn values<Tag, const N: usize>(
+        owner: &slab::Store<T, Tag, MAX, N, entries::Exclusive<RECYCLE, L>>,
+    ) -> impl Iterator<Item = &T> {
+        // SAFETY: the shared owner loan retains every occupied value through the iteration.
+        owner
+            .core
+            .slots
+            .as_ref()
+            .iter()
+            .filter_map(|slot| unsafe { slot.occupied() })
     }
 }
 
-impl<T, const MAX: u32, M: entries::Mode> slab::HeapPlane<T, MAX, M>
-    for Slots<T, MAX, M, Cell<u32>>
+impl<T, const MAX: u32, M: entries::Mode, P: Prefix> slab::HeapPlane<T, MAX, M>
+    for Slots<T, MAX, M, P>
 {
     fn try_alloc<const N: usize>(cap: Count) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            memory: Self::allocate(cap)?,
-            prefix: Cell::new(0),
-        })
+        const { assert!(!mem::needs_drop::<slab::Slot<T, MAX, M>>()) };
+        let _ = const { key::Generation::<MAX>::MIN };
+        let memory = alloc::raw::Uninit::try_new(slab::Shape::<T, MAX, M>::new(cap)?)?;
+        let mut slots = Self {
+            // SAFETY: the root is MaybeUninit<Slot>, the tail is Cell<MaybeUninit<u32>>,
+            // and both auxiliary planes are unit. None require initialization writes.
+            memory: unsafe { memory.finish(Cell::new(0), ()) },
+            prefix: P::default(),
+        };
+        if slots.prefix.partial().is_none() {
+            let epoch = <M::Cycle as Policy>::Stored::<MAX>::default();
+            for (index, slot) in slots.memory.as_mut().iter_mut().enumerate() {
+                slot.write(slab::raw::Core::<T, MAX, M, N>::slot(
+                    index,
+                    cap.get(),
+                    epoch,
+                ));
+            }
+        }
+        Ok(slots)
     }
 }
 
-trait Prefix {
+trait Prefix: Default {
     fn partial(&self) -> Option<&Cell<u32>>;
 }
 

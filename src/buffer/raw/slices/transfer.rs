@@ -1,4 +1,4 @@
-use std::ptr;
+use std::{iter, ptr};
 
 use crate::buffer;
 
@@ -23,10 +23,11 @@ impl Transfer for [u8] {
     }
 }
 
-impl<const N: usize> Transfer for [&[u8]; N] {
+impl<S: buffer::raw::Source + ?Sized, const N: usize> Transfer for [&S; N] {
     unsafe fn copy_to(&self, target: *mut u8) {
-        // SAFETY: the caller retains every slice and its complete disjoint target.
-        unsafe { buffer::raw::IteratorExt::copy_to(self.iter().copied(), target) };
+        let parts = self.iter().copied().map(S::as_ref);
+        // SAFETY: each source retains its exact bytes and the caller admits their disjoint target.
+        unsafe { buffer::raw::IteratorExt::copy_to(parts, target) };
     }
 }
 
@@ -44,5 +45,12 @@ impl<const P: usize, const N: usize> Transfer for ([u8; P], [&[u8]; N]) {
     unsafe fn copy_to(&self, target: *mut u8) {
         // SAFETY: admission includes the complete fixed prefix and every trailing source.
         unsafe { Transfer::copy_to(&(self.0.as_slice(), &self.1), target) };
+    }
+}
+
+impl Transfer for (&[u8], usize, &[u8]) {
+    unsafe fn copy_to(&self, target: *mut u8) {
+        let records = iter::repeat_n(self.0, self.1).chain(iter::once(self.2));
+        unsafe { buffer::raw::IteratorExt::copy_to(records, target) };
     }
 }

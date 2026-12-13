@@ -1,11 +1,11 @@
-use std::{cell::Cell, num::NonZero, rc::Rc};
+pub mod common;
 
-use o3::depot::map::{
-    Entry, Plan,
-    keyed::exact::{
-        self,
-        raw::{Adopt, Init, Peek},
-    },
+use std::{cell::Cell, iter, num::NonZero, rc::Rc};
+
+use common::depot::model::Lcg;
+use o3::depot::{
+    map::{Entry, Plan, keyed::exact},
+    raw::Proof,
 };
 
 const WORD: usize = size_of::<usize>();
@@ -13,21 +13,21 @@ const SHIFT: NonZero<u64> = NonZero::<u64>::MIN.saturating_add(u32::MAX as u64);
 
 type Chain = exact::Table<Pair, Node, Cell<Option<u32>>>;
 
-type Seat<K, P> = exact::Seat<'static, K, u64, (), P>;
+type Slot<K, P> = exact::Slot<'static, K, u64, (), P>;
 
 const _: () = assert!(size_of::<exact::Table<Pair, u64>>() == 2 * WORD);
 const _: () = assert!(size_of::<Chain>() == 3 * WORD);
 
-const _: () = assert!(size_of::<Seat<Pair, exact::phase::Occupied>>() == 3 * WORD);
-const _: () = assert!(size_of::<Seat<Pair, exact::phase::Vacant>>() == 3 * WORD);
+const _: () = assert!(size_of::<Slot<Pair, exact::phase::Occupied>>() == 3 * WORD);
+const _: () = assert!(size_of::<Slot<Pair, exact::phase::Vacant>>() == 3 * WORD);
 const _: () = assert!(size_of::<exact::Peer<'static, Pair, u64>>() == 2 * WORD);
 const _: () = assert!(size_of::<exact::Stored<Pair>>() == 2 * WORD);
 const _: () = assert!(size_of::<Option<exact::Stored<Pair>>>() == 2 * WORD);
 const _: () = assert!(size_of::<exact::Row<Pair, u64>>() == 2 * size_of::<u64>());
 const _: () = assert!(size_of::<Wide>() == 2 * size_of::<u64>());
 const _: () = assert!(size_of::<exact::Row<Wide, u64>>() == 2 * size_of::<u64>());
-const _: () = assert!(size_of::<Seat<Wide, exact::phase::Occupied>>() == 4 * WORD);
-const _: () = assert!(size_of::<Seat<Wide, exact::phase::Vacant>>() == 4 * WORD);
+const _: () = assert!(size_of::<Slot<Wide, exact::phase::Occupied>>() == 4 * WORD);
+const _: () = assert!(size_of::<Slot<Wide, exact::phase::Vacant>>() == 4 * WORD);
 const _: () = assert!(std::mem::offset_of!(Probe, value) == 8);
 
 #[repr(C)]
@@ -127,9 +127,11 @@ fn place_completes_word() {
         let index = (slot - 1) as usize;
         assert_eq!(table.get(key), Some(&u64::from(slot)));
         assert_eq!(table.get(wide(u64::from(slot), slot)), None);
-        assert_eq!(table.at(index).expect("occupied").key(), key);
-        assert_eq!(unsafe { (table.rows(), index).peer() }.key(), key);
-        assert_eq!(unsafe { (&mut table, index).occupied() }.key(), key);
+        assert_eq!(table.scan(iter::once(index)).expect("occupied").key(), key);
+        let peer = exact::Row::peer(unsafe { Proof::initialized((table.rows(), index)) });
+        assert_eq!(peer.key(), key);
+        let seat = exact::Table::adopt(unsafe { Proof::initialized((&mut table, index)) });
+        assert_eq!(seat.key(), key);
         let other = wide(7, slot);
         match table.entry(other) {
             Err(exact::Refusal::Held { key: asked, stored }) => {
@@ -160,7 +162,8 @@ fn place_completes_word() {
             Ok(Entry::Vacant(place)) => drop(place.insert(0)),
             _ => panic!("slot {slot} is vacant again"),
         }
-        assert_eq!(table.at((slot - 1) as usize).expect("occupied").key(), next);
+        let index = (slot - 1) as usize;
+        assert_eq!(table.scan(iter::once(index)).expect("occupied").key(), next);
     }
 }
 
@@ -203,10 +206,10 @@ fn node(name: &str, drops: &Rc<Cell<u32>>) -> Node {
 fn key_shapes_agree() {
     let mut packed: exact::Table<Pair, u32> = exact::Table::try_new(plan(8)).expect("allocates");
     let mut niche: exact::Table<Task, u32> = exact::Table::try_new(plan(8)).expect("allocates");
-    let mut state = 7u64;
+    let mut rng = Lcg::<1_442_695_040_888_963_407>::new(7);
     let mut model = [None::<(u32, u32)>; 8];
     for step in 0..20_000u32 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let state = rng.advance();
         let slot = (state >> 33) as u32 % 9;
         let id = 1 + (state >> 40) as u32 % 3;
         let held = model.get(slot as usize).copied().flatten();
@@ -261,9 +264,13 @@ fn key_shapes_agree() {
         let live = model.iter().flatten().count();
         assert_eq!((packed.len(), niche.len()), (live, live));
         for (at, held) in model.iter().enumerate() {
-            let seen = packed.at(at).map(|row| (row.key().id.get(), *row.get()));
+            let seen = packed
+                .scan(iter::once(at))
+                .map(|row| (row.key().id.get(), *row.get()));
             assert_eq!(seen, *held);
-            let seen = niche.at(at).map(|row| ((row.key().0.get() >> 32) as u32, *row.get()));
+            let seen = niche
+                .scan(iter::once(at))
+                .map(|row| ((row.key().0.get() >> 32) as u32, *row.get()));
             assert_eq!(seen, *held);
             if let Some((id, value)) = held {
                 assert_eq!(packed.get(pair(*id, at as u32)), Some(value));
@@ -295,8 +302,12 @@ fn view_reaches_peers() {
     let Ok(Entry::Occupied(mut held)) = table.entry(pair(9, 2)) else {
         panic!("the row is occupied");
     };
-    let next = held.get().next.get().expect("the newest row links the one before");
-    let peer = unsafe { (held.root().rows(), next as usize).peer() };
+    let next = held
+        .get()
+        .next
+        .get()
+        .expect("the newest row links the one before");
+    let peer = exact::Row::peer(unsafe { Proof::initialized((held.root().rows(), next as usize)) });
     assert_eq!(peer.key(), pair(9, 1));
     let hook = unsafe { &(*peer.as_ptr()).next };
     assert_eq!(hook.replace(None), Some(0));
@@ -312,11 +323,11 @@ fn view_reaches_peers() {
     unsafe { blank.get_mut().assume_init_drop() };
     assert_eq!(drops.get(), 1);
     blank.get_mut().write(node("again", &drops));
-    let taken = unsafe { blank.assume_init() };
+    let taken = exact::Slot::assume_init(unsafe { Proof::initialized(blank) });
     assert_eq!(taken.detach().name, "again");
     assert_eq!(table.len(), 3);
     let front = table.head().get().expect("the head names a row");
-    let adopted = unsafe { (&mut table, front as usize).occupied() };
+    let adopted = exact::Table::adopt(unsafe { Proof::initialized((&mut table, front as usize)) });
     assert_eq!(adopted.key(), pair(9, 1));
     assert_eq!(adopted.get().next.get(), None);
     assert_eq!(adopted.into_inner().name, "n1");

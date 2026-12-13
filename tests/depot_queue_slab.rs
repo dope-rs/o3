@@ -10,31 +10,24 @@ use o3::depot::{capacity, queue::indexed::slab};
 
 #[test]
 fn rejects_stale_handles() {
-    let mut fifo = (slab::Slab::<usize, Tag>::try_from(capacity::Count::new(2)))
-        .expect("the two-slot stale-handle FIFO must allocate");
-    let stale = (fifo.vacant().map(|vacant| vacant.insert(10).key()))
-        .expect("the first indexed value must fit");
-    let second = (fifo.vacant().map(|vacant| vacant.insert(20).key()))
-        .expect("the second indexed value must fit");
+    let mut fifo = slab::Slab::<usize, Tag>::try_from(capacity::Count::new(2)).expect("two slots");
+    let [stale, second] = [10, 20].map(|value| fifo.vacant().expect("slot").insert(value).key());
 
     fifo.entry(stale).expect("live fifo entry").push_back();
-    assert!(fifo.front_pair().map(|pair| pair.0) == Some(second));
+    assert_eq!(fifo.front_pair(), Some((second, &20)));
     fifo.entry(stale).expect("live fifo entry").push_back();
     assert_eq!(fifo.entry(stale).expect("live fifo entry").remove(), 10);
-    let fresh = (fifo.vacant().map(|vacant| vacant.insert(30).key()))
-        .expect("the removed indexed slot must accept a recycled value");
+    let fresh = fifo.vacant().expect("reused slot").insert(30).key();
     assert_eq!(fresh.index(), stale.index());
-    assert!(fresh != stale);
+    assert_ne!(fresh, stale);
     assert!(fifo.entry(stale).is_none());
-    assert!(fifo.front_pair().map(|pair| pair.0) == Some(second));
+    assert_eq!(fifo.front_pair(), Some((second, &20)));
 }
 
 #[test]
 fn retires_failed_epoch() {
-    let mut fifo = (slab::Slab::<usize, Tag, 1>::try_from(capacity::Count::new(1)))
-        .expect("the one-epoch FIFO must allocate");
-    let vacant = (fifo.vacant()).expect("the empty FIFO must have its first epoch");
-    let (stale, issued) = vacant.key();
+    let mut fifo = slab::Slab::<usize, Tag, 1>::try_from(capacity::Count::new(1)).expect("slot");
+    let (stale, issued) = fifo.vacant().expect("first epoch").key();
     drop(issued);
     assert!(fifo.entry(stale).is_none());
     assert!(fifo.is_empty());
@@ -46,8 +39,8 @@ fn retires_failed_epoch() {
 fn aligns_and_drops() {
     let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
     {
-        let mut fifo = (slab::Slab::<Aligned<'_>, Tag>::try_from(capacity::Count::new(2)))
-            .expect("the two-slot over-aligned FIFO must allocate");
+        let mut fifo = slab::Slab::<Aligned<'_>, Tag>::try_from(capacity::Count::new(2))
+            .expect("two aligned slots");
         for drops in &drops {
             let _ = fifo
                 .vacant()

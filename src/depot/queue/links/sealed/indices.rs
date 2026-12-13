@@ -1,6 +1,12 @@
 use std::{cell, mem, num::NonZero, ops::Range};
 
-use crate::{base::num::bounded, depot::queue::links};
+use crate::{
+    base::num::{self, bounded, sealed},
+    depot::{
+        capacity,
+        queue::{At, links},
+    },
+};
 /// One live compact topology index, excluding the `Index::END` sentinel.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,12 +20,21 @@ impl Index {
         Self::within(index, Self::END)
     }
 
+    pub(in crate::depot::queue) fn ordinal(index: usize) -> Self {
+        Self::from(NonZero::<u32>::MIN.saturating_add(index as u32))
+    }
+
     pub(in crate::depot::queue) fn within(index: usize, count: u32) -> Option<Self> {
         if index >= count as usize {
             return None;
         }
         // SAFETY: the upper bound is a u32, so every accepted index excludes END.
         Some(unsafe { Self::new_usize(index) })
+    }
+
+    pub(in crate::depot::queue) fn resolve<T>(place: At<'_, [T], capacity::Physical>) -> &T {
+        let (owner, index) = place.parts();
+        unsafe { owner.get_unchecked(index.get()) }
     }
 
     pub fn positions(range: Range<u32>) -> impl Iterator<Item = Self> {
@@ -61,8 +76,12 @@ impl Index {
         !self.0.get()
     }
 
-    pub(in crate::depot::queue) const fn endpoint(self) -> NonZero<u32> {
+    pub(in crate::depot) const fn endpoint(self) -> NonZero<u32> {
         self.0
+    }
+
+    pub(in crate::depot::queue) const fn from_tag(endpoint: NonZero<u32>) -> Self {
+        Self(endpoint)
     }
 
     pub const fn position(self) -> NonZero<u32> {
@@ -71,6 +90,21 @@ impl Index {
 
     pub fn is_linked(self, hook: &links::Hook) -> bool {
         hook.previous.get() != self.raw()
+    }
+}
+
+impl sealed::Sealed for Index {}
+
+impl num::raw::Word for Index {
+    const ZERO: Self = Index::ZERO;
+    const MAX: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(u32::MAX as usize - 2);
+
+    fn offset(self) -> usize {
+        self.raw() as usize
+    }
+
+    unsafe fn from_offset(offset: usize) -> Self {
+        unsafe { Self::new_usize(offset) }
     }
 }
 
@@ -113,7 +147,7 @@ impl Free {
     }
 
     pub fn recycle(&self, vacant: links::raw::Detached<'_>) {
-        let links::raw::Detached { hook, index } = vacant;
+        let (hook, index) = vacant.into_parts();
         hook.previous.set(index.raw());
         hook.next.set(Index::encode(self.0.get()));
         self.0.set(Some(index));

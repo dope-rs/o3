@@ -15,8 +15,9 @@ impl<'a, T, Tag> Iter<'a, T, Tag> {
         let index = self.current;
         // SAFETY: admission retains the live, immutable partition for the whole borrow.
         let node = unsafe { self.store.slot(index.get()?) };
+        let value = unsafe { node.value() };
         self.current = node.next();
-        Some((index, unsafe { &*node.value_ptr() }))
+        Some((index, value))
     }
 
     /// # Safety

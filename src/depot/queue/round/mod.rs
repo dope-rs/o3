@@ -1,24 +1,41 @@
 //! Fixed-domain insertion-ordered round-robin membership.
 
-use crate::depot::queue::{indexed, links};
+use std::cell::Cell;
+
+use crate::depot::{self, queue::links};
 
 pub mod phase;
-pub mod raw;
+mod sealed;
 pub mod set;
+
+pub use sealed::{
+    anchored::{
+        Allocation, Anchored, Peek, Pick, Turn,
+        entries::{Grant, Member, Reservation},
+        owners::{Lane, Owners},
+    },
+    heads::Head,
+    joins::Join,
+    ranked::{
+        Dual, Policy, Priority, Rotation, Table,
+        entry::{Entry, Remaining},
+        plan::{Error, Fill, Part, Plan, Vacant},
+    },
+};
+
+type Value<T> = depot::raw::Node<Cell<Option<T>>>;
+type Track = depot::raw::Node<links::raw::Chain>;
 
 /// The first admission failed against this allocation's exact domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bounds {
-    Slot { index: usize, capacity: usize },
-    Lane { index: usize, capacity: usize },
+    Slot(depot::Bounds),
+    Lane(depot::Bounds),
 }
 
-impl From<indexed::Bounds> for Bounds {
-    fn from(cause: indexed::Bounds) -> Self {
-        Self::Slot {
-            index: cause.index,
-            capacity: cause.capacity,
-        }
+impl From<depot::Bounds> for Bounds {
+    fn from(cause: depot::Bounds) -> Self {
+        Self::Slot(cause)
     }
 }
 

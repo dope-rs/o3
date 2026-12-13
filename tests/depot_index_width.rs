@@ -1,9 +1,26 @@
 pub mod common;
 
-use std::{collections::BTreeSet, mem, num::NonZero};
+use std::{collections::BTreeSet, num::NonZero};
 
-use common::depot::index::Bitmap;
+use common::{alloc::system::Tracker, depot::index::Bitmap};
 use o3::depot::index::bitmap::{self, Access as _};
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker;
+
+#[test]
+fn initializes_width() {
+    let byte = bitmap::Shape::<u32, u32>::new(256);
+    assert_eq!(byte.words(), 9);
+    assert_eq!(
+        size_of::<bitmap::Shape<u32, u32>>(),
+        size_of::<bitmap::Shape>()
+    );
+    for shape in Bitmap::<u32, u32>::levels().into_iter().chain([byte]) {
+        let mut owner = Bitmap::try_new(shape, bitmap::Fill::Full).expect("plane");
+        assert_eq!(owner.check_full(), Ok(()));
+    }
+}
 
 #[test]
 fn retains_membership() {
@@ -16,10 +33,9 @@ fn retains_membership() {
     let mut cursor = 0u8;
     for step in 0usize..4096 {
         let index = step.wrapping_mul(73).wrapping_add(step / 7) % 255;
+        let row = bitmap::raw::Row::try_new(&compact, index).expect("compact row");
         if step % 3 != 0 {
-            bitmap::raw::Row::try_new(&compact, index)
-                .expect("compact row")
-                .update::<true>(());
+            row.update::<true>(());
             model.insert(index);
         } else {
             let start = usize::from(cursor);
@@ -28,7 +44,7 @@ fn retains_membership() {
                 .next()
                 .or_else(|| model.first())
                 .copied();
-            let actual = (&mut compact).pop_from((), start).map(|row| row.index());
+            let actual = (&compact).pop_from((), start).map(|row| row.index());
             assert_eq!(actual, expected);
             if let Some(index) = expected {
                 model.remove(&index);
@@ -40,12 +56,7 @@ fn retains_membership() {
             (&compact).find((), index).map(|row| row.index()),
             model.range(index..).next().copied()
         );
-        assert_eq!(
-            bitmap::raw::Row::try_new(&compact, index)
-                .expect("row")
-                .contains(()),
-            model.contains(&index)
-        );
+        assert_eq!(row.contains(()), model.contains(&index));
     }
     for index in model {
         let removed = (&mut compact)
@@ -76,46 +87,4 @@ fn wraps_domain() {
         cursor = (expected as u8).wrapping_add(1);
     }
     assert!(owner.is_empty(()));
-}
-
-#[test]
-fn initializes_width() {
-    for (bits, words) in [
-        (0, 0),
-        (1, 1),
-        (32, 1),
-        (33, 3),
-        (256, 9),
-        (1024, 33),
-        (1025, 36),
-    ] {
-        let shape = bitmap::Shape::<u32, u32>::new(bits);
-        assert_eq!(shape.words(), words);
-        let mut owner = Bitmap::try_new(shape, bitmap::Fill::Full).expect("narrow fixture");
-        for index in 0..bits as usize {
-            assert_eq!(
-                (&mut owner)
-                    .pop_from((), 0)
-                    .expect("initialized member")
-                    .index(),
-                index
-            );
-        }
-        assert!(owner.is_empty(()));
-        assert!((&owner).find((), bits as usize).is_none());
-        if bits != 0 {
-            let last = bits as usize - 1;
-            bitmap::raw::Row::try_new(&owner, last)
-                .expect("last row")
-                .update::<true>(());
-            assert_eq!(
-                (&owner).find((), 0).expect("restored summaries").index(),
-                last
-            );
-        }
-    }
-    assert_eq!(
-        mem::size_of::<bitmap::Shape<u32, u32>>(),
-        mem::size_of::<bitmap::Shape>()
-    );
 }

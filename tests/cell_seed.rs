@@ -1,62 +1,15 @@
 use std::pin::Pin;
 
+pub mod common;
+
+use common::turn::Table;
 use o3::base::cell::{brand, region};
-
-struct Table<'id, P = ()> {
-    token: region::Token<region::Identity<'id, 0, P>>,
-    rows: [u32; 2],
-}
-
-#[derive(Clone, Copy)]
-struct Seat<'id, P = ()> {
-    row: usize,
-    proof: region::Identity<'id, 0, P>,
-}
-
-impl<'id, P> Table<'id, P> {
-    fn branded<N>(seed: region::Seed<'id, P, N>) -> Self {
-        Self {
-            token: seed.token(),
-            rows: [0; 2],
-        }
-    }
-
-    fn seat(&self, row: usize) -> Seat<'id, P> {
-        Seat {
-            row,
-            proof: self.token.proof(),
-        }
-    }
-
-    fn bump(&mut self, seat: Seat<'id, P>) -> u32 {
-        let Seat { row, proof } = seat;
-        let step = proof.bind(1_u32);
-        self.rows[row] += *self.token.borrow(&step);
-        self.rows[row]
-    }
-}
-
-const _: () = {
-    assert!(size_of::<region::Seed<'static>>() == 0);
-    assert!(size_of::<region::Seed<'static, ((), ()), ((),)>>() == 0);
-    assert!(size_of::<region::Token<region::Identity<'static>>>() == 0);
-    assert!(size_of::<region::Token<region::Identity<'static, 0, ((), ())>>>() == 0);
-    assert!(size_of::<region::Identity<'static>>() == 0);
-    assert!(size_of::<region::Identity<'static, 0, ((), ((),))>>() == 0);
-    assert!(size_of::<Seat<'static>>() == size_of::<usize>());
-    assert!(size_of::<Seat<'static, ((), ())>>() == size_of::<usize>());
-    assert!(size_of::<Table<'static>>() == size_of::<[u32; 2]>());
-    assert!(size_of::<Table<'static, ((), ((),))>>() == size_of::<[u32; 2]>());
-    assert!(!std::mem::needs_drop::<region::Seed<'static>>());
-    assert!(!std::mem::needs_drop::<region::Seed<'static, ((), ()), ((),)>>());
-};
 
 #[test]
 fn seed_brands_one_table() {
     let mut rows = [7_u32, 9];
     let total = region::Seed::scope(&mut rows, |seed, rows| {
-        let mut table = Table::branded(seed);
-        let seat = table.seat(1);
+        let (mut table, seat) = Table::branded(seed, 1);
         let copy = seat;
         rows[0] += table.bump(seat);
         rows[0] + table.bump(copy)
@@ -67,10 +20,9 @@ fn seed_brands_one_table() {
 #[test]
 fn nested_seeds_differ() {
     let total = region::Seed::scope(&mut (), |outer, ()| {
-        let mut left = Table::branded(outer);
+        let (mut left, first) = Table::branded(outer, 0);
         region::Seed::scope(&mut (), |inner, ()| {
-            let mut right = Table::branded(inner);
-            let (first, second) = (left.seat(0), right.seat(1));
+            let (mut right, second) = Table::branded(inner, 1);
             left.bump(first) + right.bump(second) + right.bump(second)
         })
     });
@@ -113,16 +65,13 @@ fn split_peels_leaves() {
         let (seed, first) = seed.split();
         let (seed, second) = seed.split();
         let (first, nested) = first.split();
-        let mut tables = (
-            Table::branded(first),
-            Table::branded(second),
-            Table::branded(nested),
-        );
+        let (mut left, first) = Table::branded(first, 0);
+        let (mut right, second) = Table::branded(second, 1);
+        let (mut child, nested) = Table::branded(nested, 0);
         let (_, (mut io, _)) = brand::Identity::claim(seed);
-        let seats = (tables.0.seat(0), tables.1.seat(1), tables.2.seat(0));
-        let cell = io.bind(tables.0.bump(seats.0));
-        *io.borrow_mut(&cell) += tables.1.bump(seats.1) + tables.1.bump(seats.1);
-        *base += *io.borrow(&cell) + tables.2.bump(seats.2);
+        let cell = io.bind(left.bump(first));
+        *io.borrow_mut(&cell) += right.bump(second) + right.bump(second);
+        *base += *io.borrow(&cell) + child.bump(nested);
         *base
     });
     assert_eq!((total, base), (6, 6));

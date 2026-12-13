@@ -1,12 +1,19 @@
+pub mod common;
+
 use std::{
     collections::{BTreeSet, HashMap},
     num::NonZero,
     rc::Rc,
 };
 
+use o3::depot::capacity::Full;
 use o3::depot::map::{
     Entry, Plan,
-    keyed::{Full, Hashed, Key as _, Ranked, linked, linked::Link, pool},
+    keyed::{
+        Hashed, Key as _, Ranked, linked,
+        linked::Link,
+        pool::{self, Owner as _},
+    },
 };
 
 type Table<V> = linked::Table<Ranked<u32, u64, V>, Box<[Option<Link>]>>;
@@ -66,7 +73,8 @@ fn ranked_matches_model() {
         order: BTreeSet::new(),
         slots: HashMap::new(),
     };
-    for _ in 0..80_000 {
+    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
+    for _ in 0..cases.limit(80_000) {
         let key = (rng.next() % 40) as u32;
         let rank = rng.next() % 64;
         match rng.next() % 8 {
@@ -148,13 +156,15 @@ fn ranked_matches_model() {
         assert_eq!(table.pool().is_empty(), model.ranks.is_empty());
         for (key, slot) in &model.slots {
             assert_eq!(table.held(*slot).map(|held| *held.get().key()), Some(*key));
-            assert_eq!(table.get(hashed(*key)).map(|node| node.rank()), model.ranks.get(key));
+            assert_eq!(
+                table.get(hashed(*key)).map(|node| node.rank()),
+                model.ranks.get(key)
+            );
         }
     }
 }
 
-type Held<'a> =
-    pool::Held<'a, linked::Table<Ranked<u32, u64, Rc<u32>>, Box<[Option<Link>]>>>;
+type Held<'a> = pool::Held<'a, linked::Table<Ranked<u32, u64, Rc<u32>>, Box<[Option<Link>]>>>;
 
 #[test]
 fn ranked_drops_live_nodes() {
@@ -184,7 +194,27 @@ fn ranked_drops_live_nodes() {
 #[test]
 fn ranked_zero_capacity() {
     let mut table = table::<()>(0);
-    assert!(matches!(table.entry(hashed(1)), Err(Full)));
+    let key = hashed(1);
+    assert!(table.occupied(key).is_none());
+    assert_eq!((key.key, table.entry(key).err()), (1, Some(Full)));
     assert!(table.peek().is_none());
     assert!(table.peek_mut().is_none());
+}
+
+#[test]
+fn equal_rank() {
+    let mut table =
+        linked::Table::<Ranked<u32, Rc<u64>, ()>, Box<[Option<Link>]>>::try_new(Plan::fixed::<1>())
+            .expect("one row");
+    let Ok(Entry::Vacant(place)) = table.entry(hashed(7)) else {
+        unreachable!("vacant")
+    };
+    let old = Rc::new(5);
+    let new = Rc::new(5);
+    let mut row = place.insert((Rc::clone(&old), ()));
+    let slot = row.slot();
+    row.set(Rc::clone(&new));
+    assert!(Rc::ptr_eq(row.get().rank(), &new));
+    assert_eq!(Rc::strong_count(&old), 1);
+    assert_eq!(row.slot(), slot);
 }

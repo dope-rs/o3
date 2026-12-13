@@ -54,3 +54,9 @@ impl<const STEP: u64> Lcg<STEP> {
         self.0
     }
 }
+
+impl Lcg<1_442_695_040_888_963_407> {
+    pub fn upper(&mut self) -> u64 {
+        self.advance() >> 33
+    }
+}

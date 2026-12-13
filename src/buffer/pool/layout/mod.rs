@@ -29,13 +29,13 @@ impl Layout {
 
     pub const fn new(slots: usize, capacity: usize) -> Result<Self, pool::LayoutError> {
         if !Self::fits_count(slots) {
-            return Err(pool::LayoutError::SlotsTooLarge);
+            return Err(pool::LayoutError::SlotsTooWide);
         }
         if capacity == 0 {
             return Err(pool::LayoutError::ZeroCapacity);
         }
         if !Self::fits_count(capacity) {
-            return Err(pool::LayoutError::CapacityTooLarge);
+            return Err(pool::LayoutError::CapTooWide);
         }
         let slots = slots as u32;
         let capacity = num::NonZero::<u32>::MIN.saturating_add(capacity as u32 - 1);
@@ -48,7 +48,7 @@ impl Layout {
     ) -> Result<Self, pool::LayoutError> {
         let bytes = slots as u128 * capacity.get() as u128;
         if bytes > isize::MAX as u128 {
-            return Err(pool::LayoutError::PlainDataArray {
+            return Err(pool::LayoutError::PlainArray {
                 slots,
                 capacity: capacity.get(),
             });
@@ -189,17 +189,12 @@ impl Layout {
         })
     }
 
-    pub(in crate::buffer::pool) fn next(self, used: usize) -> Option<NonEmpty> {
-        if used >= (self.slots() as usize) {
-            return None;
-        }
-        let left = (self.slots() as usize) - used;
-        let slots = used.max(1).min(left) as u32;
-        let slots = num::NonZero::<u32>::MIN.saturating_add(slots - 1);
-        Some(NonEmpty {
-            slots,
+    pub(in crate::buffer::pool) fn next(self, used: u32) -> NonEmpty {
+        let slots = used.min(self.slots - used);
+        NonEmpty {
+            slots: num::NonZero::<u32>::MIN.saturating_add(slots - 1),
             capacity: self.capacity,
-        })
+        }
     }
 }
 

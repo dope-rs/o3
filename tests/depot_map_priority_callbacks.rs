@@ -1,48 +1,59 @@
 pub mod common;
 
+use common::depot::map::{Query, Select as _};
+use o3::depot::map::{
+    Entry, Plan,
+    keyed::{Ranked, linked, pool::Owner as _},
+};
+
 #[test]
 fn retains_physical_entry() -> Result<(), &'static str> {
-    use common::depot::map::Collision;
-    use o3::depot::{
-        map::{Entry, priority},
-        raw::Proof,
-    };
-
-    let plan = priority::Plan::new(3).expect("three residents fit");
-    let mut map = priority::Min::try_new(plan, Collision).expect("priority map allocates");
+    let mut map = linked::Table::<Ranked<u64, u64, u64>, Box<[_]>>::try_new(Plan::fixed::<3>())
+        .expect("three residents");
     let mut selected = None;
-    for key in 1..=3_u64 {
-        let Entry::Vacant(entry) = map.try_entry(key).expect("resident capacity") else {
-            return Err("expected a fresh slot");
-        };
+    for key in 1..=3 {
+        let entry = map
+            .entry(Query::collision(key))
+            .expect("room")
+            .vacant()
+            .ok_or("fresh slot")?;
         if key == 3 {
-            selected = Some(entry.index());
+            selected = Some(entry.slot());
         }
-        entry.insert(key, key * 10);
+        entry.insert((key, key * 10));
     }
-    assert_eq!(map.remove(&1), Some(10));
-    let index = selected.expect("selected physical identity");
-    // SAFETY: this exact map still owns the selected resident; only another node retired.
-    let mut entry: priority::Occupied<'_, _, _, _> =
-        unsafe { Proof::new((&mut map, index)) }.into();
-    assert_eq!(entry.index(), index);
-    assert_eq!(*entry.key(), 3);
+    assert_eq!(
+        map.occupied(Query::collision(1))
+            .map(|e| e.into_inner().into_parts().2),
+        Some(10)
+    );
+    let index = selected.expect("physical identity");
+    let mut entry = map.held(index).ok_or("live")?;
+    assert_eq!(entry.slot(), index);
+    assert_eq!(*entry.get().key(), 3);
     entry.set(0);
-    *entry.get_mut() = 31;
+    *entry.get_mut().value_mut() = 31;
     let entry = map.peek_mut().expect("new minimum");
-    assert_eq!(entry.index(), index);
-    assert_eq!(entry.remove(), 31);
-    assert!(matches!(map.try_entry(4), Ok(Entry::Vacant(entry)) if entry.index() == index));
-    for (key, slot) in [(4, index.raw()), (5, 0)] {
-        let Entry::Vacant(entry) = map.try_entry(key).expect("recycled capacity") else {
-            return Err("expected a recycled slot");
-        };
-        assert_eq!(entry.index().raw(), slot);
-        entry.insert(2, key * 10);
+    assert_eq!(entry.slot(), index);
+    assert_eq!(entry.into_inner().into_parts().2, 31);
+    assert!(
+        matches!(map.entry(Query::collision(4)),Ok(Entry::Vacant(entry)) if entry.slot()==index)
+    );
+    for (key, slot) in [(4, index.get()), (5, 1)] {
+        let entry = map
+            .entry(Query::collision(key))
+            .expect("room")
+            .vacant()
+            .ok_or("recycled slot")?;
+        assert_eq!(entry.slot().get(), slot);
+        entry.insert((2, key * 10));
     }
-    assert_eq!(map.pop(), Some((5, 2, 50)));
-    assert_eq!(map.pop(), Some((2, 2, 20)));
-    assert_eq!(map.pop(), Some((4, 2, 40)));
-    assert_eq!(map.len(), 0);
+    for key in [5, 2, 4] {
+        assert_eq!(
+            map.peek_mut().map(|e| e.into_inner().into_parts()),
+            Some((key, 2, key * 10))
+        );
+    }
+    assert_eq!(map.pool().len(), 0);
     Ok(())
 }

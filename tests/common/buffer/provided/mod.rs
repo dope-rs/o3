@@ -7,7 +7,13 @@ use std::{
 
 use o3::{
     alloc,
-    buffer::{self, resident, storage::provided},
+    base::num::bounded,
+    buffer::{
+        self,
+        bytes::bounded::{MAX, Value},
+        resident,
+        storage::provided,
+    },
 };
 use provided::{account, native, view};
 
@@ -23,6 +29,12 @@ pub struct Item<'a> {
 }
 
 impl<'a> Item<'a> {
+    pub fn try_bound<T: buffer::raw::Source>(
+        source: T,
+    ) -> Result<Value<T>, bounded::Overflow<{ MAX as u32 }>> {
+        Value::try_new(source).map_err(|rejected| rejected.into_parts().1)
+    }
+
     pub fn try_new(
         bytes: &[u8],
         drops: &'a Cell<Option<usize>>,
@@ -80,6 +92,19 @@ pub enum Error {
 }
 
 pub struct Native(pub [UnsafeCell<[u8; 4]>; 2]);
+
+#[derive(Clone, Copy)]
+pub struct Layout;
+
+impl native::raw::Geometry for Layout {
+    fn entries(self) -> NonZero<u16> {
+        NonZero::<u16>::MIN.saturating_add(1)
+    }
+
+    fn width(self) -> bounded::raw::NonZeroU32<1, { MAX as u32 }> {
+        bounded::raw::NonZeroU32::exact::<4>()
+    }
+}
 
 // SAFETY: each BID selects its own fixed cell with exclusive native custody.
 unsafe impl native::raw::Context for Native {

@@ -5,18 +5,18 @@ use crate::{
     mem::{credit, quota},
 };
 
-/// Internal scalar account. `HELD` retains usage instead of available credit.
-/// Public owners retain every return authority.
 #[derive(Debug)]
-#[repr(transparent)]
-pub(crate) struct Account<const HELD: bool = false> {
+#[repr(C)]
+pub(crate) struct Account<L = ()> {
+    limit: L,
     value: cell::Cell<usize>,
     thread: ThreadBound,
 }
 
-impl<const HELD: bool> Account<HELD> {
-    pub(crate) const fn new(value: usize) -> Self {
+impl<L> Account<L> {
+    const fn with(value: usize, limit: L) -> Self {
         Self {
+            limit,
             value: cell::Cell::new(value),
             thread: ThreadBound::NEW,
         }
@@ -25,36 +25,39 @@ impl<const HELD: bool> Account<HELD> {
     pub(crate) fn get(&self) -> usize {
         self.value.get()
     }
-
-    /// The private owner consumes this exact account's outstanding debit.
-    pub(crate) fn refund(&self, amount: usize) {
-        let current = self.value.get();
-        self.value.set(if HELD {
-            current.wrapping_sub(amount)
-        } else {
-            current.wrapping_add(amount)
-        });
-    }
 }
 
-impl Account<true> {
+impl Account<usize> {
+    pub(crate) const fn held(limit: usize) -> Self {
+        Self::with(0, limit)
+    }
+
+    pub(crate) const fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Commits admission before the owner can invoke reentrant work.
-    pub(crate) fn try_acquire(
-        &self,
-        amount: num::NonZero<usize>,
-        limit: usize,
-    ) -> Result<(), credit::Error> {
-        let current = self.value.get();
-        let spare = limit - current;
+    pub(crate) fn try_acquire(&self, amount: num::NonZero<usize>) -> Result<(), credit::Error> {
+        let current = self.get();
+        let spare = self.limit - current;
         if amount.get() > spare {
             return Err(credit::Error::new(amount, spare));
         }
         self.value.set(current + amount.get());
         Ok(())
     }
+
+    /// The private owner consumes this exact account's outstanding debit.
+    pub(crate) fn refund(&self, amount: usize) {
+        self.value.set(self.get().wrapping_sub(amount));
+    }
 }
 
 impl Account {
+    pub(in crate::mem) const fn new(left: usize) -> Self {
+        Self::with(left, ())
+    }
+
     pub(crate) fn try_acquire(&self, amount: num::NonZero<usize>) -> Result<(), credit::Error> {
         let spare = self.value.get();
         if amount.get() > spare {
@@ -85,10 +88,10 @@ impl Account {
 
     pub(in crate::mem) fn refund_spare(&self, amount: usize) {
         if amount != 0 {
-            self.refund(amount);
+            self.value.set(self.get().wrapping_add(amount));
         }
     }
 }
 
 const _: () = assert!(size_of::<Account>() == size_of::<usize>());
-const _: () = assert!(size_of::<Account<true>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Account<usize>>() == 2 * size_of::<usize>());

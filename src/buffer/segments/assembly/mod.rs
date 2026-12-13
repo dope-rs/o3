@@ -1,4 +1,4 @@
-use crate::{alloc, depot::capacity};
+use crate::{alloc, mem::credit};
 
 pub mod total;
 
@@ -14,11 +14,11 @@ pub enum Error {
     Metadata(alloc::Error),
     Total(total::Error),
     Nodes {
-        shortage: capacity::Shortage,
+        shortage: credit::Error,
         allocation: alloc::Error,
     },
     Descriptors {
-        shortage: capacity::Shortage,
+        shortage: credit::Error,
         allocation: alloc::Error,
     },
 }

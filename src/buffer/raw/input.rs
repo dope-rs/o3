@@ -1,23 +1,74 @@
-use std::{mem, num::NonZero, ops, ptr};
+use std::{mem, num::NonZero, ops};
 
 use crate::{
-    buffer::{self, bytes::bounded::Value, resident, storage, storage::range, write::consume},
-    mem::rc,
+    base::num::bounded,
+    buffer::{
+        self,
+        bytes::{
+            bounded::{MAX, Value},
+            window::{Cursor, Snapshot},
+        },
+        hold, resident,
+        storage::{self, inline::Bytes, provided, range, sealed},
+        write::consume,
+    },
+    mem::{Rejected, rc},
 };
-use consume::scope::{Error, Prefix};
+use consume::{
+    Consume as _,
+    scope::{Error, Prefix},
+};
 
 /// One source and the proof admitted against that source.
 #[must_use]
 #[repr(C)]
 #[derive(Debug)]
 pub struct Input<S, P = ()> {
-    pub(super) source: S,
-    pub(super) proof: P,
+    pub(in crate::buffer::raw) source: S,
+    pub(in crate::buffer::raw) proof: P,
 }
 
 impl<'a, R> From<&'a mut R> for Input<&'a mut R> {
     fn from(source: &'a mut R) -> Self {
         Self { source, proof: () }
+    }
+}
+
+impl<'a, 'w, 'f, const N: usize> TryFrom<(&'a mut Cursor<'w, 'f, N>, ops::RangeTo<usize>)>
+    for Input<&'a mut Cursor<'w, 'f, N>, ops::RangeTo<usize>>
+{
+    type Error = Rejected<&'a mut Cursor<'w, 'f, N>, consume::Error>;
+
+    fn try_from(
+        (source, proof): (&'a mut Cursor<'w, 'f, N>, ops::RangeTo<usize>),
+    ) -> Result<Self, Self::Error> {
+        if let Err(error) = consume::Error::check(proof.end, source.remaining()) {
+            return Err(Rejected::new(source, error));
+        }
+        Ok(Self { source, proof })
+    }
+}
+
+impl<'a, 'w, 'f, const N: usize> From<Input<&'a mut Cursor<'w, 'f, N>, ops::RangeTo<usize>>>
+    for &'a mut Cursor<'w, 'f, N>
+{
+    fn from(input: Input<&'a mut Cursor<'w, 'f, N>, ops::RangeTo<usize>>) -> Self {
+        let Input { source, proof } = input;
+        match source {
+            Cursor::Borrowed((_, bytes)) => {
+                let mut view = buffer::View::new(*bytes);
+                buffer::raw::Store::restrict(Input {
+                    source: &mut view,
+                    proof: proof.end..bytes.len(),
+                });
+                *bytes = view.as_slice();
+            }
+            Cursor::Buffered(window) => Snapshot::consume(Input {
+                source: window,
+                proof,
+            }),
+        }
+        source
     }
 }
 
@@ -45,6 +96,26 @@ unsafe impl<T: buffer::raw::Store> buffer::raw::Store for Value<T> {
     }
 }
 
+impl<T: buffer::raw::Store> Input<&mut Value<T>> {
+    pub fn discard(
+        self,
+        limit: bounded::raw::U32<0, { MAX as u32 }>,
+    ) -> Option<bounded::raw::U32<0, { MAX as u32 }>> {
+        let len = bounded::raw::U32::from(&*self.source);
+        let left = limit.checked_sub(len);
+        let proof = if left.is_some() {
+            0..0
+        } else {
+            limit.into_usize()..len.into_usize()
+        };
+        buffer::raw::Store::project(Input {
+            source: self.source,
+            proof,
+        });
+        left
+    }
+}
+
 // SAFETY: advancing or restricting this view only narrows its source borrow.
 unsafe impl<S: ?Sized> buffer::raw::Consume for buffer::View<'_, S> {
     fn consume<const MAX: u32>(prefix: Input<&mut Self, Prefix<MAX>>) {
@@ -60,33 +131,6 @@ unsafe impl<S: ?Sized> buffer::raw::Store for buffer::View<'_, S> {
     }
 }
 
-impl<T: buffer::raw::Segment> Input<&mut T, ops::RangeTo<usize>> {
-    pub(in crate::buffer) fn commit(self) {
-        let end = self.source.as_ref().len();
-        T::restrict(Input {
-            source: self.source,
-            proof: self.proof.end..end,
-        });
-    }
-
-    pub(super) fn try_split(self) -> Result<storage::NonEmpty<T>, rc::Error> {
-        let end = self.source.as_ref().len();
-        let tail = unsafe {
-            storage::raw::present(buffer::raw::Source::view(
-                &*self.source,
-                self.proof.end..end,
-            ))
-        }
-        .try_retain()?;
-        T::project(Input {
-            source: self.source,
-            proof: 0..self.proof.end,
-        });
-        Ok(tail)
-    }
-}
-
-
 impl<'a, R: buffer::raw::Source> Input<&'a mut R> {
     pub fn try_prefix<const MAX: u32>(
         self,
@@ -99,11 +143,8 @@ impl<'a, R: buffer::raw::Source> Input<&'a mut R> {
                 maximum: MAX,
             });
         }
-        let bounds = start..count.get();
-        let len = self.source.as_ref().len();
-        if !buffer::is_within(&bounds, len) {
-            return Err(Error::Range(range::Error::new(bounds, len)));
-        }
+        range::Error::check(&(start..count.get()), self.source.as_ref().len())
+            .map_err(Error::Range)?;
         // SAFETY: the checks admit this source range and bound the positive count by MAX.
         Ok(unsafe { self.prefix(start, NonZero::new_unchecked(count.get() as u32)) })
     }
@@ -159,31 +200,11 @@ impl<'a, 'd> Input<&'a mut storage::Shared<resident::State<'d>>> {
             return None;
         }
         let len = NonZero::new(self.source.len())?;
-        if range.start > range.end || range.end > len.get() {
-            return None;
-        }
+        range::Error::check(&range, len.get()).ok()?;
         Some(Input {
             source: self.source,
             proof: range,
         })
-    }
-}
-
-impl<'d> Input<&mut storage::Shared<resident::State<'d>>, ops::Range<usize>> {
-    pub fn try_project(
-        self,
-    ) -> Result<Option<storage::NonEmpty<storage::Shared<resident::State<'d>>>>, rc::Error> {
-        if self.proof.start == self.proof.end {
-            return Ok(None);
-        }
-        let bytes = self.as_ref();
-        let owner = buffer::View {
-            source: &*self.source,
-            proof: bytes,
-        }
-        .try_clone()?;
-        // SAFETY: the admitted range is nonempty and retaining preserves its exact extent.
-        Ok(Some(unsafe { storage::raw::present(owner) }))
     }
 }
 
@@ -262,23 +283,31 @@ impl Input<&mut storage::Shared, (usize, usize)> {
         let mut owner = if amount.get() == len {
             mem::take(self.source)
         } else {
-            buffer::raw::Segment::try_clone(&*self.source)?
+            self.source.try_clone()?
         };
-        // SAFETY: this exclusive loan preserves the admitted tail; clamping stays within it.
-        buffer::raw::Store::project(unsafe {
-            Input::from_parts(&mut owner, start..start + amount.get())
+        buffer::raw::Store::restrict(Input {
+            source: &mut owner,
+            proof: start..start + amount.get(),
         });
-        // SAFETY: this same original projection contains the positive clamped prefix.
-        Ok(Some(unsafe { storage::raw::present(owner) }))
+        Ok(Some(storage::NonEmpty::projected(Input {
+            source: owner,
+            proof: amount,
+        })))
+    }
+}
+
+pub(super) fn suffix<S: buffer::raw::Store, const MAX: u32>(
+    prefix: Input<&mut S, Prefix<MAX>>,
+) -> Input<&mut S, ops::Range<usize>> {
+    Input {
+        proof: prefix.proof.count().get() as usize..prefix.source.as_ref().len(),
+        source: prefix.source,
     }
 }
 
 impl<'a, S: buffer::raw::Store> Input<&'a mut S, ops::Range<usize>> {
     pub fn try_select(source: &'a mut S, bounds: ops::Range<usize>) -> Result<Self, range::Error> {
-        let len = source.as_ref().len();
-        if !buffer::is_within(&bounds, len) {
-            return Err(range::Error::new(bounds, len));
-        }
+        range::Error::check(&bounds, source.as_ref().len())?;
         Ok(Self {
             source,
             proof: bounds,
@@ -297,15 +326,19 @@ const _: () = {
 // SAFETY: admission retains this exact initialized slice exclusively.
 unsafe impl buffer::raw::Consume for &mut [u8] {
     fn consume<const MAX: u32>(prefix: Input<&mut Self, Prefix<MAX>>) {
-        let (target, end) = prefix.into_parts();
-        let bytes = mem::take(target);
-        // SAFETY: the source-bound end is within this unchanged slice.
-        *target = unsafe { bytes.get_unchecked_mut(end.count().get() as usize..) };
+        buffer::raw::Store::restrict(suffix(prefix));
     }
 }
 
-// SAFETY: the stronger cursor contract requires this stable-source contract.
-unsafe impl<T: buffer::raw::Consume> buffer::raw::Source for T {}
+trait Visible: AsRef<[u8]> {}
+impl<B: buffer::raw::Source, K> Visible for storage::Tagged<B, K> {}
+impl<T: buffer::raw::Consume> Visible for T {}
+impl Visible for resident::Exact<'_> {}
+impl<const CAP: usize, L: buffer::raw::Length> Visible for Bytes<CAP, L> {}
+impl<const N: usize> Visible for Snapshot<N> {}
+impl<const N: usize> Visible for &mut Cursor<'_, '_, N> {}
+
+unsafe impl<T: Visible> buffer::raw::Source for T {}
 
 // SAFETY: this immutable borrow preserves the owner's visible range and contents.
 unsafe impl buffer::raw::Source for &storage::Shared {}
@@ -357,8 +390,50 @@ unsafe impl buffer::raw::Store for Vec<u8> {
             let pointer = target.as_mut_ptr();
             // SAFETY: the retained selection proves this initialized range;
             // copying to its prefix stays in the same allocation and may overlap.
-            unsafe { ptr::copy(pointer.add(range.start), pointer, len) };
+            unsafe { sealed::compact(pointer, range.start, len) };
         }
         target.truncate(len);
+    }
+}
+
+impl<'a> From<storage::NonEmpty<&'a [u8]>> for Input<&'a [u8], NonZero<usize>> {
+    fn from(value: storage::NonEmpty<&'a [u8]>) -> Self {
+        Self {
+            proof: value.len(),
+            source: value.into_storage(),
+        }
+    }
+}
+
+impl<S: buffer::raw::Transfer> Input<S, NonZero<usize>> {
+    pub(in crate::buffer) fn try_bytes(self) -> Result<storage::raw::Init, storage::AllocError> {
+        let proof = NonZero::<u32>::try_from(self.proof).map_err(|_width| {
+            storage::AllocError::Capacity(consume::Error::new(self.proof, u32::MAX as usize))
+        })?;
+        Ok(storage::raw::Init::try_copy(
+            Input {
+                source: self.source,
+                proof,
+            },
+            (),
+        )?)
+    }
+}
+
+impl<'a, 'd, P> From<provided::raw::Field<'a, 'd, P>> for Input<&'a mut &'d mut [u8], P> {
+    fn from(field: provided::raw::Field<'a, 'd, P>) -> Self {
+        let (source, proof) = field.into_parts();
+        Self { source, proof }
+    }
+}
+
+impl<'a, 'r, S: buffer::raw::Source, N: buffer::raw::Length>
+    Input<&'a hold::raw::Set<'r, S, N>, NonZero<usize>>
+{
+    pub(in crate::buffer) fn ranges(source: &'a hold::raw::Set<'r, S, N>) -> Option<Self> {
+        Some(Self {
+            source,
+            proof: NonZero::new(source.len())?,
+        })
     }
 }

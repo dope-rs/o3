@@ -20,7 +20,7 @@ impl Exact {
         else {
             return Ok(Self::new());
         };
-        slices.try_owned().map_err(AllocError::Exhausted)
+        slices.try_owned().map_err(AllocError::from)
     }
 
     #[must_use]
@@ -52,9 +52,7 @@ impl AsRef<[u8]> for Exact {
 
 impl buffer::Residency for Exact {
     fn resident(&self) -> usize {
-        self.inner
-            .as_ref()
-            .map_or(0, |inner| inner.capacity().get() as usize)
+        self.as_ref().len()
     }
 }
 

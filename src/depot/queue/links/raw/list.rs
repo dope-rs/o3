@@ -3,6 +3,7 @@ use std::cell;
 use crate::{alloc, depot::queue::links};
 
 /// One allocation-free head-only indexed list.
+#[derive(Debug)]
 #[repr(transparent)]
 pub struct List(cell::Cell<u32>);
 
@@ -24,8 +25,11 @@ impl List {
     pub fn is_empty(&self) -> bool {
         self.0.get() == links::Index::END
     }
-}
-impl List {
+
+    pub(super) fn is_first(&self, index: links::Index) -> bool {
+        self.0.get() == index.raw()
+    }
+
     pub(in crate::depot) fn first(&self) -> Option<links::Index> {
         links::Index::decode(self.0.get())
     }

@@ -9,7 +9,6 @@ use crate::{
 pub enum Error {
     Range(range::Error),
     Resident(resident::AllocError),
-    Copy(alloc::Error<credit::Error>),
     Account(account::Cause),
 }
 
@@ -27,6 +26,6 @@ impl From<resident::AllocError> for Error {
 
 impl From<alloc::Error<credit::Error>> for Error {
     fn from(error: alloc::Error<credit::Error>) -> Self {
-        Self::Copy(error)
+        Self::Resident(error.into())
     }
 }

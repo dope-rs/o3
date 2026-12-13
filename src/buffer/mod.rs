@@ -3,6 +3,7 @@ use std::{cell::Cell, convert, num::NonZero, ops};
 use storage::{inline, provided, range};
 
 use crate::{
+    base::Either,
     buffer::pool::owners,
     mem::{self, rc, slot},
 };
@@ -107,25 +108,6 @@ impl<'source, S: ?Sized> View<'source, S> {
     }
 }
 
-impl<S: Residency + ?Sized> Residency for View<'_, S> {
-    /// Backing capacity kept live by retaining this selection; zero when empty.
-    fn resident(&self) -> usize {
-        if self.is_empty() {
-            0
-        } else {
-            self.source.resident()
-        }
-    }
-}
-
-const _: () = assert!(size_of::<View<'static, storage::Shared>>() == 3 * size_of::<usize>());
-
-impl<S: ?Sized> AsRef<[u8]> for View<'_, S> {
-    fn as_ref(&self) -> &[u8] {
-        self.proof
-    }
-}
-
 /// Payload backing capacity retained by this owner, excluding metadata and padding.
 /// Borrowed and static bytes retain zero bytes.
 pub trait Residency {
@@ -138,15 +120,6 @@ where
 {
     fn resident(&self) -> usize {
         self.capacity().get() as usize
-    }
-}
-
-impl<L> Residency for pool::Cursor<L>
-where
-    owners::Plain<L>: crate::buffer::raw::Backing,
-{
-    fn resident(&self) -> usize {
-        self.len() + self.spare_len()
     }
 }
 
@@ -181,10 +154,46 @@ impl Residency for convert::Infallible {
     }
 }
 
-pub const BLOCK_CAPACITY: u32 = 64 * 1024;
+impl<L: Residency, R: Residency> Residency for Either<L, R> {
+    fn resident(&self) -> usize {
+        match self {
+            Self::Left(bytes) => bytes.resident(),
+            Self::Right(bytes) => bytes.resident(),
+        }
+    }
+}
 
-fn is_within(range: &ops::Range<usize>, len: usize) -> bool {
-    range.start <= range.end && range.end <= len
+impl<H: hold::raw::Head> Residency for H
+where
+    H::First: Residency,
+    H::Second: Residency,
+{
+    fn resident(&self) -> usize {
+        match self.head() {
+            None => 0,
+            Some(Either::Left(first)) => first.resident(),
+            Some(Either::Right(second)) => second.resident(),
+        }
+    }
+}
+
+impl<S: Residency + ?Sized> Residency for View<'_, S> {
+    /// Backing capacity kept live by retaining this selection; zero when empty.
+    fn resident(&self) -> usize {
+        if self.is_empty() {
+            0
+        } else {
+            self.source.resident()
+        }
+    }
+}
+
+const _: () = assert!(size_of::<View<'static, storage::Shared>>() == 3 * size_of::<usize>());
+
+impl<S: ?Sized> AsRef<[u8]> for View<'_, S> {
+    fn as_ref(&self) -> &[u8] {
+        self.proof
+    }
 }
 
 impl<'d, L: provided::raw::Layout>
@@ -222,11 +231,11 @@ const _: () = {
     );
 };
 
-impl<S: raw::Segment> View<'_, S> {
+impl<S: raw::Retained> View<'_, S> {
     /// Retains this admitted range without allocating or copying.
     pub fn try_retain(self) -> Result<S, rc::Error> {
         match storage::NonEmpty::try_new(self) {
-            Ok(view) => S::try_share(&view),
+            Ok(view) => Ok(view.try_retain()?.into_storage()),
             Err(_) => Ok(S::EMPTY),
         }
     }

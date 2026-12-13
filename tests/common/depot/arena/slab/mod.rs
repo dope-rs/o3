@@ -7,6 +7,7 @@ pub enum Short {}
 pub enum Tag {}
 
 #[repr(align(64))]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Aligned(pub u8);
 
 pub enum Sent {}

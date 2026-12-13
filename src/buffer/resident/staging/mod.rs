@@ -2,40 +2,42 @@
 
 use std::num;
 
-pub use buf::Buf;
-pub(in crate::buffer) use buf::{Reserve, State};
+pub(in crate::buffer) use header::Header;
 pub use layout::Layout;
 pub use plan::Plan;
-pub use pool::Pool;
+pub(in crate::buffer) use sealed::buf::{Reserve, State};
+pub use sealed::{buf::Buf, pool::Pool};
 
 use crate::buffer::pool::LayoutError;
 
+mod header;
 mod layout;
 mod plan;
 pub mod reserve;
+mod sealed;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     ZeroWarm,
-    WarmExceedsLimit {
+    WarmTooHigh {
         warm: num::NonZero<usize>,
         limit: usize,
     },
-    LimitTooLarge {
+    LimitTooWide {
         limit: num::NonZero<usize>,
     },
     ZeroBuffers,
-    SlotsOverflow {
+    SlotsAdd {
         buffers: num::NonZero<usize>,
         shared: usize,
     },
-    SlotsTooLarge {
+    SlotsTooWide {
         buffers: num::NonZero<usize>,
         shared: usize,
         cause: num::TryFromIntError,
     },
     Pool(LayoutError),
-    ResidentOverflow {
+    ResidentSize {
         buffers: num::NonZero<usize>,
 
         plan: Plan,
@@ -44,14 +46,8 @@ pub enum Error {
     },
 }
 
-mod buf;
-mod pool;
-
 #[derive(Clone, Copy)]
-pub(in crate::buffer::resident) enum Mode {
+enum Mode {
     Local,
     Accounted,
 }
-
-pub(in crate::buffer) use header::Header;
-mod header;

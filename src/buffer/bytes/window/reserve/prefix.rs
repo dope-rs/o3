@@ -1,14 +1,14 @@
-use crate::buffer::bytes::window::reserve;
+use crate::buffer::bytes::window::reserve::{self, sealed};
 
 /// An unchanged, bounded prefix of one exclusively borrowed ring.
 #[must_use = "commit consumes the selected prefix; dropping it leaves the ring unchanged"]
 pub struct Prefix<'a, const N: usize> {
-    ring: &'a mut reserve::raw::Ring<N>,
+    ring: &'a mut reserve::Ring<N>,
     len: usize,
 }
 
 impl<'a, const N: usize> Prefix<'a, N> {
-    pub fn new(ring: &'a mut reserve::raw::Ring<N>, max: usize) -> Self {
+    pub fn new(ring: &'a mut reserve::Ring<N>, max: usize) -> Self {
         let len = ring.len().min(max);
         Self { ring, len }
     }
@@ -21,21 +21,19 @@ impl<'a, const N: usize> Prefix<'a, N> {
         self.len
     }
 
-    pub fn total(&self) -> usize {
-        self.ring.len()
-    }
-
     pub fn as_slices(&self) -> (&[u8], &[u8]) {
-        self.ring.prefix(self.len)
+        sealed::prefix(self.ring, self.len)
     }
 
     pub fn truncate(&mut self, max: usize) {
         self.len = self.len.min(max);
     }
 
-    pub fn commit(self) -> &'a mut reserve::raw::Ring<N> {
-        self.ring.consume(self.len);
-        self.ring
+    pub fn commit(self) -> &'a mut reserve::Ring<N> {
+        let Self { ring, len } = self;
+        ring.deferred = 0;
+        ring.state.consume(ring.buf.len(), len);
+        ring
     }
 }
 

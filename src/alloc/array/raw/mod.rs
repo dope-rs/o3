@@ -1,343 +1,386 @@
-use std::{alloc::Layout, marker, mem, ops, ptr, slice};
+use crate::alloc;
+use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, ops, ptr::NonNull, slice, str};
 
-pub(in crate::alloc) use place::Place;
-pub(in crate::alloc) use site::Site;
+mod block;
+mod fill;
 
-use crate::alloc::{self, array};
-
-mod place;
-mod site;
-
-/// Owns a completely initialized array and its exact allocation extent.
-#[must_use]
-#[derive(Debug)]
-#[repr(C)]
-pub struct Block<T, E: alloc::raw::Extent, S = ()> {
-    pub(in crate::alloc::array) extent: E,
-    pub(in crate::alloc::array) state: S,
-    pub(in crate::alloc::array) pointer: ptr::NonNull<T>,
-}
-
-impl<T, E: alloc::raw::Extent, S> Block<mem::MaybeUninit<T>, E, S> {
-    pub fn try_new(extent: E, state: S) -> Result<Self, alloc::Error> {
-        Ok(array::Plan::try_new(extent)?.try_allocate(state)?)
-    }
-
-    /// Initializes every element without requiring its storage index.
-    pub fn repeat_with(self, mut make: impl FnMut() -> T) -> Block<T, E, S> {
-        let mut fill = Fill::new(self);
-        loop {
-            fill = match fill.next() {
-                ops::ControlFlow::Continue(vacant) => vacant.insert(make()),
-                ops::ControlFlow::Break(block) => return block,
-            };
-        }
-    }
-}
+pub use block::Block;
+pub(crate) use block::Site;
+pub use fill::Fill;
+pub(in crate::alloc) use fill::Place;
 
 /// Marks a writer whose next position is admitted.
 #[derive(Debug)]
 pub struct Vacant;
 
-pub struct Filled<B>(marker::PhantomData<B>);
+pub struct Filled<B>(PhantomData<B>);
 
-impl<T, E: alloc::raw::Extent, S> Site for Block<mem::MaybeUninit<T>, E, S> {
-    type Item = T;
-    type Place = ptr::NonNull<T>;
-    type Full = Block<T, E, S>;
+#[repr(C, align(64))]
+struct Unit([MaybeUninit<u8>; 64]);
 
-    fn extent(&self) -> usize {
-        self.extent.len()
+pub trait Plane {
+    type Item;
+    const COUNT: usize;
+}
+
+pub struct Layout<S> {
+    bytes: usize,
+    prefix: usize,
+    units: usize,
+    plane: PhantomData<fn(S) -> S>,
+}
+
+impl<S: Plane> Layout<S> {
+    const ALIGN: usize = align_of::<Unit>();
+
+    fn span() -> Option<usize> {
+        let size = S::COUNT.checked_mul(size_of::<S::Item>())?;
+        size.checked_add(size_of::<usize>())?
+            .checked_next_multiple_of(Self::ALIGN)
     }
 
-    fn place(&mut self) -> ptr::NonNull<T> {
-        self.pointer.cast()
+    pub fn new(bytes: usize, tail: usize) -> Option<Self> {
+        const {
+            assert!(align_of::<S::Item>() <= align_of::<usize>());
+            assert!(!std::mem::needs_drop::<S::Item>());
+        };
+        let prefix = bytes.checked_next_multiple_of(Self::ALIGN)?;
+        let suffix = tail.checked_next_multiple_of(Self::ALIGN)?;
+        let total = prefix.checked_add(Self::span()?)?.checked_add(suffix)?;
+        Some(Self {
+            bytes,
+            prefix,
+            units: total / Self::ALIGN,
+            plane: PhantomData,
+        })
     }
 
-    fn settle(self, _: Filled<Self>) -> Block<T, E, S> {
-        unsafe { self.assume_init() }
+    pub fn try_allocate<T: Plane<Item = S::Item>>(self) -> Result<Reserved<T>, alloc::Error> {
+        const { assert!(T::COUNT == S::COUNT) };
+        let storage = Block::try_new(self.units, self.bytes)?;
+        let head = unsafe { storage.pointer.byte_add(self.prefix).cast::<usize>() };
+        unsafe { head.write(0) };
+        Ok(Reserved {
+            storage,
+            head,
+            plane: PhantomData,
+        })
     }
 }
 
-/// Owns an unpublished backing and the initialized prefix written so far.
-#[must_use = "dropping a writer releases its initialized prefix"]
-pub struct Fill<B: Site, P = ()> {
-    prefix: Prefix<B>,
-    phase: marker::PhantomData<P>,
+pub struct Reserved<S> {
+    storage: Block<MaybeUninit<Unit>, usize, usize>,
+    head: NonNull<usize>,
+    plane: PhantomData<fn(S) -> S>,
 }
 
-struct Prefix<B: Site> {
-    site: B,
+impl<S: Plane> Reserved<S> {
+    pub fn bind<H: Copy>(self, fields: S) -> Partition<S, H> {
+        Partition {
+            fields,
+            borrow: Cell::new(Access::Vacant),
+            allocation: self,
+            phase: Cell::new(Phase::published(0, S::COUNT)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access<H> {
+    Vacant,
+    Borrowed,
+    Closing,
+    Closed,
+    Retired(H),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Partial,
+    Ready,
+    Busy,
+}
+
+impl Phase {
+    fn published(count: usize, capacity: usize) -> Self {
+        if count == capacity {
+            Self::Ready
+        } else {
+            Self::Partial
+        }
+    }
+}
+
+pub struct Partition<S, H: Copy> {
+    phase: Cell<Phase>,
+    fields: S,
+    borrow: Cell<Access<H>>,
+    allocation: Reserved<S>,
+}
+
+impl<S, H: Copy> ops::Deref for Partition<S, H> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        &self.fields
+    }
+}
+
+impl<S, H: Copy> Partition<S, H> {
+    pub fn access(&self) -> Access<H> {
+        self.borrow.get()
+    }
+
+    pub fn try_lend(&self) -> Result<Loan<'_, S, H>, Access<H>> {
+        match self.access() {
+            Access::Vacant => {
+                self.borrow.set(Access::Borrowed);
+                Ok(Loan(self))
+            }
+            state => Err(state),
+        }
+    }
+
+    pub fn close(&self) {
+        self.borrow.set(match self.access() {
+            Access::Vacant => Access::Closed,
+            Access::Borrowed => Access::Closing,
+            state => state,
+        });
+    }
+
+    pub fn retire(&self, state: H) {
+        self.borrow.set(Access::Retired(state));
+    }
+}
+
+#[repr(transparent)]
+pub struct Loan<'a, S, H: Copy>(&'a Partition<S, H>);
+
+impl<'a, S, H: Copy> Loan<'a, S, H> {
+    pub const fn source(&self) -> &'a Partition<S, H> {
+        self.0
+    }
+
+    pub fn region(&mut self) -> Region<'_> {
+        Region::new(self)
+    }
+}
+
+impl<S, H: Copy> Drop for Loan<'_, S, H> {
+    fn drop(&mut self) {
+        match self.0.access() {
+            Access::Borrowed => self.0.borrow.set(Access::Vacant),
+            Access::Closing => self.0.borrow.set(Access::Closed),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Full {
+    Items(usize),
+    Bytes(usize),
+}
+
+pub struct Region<'a>(&'a Block<MaybeUninit<Unit>, usize, usize>);
+
+impl<'a> Region<'a> {
+    fn new<S, H: Copy>(loan: &'a mut Loan<'_, S, H>) -> Self {
+        Self(&loan.source().allocation.storage)
+    }
+
+    pub fn reborrow(&mut self) -> Region<'_> {
+        Region(self.0)
+    }
+
+    pub fn try_records<T: Copy>(self, items: usize) -> Result<Records<'a, T>, usize> {
+        let align = align_of::<Unit>();
+        if align_of::<T>() > align {
+            return Err(align);
+        }
+        Ok(Records {
+            base: self.0.pointer.cast(),
+            back: *self.0.state(),
+            len: 0,
+            items,
+            owner: PhantomData,
+        })
+    }
+}
+
+pub struct Records<'a, T: Copy> {
+    base: NonNull<T>,
+    back: usize,
     len: usize,
+    items: usize,
+    owner: PhantomData<Region<'a>>,
 }
 
-impl<B: Site> Fill<B> {
-    pub const fn new(site: B) -> Self {
-        Self {
-            prefix: Prefix { site, len: 0 },
-            phase: marker::PhantomData,
+impl<'a, T: Copy> Records<'a, T> {
+    fn available(&self) -> usize {
+        self.back - self.len * size_of::<T>()
+    }
+
+    pub fn try_copy_str(&mut self, value: &str) -> Result<&'a str, usize> {
+        let bytes = self.try_copy(value.as_bytes())?;
+        Ok(unsafe { str::from_utf8_unchecked(bytes) })
+    }
+
+    pub fn try_copy(&mut self, value: &[u8]) -> Result<&'a [u8], usize> {
+        let left = self.available();
+        if value.len() > left {
+            return Err(left);
         }
+        self.back -= value.len();
+        let start = self.base.cast::<u8>().as_ptr().wrapping_add(self.back);
+        let target =
+            unsafe { slice::from_raw_parts_mut(start.cast::<MaybeUninit<u8>>(), value.len()) };
+        Ok(target.write_copy_of_slice(value))
     }
 
-    pub fn blank(self) -> B::Full
-    where
-        B::Item: alloc::Blank,
-    {
-        let mut fill = self;
-        loop {
-            fill = match fill.next() {
-                ops::ControlFlow::Continue(vacant) => vacant.insert(alloc::Blank::BLANK),
-                ops::ControlFlow::Break(full) => return full,
-            };
+    pub fn try_push(&mut self, value: T) -> Result<(), Full> {
+        if self.len == self.items {
+            return Err(Full::Items(self.items));
         }
-    }
-
-    pub fn next(self) -> ops::ControlFlow<B::Full, Fill<B, Vacant>> {
-        if self.prefix.len != self.prefix.site.extent() {
-            return ops::ControlFlow::Continue(Fill {
-                prefix: self.prefix,
-                phase: marker::PhantomData,
-            });
+        let left = self.available();
+        if size_of::<T>() > left {
+            return Err(Full::Bytes(left));
         }
-        let prefix = mem::ManuallyDrop::new(self.prefix);
-        // SAFETY: the consumed writer transfers its backing once; every position is initialized.
-        let site = unsafe { ptr::read(&prefix.site) };
-        ops::ControlFlow::Break(site.settle(Filled(marker::PhantomData)))
+        unsafe { self.base.add(self.len).write(value) };
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> &'a [T] {
+        unsafe { slice::from_raw_parts(self.base.as_ptr(), self.len) }
     }
 }
 
-impl<B: Site, P> Fill<B, P> {
-    pub const fn site(&self) -> &B {
-        &self.prefix.site
-    }
-}
-
-impl<B: Site> Fill<B, Vacant> {
-    pub const fn index(&self) -> usize {
-        self.prefix.len
-    }
-
-    pub fn insert(mut self, value: B::Item) -> Fill<B> {
-        // SAFETY: the admitted position is uninitialized and exclusively owned.
-        unsafe { Place::write(self.prefix.site.place(), self.prefix.len, value) };
-        self.prefix.len += 1;
-        Fill {
-            prefix: self.prefix,
-            phase: marker::PhantomData,
-        }
-    }
-}
-
-impl<B: Site> Fill<B, Vacant> {
-    pub fn as_mut_ptr(&mut self) -> B::Place {
-        // SAFETY: the vacant phase admits this position inside the live backing.
-        unsafe { Place::add(self.prefix.site.place(), self.prefix.len) }
+impl<S: Plane, H: Copy> Partition<S, H> {
+    pub fn tail_ptr(&self) -> *mut u8 {
+        let size = size_of::<usize>() + S::COUNT * size_of::<S::Item>();
+        self.allocation
+            .head
+            .cast::<u8>()
+            .as_ptr()
+            .wrapping_add(size.next_multiple_of(align_of::<Unit>()))
     }
 
-    /// # Safety
-    /// The admitted position of every plane is initialized.
-    pub unsafe fn assume(mut self) -> Fill<B> {
-        self.prefix.len += 1;
-        Fill {
-            prefix: self.prefix,
-            phase: marker::PhantomData,
-        }
-    }
-}
-
-impl<T, P> Fill<Block<mem::MaybeUninit<T>, usize>, P> {
-    pub fn into_vec(self) -> Vec<T> {
-        let prefix = mem::ManuallyDrop::new(self.prefix);
-        let mut values = spare(unsafe { ptr::read(&prefix.site) });
-        unsafe { values.set_len(prefix.len) };
-        values
-    }
-}
-
-impl<B: Site> Drop for Prefix<B> {
-    fn drop(&mut self) {
-        // SAFETY: exactly the first `len` positions are initialized.
-        unsafe { Place::clear(self.site.place(), self.len) };
-    }
-}
-
-const _: () = {
-    type Plain = Block<mem::MaybeUninit<u8>, usize>;
-    assert!(mem::size_of::<Filled<Plain>>() == 0);
-    assert!(mem::size_of::<Fill<Plain>>() == 3 * mem::size_of::<usize>());
-    assert!(mem::size_of::<Fill<Plain, Vacant>>() == 3 * mem::size_of::<usize>());
-};
-
-impl<T, E: alloc::raw::Extent, S> Block<T, E, S> {
-    pub const fn empty(extent: alloc::raw::Empty<E>, state: S) -> Self {
-        Self {
-            extent: extent.into_inner(),
-            state,
-            pointer: ptr::NonNull::dangling(),
-        }
+    pub fn is_empty(&self) -> bool {
+        unsafe { self.allocation.head.read() == 0 }
     }
 
-    pub const fn extent(&self) -> &E {
-        &self.extent
-    }
-
-    pub const fn state(&self) -> &S {
-        &self.state
-    }
-
-    pub fn state_mut(&mut self) -> &mut S {
-        &mut self.state
-    }
-
-    pub const fn as_ptr(&self) -> *const T {
-        self.pointer.as_ptr()
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.pointer.as_ptr()
-    }
-
-    /// Exclusively borrows the state and its disjoint initialized backing.
-    pub fn parts_mut(&mut self) -> (&mut S, &mut [T]) {
-        // SAFETY: admission proves this exact array layout, and construction
-        // initializes every T; the backing is disjoint from the inline state.
-        let values = unsafe { slice::from_raw_parts_mut(self.pointer.as_ptr(), self.extent.len()) };
-        (&mut self.state, values)
-    }
-}
-
-impl<T> Block<T, usize, ()> {
-    pub fn into_boxed(self) -> Box<[T]> {
-        // SAFETY: the unit-state block transfers its entire initialized allocation,
-        // including the aligned empty representation, to its matching Box layout.
-        unsafe { Box::from_raw(into_slice(self)) }
-    }
-
-    /// Transfers the initialized allocation without copying its elements.
-    pub fn into_vec(self) -> Vec<T> {
-        self.into_boxed().into_vec()
-    }
-}
-
-fn into_slice<T>(block: Block<T, usize, ()>) -> *mut [T] {
-    let block = mem::ManuallyDrop::new(block);
-    ptr::slice_from_raw_parts_mut(block.pointer.as_ptr(), block.extent)
-}
-
-pub(super) fn layout<T, E: alloc::raw::Extent>(plan: &array::Plan<T, E>) -> Layout {
-    // SAFETY: the typed plan retains the checked array layout for its immutable extent.
-    unsafe { alloc::raw::Layout::<T>::layout(plan.extent().len()) }
-}
-
-pub(super) fn spare<T>(block: Block<mem::MaybeUninit<T>, usize>) -> Vec<T> {
-    let slice = into_slice(block);
-    // SAFETY: the whole typed allocation is spare capacity with zero published elements.
-    unsafe { Vec::from_raw_parts(slice.cast(), 0, slice.len()) }
-}
-
-pub(in crate::alloc) fn try_uninit<T>() -> Result<Box<mem::MaybeUninit<T>>, alloc::Exhausted> {
-    let data = alloc::raw::LayoutExt::try_allocate(Layout::new::<T>())?;
-    // SAFETY: the allocation has T's exact layout, including an aligned dangling pointer for a ZST.
-    Ok(unsafe { Box::from_raw(data.as_ptr()) })
-}
-
-pub(in crate::alloc) fn try_fixed<T, const N: usize>()
--> Result<Box<[mem::MaybeUninit<T>; N]>, alloc::Exhausted> {
-    let data = try_uninit::<[mem::MaybeUninit<T>; N]>()?;
-    // SAFETY: every element of this fixed array may remain uninitialized.
-    Ok(unsafe { data.assume_init() })
-}
-
-pub(in crate::alloc) fn try_repeat<T: Copy, const N: usize>(
-    value: T,
-) -> Result<Box<[T; N]>, alloc::Exhausted> {
-    let mut data = try_fixed::<T, N>()?;
-    data.fill(mem::MaybeUninit::new(value));
-    // SAFETY: all N elements are initialized in the allocation with the same layout as [T; N].
-    Ok(unsafe { Box::from_raw(Box::into_raw(data).cast::<[T; N]>()) })
-}
-
-pub(in crate::alloc) fn try_copy<T: Copy>(
-    source: &[T],
-) -> Result<Block<T, usize>, alloc::Exhausted> {
-    let mut block = array::Plan::from_slice(source).try_allocate(())?;
-    if mem::size_of_val(source) != 0 {
-        block.write_copy_of_slice(source);
-    }
-    // SAFETY: the slice's plan supplied the exact extent and the copy initialized it in full.
-    Ok(unsafe { block.assume_init() })
-}
-
-pub(in crate::alloc) fn try_string(source: &str) -> Result<String, alloc::Exhausted> {
-    let bytes = try_copy(source.as_bytes())?.into_vec();
-    // SAFETY: the complete allocation is an exact copy of this valid UTF-8 string.
-    Ok(unsafe { String::from_utf8_unchecked(bytes) })
-}
-
-impl<T, E: alloc::raw::Extent, S> ops::Deref for Block<T, E, S> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: construction proves that every element is initialized and
-        // owned under this exact immutable extent and validated layout.
-        unsafe { slice::from_raw_parts(self.pointer.as_ptr(), self.extent.len()) }
-    }
-}
-
-impl<T, E: alloc::raw::Extent, S> ops::DerefMut for Block<T, E, S> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.parts_mut().1
-    }
-}
-
-impl<T, E: alloc::raw::Extent, S> Drop for Block<T, E, S> {
-    fn drop(&mut self) {
-        // SAFETY: this owner transfers its initialized slice and exact standard allocation once.
-        unsafe {
-            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                self.pointer.as_ptr(),
-                self.extent.len(),
-            )));
-        }
-    }
-}
-
-impl<T, E: alloc::raw::Extent, S> Block<mem::MaybeUninit<T>, E, S> {
-    /// # Safety
-    /// Every element is initialized and this owner retains its exact drop obligation.
-    pub unsafe fn assume_init(self) -> Block<T, E, S> {
-        let block = mem::ManuallyDrop::new(self);
-        Block {
-            extent: block.extent,
-            // SAFETY: the consumed owner transfers its state once without running Drop.
-            state: unsafe { ptr::read(&block.state) },
-            pointer: block.pointer.cast(),
-        }
-    }
-}
-
-impl<T, E: alloc::raw::Extent, S> Block<mem::MaybeUninit<T>, E, S> {
-    /// # Safety
-    /// Runs fit disjoint allocations and transfer all initialization exactly once.
-    /// Spare has no borrows or destructors; restore indices before reusing the owner.
-    pub unsafe fn relocate<const N: usize>(
-        &mut self,
-        mut spare: Block<mem::MaybeUninit<T>, E>,
-        runs: [(usize, usize, usize); N],
-    ) {
-        for (start, target, len) in runs {
-            if len != 0 && mem::size_of::<T>() != 0 {
-                // SAFETY: the retained relocation admits these complete disjoint runs.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        self.as_mut_ptr().add(start),
-                        spare.as_mut_ptr().add(target),
-                        len,
-                    );
-                }
+    pub fn try_slots<const READY: bool>(&self) -> Option<Slots<'_, S, READY>> {
+        match (self.phase.get(), READY) {
+            (Phase::Busy, _) | (Phase::Partial, true) => None,
+            _ => {
+                self.phase.set(Phase::Busy);
+                Some(Slots {
+                    owner: &self.allocation,
+                    phase: &self.phase,
+                })
             }
         }
-        mem::swap(&mut self.extent, &mut spare.extent);
-        mem::swap(&mut self.pointer, &mut spare.pointer);
+    }
+}
+
+pub struct Slots<'a, S: Plane, const READY: bool = false> {
+    phase: &'a Cell<Phase>,
+    owner: &'a Reserved<S>,
+}
+
+impl<S: Plane, const READY: bool> Drop for Slots<'_, S, READY> {
+    fn drop(&mut self) {
+        self.phase.set(if READY {
+            Phase::Ready
+        } else {
+            Phase::published(self.count(), S::COUNT)
+        });
+    }
+}
+
+impl<S: Plane, const READY: bool> Slots<'_, S, READY> {
+    fn entries(&self) -> NonNull<S::Item> {
+        unsafe { self.owner.head.add(1).cast() }
+    }
+
+    fn count(&self) -> usize {
+        if READY {
+            S::COUNT
+        } else {
+            unsafe { self.owner.head.read() }
+        }
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut S::Item> {
+        if index >= self.count() {
+            return None;
+        }
+        Some(unsafe { self.entries().add(index).as_mut() })
+    }
+}
+
+impl<S: Plane> Slots<'_, S> {
+    pub fn next_slot(&mut self) -> Option<Position<'_, S::Item>> {
+        let index = self.count();
+        if index >= S::COUNT {
+            return None;
+        }
+        Some(Position {
+            head: self.owner.head,
+            index,
+            claim: PhantomData,
+        })
+    }
+
+    pub fn last(&mut self) -> Option<Position<'_, S::Item, true>> {
+        let index = self.count().checked_sub(1)?;
+        Some(Position {
+            head: self.owner.head,
+            index,
+            claim: PhantomData,
+        })
+    }
+
+    pub fn drain(&mut self) -> impl DoubleEndedIterator<Item = S::Item> + '_ {
+        let n = self.count();
+        let base = self.entries();
+        unsafe { self.owner.head.write(0) };
+        (0..n).map(move |i| unsafe { base.add(i).read() })
+    }
+}
+
+pub struct Position<'a, T, const INITIALIZED: bool = false> {
+    head: NonNull<usize>,
+    index: usize,
+    claim: PhantomData<&'a mut T>,
+}
+
+impl<T, const INITIALIZED: bool> Position<'_, T, INITIALIZED> {
+    fn entry(&self) -> NonNull<T> {
+        unsafe { self.head.add(1).cast::<T>().add(self.index) }
+    }
+}
+
+impl<T> Position<'_, T> {
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn insert(self, value: T) {
+        unsafe {
+            self.entry().write(value);
+            self.head.write(self.index + 1);
+        }
+    }
+}
+
+impl<T> Position<'_, T, true> {
+    pub fn pop(self) -> (T, usize) {
+        unsafe {
+            self.head.write(self.index);
+            (self.entry().read(), self.index)
+        }
     }
 }

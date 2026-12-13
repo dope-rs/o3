@@ -1,27 +1,28 @@
-use crate::buffer::{bytes::window::reserve, write::consume::Error};
+use crate::buffer::{
+    bytes::window::reserve::{self, sealed},
+    write::consume::Error,
+};
 
 /// Exact source slices admitted while preserving the ring's terminal state.
 #[must_use = "call commit to publish the admitted sources"]
 pub struct Append<'a, 'source, const N: usize, const S: usize> {
-    pub(super) ring: &'a mut reserve::raw::Ring<N>,
-    pub(super) slices: [&'source [u8]; S],
+    ring: &'a mut reserve::Ring<N>,
+    slices: [&'source [u8]; S],
 }
 
 impl<'a, 'source, const N: usize, const S: usize> Append<'a, 'source, N, S> {
     pub fn try_new(
-        ring: &'a mut reserve::raw::Ring<N>,
+        ring: &'a mut reserve::Ring<N>,
         slices: [&'source [u8]; S],
         limit: usize,
     ) -> Result<Self, Error> {
-        let capacity = ring.buf.len() - if ring.closed { 0 } else { N };
-        Error::checked_end(ring.len(), capacity.min(limit), &slices)?;
+        Error::checked_end(ring.len(), ring.limit().min(limit), &slices)?;
         Ok(Self { ring, slices })
     }
 
     pub fn commit(self) {
-        let Self { ring, slices } = self;
-        for source in slices {
-            ring.append(source);
+        if S != 0 {
+            sealed::append(self.ring, &self.slices);
         }
     }
 }

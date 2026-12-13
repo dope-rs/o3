@@ -1,16 +1,26 @@
+pub mod common;
+
+use common::{
+    Counted,
+    depot::{
+        map::{Id, Odd, Record},
+        model::Lcg,
+    },
+};
 use std::{cell, collections::HashMap, num::NonZero, rc::Rc};
 
 use o3::base::cell::region;
 use o3::depot::{
+    self,
     arena::slab::{Lodged, Vacancy},
-    capacity,
+    capacity::{self, Full},
     map::{
         Entry, Plan,
         keyed::{
-            Cell, Cells, Dense, Full, Key, Probe, Slab, inline, linked,
-            pool::{Allot, Live, Lodger, Lodging, Loose, Planned, Pool, Room, Steady},
+            Cells, Dense, Slab, inline, linked,
+            pool::{Allot, Live, Lodger, Lodging, Owner as _, Planned, Pool, Room, Sight},
             spool::{
-                Spool, Stamp, Tie, Tied,
+                Spool, Tie,
                 scope::{Lease, Scope},
             },
         },
@@ -28,95 +38,12 @@ type Ties = [Option<Tie<Odd>>; 8];
 type Spare = [Option<Tie<Odd>>; 16];
 
 const _: () = assert!(size_of::<Live<Aging>>() == size_of::<u32>());
-const _: () = assert!(size_of::<Option<Room<Ageless>>>() == size_of::<u32>());
+const _: () = assert!(size_of::<Option<Room<'_, Ageless>>>() == 2 * size_of::<usize>());
 const _: () = assert!(size_of::<Lodging<u8>>() == 2);
 const _: () = assert!(size_of::<Marked>() == size_of::<Slab<Row>>());
 const _: () = assert!(size_of::<Ageless>() == size_of::<Slab<Row>>());
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Row {
-    id: u64,
-    body: u64,
-}
-
-#[derive(Clone, Copy)]
-struct Id(u64);
-
-impl Cell for Row {
-    fn home(&self) -> u64 {
-        self.id % 5
-    }
-}
-
-impl Probe<Row> for Id {
-    fn hash(self) -> u64 {
-        self.0 % 5
-    }
-
-    fn same(self, item: &Row) -> Option<&Row> {
-        (item.id == self.0).then_some(item)
-    }
-}
-
-impl Key<Row> for Id {
-    type Rest = u64;
-
-    fn make(self, rest: u64) -> Row {
-        Row {
-            id: self.0,
-            body: rest,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Odd(NonZero<u32>);
-
-impl Odd {
-    fn nth(ordinal: u32) -> Self {
-        Self(NonZero::new(2 * ordinal + 1).expect("odd"))
-    }
-}
-
-impl Stamp for Odd {
-    fn ordinal(self) -> u64 {
-        u64::from(self.0.get() >> 1)
-    }
-
-    fn hash(self) -> u64 {
-        u64::from(self.0.get()).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
-    }
-}
-
-impl Tied<Odd> for Row {
-    fn stamp(&self) -> Odd {
-        Odd(NonZero::new(self.id as u32).expect("odd"))
-    }
-}
-
-impl Tied<Odd> for Tally {
-    fn stamp(&self) -> Odd {
-        Odd(NonZero::new(self.id as u32).expect("odd"))
-    }
-}
-
-fn listed<P: Steady>(table: &Spool<P, Odd, Ties, Spare>, span: u32) -> usize {
-    (0..span)
-        .filter(|ordinal| table.slot(Odd::nth(*ordinal)).is_some())
-        .count()
-}
+type Row = Record<u64, 5>;
 
 fn plan() -> Plan {
     Plan::new(LIMIT).expect("plan")
@@ -147,10 +74,10 @@ fn parking_matches_model() {
     let mut table = table::<Marked>();
     let mut model: HashMap<u64, (u64, NonZero<u32>)> = HashMap::new();
     let mut parked: Vec<(NonZero<u32>, u64, u64, u8)> = Vec::new();
-    let mut rng = Rng(11);
+    let mut rng = Lcg::new(11);
     for step in 0..60_000u64 {
-        let id = rng.next() % 17;
-        match rng.next() % 6 {
+        let id = rng.upper() % 17;
+        match rng.upper() % 6 {
             0 | 1 => match open(&mut table, id, step) {
                 Ok(Some(slot)) => assert_eq!(model.insert(id, (step, slot)), None),
                 Ok(None) => assert!(model.contains_key(&id)),
@@ -165,7 +92,7 @@ fn parking_matches_model() {
                     let gone = table.held(slot).map(|held| held.into_inner());
                     assert_eq!(gone, Some(Row { id, body }));
                     assert!(table.held(slot).is_none());
-                    assert!(Loose::lodged(&mut table, slot).is_none());
+                    assert!(Sight::lodged(&mut table, slot).is_none());
                 }
             }
             4 => {
@@ -185,7 +112,8 @@ fn parking_matches_model() {
             }
             _ => {
                 if let Some((slot, id, body, mark)) = parked.pop() {
-                    let Some(Entry::Vacant((mut loose, seen))) = Loose::lodged(&mut table, slot) else {
+                    let Some(Entry::Vacant((mut loose, seen))) = Sight::lodged(&mut table, slot)
+                    else {
                         panic!("a parked slot is loose");
                     };
                     assert_eq!(seen, mark);
@@ -195,12 +123,12 @@ fn parking_matches_model() {
                         table.pool().rows().lodged(slot.get() - 1),
                         Some(Lodged::Parked(_, now)) if now == mark.wrapping_add(1)
                     ));
-                    let Some(Entry::Vacant((loose, _))) = Loose::lodged(&mut table, slot) else {
+                    let Some(Entry::Vacant((loose, _))) = Sight::lodged(&mut table, slot) else {
                         panic!("a parked slot is loose");
                     };
                     if model.contains_key(&id) || step % 3 == 0 {
                         assert_eq!(loose.into_inner(), Row { id, body });
-                        assert!(Loose::lodged(&mut table, slot).is_none());
+                        assert!(Sight::lodged(&mut table, slot).is_none());
                     } else {
                         let found = loose.link();
                         assert_eq!(found.slot(), slot);
@@ -213,83 +141,63 @@ fn parking_matches_model() {
         let rows = table.pool().rows();
         assert_eq!(rows.len().get(), model.len() + parked.len());
         let wanted = model.get(&id).copied();
-        assert_eq!(table.get(Id(id)).map(|row| row.body), wanted.map(|pair| pair.0));
+        assert_eq!(
+            table.get(Id(id)).map(|row| row.body),
+            wanted.map(|pair| pair.0)
+        );
         if let Some((body, slot)) = wanted {
             assert_eq!(table.held(slot).map(|held| held.get().body), Some(body));
         }
     }
 }
 
-struct Tally {
-    id: u64,
-    drops: Rc<cell::Cell<u32>>,
-}
-
-impl Drop for Tally {
-    fn drop(&mut self) {
-        self.drops.set(self.drops.get() + 1);
-    }
-}
-
-impl Cell for Tally {
-    fn home(&self) -> u64 {
-        self.id % 5
-    }
-}
-
-impl Probe<Tally> for Id {
-    fn hash(self) -> u64 {
-        self.0 % 5
-    }
-
-    fn same(self, item: &Tally) -> Option<&Tally> {
-        (item.id == self.0).then_some(item)
-    }
-}
+type Tally = Record<Counted<Rc<cell::Cell<Option<usize>>>>, 5>;
 
 fn tallied<P: Planned<Record = Tally> + Allot>(
-    drops: &Rc<cell::Cell<u32>>,
+    drops: &Rc<cell::Cell<Option<usize>>>,
 ) -> linked::Table<P, Links> {
     let mut table: linked::Table<P, Links> = linked::Table::try_new(plan()).expect("memory");
     for id in 0..4u64 {
         let Ok(Entry::Vacant(place)) = table.entry(Id(id)) else {
             panic!("vacant");
         };
-        let drops = drops.clone();
-        place.bare().push(Tally { id, drops });
+        place.bare().push(Tally {
+            id,
+            body: Counted(drops.clone()),
+        });
     }
     table
 }
 
 fn sheds<P: Planned<Record = Tally> + Allot>() {
-    let drops = Rc::new(cell::Cell::new(0));
+    let drops = Rc::new(cell::Cell::new(Some(0)));
     let mut table = tallied::<P>(&drops);
     table.occupied(Id(0)).expect("listed").discard();
-    assert_eq!(drops.get(), 1);
+    assert_eq!(drops.get(), Some(1));
     assert!(table.get(Id(0)).is_none());
     let slot = table.occupied(Id(1)).expect("listed").slot();
     table.held(slot).expect("listed").discard();
-    assert_eq!(drops.get(), 2);
+    assert_eq!(drops.get(), Some(2));
     assert!(table.get(Id(1)).is_none());
     for id in 2..4u64 {
         let slot = table.occupied(Id(id)).expect("listed").slot();
         assert_eq!(table.held(slot).map(|held| held.get().id), Some(id));
     }
     drop(table);
-    assert_eq!(drops.get(), 4);
+    assert_eq!(drops.get(), Some(4));
 }
 
 #[test]
 fn discard_drops_in_slot() {
     sheds::<Dense<Tally>>();
     sheds::<Slab<Tally>>();
-    let drops = Rc::new(cell::Cell::new(0));
+    let drops = Rc::new(cell::Cell::new(Some(0)));
     let mut table = tallied::<Slab<Tally, (), { u32::MAX }, false, u8>>(&drops);
     let loose = table.find(Id(2)).expect("listed").unlink(9);
     let slot = loose.slot();
     loose.discard();
-    assert_eq!(drops.get(), 1);
-    assert!(Loose::lodged(&mut table, slot).is_none());
+    assert_eq!(drops.get(), Some(1));
+    assert!(Sight::lodged(&mut table, slot).is_none());
     let pool = Slab::<Tally, (), { u32::MAX }, false, u8>::try_new(plan()).expect("memory");
     let mut streams: Spool<_, Odd, Ties, Spare> =
         Spool::new(pool, Cells::new(), inline::Table::new());
@@ -299,39 +207,49 @@ fn discard_drops_in_slot() {
         };
         let found = free.insert(Tally {
             id: u64::from(id.0.get()),
-            drops: drops.clone(),
+            body: Counted(drops.clone()),
         });
         if step == 2 {
             found.discard();
         } else {
             found.unlink(4).discard();
         }
-        assert_eq!(drops.get(), step);
+        assert_eq!(drops.get(), Some(step));
         assert!(streams.get(id).is_none());
     }
-    assert_eq!(listed(&streams, 3), 0);
+    assert_eq!(Odd::listed(&streams, 3), 0);
     assert_eq!(streams.pool().rows().len().get(), 0);
 }
 
 #[test]
 fn exact_reads_listed() {
-    let drops = Rc::new(cell::Cell::new(0));
+    let drops = Rc::new(cell::Cell::new(Some(0)));
     let mut table = tallied::<Slab<Tally, (), { u32::MAX }, false, u8>>(&drops);
     let found = table.occupied(Id(3)).expect("listed");
     let (key, slot) = (found.key(), found.slot());
     let seen = Lodger::exact(table.pool(), key).expect("listed");
     assert_eq!((seen.slot(), seen.get().id, seen.key()), (slot, 3, key));
+    let listed = unsafe { depot::raw::Proof::initialized((&mut table, slot)) };
+    let Entry::Occupied(held) = Sight::from_live::<(), _>(listed) else {
+        panic!("listed")
+    };
+    assert_eq!(held.key(), key);
     let loose = table.held(slot).expect("listed").unlink(1);
     assert_eq!(loose.key(), key);
+    let live = unsafe { depot::raw::Proof::initialized((&mut table, slot)) };
+    let Entry::Vacant((loose, mark)) = Sight::from_live::<(), _>(live) else {
+        panic!("parked")
+    };
+    assert_eq!((loose.key(), mark), (key, 1));
     assert!(Lodger::exact(table.pool(), key).is_none());
-    let Some(Entry::Vacant((loose, 1))) = Loose::lodged(&mut table, slot) else {
+    let Some(Entry::Vacant((loose, 1))) = Sight::lodged(&mut table, slot) else {
         panic!("parked");
     };
     loose.link();
     assert!(Lodger::exact(table.pool(), key).is_some());
     table.held(slot).expect("listed").discard();
     assert!(Lodger::exact(table.pool(), key).is_none());
-    assert_eq!(drops.get(), 1);
+    assert_eq!(drops.get(), Some(1));
 }
 
 #[test]
@@ -355,11 +273,14 @@ fn generations_run_out() {
     assert_eq!(lives, LIMIT as u32 * AGES);
     for slot in 1..=LIMIT as u32 {
         let slot = NonZero::new(slot).expect("one-based");
-        assert_eq!(used.iter().filter(|seen| **seen == slot).count(), AGES as usize);
+        assert_eq!(
+            used.iter().filter(|seen| **seen == slot).count(),
+            AGES as usize
+        );
     }
     let rows = table.pool().rows();
     assert_eq!(rows.remaining(), capacity::Count::EMPTY);
-    assert_eq!(rows.try_ready(), Err(Vacancy::IdentityExhausted));
+    assert_eq!(rows.try_ready(), Err(Vacancy::NoIdentity));
     assert!(rows.next().is_none());
     assert!(table.get(Id(7)).is_none());
     assert_eq!(open(&mut table, 8, 0), Err(Full));
@@ -369,10 +290,21 @@ fn generations_run_out() {
 fn ageless_never_retires() {
     let mut table = table::<Ageless>();
     let kept = open(&mut table, 1, 10).expect("room").expect("vacant");
+    let spare = table.spare().expect("room");
+    let next = spare.slot();
+    assert!(matches!(spare.entry(Id(1)), Entry::Occupied(_)));
+    assert_eq!(table.pool().rows().len().get(), 1);
+    assert_eq!(table.pool().room(), Some(next));
     for round in 0..10_000u64 {
         let slot = open(&mut table, 2, round).expect("room").expect("vacant");
+        if round == 0 {
+            assert_eq!(slot, next);
+        }
         assert_ne!(slot, kept);
-        assert_eq!(table.occupied(Id(2)).map(|found| found.into_inner().body), Some(round));
+        assert_eq!(
+            table.occupied(Id(2)).map(|found| found.into_inner().body),
+            Some(round)
+        );
         assert_eq!(table.pool().rows().remaining().get(), LIMIT);
     }
     for id in 2..2 + LIMIT as u64 - 1 {
@@ -390,11 +322,11 @@ fn spool_over_slab() {
     let mut streams: Spool<Aging, Odd, Ties, Spare> =
         Spool::new(pool, Cells::new(), inline::Table::new());
     let mut model: HashMap<Odd, (NonZero<u32>, u64)> = HashMap::new();
-    let mut rng = Rng(5);
+    let mut rng = Lcg::new(5);
     let mut opened = 0u32;
     for step in 0..2_000u64 {
-        let id = Odd::nth(rng.next() as u32 % 24);
-        match rng.next() % 4 {
+        let id = Odd::nth(rng.upper() as u32 % 24);
+        match rng.upper() % 4 {
             0 | 1 => match streams.entry(id) {
                 Ok(Entry::Occupied(found)) => {
                     assert_eq!(Some(found.slot()), model.get(&id).map(|pair| pair.0));
@@ -416,14 +348,19 @@ fn spool_over_slab() {
                 assert_eq!(gone, model.remove(&id).map(|pair| pair.1));
             }
             _ => {
-                let gone = streams.occupied(id).map(|found| (found.slot(), found.into_inner().body));
+                let gone = streams
+                    .occupied(id)
+                    .map(|found| (found.slot(), found.into_inner().body));
                 assert_eq!(gone, model.remove(&id));
             }
         }
-        assert_eq!(listed(&streams, 24), model.len());
+        assert_eq!(Odd::listed(&streams, 24), model.len());
         assert_eq!(streams.pool().rows().len().get(), model.len());
         let wanted = model.get(&id).copied();
-        assert_eq!(streams.get(id).map(|row| row.body), wanted.map(|pair| pair.1));
+        assert_eq!(
+            streams.get(id).map(|row| row.body),
+            wanted.map(|pair| pair.1)
+        );
         if let Some((slot, body)) = wanted {
             assert_eq!(streams.held(slot).map(|held| held.get().body), Some(body));
         }
@@ -433,7 +370,7 @@ fn spool_over_slab() {
 }
 
 fn stage<'id>(
-    scope: &mut Scope<'_, 'id, Aging, Odd, Ties, Spare>,
+    scope: &mut Scope<'_, 'id, Spool<Aging, Odd, Ties, Spare>>,
     id: Odd,
     body: u64,
 ) -> Lease<'id, Aging> {
@@ -479,7 +416,10 @@ fn scope_exact_by_handle() {
             assert_ne!(*old, key);
         }
         assert_eq!(streams.remove(Odd::nth(5)).map(|row| row.body), Some(50));
-        assert_eq!(streams.remove(id).map(|row| row.body), Some(u64::from(age) + 100));
+        assert_eq!(
+            streams.remove(id).map(|row| row.body),
+            Some(u64::from(age) + 100)
+        );
         stale.push((key, slot));
     }
     region::Seed::scope(&mut streams, |seed, streams| {

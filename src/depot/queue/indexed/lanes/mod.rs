@@ -1,7 +1,8 @@
 //! Fixed-capacity indexed FIFO lanes.
 
 pub use sealed::{
-    tables::{Node, Table},
+    fixed::{Fixed, Member, Vacant},
+    tables::{Issuer, Node, Position, Table},
     value::Value,
 };
 

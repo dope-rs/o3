@@ -6,8 +6,8 @@ use std::{
     ptr,
 };
 
-use common::mem::{Edge, Target};
-use o3::mem::{self, rc};
+use common::mem::Target;
+use o3::mem::{self, raw::Edge as _, rc};
 
 #[test]
 fn transfers_raw_edge() {
@@ -52,11 +52,7 @@ fn keeps_exhausted_owner() {
     let finished = Cell::new(Some(0));
     // SAFETY: Count is transparent over u32; the remaining edges model forgotten owners.
     let refs = unsafe { transmute::<u32, mem::raw::Count>(u32::MAX - 1) };
-    let target = Box::new(Target {
-        refs,
-        value: 23,
-        finished: &finished,
-    });
+    let target = Box::new(Target::new(refs, 23, &finished));
     let pointer = ptr::NonNull::from(Box::leak(target));
     // SAFETY: this is one live edge in the modelled domain.
     let owner = unsafe { mem::raw::Owner::from_raw(pointer) };
@@ -75,7 +71,8 @@ fn keeps_exhausted_owner() {
 
 #[test]
 fn tracks_ref_transitions() {
-    let edge = Edge::<u32>(mem::raw::Count::empty());
+    let finished = Cell::new(None);
+    let edge = Target::<u32>::new(mem::raw::Count::empty(), 0, &finished);
     assert!(mem::raw::Edge::is_empty(&edge));
     // SAFETY: this test exclusively owns the empty raw count.
     unsafe { mem::raw::Edge::activate(&edge) };
@@ -97,29 +94,22 @@ fn tracks_ref_transitions() {
     unsafe { mem::raw::Edge::retire(&edge) };
     assert!(mem::raw::Edge::is_empty(&edge));
 
-    let one = Edge::<u32>(mem::raw::Count::one());
-    assert!(mem::raw::Edge::is_unique(&one));
+    assert!(Target::<u32>::new(mem::raw::Count::one(), 0, &finished).is_unique());
 }
 
 #[test]
 fn preserves_usize_domain() {
-    // SAFETY: Count is transparent over usize; the synthetic domain models
-    // one live owner with all remaining edges forgotten.
-    let wider = Edge(unsafe { transmute::<usize, mem::raw::Count<usize>>(u32::MAX as usize) });
-    // SAFETY: this domain owns a live edge, even at the narrower word's limit.
-    assert_eq!(unsafe { mem::raw::Edge::try_retain(&wider) }, Ok(()));
-    // SAFETY: consume the additional edge admitted beyond u32::MAX.
-    assert!(unsafe { mem::raw::Edge::release(&wider) } == rc::Release::Shared);
-
-    // SAFETY: this models the same live ownership at the complete usize limit.
-    let full = Edge(unsafe { transmute::<usize, mem::raw::Count<usize>>(usize::MAX) });
-    // SAFETY: rejection leaves the original live owner in place.
-    assert_eq!(
-        unsafe { mem::raw::Edge::try_retain(&full) },
-        Err(rc::Error::Exhausted)
-    );
-    // SAFETY: retire one modelled edge, making one retain available again.
-    assert!(unsafe { mem::raw::Edge::release(&full) } == rc::Release::Shared);
-    // SAFETY: the remaining live domain can reuse that released capacity.
-    assert_eq!(unsafe { mem::raw::Edge::try_retain(&full) }, Ok(()));
+    let finished = Cell::new(None);
+    for (count, expected) in [
+        (u32::MAX as usize, Ok(())),
+        (usize::MAX, Err(rc::Error::Exhausted)),
+    ] {
+        let refs = unsafe { transmute::<usize, mem::raw::Count<usize>>(count) };
+        let edge = Target::new(refs, 0, &finished);
+        assert_eq!(unsafe { edge.try_retain() }, expected);
+        assert!(unsafe { edge.release() } == rc::Release::Shared);
+        if expected.is_err() {
+            assert_eq!(unsafe { edge.try_retain() }, Ok(()));
+        }
+    }
 }

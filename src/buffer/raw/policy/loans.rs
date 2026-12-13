@@ -41,14 +41,15 @@ unsafe impl<'a, 'd, L: provided::raw::Layout, A> buffer::raw::Freeze
 }
 
 // SAFETY: conversion retains the bound and exact prefix borrow and owner unchanged.
-unsafe impl<'a, 'd, L: provided::raw::Layout, A> buffer::raw::Freeze
-    for bounded::Value<provided::raw::Slice<&'a mut [u8], &'a provided::raw::Owner<'d, A, L>>>
+unsafe impl<T: buffer::raw::Freeze> buffer::raw::Freeze for bounded::Value<T>
+where
+    Self: buffer::raw::Source,
+    bounded::Value<T::Output>: buffer::raw::Source,
 {
-    type Output =
-        bounded::Value<provided::raw::Slice<&'a [u8], &'a provided::raw::Owner<'d, A, L>>>;
+    type Output = bounded::Value<T::Output>;
 
     fn freeze(self) -> Self::Output {
-        self.into()
+        bounded::Value(self.0.freeze())
     }
 }
 
@@ -62,26 +63,21 @@ where
 
 // SAFETY: the inner prefix performs the exact split; wrapping it preserves
 // both disjoint ranges and their original owner and lifetimes.
-unsafe impl<L: provided::raw::Layout, A> buffer::raw::Split
-    for bounded::Value<provided::raw::Slice<&'_ mut [u8], &'_ provided::raw::Owner<'_, A, L>>>
-{
-}
-
 // SAFETY: the original slice admits the exact disjoint prefix while retaining
 // its owner and initialized suffix; the bound adds no extent or ownership change.
-unsafe impl<L: provided::raw::Layout, A> buffer::raw::Split
-    for bounded::Value<provided::raw::Slice<&'_ mut [u8], provided::raw::Owner<'_, A, L>>>
+unsafe impl<O> buffer::raw::Split for bounded::Value<provided::raw::Slice<&mut [u8], O>> where
+    Self: buffer::raw::Mutable
 {
 }
 
 // SAFETY: conversion moves the same bounded extent and provided owner without
 // allocating, copying bytes, cloning an edge or changing its return queue.
 unsafe impl<'d, L: provided::raw::Layout, A> buffer::raw::Freeze
-    for bounded::Value<provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, L>>>
+    for provided::raw::Slice<&'d mut [u8], provided::raw::Owner<'d, A, L>>
 {
-    type Output = bounded::Value<storage::Shared<provided::raw::Owner<'d, A, L>>>;
+    type Output = storage::Shared<provided::raw::Owner<'d, A, L>>;
 
     fn freeze(self) -> Self::Output {
-        self.into()
+        self.into_shared()
     }
 }

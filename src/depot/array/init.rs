@@ -1,54 +1,72 @@
 //! In-place initialization whose guard borrows the backing array.
 
-use std::{iter, marker, mem, ops, slice};
+use std::{marker, mem, slice};
 
 use crate::{
     base::cell::region,
-    depot::{array, capacity},
+    depot::{
+        array::{self, copy, sealed},
+        capacity,
+    },
 };
+
+pub(in crate::depot) struct Position<S, B> {
+    brand: marker::PhantomData<*mut B>,
+    pub(in crate::depot::array) at: usize,
+    pub(in crate::depot::array) storage: S,
+}
 
 /// A borrowed prefix whose initialized positions retain one invariant identity.
 pub struct Prefix<'a, 'id, T, const N: usize> {
-    pub(in crate::depot::array) storage: array::raw::Drain<'a, T>,
+    storage: array::Drain<'a, T>,
     brand: marker::PhantomData<*mut capacity::Domain<'id>>,
 }
 
 /// Exclusive admission to initialize one exact position in a scoped prefix.
 #[must_use = "a prefix slot must be filled or abandoned"]
 pub struct Slot<'a, 'b, 'id, T, const N: usize> {
-    pub(in crate::depot::array) prefix: &'a mut Prefix<'b, 'id, T, N>,
-    pub(in crate::depot::array) slot: array::Vacancy<N>,
+    prefix: &'a mut Prefix<'b, 'id, T, N>,
+    slot: array::Vacancy<N>,
 }
 
-/// Exclusive initialization of one caller-owned array.
-#[must_use = "dropping a guard releases its initialized prefix"]
-pub struct Guard<'a, T, const N: usize, P = ()> {
-    pub(in crate::depot::array) storage: array::raw::Drain<'a, T>,
-    phase: P,
+pub struct Fill<'a, T, I, const N: usize> {
+    pub(super) raw: &'a mut copy::Vec<T, N>,
+    pub(super) source: I,
 }
 
-pub struct Row<'loan, 'a, 'source, T, V, const N: usize> {
+impl<T, I: Iterator, const N: usize> Fill<'_, T, I, N> {
+    pub fn row(&mut self) -> Option<(I::Item, array::Vacant<'_, T, N>)> {
+        let value = self.source.next()?;
+        let slot = self.raw.len.slot();
+        Some((
+            value,
+            array::Vacant {
+                raw: self.raw,
+                slot,
+            },
+        ))
+    }
+}
+
+pub struct Rows<'a, 'source, T, V> {
+    storage: array::Drain<'a, T>,
+    source: slice::Iter<'source, V>,
+}
+
+pub struct Row<'loan, 'a, 'source, T, V> {
     source: &'source V,
-    pub(in crate::depot::array) guard: &'loan mut Guard<'a, T, N, slice::Iter<'source, V>>,
+    storage: &'loan mut array::Drain<'a, T>,
 }
-
-/// Marks a guard with an exact next uninitialized position.
-#[derive(Debug)]
-pub struct Vacant;
-
-/// Marks a guard whose complete array is initialized.
-#[derive(Debug)]
-pub struct Full;
 
 impl<'a, 'id, T, const N: usize> Prefix<'a, 'id, T, N> {
-    pub fn new<U>(_: region::Seed<'id>, entries: &'a mut [mem::MaybeUninit<U>; N]) -> Self {
+    pub fn new<U>(entries: &'a mut [mem::MaybeUninit<U>; N], _: region::Seed<'id>) -> Self {
         const {
             assert!(N <= u8::MAX as usize + 1);
             assert!(size_of::<T>() == size_of::<U>(), "size");
             assert!(align_of::<T>() == align_of::<U>(), "align");
         };
         Self {
-            storage: array::raw::Drain::empty(entries),
+            storage: array::Drain::empty(entries),
             brand: marker::PhantomData,
         }
     }
@@ -71,123 +89,83 @@ impl<'a, 'id, T, const N: usize> Prefix<'a, 'id, T, N> {
     }
 
     pub fn get(&self, key: capacity::Key<'id, u8>) -> &T {
-        array::raw::Drain::key(self, key)
+        sealed::key(Position {
+            brand: self.brand,
+            at: usize::from(*key.as_inner()),
+            storage: self.as_slice(),
+        })
     }
 
     pub fn get_mut(&mut self, key: capacity::Key<'id, u8>) -> &mut T {
-        array::raw::Drain::key_mut(self, key)
+        sealed::key_mut(Position {
+            brand: self.brand,
+            at: usize::from(*key.as_inner()),
+            storage: self.as_mut_slice(),
+        })
     }
 }
 
 impl<'id, T, const N: usize> Slot<'_, '_, 'id, T, N> {
     /// Initializes the admitted position before issuing its retained key.
     pub fn insert(self, value: T) -> capacity::Key<'id, u8> {
-        array::raw::Drain::publish(self, value)
+        capacity::Key::publish(
+            Position {
+                brand: self.prefix.brand,
+                at: self.slot.index(),
+                storage: &mut self.prefix.storage,
+            },
+            value,
+        )
     }
 }
 
-impl<'a, T, const N: usize> Guard<'a, T, N> {
-    pub fn new(entries: &'a mut mem::MaybeUninit<[T; N]>) -> Self {
-        Self {
-            storage: array::raw::Drain::empty(entries.as_mut()),
-            phase: (),
-        }
-    }
-
-    /// Retains one destination vacancy per admitted source position.
-    pub fn from_source<'source, U, V>(
+impl<'a, 'source, T, V> Rows<'a, 'source, T, V> {
+    pub fn new<U, const N: usize>(
         entries: &'a mut [mem::MaybeUninit<U>; N],
         source: &'source Prefix<'_, '_, V, N>,
-    ) -> Guard<'a, T, N, slice::Iter<'source, V>> {
-        Guard {
-            storage: array::raw::Drain::empty(entries),
-            phase: source.as_slice().iter(),
+    ) -> Self {
+        Self {
+            storage: array::Drain::empty(entries),
+            source: source.as_slice().iter(),
         }
     }
 
-    pub fn next(self) -> ops::ControlFlow<Guard<'a, T, N, Full>, Guard<'a, T, N, Vacant>> {
-        if self.storage.extent() < N {
-            return ops::ControlFlow::Continue(self.phase(Vacant));
-        }
-        ops::ControlFlow::Break(self.phase(Full))
-    }
-}
-
-impl<'a, 'source, T, V, const N: usize> Guard<'a, T, N, slice::Iter<'source, V>> {
-    pub fn next_source(&mut self) -> Option<Row<'_, 'a, 'source, T, V, N>> {
-        let source = self.phase.next()?;
+    pub fn row(&mut self) -> Option<Row<'_, 'a, 'source, T, V>> {
         Some(Row {
-            source,
-            guard: self,
+            source: self.source.next()?,
+            storage: &mut self.storage,
         })
     }
 
-    pub fn finish(self) -> Guard<'a, T, N> {
-        self.phase(())
-    }
-}
-
-impl<'b, 'source, T, V, const N: usize> Row<'_, 'b, 'source, T, V, N> {
-    pub fn source(&self) -> &'source V {
-        self.source
-    }
-
-    pub fn insert(self, value: T) {
-        array::raw::Drain::fill_row(self, value);
-    }
-}
-
-impl<T, const N: usize> Guard<'_, T, N, Full> {
-    pub fn into_array(self) -> [T; N] {
-        array::raw::Drain::take_full(self)
-    }
-}
-
-impl<'a, T, const N: usize> Guard<'a, T, N, Vacant> {
-    pub fn get<'b, U>(&self, values: &'b [U; N]) -> &'b U {
-        array::raw::Drain::at(self, values)
-    }
-
-    pub fn zip<'b, 'c, U>(
-        &'b self,
-        values: &'c [U; N],
-    ) -> iter::Zip<slice::Iter<'b, T>, slice::Iter<'c, U>> {
-        array::raw::Drain::paired(self, values)
-    }
-
-    pub fn insert(self, value: T) -> Guard<'a, T, N> {
-        Guard {
-            storage: array::raw::Drain::fill_vacancy(self, value),
-            phase: (),
-        }
-    }
-}
-
-impl<'a, T, const N: usize, P> Guard<'a, T, N, P> {
     pub fn as_slice(&self) -> &[T] {
         self.storage.as_slice()
     }
-
-    fn phase<Q>(self, phase: Q) -> Guard<'a, T, N, Q> {
-        Guard {
-            storage: self.storage,
-            phase,
-        }
-    }
 }
 
-impl<'a, T, const N: usize, P> IntoIterator for Guard<'a, T, N, P> {
+impl<'a, T, V> IntoIterator for Rows<'a, '_, T, V> {
     type Item = T;
-    type IntoIter = array::raw::Drain<'a, T>;
+    type IntoIter = array::Drain<'a, T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.storage
     }
 }
 
-const _: () = {
-    assert!(size_of::<Prefix<'static, 'static, u8, 256>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Guard<'static, u8, 1>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Guard<'static, u8, 1, Vacant>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Guard<'static, u8, 1, Full>>() == 2 * size_of::<usize>());
-};
+impl<'source, T, V> Row<'_, '_, 'source, T, V> {
+    pub fn source(&self) -> &'source V {
+        self.source
+    }
+
+    pub fn insert(self, value: T) {
+        array::Drain::publish(
+            Position {
+                brand: marker::PhantomData::<*mut ()>,
+                at: self.storage.extent(),
+                storage: self.storage,
+            },
+            value,
+        );
+    }
+}
+
+const _: () = assert!(size_of::<Prefix<'static, 'static, u8, 256>>() == 2 * size_of::<usize>());

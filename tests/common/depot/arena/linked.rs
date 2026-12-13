@@ -1,14 +1,6 @@
-use std::{cell::Cell, marker::PhantomData, num::NonZero, rc::Weak};
+use std::{cell::Cell, fmt::Debug, marker::PhantomData, rc::Weak};
 
-use o3::depot::{
-    self,
-    arena::{
-        self,
-        linked::{self, fifo::ends, head},
-    },
-};
-
-pub enum Tag {}
+use o3::depot::{self, arena::linked::fifo::ends};
 
 pub struct RoomAtDrop<'a>(
     pub Weak<depot::raw::Arena<Self>>,
@@ -19,73 +11,6 @@ impl Drop for RoomAtDrop<'_> {
     fn drop(&mut self) {
         let room = self.0.upgrade().map(|owner| owner.available());
         assert_eq!(self.1.replace(room), None);
-    }
-}
-
-pub struct Node<T> {
-    pub key: u64,
-    pub value: T,
-}
-
-#[derive(Default)]
-pub struct Head {
-    raw: head::List<Tag>,
-}
-
-impl Head {
-    /// # Safety
-    /// The topology and every retained node must belong to this exact pool.
-    pub unsafe fn try_insert<T>(
-        &mut self,
-        pool: &depot::raw::Arena<Node<T>, Tag>,
-        key: u64,
-        value: T,
-    ) -> Result<(), Node<T>> {
-        let Some(vacant) = pool.vacant() else {
-            return Err(Node { key, value });
-        };
-        let mut cursor = unsafe { pool.cursor(&mut self.raw) };
-        while cursor.current().is_some_and(|node| node.key < key) {
-            cursor.advance();
-        }
-        linked::raw::Cursor::insert(unsafe {
-            depot::raw::Proof::new((&mut cursor, vacant.insert(Node { key, value })))
-        });
-        Ok(())
-    }
-
-    /// # Safety
-    /// The topology and every retained node must belong to this exact pool.
-    pub unsafe fn try_push<T>(
-        &mut self,
-        pool: &depot::raw::Arena<Node<T>, Tag>,
-        key: u64,
-        value: T,
-    ) -> Result<(), Node<T>> {
-        let Some(vacant) = pool.vacant() else {
-            return Err(Node { key, value });
-        };
-        let mut cursor = unsafe { pool.cursor(&mut self.raw) };
-        linked::raw::Cursor::insert(unsafe {
-            depot::raw::Proof::new((&mut cursor, vacant.insert(Node { key, value })))
-        });
-        Ok(())
-    }
-
-    /// # Safety
-    /// The topology and every retained node must belong to this exact pool.
-    pub unsafe fn pop<T>(&mut self, pool: &depot::raw::Arena<Node<T>, Tag>) -> Option<(u64, T)> {
-        let node = unsafe { pool.pop_front(&mut self.raw) }?;
-        Some((node.key, node.value))
-    }
-
-    /// # Safety
-    /// The topology and every retained node must belong to this exact pool.
-    pub unsafe fn iter<'a, T>(
-        &'a self,
-        pool: &'a depot::raw::Arena<Node<T>, Tag>,
-    ) -> impl Iterator<Item = (u64, &'a T)> {
-        unsafe { pool.iter(&self.raw) }.map(|node| (node.key, &node.value))
     }
 }
 
@@ -103,7 +28,7 @@ impl Slots<'_> {
             self.0[tail as usize].set(index);
         }
         unsafe {
-            ends::Exclusive::push_back(depot::raw::Proof::new((chain, index, tail)));
+            ends::Exclusive::push_back(depot::raw::Proof::insert(chain, index, tail));
         }
     }
 
@@ -111,41 +36,41 @@ impl Slots<'_> {
     /// The front stays current and belongs to these exact links.
     pub unsafe fn advance<'a>(self, front: ends::Front<'a>) -> Option<ends::Front<'a>> {
         let next = self.0[front.get() as usize].replace(NONE);
-        ends::Front::advance(unsafe { depot::raw::Proof::new((front, next)) })
+        ends::Front::advance(unsafe { depot::raw::Proof::detach(front, next) })
+    }
+
+    pub fn appended<L: depot::raw::Link<Item = L> + Debug>(first: L, last: L) {
+        assert!(first != last && first.item() == Some(first) && last.item() == Some(last));
+        let queue = ends::Cell::<L>::empty();
+        let links = [Cell::new(L::NONE), Cell::new(L::NONE)];
+        let tail = queue.back();
+        assert_eq!(tail, None);
+        unsafe { ends::Cell::push_back(depot::raw::Proof::insert(&queue, first, tail)) };
+        let mut current = queue.front();
+        let tail = queue.back();
+        assert_eq!(tail, Some(first));
+        links[0].set(last);
+        unsafe { ends::Cell::push_back(depot::raw::Proof::insert(&queue, last, tail)) };
+        assert_eq!(queue.head(), Some(first));
+        for (expected, link) in [first, last].into_iter().zip(links) {
+            let Some(front) = current else {
+                unreachable!("front")
+            };
+            assert_eq!(front.get(), expected);
+            current = ends::Front::advance(unsafe { depot::raw::Proof::detach(front, link.get()) });
+        }
+        assert!(current.is_none());
+        assert!(queue.is_empty());
     }
 }
 
-pub struct Route<const ID: u8>;
-
-type Brand<'d, const ID: u8> = (Cell<&'d Route<ID>>, *mut Route<ID>);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Branded<'d, const ID: u8> {
-    raw: u32,
-    brand: PhantomData<Brand<'d, ID>>,
-}
+pub struct Branded<'d, const ID: u8>(u32, PhantomData<*mut &'d ()>);
 
 impl<const ID: u8> Branded<'_, ID> {
-    pub const fn get(self) -> u32 {
-        self.raw
-    }
-
-    pub const fn try_new(raw: u32) -> Option<Self> {
-        if raw >= 8 {
-            return None;
-        }
-        Some(Self {
-            raw,
-            brand: PhantomData,
-        })
-    }
-
-    pub const fn sentinel() -> Self {
-        Self {
-            raw: 8,
-            brand: PhantomData,
-        }
+    pub fn try_new(raw: u32) -> Option<Self> {
+        depot::raw::Link::item(Self(raw, PhantomData))
     }
 }
 
@@ -153,10 +78,10 @@ impl<const ID: u8> Branded<'_, ID> {
 unsafe impl<const ID: u8> depot::raw::Link for Branded<'_, ID> {
     type Item = Self;
 
-    const NONE: Self = Self::sentinel();
+    const NONE: Self = Self(8, PhantomData);
 
     fn item(self) -> Option<Self> {
-        (self.raw < Self::NONE.raw).then_some(self)
+        (self.0 < Self::NONE.0).then_some(self)
     }
 
     fn some(item: Self) -> Self {
@@ -164,39 +89,34 @@ unsafe impl<const ID: u8> depot::raw::Link for Branded<'_, ID> {
     }
 }
 
-pub struct FixedNode<'a> {
+pub struct FixedNode {
     pub value: u32,
-    counts: &'a Cell<(usize, usize)>,
-    next: Option<NonZero<u16>>,
 }
 
-// SAFETY: only the owner changes the private link; initialization clears it,
-// reset preserves it, and all hooks are total without reentry.
-unsafe impl<'a> arena::raw::LinkedNode for FixedNode<'a> {
-    type Input = (u32, &'a Cell<(usize, usize)>);
+#[derive(Default)]
+pub struct Counts {
+    fresh: Cell<usize>,
+    writes: Cell<usize>,
+}
 
-    fn new((value, counts): Self::Input) -> Self {
-        let (new, reset) = counts.get();
-        counts.set((new.saturating_add(1), reset));
-        Self {
-            value,
-            counts,
-            next: None,
-        }
+impl Counts {
+    pub fn get(&self) -> (usize, usize) {
+        (self.fresh.get(), self.writes.get() - self.fresh.get())
     }
+}
 
-    fn reset(&mut self, (value, counts): Self::Input) {
-        self.value = value;
-        self.counts = counts;
-        let (new, reset) = self.counts.get();
-        self.counts.set((new, reset.saturating_add(1)));
+pub struct Data;
+
+impl From<(u32, &Counts)> for Data {
+    fn from((_, counts): (u32, &Counts)) -> Self {
+        counts.fresh.set(counts.fresh.get() + 1);
+        Self
     }
+}
 
-    fn next(&self) -> Option<NonZero<u16>> {
-        self.next
-    }
-
-    unsafe fn set_next(&mut self, next: Option<NonZero<u16>>) {
-        self.next = next;
+impl From<(u32, &Counts)> for FixedNode {
+    fn from((value, counts): (u32, &Counts)) -> Self {
+        counts.writes.set(counts.writes.get() + 1);
+        Self { value }
     }
 }

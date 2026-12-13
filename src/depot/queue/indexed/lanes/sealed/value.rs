@@ -31,8 +31,7 @@ impl<T> Value<T> {
     {
         let count = block.len() as u32;
         for (index, node) in links::Index::positions(0..count).zip(block.iter_mut()) {
-            // SAFETY: this unpublished final row owns its hook; its payload is MaybeUninit<T>.
-            unsafe { (&raw mut (*node.as_mut_ptr()).hook).write(tagged::raw::Hook::new(index)) };
+            node.write(Self::vacant(index));
         }
         // SAFETY: every hook is initialized; UnsafeCell<MaybeUninit<T>> needs no payload writes.
         unsafe { block.assume_init() }

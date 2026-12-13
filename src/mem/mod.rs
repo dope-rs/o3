@@ -1,12 +1,11 @@
-pub use sealed::{boxed::Boxed, lease::Lease};
+pub use sealed::owned::{Boxed, Lease};
 
 pub mod credit;
 pub mod lease;
 pub mod quota;
 pub mod raw;
 pub mod rc;
-mod sealed;
-pub mod slice;
+pub(crate) mod sealed;
 pub mod slot;
 
 /// Receives an item when its owning [`Lease`] is dropped.

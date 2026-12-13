@@ -7,7 +7,7 @@ pub struct Width<const CAPACITY: usize>(pub(super) u32);
 impl<const CAPACITY: usize> Width<CAPACITY> {
     pub const fn new(slots: usize) -> Result<Self, pool::LayoutError> {
         if !pool::Layout::fits_count(slots) {
-            return Err(pool::LayoutError::SlotsTooLarge);
+            return Err(pool::LayoutError::SlotsTooWide);
         }
         match pool::Layout::try_capacity(
             slots as u32,

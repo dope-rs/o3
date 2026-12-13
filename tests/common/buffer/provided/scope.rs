@@ -5,12 +5,10 @@ use o3::{
     buffer::{self, storage::provided},
 };
 
-use crate::common::Counted;
-
 #[derive(Debug)]
-pub struct Item<'a>(pub [u8; 4], pub Counted<&'a Cell<Option<usize>>>);
+pub struct Item<D>(pub [u8; 4], pub D);
 
-impl AsMut<[u8]> for Item<'_> {
+impl<D> AsMut<[u8]> for Item<D> {
     fn as_mut(&mut self) -> &mut [u8] {
         &mut self.0
     }
@@ -18,13 +16,13 @@ impl AsMut<[u8]> for Item<'_> {
 
 pub struct Context;
 
-impl buffer::raw::Fixed<Item<'_>> for Context {
+impl<D> buffer::raw::Fixed<Item<D>> for Context {
     fn resident(&self) -> num::NonZero<u32> {
         num::NonZero::<u32>::MIN.saturating_add(3)
     }
     unsafe fn project<'a, 'id>(
         &'a self,
-        item: &'a mut Item<'_>,
+        item: &'a mut Item<D>,
         limit: buffer::raw::Limit<'id>,
     ) -> buffer::raw::Projection<'a, 'id> {
         // SAFETY: this fixed item owns exactly the four bytes of the resident ceiling.
@@ -47,15 +45,11 @@ pub trait Scoped<T, C, L: provided::raw::Layout> {
 impl<T, C> Scoped<T, C, Cell<u32>> for provided::raw::Arena<T, C> {
     fn scope<S, R>(
         &mut self,
-        state: Pin<&mut S>,
+        mut state: Pin<&mut S>,
         run: impl for<'d> FnOnce(region::Seed<'d>, provided::raw::Root<'d, T, C>, Pin<&'d mut S>) -> R,
     ) -> R {
-        let mut input = (self, state);
-        region::Seed::scope(&mut input, |seed, (arena, state)| {
-            let (root, terminal) = unsafe { arena.enter_scope() };
-            let result = run(seed, root, state.as_mut());
-            terminal.for_each(drop);
-            result
+        provided::Arenas::scope(self, &mut state, |seed, provided::Roots(root), state| {
+            run(seed, root, state.as_mut())
         })
     }
 }

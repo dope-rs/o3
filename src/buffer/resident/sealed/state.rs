@@ -1,0 +1,100 @@
+use storage::provided;
+
+use crate::{
+    buffer,
+    buffer::{pool, pool::owners, resident, storage, storage::range},
+};
+
+/// Provenance of one immutable extent; constructors remain inside buffer.
+#[derive(Debug)]
+#[repr(transparent)]
+pub struct State<'d>(pub(in crate::buffer) Kind<'d>);
+
+#[derive(Debug)]
+#[repr(usize)]
+pub(in crate::buffer) enum Kind<'d> {
+    Slice,
+    Owned(storage::raw::Tag),
+    Static,
+    Resident(crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>),
+    Accounted(crate::mem::raw::Owner<owners::Account<'d>>),
+    Provided(crate::mem::raw::Owner<provided::raw::Registration<'d>>),
+    Fixed(crate::mem::raw::Owner<provided::raw::Registration<'d, ()>>),
+}
+
+impl range::Empty for State<'_> {
+    const EMPTY: Self = Self(Kind::Slice);
+}
+
+impl buffer::Residency for State<'_> {
+    fn resident(&self) -> usize {
+        match &self.0 {
+            Kind::Slice | Kind::Static => 0,
+            Kind::Owned(owner) => owner.bytes(),
+            Kind::Resident(owner) => owner.capacity().get() as usize,
+            Kind::Accounted(owner) => owner.bytes(),
+            Kind::Provided(owner) => provided::raw::Registration::resident(owner),
+            Kind::Fixed(owner) => provided::raw::Registration::resident(owner),
+        }
+    }
+}
+
+const _: () = assert!(size_of::<State<'static>>() == 2 * size_of::<usize>());
+
+impl<'d> From<crate::mem::raw::Owner<provided::raw::Registration<'d>>> for Kind<'d> {
+    fn from(owner: crate::mem::raw::Owner<provided::raw::Registration<'d>>) -> Self {
+        Self::Provided(owner)
+    }
+}
+impl<'d> From<crate::mem::raw::Owner<provided::raw::Registration<'d, ()>>> for Kind<'d> {
+    fn from(owner: crate::mem::raw::Owner<provided::raw::Registration<'d, ()>>) -> Self {
+        Self::Fixed(owner)
+    }
+}
+
+/// Transfers the owner of the same initialized extent.
+pub(in crate::buffer) trait Backing<'d>: Into<Kind<'d>> {}
+
+impl From<Option<storage::raw::Tag>> for Kind<'_> {
+    fn from(owner: Option<storage::raw::Tag>) -> Self {
+        match owner {
+            Some(owner) => Self::Owned(owner),
+            None => Self::Static,
+        }
+    }
+}
+
+impl<'d, O> Backing<'d> for Option<O> where Kind<'d>: From<Self> {}
+
+impl<'d> From<crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>> for Kind<'d> {
+    fn from(owner: crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>>) -> Self {
+        Self::Resident(owner)
+    }
+}
+
+impl<'d> Backing<'d> for crate::mem::raw::Owner<buffer::raw::Header<resident::Budget<'d>>> {}
+
+impl<L> From<Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>>> for Kind<'_>
+where
+    owners::Plain<L>: buffer::raw::Backing,
+{
+    fn from(owner: Option<owners::Edge<owners::Plain<L>, pool::Borrowed<'_>>>) -> Self {
+        match owner {
+            Some(owner) => Self::Owned(storage::raw::Tag::pool(owner)),
+            None => Self::Static,
+        }
+    }
+}
+
+impl<'d, L: provided::raw::Layout>
+    From<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>> for Kind<'d>
+where
+    Kind<'d>: From<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>,
+{
+    fn from(owner: Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>) -> Self {
+        match owner {
+            Some(owner) => owner.into(),
+            None => Self::Slice,
+        }
+    }
+}

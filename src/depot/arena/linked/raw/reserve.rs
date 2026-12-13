@@ -1,8 +1,9 @@
 use crate::depot::{
     self,
     arena::linked::{self, fifo::ends},
-    capacity,
+    array, capacity,
 };
+use crate::mem::credit;
 use std::{marker, mem};
 
 /// Capacity retained by one input traversal, including its recycled slots.
@@ -13,7 +14,7 @@ pub struct Reserve<T, H: linked::Source<T>, Tag = ()> {
 }
 
 impl<T, H: linked::Source<T>, Tag> Reserve<T, H, Tag> {
-    pub(crate) fn try_new(owner: H, count: capacity::Count) -> Result<Self, capacity::Shortage> {
+    pub(crate) fn try_new(owner: H, count: capacity::Count) -> Result<Self, credit::Error> {
         owner.store().check(count)?;
         // SAFETY: this store just admitted the complete count.
         Ok(unsafe { Self::new(owner, count) })
@@ -32,14 +33,27 @@ impl<T, H: linked::Source<T>, Tag> Reserve<T, H, Tag> {
 }
 
 impl<'a, T, Tag> Reserve<T, &'a linked::raw::Store<T>, Tag> {
+    pub(crate) fn try_credit(&mut self) -> Option<depot::raw::Proof<&mut Self, linked::Available>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        Some(unsafe { depot::raw::Proof::available(self) })
+    }
+
     /// Consumes one proved outstanding reservation without repeating admission.
     pub fn claim(
         proof: depot::raw::Proof<&mut Self, linked::Available>,
         value: T,
     ) -> linked::raw::Live<T, &'a linked::raw::Store<T>, Tag> {
+        linked::raw::Live::claim::<0>(Self::spend(proof), value)
+    }
+
+    pub(super) fn spend(
+        proof: depot::raw::Proof<&mut Self, linked::Available>,
+    ) -> linked::raw::Debit<&'a linked::raw::Store<T>> {
         let reserve = proof.into_inner();
         reserve.remaining = reserve.remaining.wrapping_sub(1);
-        unsafe { linked::raw::Live::claim::<0>(reserve.owner, value) }
+        linked::raw::Debit(reserve.owner)
     }
 
     /// Returns this exact store's vacant slot to the traversal's reserved capacity.
@@ -47,53 +61,60 @@ impl<'a, T, Tag> Reserve<T, &'a linked::raw::Store<T>, Tag> {
         let (reserve, slot) = proof.into_inner();
         // SAFETY: this proof transfers the slot back to this traversal's reserved count.
         let (store, index) = unsafe { slot.0.into_parts() };
-        let index = index.raw();
-        unsafe { store.recycle::<false>(index, store.slot(index), false) };
+        unsafe {
+            linked::raw::Removed::<T, linked::raw::Borrow<'a, T, false>, Tag, false>::new(
+                store, index,
+            )
+        }
+        .release();
         reserve.remaining = reserve.remaining.wrapping_add(1);
     }
 }
 
-impl<T, Tag> Reserve<T, linked::raw::Bound<'_, T, Tag>, Tag> {
-    pub fn vacant<'a>(
-        proof: depot::raw::Proof<&'a mut mem::ManuallyDrop<Self>, linked::Available>,
-    ) -> linked::raw::Vacant<T, linked::raw::Bound<'a, T, Tag>, Tag> {
-        let owner = &mut proof.into_inner().owner;
-        // SAFETY: this bound queue retains the exact debit and its unique ends.
-        unsafe {
-            linked::raw::Vacant::claim(linked::raw::Bound {
-                store: owner.store,
-                state: owner.state,
-            })
-        }
+impl<'a, T, Tag> Reserve<T, linked::raw::Bound<'a, T, Tag>, Tag> {
+    pub(crate) fn take_vacant(
+        &mut self,
+    ) -> Option<linked::raw::Vacant<T, linked::raw::Bound<'_, T, Tag>, Tag>> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(linked::raw::Vacant::claim(Self::debit(self)))
+    }
+
+    fn debit(reserve: &mut Self) -> linked::raw::Debit<linked::raw::Bound<'_, T, Tag>> {
+        let owner = &mut reserve.owner;
+        linked::raw::Debit(linked::raw::Bound {
+            store: owner.store,
+            state: owner.state,
+        })
+    }
+
+    pub fn vacant<'s>(
+        proof: depot::raw::Proof<&'s mut mem::ManuallyDrop<Self>, linked::Available>,
+    ) -> linked::raw::Vacant<T, linked::raw::Bound<'s, T, Tag>, Tag> {
+        linked::raw::Vacant::claim(Self::debit(proof.into_inner()))
     }
 
     pub fn append(
         proof: depot::raw::Proof<&mut mem::ManuallyDrop<Self>, linked::Available>,
         value: T,
     ) {
-        let owner = &mut proof.into_inner().owner;
-        // SAFETY: this unchanged source item consumes the exact bound queue debit.
-        unsafe { linked::raw::Live::claim::<0>(owner.store, value).append_to(owner.state) };
+        Self::push(Self::debit(proof.into_inner()), value);
+    }
+
+    fn push(debit: linked::raw::Debit<linked::raw::Bound<'_, T, Tag>>, value: T) {
+        linked::raw::Live::claim::<0>(debit, value).publish::<false>();
+    }
+
+    pub(in crate::depot) fn try_extend<const N: usize>(
+        owner: linked::raw::Bound<'a, T, Tag>,
+        source: &mut array::IntoIter<T, N>,
+    ) -> Result<(), credit::Error> {
+        let mut reserve = mem::ManuallyDrop::new(Self::try_new(owner, source.remaining())?);
+        for value in source {
+            Self::push(Self::debit(&mut reserve), value);
+        }
+        Ok(())
     }
 }
-
-impl<T, H: linked::Source<T>, Tag> Drop for Reserve<T, H, Tag> {
-    fn drop(&mut self) {
-        self.owner.store().refund(self.remaining);
-    }
-}
-
-const _: () = assert!(
-    mem::size_of::<Reserve<u64, &'_ linked::raw::Store<u64>>>() == 2 * mem::size_of::<usize>()
-);
-
-type Vacancy<'s, 'a, S, T, Tag> = depot::raw::Proof<
-    (
-        &'s mut S,
-        linked::raw::Vacant<T, &'a linked::raw::Store<T>, Tag>,
-    ),
-    linked::Same,
->;
 
 impl<T, Tag> Reserve<T, &linked::raw::Store<T>, Tag> {
     /// # Safety
@@ -144,3 +165,21 @@ impl<T, Tag> Reserve<T, &linked::raw::Store<T>, Tag> {
         *suffix = unsafe { ends::Exclusive::from_ends(first, tail) };
     }
 }
+
+impl<T, H: linked::Source<T>, Tag> Drop for Reserve<T, H, Tag> {
+    fn drop(&mut self) {
+        self.owner.store().refund(self.remaining);
+    }
+}
+
+const _: () = assert!(
+    mem::size_of::<Reserve<u64, &'_ linked::raw::Store<u64>>>() == 2 * mem::size_of::<usize>()
+);
+
+type Vacancy<'s, 'a, S, T, Tag> = depot::raw::Proof<
+    (
+        &'s mut S,
+        linked::raw::Vacant<T, &'a linked::raw::Store<T>, Tag>,
+    ),
+    linked::Same,
+>;

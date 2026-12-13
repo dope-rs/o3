@@ -1,5 +1,9 @@
-use crate::depot::{arena::linked, capacity, queue::pool::Fifo};
-use std::{mem, ptr};
+use crate::{
+    base::cell::region,
+    depot::{arena::linked, capacity},
+    mem::slot,
+};
+use std::mem;
 
 #[must_use]
 #[repr(transparent)]
@@ -14,31 +18,28 @@ impl<T, H: linked::Source<T>, Tag> Vacant<T, H, Tag> {
         Self(unsafe { linked::raw::Slot::new(owner, index) })
     }
 
-    /// # Safety
-    /// This owner's store counts all available slots and the owner refunds each claim.
-    pub(in crate::depot) unsafe fn try_reserve(owner: H) -> Option<Self> {
+    pub(crate) fn try_new(owner: H) -> Option<Self> {
+        const { assert!(H::TRACK) };
         if owner.store().available() == 0 {
             return None;
         }
-        Some(unsafe { Self::reserve(owner) })
+        Some(Self::claim(Self::debit(owner)))
     }
 
-    fn debit(owner: &H) {
+    pub(super) fn debit(owner: H) -> linked::raw::Debit<H> {
         if H::TRACK {
             owner.store().debit(capacity::Count::new(1));
         }
+        linked::raw::Debit(owner)
     }
 
     /// # Safety
     /// This exact owner has one available slot.
     pub unsafe fn reserve(owner: H) -> Self {
-        Self::debit(&owner);
-        unsafe { Self::claim(owner) }
+        Self::claim(Self::debit(owner))
     }
 
-    /// # Safety
-    /// One already debited reservation is consumed from this exact store.
-    pub(in crate::depot::arena::linked) unsafe fn claim(owner: H) -> Self {
+    pub(super) fn claim(linked::raw::Debit(owner): linked::raw::Debit<H>) -> Self {
         let (index, _) = unsafe { owner.store().claim(None) };
         unsafe { Self::detached(owner, index) }
     }
@@ -49,12 +50,11 @@ impl<T, H: linked::Source<T>, Tag> Vacant<T, H, Tag> {
         owner: H,
         value: impl crate::mem::raw::Convert<T, BRANCH>,
     ) -> linked::raw::Live<T, H, Tag> {
-        Self::debit(&owner);
-        unsafe { linked::raw::Live::claim::<BRANCH>(owner, value) }
+        linked::raw::Live::claim::<BRANCH>(Self::debit(owner), value)
     }
 
     pub fn get_mut(&mut self) -> &mut mem::MaybeUninit<T> {
-        let node = unsafe { self.0.owner.store().slot(self.0.index.raw()) };
+        let node = self.0.node();
         // SAFETY: this vacancy solely owns the exact uninitialized field.
         unsafe { &mut *node.value.get() }
     }
@@ -62,30 +62,41 @@ impl<T, H: linked::Source<T>, Tag> Vacant<T, H, Tag> {
     /// # Safety
     /// This exact field contains an initialized T and retains no value loans.
     pub unsafe fn assume_init(self) -> linked::raw::Live<T, H, Tag> {
-        let (owner, index) = unsafe { self.0.into_parts() };
-        let node = unsafe { owner.store().slot(index.raw()) };
-        node.next.set(linked::raw::Store::<T>::END);
-        unsafe { linked::raw::Live::detached(owner, index) }
+        self.0.node().next.set(linked::raw::Store::<T>::END);
+        unsafe { self.initialized() }
     }
 
     pub fn insert(self, value: T) -> linked::raw::Live<T, H, Tag> {
-        let (owner, index) = unsafe { self.0.into_parts() };
-        let node = unsafe { owner.store().slot(index.raw()) };
-        unsafe { node.value.get().cast::<T>().write(value) };
+        let node = self.0.node();
+        unsafe { node.value_ptr().write(value) };
         node.next.set(linked::raw::Store::<T>::END);
+        unsafe { self.initialized() }
+    }
+
+    unsafe fn initialized(self) -> linked::raw::Live<T, H, Tag> {
+        let (owner, index) = unsafe { self.0.into_parts() };
         unsafe { linked::raw::Live::detached(owner, index) }
     }
 }
 
+type Placed<'p, T> =
+    slot::Occupied<'p, T, region::Identity<'p>, slot::Bare, slot::raw::Guard<'p, T>>;
+
 impl<T, M, H: linked::Source<(T, M)>, Tag> Vacant<(T, M), H, Tag> {
-    /// # Safety
-    /// The first field is initialized, the second vacant, with no outstanding loans.
-    pub unsafe fn init_tail(self, metadata: M) -> linked::raw::Live<(T, M), H, Tag> {
-        let (owner, index) = unsafe { self.0.into_parts() };
-        let node = unsafe { owner.store().slot(index.raw()) };
-        unsafe { ptr::addr_of_mut!((*node.value_ptr()).1).write(metadata) };
-        node.next.set(linked::raw::Store::<(T, M)>::END);
-        unsafe { linked::raw::Live::detached(owner, index) }
+    pub fn try_insert<E>(
+        mut self,
+        metadata: M,
+        write: impl for<'p> FnOnce(
+            slot::Vacant<'p, T, region::Identity<'p>>,
+        ) -> Result<Placed<'p, T>, E>,
+    ) -> Result<linked::raw::Live<(T, M), H, Tag>, E> {
+        region::Seed::scope(self.get_mut(), |seed, place| {
+            let (field, tail, join) = slot::Vacant::new(place).split(seed);
+            let value = write(field)?;
+            join.insert(value, tail.insert(metadata)).detach();
+            Ok(())
+        })?;
+        Ok(unsafe { self.assume_init() })
     }
 }
 
@@ -99,22 +110,8 @@ impl<T, Tag, const TRACK: bool> crate::mem::Return
     }
 }
 
-impl<'a, T, Tag> Vacant<T, &'a linked::raw::Store<T>, Tag> {
-    pub(crate) fn try_new(store: &'a linked::raw::Store<T>) -> Option<Self> {
-        unsafe { Self::try_reserve(store) }
-    }
-}
-
 impl<T, Tag, const TRACK: bool> Vacant<T, linked::raw::Bound<'_, T, Tag, TRACK>, Tag> {
     pub fn append(self, value: T) {
         self.insert(value).publish::<false>();
-    }
-}
-
-impl<T> Vacant<T, &mut Fifo<'_, T>> {
-    /// Initializes and publishes this reserved node into its original FIFO.
-    pub fn push_back(self, value: T) {
-        let (fifo, index) = unsafe { self.insert(value).0.into_parts() };
-        unsafe { fifo.links.append_end(&fifo.arena.inner, index) };
     }
 }

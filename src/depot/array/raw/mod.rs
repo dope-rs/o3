@@ -1,210 +1,346 @@
-use std::{mem, num::NonZero, ptr};
-
-use crate::{
-    base::num::bounded,
-    depot::array::{self, Len, copy, sorted},
+use std::{
+    alloc::{Layout, LayoutError},
+    cell::Cell,
+    marker::PhantomData,
+    mem::MaybeUninit,
+    num::NonZero,
+    ptr::NonNull,
 };
 
-mod drain;
-pub use drain::Drain;
+use crate::{
+    alloc,
+    base::{marker::ThreadBound, num::bounded},
+    depot::{Bounds, array},
+    mem::slot,
+};
+
+mod cycle;
+mod groups;
+pub use cycle::Cycle;
+pub use groups::Groups;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum GroupError {
+    Occupied,
+    Capacity { available: u32 },
+}
+
+#[derive(Clone, Copy)]
+pub struct Row<T, K> {
+    pub value: T,
+    pub index: K,
+    step: i8,
+}
+
+#[derive(Clone, Copy)]
+pub struct Selected<'a, T, K> {
+    row: NonNull<Row<T, K>>,
+    cycle: PhantomData<&'a [Row<T, K>]>,
+}
+
+impl<'a, T: Copy, K: Copy> Selected<'a, T, K> {
+    pub const fn row(self) -> &'a Row<T, K> {
+        unsafe { self.row.as_ref() }
+    }
+
+    pub fn advance(self) -> Self {
+        let step = isize::from(self.row().step);
+        Self {
+            row: unsafe { self.row.offset(step) },
+            cycle: self.cycle,
+        }
+    }
+}
 
 /// Native positions in the fixed domain `0..N`.
 /// # Safety
 /// Values must identify positions below `N` bijectively; reconstruction is inverse.
 pub unsafe trait BitIndex<const N: usize>: Copy {
     fn index(self) -> usize;
-    /// # Safety
-    /// The position must be below `N`, and `N` must be at most sixteen.
-    unsafe fn from_index(index: usize) -> Self;
+    fn from_index(slot: &array::Vacancy<N>) -> Self;
 }
 
-pub(super) fn prefix<T, const N: usize>(len: array::Len<N>, values: &[T; N]) -> &[T] {
-    // SAFETY: the bounded length is at most the size of this array.
-    unsafe { values.get_unchecked(..len.get()) }
+type Width = bounded::raw::NonZeroU32<1, 64>;
+type Windows<'s, S, R> = (Slots<'s, S>, Slots<'s, R>);
+
+#[derive(Debug)]
+pub enum DuplexError {
+    Entries {
+        capacity: NonZero<usize>,
+        width: usize,
+    },
+    Claims {
+        claims: usize,
+        error: LayoutError,
+    },
+    Send {
+        entries: usize,
+        error: LayoutError,
+    },
+    Receive {
+        entries: usize,
+        error: LayoutError,
+    },
+    JoinSend {
+        claims: usize,
+        entries: usize,
+        error: LayoutError,
+    },
+    JoinReceive {
+        claims: usize,
+        entries: usize,
+        error: LayoutError,
+    },
+    Allocation {
+        size: usize,
+        align: usize,
+    },
 }
 
-pub(super) fn prefix_mut<T, const N: usize>(len: array::Len<N>, values: &mut [T; N]) -> &mut [T] {
-    // SAFETY: the exclusive borrow retains the same bounded prefix.
-    unsafe { values.get_unchecked_mut(..len.get()) }
+pub struct Duplex<S, R> {
+    claims: NonNull<Cell<u8>>,
+    layout: Layout,
+    send: NonNull<MaybeUninit<S>>,
+    receive: NonNull<MaybeUninit<R>>,
+    capacity: NonZero<usize>,
+    width: Width,
+    owner: PhantomData<(Cell<(S, R)>, ThreadBound)>,
 }
 
-pub(super) fn at<'a, T, const N: usize>(slot: &array::Vacancy<N>, values: &'a [T; N]) -> &'a T {
-    // SAFETY: the vacancy's position is strictly below N.
-    unsafe { values.get_unchecked(slot.index()) }
-}
+pub struct Claim<'s>(&'s Cell<u8>);
 
-pub(super) fn at_mut<'a, T, const N: usize>(
-    slot: &array::Vacancy<N>,
-    values: &'a mut [T; N],
-) -> &'a mut T {
-    // SAFETY: the same affine position selects one element of the exclusive array.
-    unsafe { values.get_unchecked_mut(slot.index()) }
-}
-
-pub(super) fn insert_at<'a, T: Copy, const N: usize, const M: usize>(
-    slot: &array::Vacancy<N>,
-    values: &[T; M],
-    value: T,
-    out: &'a mut mem::MaybeUninit<[T; N]>,
-) -> &'a mut [T; N] {
-    const { assert!(M < N && M + 1 == N) };
-    let index = slot.index();
-    // SAFETY: index <= M. Two disjoint copies and the gap value initialize all N positions.
-    unsafe {
-        let target = out.as_mut_ptr().cast::<T>();
-        ptr::copy_nonoverlapping(values.as_ptr(), target, index);
-        target.add(index).write(value);
-        ptr::copy_nonoverlapping(values.as_ptr().add(index), target.add(index + 1), M - index);
-        out.assume_init_mut()
-    }
-}
-
-pub(super) fn bit_at<I: BitIndex<N>, const N: usize>(slot: array::Vacancy<N>) -> I {
-    const { assert!(N <= u16::BITS as usize) };
-    // SAFETY: the retained position is below N in the native bit domain.
-    unsafe { I::from_index(slot.index()) }
-}
-
-pub(super) const fn compact_position<const N: usize>(slot: array::Vacancy<N>) -> NonZero<u8> {
-    let () = array::Index::<N>::VALID;
-    // SAFETY: committing this vacancy gives its one-based position in 1..=N.
-    unsafe { NonZero::new_unchecked(slot.commit().get() as u8) }
-}
-
-pub(super) const fn position_u32<const N: usize, const MAX: u32>(
-    index: array::Index<N>,
-) -> bounded::raw::U32<0, MAX> {
-    const { assert!(N.saturating_sub(1) <= MAX as usize) };
-    // SAFETY: the position is below N, so its zero-based value is at most MAX.
-    unsafe { bounded::raw::U32::from_proven(index.index() as u32) }
-}
-
-pub(super) fn slice<T, const N: usize>(source: &copy::Vec<T, N>) -> &[T] {
-    // SAFETY: source.len counts its initialized prefix.
-    unsafe { source.len.prefix(&source.entries).assume_init_ref() }
-}
-
-pub(super) fn slice_mut<T, const N: usize>(source: &mut copy::Vec<T, N>) -> &mut [T] {
-    // SAFETY: the exclusively borrowed vector owns its entire initialized prefix.
-    unsafe { source.len.prefix_mut(&mut source.entries).assume_init_mut() }
-}
-
-pub(super) const fn from_prefix<T, const N: usize, const M: usize>(
-    values: [T; M],
-) -> copy::Vec<T, N> {
-    let len = Len::<N>::exact::<M>();
-    let mut out = mem::MaybeUninit::<copy::Vec<T, N>>::uninit();
-    let target = out.as_mut_ptr();
-    // SAFETY: M fits N and MaybeUninit<T> has T's layout. Moving the array
-    // initializes exactly the owned prefix. The remaining entries may be uninitialized.
-    unsafe {
-        (&raw mut (*target).entries).cast::<[T; M]>().write(values);
-        (&raw mut (*target).len).write(len);
-        out.assume_init()
-    }
-}
-
-pub(super) fn try_concat<T: Copy, const N: usize>(
-    head: &copy::Vec<T, N>,
-    tail: Option<&copy::Vec<T, N>>,
-) -> Result<copy::Vec<T, N>, array::Error> {
-    let start = head.len.get();
-    let len = match tail {
-        Some(tail) => Len::try_from(start + tail.len.get())?,
-        None => head.len,
-    };
-    let mut out = mem::MaybeUninit::<copy::Vec<T, N>>::uninit();
-    let target = out.as_mut_ptr();
-    // SAFETY: len admits both initialized slices in order. The fresh target is
-    // disjoint from them and its remaining entries permit uninitialized bytes.
-    unsafe {
-        let entries = (&raw mut (*target).entries).cast::<T>();
-        ptr::copy_nonoverlapping(head.as_ptr(), entries, start);
-        if let Some(tail) = tail {
-            ptr::copy_nonoverlapping(tail.as_ptr(), entries.add(start), tail.len.get());
-        }
-        (&raw mut (*target).len).write(len);
-        Ok(out.assume_init())
-    }
-}
-
-pub(super) fn retain<T: Copy, const N: usize>(
-    source: &mut copy::Vec<T, N>,
-    mut keep: impl FnMut(&T) -> bool,
-) {
-    let values: &mut [T] = source;
-    let Some(mut written) = values.iter().position(|value| !keep(value)) else {
-        return;
-    };
-    for read in written + 1..values.len() {
-        if keep(&values[read]) {
-            let value = values[read];
-            // SAFETY: the first hole and ordered scan keep written < read < values.len().
-            unsafe { *values.get_unchecked_mut(written) = value };
-            written += 1;
+impl<S, R> Duplex<S, R> {
+    pub fn try_new(capacity: NonZero<usize>, width: Width) -> Result<Self, DuplexError> {
+        let claims = capacity.get();
+        let entries = claims
+            .checked_mul(width.into_usize())
+            .ok_or(DuplexError::Entries {
+                capacity,
+                width: width.into_usize(),
+            })?;
+        let sent = Layout::array::<MaybeUninit<S>>(entries)
+            .map_err(|error| DuplexError::Send { entries, error })?;
+        let recv = Layout::array::<MaybeUninit<R>>(entries)
+            .map_err(|error| DuplexError::Receive { entries, error })?;
+        let claim = Layout::array::<Cell<u8>>(claims)
+            .map_err(|error| DuplexError::Claims { claims, error })?;
+        let (layout, send) = claim.extend(sent).map_err(|error| DuplexError::JoinSend {
+            claims,
+            entries,
+            error,
+        })?;
+        let (layout, receive) = layout
+            .extend(recv)
+            .map_err(|error| DuplexError::JoinReceive {
+                claims,
+                entries,
+                error,
+            })?;
+        let layout = layout.pad_to_align();
+        let base = alloc::raw::Layout::<u8>::try_allocate(layout).map_err(|alloc::Exhausted| {
+            DuplexError::Allocation {
+                size: layout.size(),
+                align: layout.align(),
+            }
+        })?;
+        unsafe {
+            base.as_ptr().write_bytes(0, layout.size());
+            Ok(Self {
+                claims: base.cast(),
+                layout,
+                send: base.add(send).cast(),
+                receive: base.add(receive).cast(),
+                capacity,
+                width,
+                owner: PhantomData,
+            })
         }
     }
-    source.len = Len(written as u32);
-}
 
-pub(super) fn pop<T, const N: usize>(source: &mut copy::Vec<T, N>) -> Option<T> {
-    let last = array::Vacancy::<N>(NonZero::new(source.len.0)?);
-    source.len = Len(last.index() as u32);
-    // SAFETY: the shortened position held the initialized last value.
-    Some(unsafe { at(&last, &source.entries).assume_init_read() })
-}
+    pub const fn capacity(&self) -> NonZero<usize> {
+        self.capacity
+    }
 
-pub(super) fn ordered<T: Copy + Ord, const N: usize>(
-    source: &mut copy::Vec<T, N>,
-    value: T,
-) -> Result<(), sorted::Error<T>> {
-    let position = match source.binary_search(&value) {
-        Ok(index) => {
-            // SAFETY: the search found this index in the initialized prefix.
-            let existing = unsafe { *source.get_unchecked(index) };
-            return Err(sorted::Error::Duplicate { value, existing });
+    pub const fn width(&self) -> Width {
+        self.width
+    }
+
+    pub fn try_take(&self, index: usize) -> Result<Option<Windows<'_, S, R>>, Bounds> {
+        if index >= self.capacity.get() {
+            return Err(Bounds {
+                index,
+                capacity: self.capacity.get(),
+            });
         }
-        Err(index) => index,
-    };
-    let slot = source
-        .len
-        .vacancy()
-        .ok_or(sorted::Error::Full { value, capacity: N })?;
-    // SAFETY: position is in 0..=len; the admitted vacancy fits the shifted suffix.
-    unsafe {
-        let start = source.entries.as_mut_ptr().add(position);
-        ptr::copy(start, start.add(1), source.len.get() - position);
-        start.write(mem::MaybeUninit::new(value));
+        let claim = unsafe { self.claims.add(index).as_ref() };
+        if claim.get() != 0 {
+            return Ok(None);
+        }
+        claim.set(2);
+        let offset = index * self.width.into_usize();
+        unsafe {
+            Ok(Some((
+                Slots::new(self.send.add(offset), Claim(claim), self.width),
+                Slots::new(self.receive.add(offset), Claim(claim), self.width),
+            )))
+        }
     }
-    source.len = slot.commit();
-    Ok(())
 }
 
-pub(super) fn next<T, const N: usize>(cursor: &mut copy::IntoIter<T, N>) -> Option<T> {
-    let front = cursor.front;
-    if front == cursor.back {
-        return None;
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
     }
-    cursor.front = Len(front.0.wrapping_add(1));
-    // SAFETY: the original front lies inside the initialized unread interval.
-    Some(unsafe { cursor.entries.get_unchecked(front.get()).assume_init_read() })
 }
 
-pub(super) fn restore<T, const N: usize>(slot: array::Withdrawn<'_, T, N>, value: T) {
-    let cursor = &mut slot.source.raw;
-    let front = Len(cursor.front.0.wrapping_sub(1));
-    // SAFETY: the consumed entitlement exclusively retains the preceding vacated slot.
-    unsafe { cursor.entries.get_unchecked_mut(front.get()) }.write(value);
-    cursor.front = front;
+impl<S, R> Drop for Duplex<S, R> {
+    fn drop(&mut self) {
+        unsafe { alloc::raw::Layout::deallocate(self.layout, self.claims) };
+    }
 }
 
-pub(super) fn release<T, const N: usize>(cursor: &mut copy::IntoIter<T, N>) {
-    let front = mem::replace(&mut cursor.front, cursor.back);
-    // SAFETY: taking the remaining interval transfers its initialized values for destruction.
-    unsafe {
-        cursor
-            .entries
-            .get_unchecked_mut(front.get()..cursor.back.get())
-            .assume_init_drop()
-    };
+const _: () = {
+    assert!(size_of::<Duplex<(), ()>>() <= 7 * size_of::<usize>());
+    assert!(size_of::<DuplexError>() <= 3 * size_of::<usize>());
+    assert!(size_of::<Claim<'_>>() == size_of::<usize>());
+};
+
+struct Region<'s, T> {
+    entries: NonNull<MaybeUninit<T>>,
+    width: Width,
+    bits: u64,
+    lifetime: PhantomData<&'s mut T>,
 }
+
+pub struct Slots<'s, T> {
+    region: Region<'s, T>,
+    claim: Claim<'s>,
+}
+
+pub struct Vacant<'a, 's, T> {
+    region: &'a mut Region<'s, T>,
+    index: usize,
+}
+
+pub struct Occupied<'a, 's, T>(Vacant<'a, 's, T>);
+
+struct Positions(u64);
+
+impl Iterator for Positions {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let index = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(index)
+    }
+}
+
+impl<T> Region<'_, T> {
+    fn index(&self, sequence: u64) -> usize {
+        (sequence % u64::from(self.width.get())) as usize
+    }
+
+    fn at(&self, index: usize) -> *mut T {
+        self.entries.as_ptr().wrapping_add(index).cast()
+    }
+}
+
+impl<T> Drop for Region<'_, T> {
+    fn drop(&mut self) {
+        for index in Positions(self.bits) {
+            unsafe { self.at(index).drop_in_place() };
+        }
+    }
+}
+
+impl<'s, T> Slots<'s, T> {
+    unsafe fn new(entries: NonNull<MaybeUninit<T>>, claim: Claim<'s>, width: Width) -> Self {
+        Self {
+            region: Region {
+                entries,
+                width,
+                bits: 0,
+                lifetime: PhantomData,
+            },
+            claim,
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.region.width.into_usize()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.region.bits == 0
+    }
+
+    pub fn into_claim(self) -> Claim<'s> {
+        self.claim
+    }
+
+    pub fn get(&self, sequence: u64) -> Option<&T> {
+        let index = self.region.index(sequence);
+        if self.region.bits & (1 << index) == 0 {
+            return None;
+        }
+        Some(unsafe { &*self.region.at(index) })
+    }
+
+    pub fn entry(&mut self, sequence: u64) -> Result<Occupied<'_, 's, T>, Vacant<'_, 's, T>> {
+        let index = self.region.index(sequence);
+        let place = Vacant {
+            region: &mut self.region,
+            index,
+        };
+        if place.region.bits & (1 << index) == 0 {
+            Err(place)
+        } else {
+            Ok(Occupied(place))
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        let mut active = Positions(self.region.bits);
+        let index = active.next()?;
+        self.region.bits = active.0;
+        Some(unsafe { self.region.at(index).read() })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        Positions(self.region.bits).map(|index| unsafe { &*self.region.at(index) })
+    }
+}
+
+impl<'a, 's, T> Occupied<'a, 's, T> {
+    pub fn into_ref(self) -> &'a T {
+        unsafe { &*self.0.region.at(self.0.index) }
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.0.region.at(self.0.index) }
+    }
+
+    pub fn take(self) -> (Vacant<'a, 's, T>, T) {
+        let place = self.0;
+        place.region.bits &= !(1 << place.index);
+        let occupied = unsafe { slot::raw::Guard::occupied(place.region.at(place.index)) };
+        (place, occupied.into_inner())
+    }
+}
+
+impl<T> Vacant<'_, '_, T> {
+    pub fn insert(self, value: T) {
+        unsafe { self.region.at(self.index).write(value) };
+        self.region.bits |= 1 << self.index;
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Slots<'static, ()>>() == 4 * size_of::<usize>());
+    assert!(size_of::<Vacant<'static, 'static, ()>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Option<Vacant<'static, 'static, ()>>>() == 2 * size_of::<usize>());
+};

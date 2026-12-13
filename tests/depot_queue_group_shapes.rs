@@ -97,7 +97,9 @@ fn check(ledger: &Ledger<u32, 2>, model: &Model) {
             let chain = expected.iter().filter(|entry| entry.0 == owner);
             assert!(
                 ledger
-                    .iter_owner(owner, lane)
+                    .owner(owner)
+                    .into_iter()
+                    .flat_map(|owner| owner.iter(lane))
                     .eq(chain.map(|entry| &entry.1))
             );
         }
@@ -108,18 +110,16 @@ fn retire(ledger: &mut Ledger<u32, 2>, model: &mut Model, by_owner: bool) {
     for (at, lane) in lanes().into_iter().enumerate() {
         if by_owner {
             for owner in OWNERS {
-                let expected: Vec<_> = model[at].iter().filter(|entry| entry.0 == owner).collect();
-                let mut drained = Vec::with_capacity(expected.len());
+                let mut expected = model[at]
+                    .iter()
+                    .filter(|entry| entry.0 == owner)
+                    .map(|entry| entry.1);
                 if let Some(mut drain) = Drain::new(ledger, owner, lane) {
                     while let Some(item) = drain.next_entry() {
-                        drained.push(item.remove().into_inner());
+                        assert_eq!(Some(item.remove().into_inner()), expected.next());
                     }
                 }
-                assert!(
-                    drained
-                        .iter()
-                        .eq(expected.into_iter().map(|entry| &entry.1))
-                );
+                assert_eq!(expected.next(), None);
                 model[at].retain(|entry| entry.0 != owner);
                 check(ledger, model);
             }
@@ -142,54 +142,44 @@ fn seed(ledger: &mut Ledger<u32, 2>, model: &mut Model) {
     check(ledger, model);
 }
 
-fn single_owner<const R: usize>(by_owner: bool) {
-    let mut ledger = ledger();
-    let mut model = Model::default();
-    publish::<1, R>(&mut ledger, &mut model, [(0, 7)], 100);
-    retire(&mut ledger, &mut model, by_owner);
-    seed(&mut ledger, &mut model);
-    publish::<1, R>(&mut ledger, &mut model, [(0, 7)], 100);
-    publish::<1, R>(&mut ledger, &mut model, [(0, 8)], 200);
-    publish::<1, R>(&mut ledger, &mut model, [(1, 1 << 63)], 300);
-    publish::<1, R>(&mut ledger, &mut model, [(0, 7)], 400);
-    assert!(ledger.push_back(lanes()[0], 7, 500).is_ok());
-    model[0].push((7, 500));
-    retire(&mut ledger, &mut model, by_owner);
+fn scenarios<const K: usize, const R: usize>(orders: [[(usize, u64); K]; 4], append: bool) {
+    for by_owner in [false, true] {
+        let mut ledger = ledger();
+        let mut model = Model::default();
+        publish::<K, R>(&mut ledger, &mut model, orders[0], 100);
+        retire(&mut ledger, &mut model, by_owner);
+        seed(&mut ledger, &mut model);
+        for (order, first) in orders.into_iter().zip([100, 200, 300, 400]) {
+            publish::<K, R>(&mut ledger, &mut model, order, first);
+        }
+        if append {
+            ledger.push_back(lanes()[0], 7, 500).expect("append");
+            model[0].push((7, 500));
+        }
+        retire(&mut ledger, &mut model, by_owner);
+    }
 }
 
-fn owner_each<const K: usize, const R: usize>(by_owner: bool) {
-    let mut ledger = ledger();
-    let mut model = Model::default();
+fn owner_each<const K: usize, const R: usize>() {
     let mixed = array::from_fn(|at| (at / 2 % 2, OWNERS[at % 2]));
     let same = array::from_fn(|at| (0, OWNERS[at % 2]));
-    let repeated = [(1, 8); K];
-    publish::<K, R>(&mut ledger, &mut model, mixed, 100);
-    retire(&mut ledger, &mut model, by_owner);
-    seed(&mut ledger, &mut model);
-    publish::<K, R>(&mut ledger, &mut model, mixed, 100);
-    publish::<K, R>(&mut ledger, &mut model, same, 200);
-    publish::<K, R>(&mut ledger, &mut model, repeated, 300);
-    publish::<K, R>(&mut ledger, &mut model, mixed, 400);
-    retire(&mut ledger, &mut model, by_owner);
+    scenarios::<K, R>([mixed, same, [(1, 8); K], mixed], false);
 }
 
 #[test]
 fn publishes_single_owner() {
-    for by_owner in [false, true] {
-        single_owner::<0>(by_owner);
-        single_owner::<1>(by_owner);
-        single_owner::<4>(by_owner);
-    }
+    let orders = [[(0, 7)], [(0, 8)], [(1, 1 << 63)], [(0, 7)]];
+    scenarios::<1, 0>(orders, true);
+    scenarios::<1, 1>(orders, true);
+    scenarios::<1, 4>(orders, true);
 }
 
 #[test]
 fn publishes_owner_each() {
-    for by_owner in [false, true] {
-        owner_each::<1, 0>(by_owner);
-        owner_each::<2, 0>(by_owner);
-        owner_each::<5, 0>(by_owner);
-        owner_each::<2, 2>(by_owner);
-    }
+    owner_each::<1, 0>();
+    owner_each::<2, 0>();
+    owner_each::<5, 0>();
+    owner_each::<2, 2>();
 }
 
 #[test]
@@ -200,15 +190,18 @@ fn links_run_after_tail() {
         assert!(ledger.push_back(lane, owner, value).is_ok());
     }
     reserve(&mut ledger, [(0, 7)], Some([(10, [11, 12])]));
-    assert!(ledger.iter_owner(7, first).copied().eq([1, 4, 10, 11, 12]));
-    assert!(ledger.iter_owner(7, second).copied().eq([3]));
-    assert!(ledger.iter_owner(8, first).copied().eq([2]));
+    let owner = ledger.owner(7).expect("owner");
+    assert!(owner.iter(first).copied().eq([1, 4, 10, 11, 12]));
+    assert!(owner.iter(second).copied().eq([3]));
+    assert!(ledger.owner(8).expect("owner").iter(first).copied().eq([2]));
     assert_eq!((ledger.lane_len(first), ledger.lane_len(second)), (6, 1));
     assert!(ledger.push_back(first, 8, 5).is_ok());
     assert!(ledger.push_back(first, 7, 13).is_ok());
     assert!(
         ledger
-            .iter_owner(7, first)
+            .owner(7)
+            .expect("owner")
+            .iter(first)
             .copied()
             .eq([1, 4, 10, 11, 12, 13])
     );
@@ -216,7 +209,14 @@ fn links_run_after_tail() {
         assert_eq!(ledger.pop_front(first, owner), Some(value));
     }
     reserve(&mut ledger, [(0, 7)], None::<[(u32, [u32; 2]); 1]>);
-    assert!(ledger.iter_owner(7, first).copied().eq([12, 13]));
+    assert!(
+        ledger
+            .owner(7)
+            .expect("owner")
+            .iter(first)
+            .copied()
+            .eq([12, 13])
+    );
     assert_eq!((ledger.lane_len(first), ledger.available()), (3, SLOTS - 4));
     for (owner, value) in [(7, 12), (8, 5), (7, 13)] {
         assert_eq!(ledger.pop_front(first, owner), Some(value));

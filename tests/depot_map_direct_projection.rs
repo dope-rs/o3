@@ -1,79 +1,90 @@
 pub mod common;
 
-use std::ops::ControlFlow;
+use std::iter;
 
 use common::{
     alloc::system::Tracker,
-    depot::{index::key::Id, map::Sent},
+    depot::{index::identity::Id, map::Select},
 };
-use o3::depot::{self, capacity, index::Initialized, map::direct, queue::links, raw::Address as _};
+use o3::depot::{
+    map::{
+        Entry, Plan,
+        keyed::exact::{self, Index as _, Slot, phase},
+    },
+    raw::Proof,
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn retains_key_and_plane() {
-    let mut table = (direct::Table::<Id<'_>, u64>::try_new(capacity::Count::new(1)))
+    let mut table = (exact::Table::<Id<'_>, u64>::try_new(Plan::fixed::<1>()))
         .expect("direct table must allocate");
     let key = Id::try_new(0, 7).expect("identity components fit");
-    let vacant = (table.select(key).ok().and_then(ControlFlow::continue_value))
+    let first = (table.entry(key).ok().and_then(Select::vacant))
         .expect("initial direct slot must be vacant");
-    vacant.insert(31);
+    let mut count = 5_usize;
+    let (seat, caller) = (first.insert(31), &mut count);
     let observed = Tracker::assert_idle(|| {
-        // SAFETY: the checked insertion initialized this exact key in the retained table.
-        let read: depot::raw::Proof<_, Initialized<Sent>> = unsafe {
-            depot::raw::Proof::new((
-                &table,
-                <links::Index as depot::raw::Word>::from_offset(key.index()),
-            ))
-        };
-        let (value, observed) = direct::Table::project(read);
-        // SAFETY: the original live table loan still retains this initialized value.
-        assert_eq!(unsafe { *value.as_ptr() }, 31);
-        observed
+        let peer =
+            exact::Row::peer(unsafe { Proof::initialized((seat.root().rows(), key.index())) });
+        assert_eq!(peer.key(), key);
+        assert_eq!(peer.as_ptr(), seat.as_ptr());
+        assert_eq!(*seat.get(), 31);
+        let mut vacant = seat.into_uninit();
+        assert!(vacant.root().is_empty());
+        let value = unsafe { vacant.get_mut().assume_init_read() };
+        assert_eq!(value, 31);
+        *caller += 1;
+        vacant.insert(value + 11).key()
     });
-    assert!(observed == key);
+    assert_eq!((observed, count), (key, 6));
     assert_eq!(table.len(), 1);
-    assert_eq!(table.get(key), Some(&31));
+    assert_eq!(table.get(key), Some(&42));
     assert!(
         table
-            .select(Id::try_new(0, 8).expect("identity components fit"))
+            .entry(Id::try_new(0, 8).expect("identity components fit"))
             .ok()
-            .and_then(ControlFlow::break_value)
+            .and_then(Select::occupied)
             .is_none()
     );
     assert!(
         table
-            .select(Id::try_new(1, 7).expect("identity components fit"))
+            .entry(Id::try_new(1, 7).expect("identity components fit"))
             .ok()
-            .and_then(ControlFlow::break_value)
+            .and_then(Select::occupied)
             .is_none()
     );
-    let slot = (table.select(key).ok().and_then(ControlFlow::break_value))
+    let slot = (table.entry(key).ok().and_then(Select::occupied))
         .expect("restored identity must remain occupied");
-    assert_eq!(slot.remove(), 31);
+    assert_eq!(slot.into_inner(), 42);
     assert!(table.is_empty());
     assert!(table.get(key).is_none());
-    assert_eq!(size_of::<direct::Occupied<'_, Id<'_>, u64>>(), 16);
-    assert_eq!(size_of::<Option<direct::Occupied<'_, Id<'_>, u64>>>(), 16);
-    assert_eq!(size_of::<direct::raw::Vacant<'_, Id<'_>, u64>>(), 16);
+    assert_eq!(size_of::<Slot<'_, Id<'_>, u64, (), phase::Occupied>>(), 24);
     assert_eq!(
-        size_of::<Option<direct::raw::Vacant<'_, Id<'_>, u64>>>(),
-        16
+        size_of::<Option<Slot<'_, Id<'_>, u64, (), phase::Occupied>>>(),
+        24
+    );
+    assert_eq!(size_of::<Slot<'_, Id<'_>, u64, (), phase::Vacant>>(), 24);
+    assert_eq!(
+        size_of::<Option<Slot<'_, Id<'_>, u64, (), phase::Vacant>>>(),
+        24
     );
 }
 
 #[test]
 fn reports_observed_slot() {
-    let mut table = direct::Table::try_new(capacity::Count::new(2)).expect("table allocates");
+    let mut table =
+        exact::Table::<Id<'_>, u64>::try_new(Plan::fixed::<2>()).expect("table allocates");
     let key = Id::try_new(0, 1).expect("identity components fit");
     let stale = Id::try_new(0, 2).expect("identity components fit");
     assert!(table.values().next().is_none());
     {
         let occupied = table
-            .select(key)
-            .expect("direct key must retain its complete identity")
-            .continue_value()
+            .entry(key)
+            .ok()
+            .and_then(Select::vacant)
             .expect("vacant slot")
             .insert(7);
         assert!(occupied.key() == key);
@@ -82,38 +93,38 @@ fn reports_observed_slot() {
 
     Tracker::assert_idle(|| {
         assert!(matches!(
-            table.select(key),
-            Ok(ControlFlow::Break(occupied))
+            table.entry(key),
+            Ok(Entry::Occupied(occupied))
                 if occupied.key() == key && *occupied.get() == 7
         ));
         assert_eq!(table.get(stale), None);
-        let error = table.select(stale).err().expect("occupied slot");
+        let error = table.entry(stale).err().expect("occupied slot");
         assert!(matches!(
             error,
-            direct::Error::Occupied { key: actual, stored }
+            exact::Refusal::Held { key: actual, stored }
                 if actual == stale && stored == key
         ));
         let wanted = Id::try_new(2, 3).expect("identity components fit");
         assert_eq!(table.get(wanted), None);
-        let error = table.select(wanted).err().expect("outside slot");
+        let error = table.entry(wanted).err().expect("outside slot");
         assert!(matches!(
             error,
-            direct::Error::Outside { key, index: 2, capacity: 2 } if key == wanted
+            exact::Refusal::Outside { key, index: 2, limit: 2 } if key == wanted
         ));
         assert_eq!(
             table
-                .select(key)
-                .expect("admitted key")
-                .break_value()
+                .entry(key)
+                .ok()
+                .and_then(Select::occupied)
                 .expect("occupied slot")
-                .remove(),
+                .into_inner(),
             7
         );
-        assert!(table.occupied_at(0).is_none());
+        assert!(table.scan(iter::once(0)).is_none());
         table
-            .select(stale)
-            .expect("admitted key")
-            .continue_value()
+            .entry(stale)
+            .ok()
+            .and_then(Select::vacant)
             .expect("released slot")
             .insert(11);
         assert_eq!(table.get(key), None);
@@ -121,23 +132,23 @@ fn reports_observed_slot() {
     });
     assert_eq!(table.len(), 1);
     assert_eq!(table.get(stale), Some(&11));
-    assert_eq!(size_of::<direct::Error<Id<'_>>>(), 3 * size_of::<usize>());
+    assert_eq!(size_of::<exact::Refusal<Id<'_>>>(), 3 * size_of::<usize>());
 }
 
 #[test]
 fn retains_empty_domain() {
-    let mut table = direct::Table::<Id<'_>, u64>::try_new(capacity::Count::EMPTY)
+    let mut table = exact::Table::<Id<'_>, u64>::try_new(Plan::fixed::<0>())
         .expect("empty domain allocates no storage");
     let wanted = Id::try_new(0, 1).expect("identity components fit");
     let (error, counts) = Tracker::activity(|| {
         table
-            .select(wanted)
+            .entry(wanted)
             .err()
             .expect("empty domain has no vacant slot")
     });
     assert!(matches!(
         error,
-        direct::Error::Outside { key, index: 0, capacity: 0 } if key == wanted
+        exact::Refusal::Outside { key, index: 0, limit: 0 } if key == wanted
     ));
     counts.assert_idle();
     assert!(table.is_empty());

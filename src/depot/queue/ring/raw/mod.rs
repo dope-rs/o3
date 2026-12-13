@@ -1,17 +1,15 @@
-use std::{
-    cell::Cell,
-    mem::{self, MaybeUninit},
-    ptr,
-};
+use std::{mem, ptr};
 
 use crate::{
-    alloc::{self, array},
     depot::{capacity, queue::ring},
     mem::slot,
 };
 
 mod state;
+mod window;
+
 pub(crate) use state::State;
+pub use window::Window;
 
 pub(crate) fn runs(start: usize, capacity: usize, len: usize) -> (usize, [usize; 2]) {
     let first = len.min(capacity - start);
@@ -20,11 +18,11 @@ pub(crate) fn runs(start: usize, capacity: usize, len: usize) -> (usize, [usize;
 
 /// One initialized front of its exclusively borrowed FIFO.
 #[must_use]
-pub struct Front<'a, T>(pub(super) &'a mut ring::Fifo<T>);
+pub struct Front<'a, T>(pub(in crate::depot::queue::ring) &'a mut ring::Fifo<T>);
 
 /// One vacant slot of its exclusively borrowed FIFO.
 #[must_use]
-pub struct Vacant<'a, T>(pub(super) &'a mut ring::Fifo<T>);
+pub struct Vacant<'a, T>(pub(in crate::depot::queue::ring) &'a mut ring::Fifo<T>);
 
 pub struct Scan<'a, T> {
     queue: &'a mut ring::Fifo<T>,
@@ -52,10 +50,44 @@ impl<'a, T> Scan<'a, T> {
     }
 }
 
-impl<T> Entry<'_, '_, T> {
+impl<'a, T> Front<'a, T> {
+    /// # Safety
+    /// The exclusively borrowed FIFO contains at least one value.
+    pub unsafe fn new(queue: &'a mut ring::Fifo<T>) -> Self {
+        Self(queue)
+    }
+}
+
+pub struct Batch<'a, T, const N: usize> {
+    queue: &'a mut ring::Fifo<T>,
+    left: u32,
+}
+
+impl<'a, T, const N: usize> Batch<'a, T, N> {
+    pub fn try_new(
+        queue: &'a mut ring::Fifo<T>,
+        limit: capacity::Limit<N>,
+    ) -> Result<Self, ring::Full> {
+        let capacity = *queue.storage.extent();
+        if capacity.get() - queue.len() < limit.get() {
+            return Err(ring::Full { capacity });
+        }
+        Ok(Self {
+            queue,
+            left: limit.count().get(),
+        })
+    }
+
+    pub fn vacant(&mut self) -> Option<Vacant<'_, T>> {
+        self.left = self.left.checked_sub(1)?;
+        Some(Vacant(self.queue))
+    }
+}
+
+impl<'a, T> Entry<'a, '_, T> {
     pub fn get_mut(&mut self) -> &mut T {
         // SAFETY: this entry holds the scan's exclusive initialized front.
-        unsafe { &mut *self.0.queue.storage.at(self.0.unread.head()) }
+        unsafe { &mut *at(&self.0.queue.storage, self.0.unread.head()) }
     }
 
     pub fn keep(self) {
@@ -64,10 +96,58 @@ impl<T> Entry<'_, '_, T> {
         unsafe { scan.unread.transfer(&mut scan.kept, &scan.queue.storage) }
     }
 
-    pub fn discard(self) {
+    pub fn detach(self) -> slot::Occupied<'a, T> {
         let scan = self.0;
-        // SAFETY: unlink transfers this entry's initialized slot for its one destruction.
-        unsafe { (*scan.queue.storage.unlink(&mut scan.unread)).assume_init_drop() }
+        unsafe { unlink(&scan.queue.storage, &mut scan.unread) }
+    }
+}
+
+impl<'a, T> Front<'a, T> {
+    pub fn get(&self) -> &T {
+        let queue = &*self.0;
+        // SAFETY: the exclusive front keeps this exact slot initialized.
+        unsafe { &*at(&queue.storage, queue.state.head()) }
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        let queue = &mut *self.0;
+        // SAFETY: the exclusive front owns this initialized slot.
+        unsafe { &mut *at(&queue.storage, queue.state.head()) }
+    }
+
+    pub fn remove(self) -> T {
+        self.detach().into_inner()
+    }
+
+    pub fn take(self) -> (T, Vacant<'a, T>) {
+        let queue = self.0;
+        let value = Front(queue).remove();
+        (value, Vacant(queue))
+    }
+
+    pub(in crate::depot::queue) fn rotate(self) -> Self {
+        let (item, vacant) = Front(self.0).take();
+        vacant.push_back(item);
+        self
+    }
+
+    pub fn discard(self) {
+        drop(self.detach());
+    }
+
+    pub fn detach(self) -> slot::Occupied<'a, T> {
+        let queue = self.0;
+        unsafe { unlink(&queue.storage, &mut queue.state) }
+    }
+}
+
+impl<T> Vacant<'_, T> {
+    pub fn push_front(self, value: T) {
+        state::Space(&self.0.storage, &mut self.0.state).write::<true>(value);
+    }
+
+    pub fn push_back(self, value: T) {
+        state::Space(&self.0.storage, &mut self.0.state).write::<false>(value);
     }
 }
 
@@ -86,109 +166,31 @@ impl<T> Drop for Scan<'_, T> {
     }
 }
 
-impl<'a, T> Front<'a, T> {
-    /// # Safety
-    /// The exclusively borrowed FIFO contains at least one value.
-    pub unsafe fn new(queue: &'a mut ring::Fifo<T>) -> Self {
-        Self(queue)
-    }
-
-    pub fn get(&self) -> &T {
-        let queue = &*self.0;
-        // SAFETY: the exclusive front keeps this exact slot initialized.
-        unsafe { &*queue.storage.at(queue.state.head()) }
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        let queue = &mut *self.0;
-        // SAFETY: the exclusive front owns this initialized slot.
-        unsafe { &mut *queue.storage.at(queue.state.head()) }
-    }
-
-    pub fn remove(self) -> T {
-        self.detach().into_inner()
-    }
-
-    pub fn take(self) -> (T, Vacant<'a, T>) {
-        let queue = self.0;
-        let value = Front(queue).remove();
-        (value, Vacant(queue))
-    }
-
-    pub fn discard(self) {
-        drop(self.detach());
-    }
-
-    pub fn detach(self) -> slot::Occupied<'a, T> {
-        let queue = self.0;
-        unsafe { slot::raw::Adopt::occupied(queue.storage.unlink(&mut queue.state).cast::<T>()) }
-    }
-
-    pub fn into_uninit(self) -> slot::Vacant<'a, T> {
-        self.detach().into_uninit()
-    }
+fn at<T, S>(storage: &ring::Storage<T, S>, index: usize) -> *mut T {
+    storage.as_ptr().cast_mut().wrapping_add(index).cast()
 }
 
-impl<'a, T> Vacant<'a, T> {
-    /// # Safety
-    /// The exclusively borrowed FIFO has at least one spare slot.
-    pub unsafe fn new(queue: &'a mut ring::Fifo<T>) -> Self {
-        Self(queue)
-    }
-
-    pub fn push_front(self, value: T) {
-        // SAFETY: the consumed vacancy admits one write.
-        unsafe { self.0.storage.write::<true>(&mut self.0.state, value) }
-    }
-
-    pub fn push_back(self, value: T) {
-        // SAFETY: the consumed vacancy admits one write.
-        unsafe { self.0.storage.write::<false>(&mut self.0.state, value) }
-    }
+// SAFETY: the matching state admits a nonempty front with no outstanding slot loans.
+unsafe fn unlink<'a, T, S>(
+    storage: &'a ring::Storage<T, S>,
+    state: &'a mut State<u32>,
+) -> slot::Occupied<'a, T> {
+    let index = state.pop_front(*storage.extent());
+    unsafe { slot::raw::Guard::occupied(at(storage, index)) }
 }
 
-pub(super) struct Storage<T, S = ()> {
-    block: array::raw::Block<MaybeUninit<T>, capacity::Count, S>,
+fn spans<T, S>(storage: &ring::Storage<T, S>, state: State<u32>) -> [*mut [T]; 2] {
+    let (start, [front, back]) = runs(state.head(), storage.extent().get(), state.len());
+    [
+        ptr::slice_from_raw_parts_mut(at(storage, start), front),
+        ptr::slice_from_raw_parts_mut(at(storage, 0), back),
+    ]
 }
 
-impl<T, S> Storage<T, S> {
-    pub(super) fn try_new(extent: capacity::Count, state: S) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            block: array::raw::Block::try_new(extent, state)?,
-        })
-    }
-
-    pub(super) const fn extent(&self) -> capacity::Count {
-        *self.block.extent()
-    }
-
-    fn at(&self, index: usize) -> *mut T {
-        self.block.as_ptr().cast_mut().wrapping_add(index).cast()
-    }
-
-    // SAFETY: the matching state admits a nonempty front with no outstanding slot loans.
-    unsafe fn unlink(&self, state: &mut State<u32>) -> *mut MaybeUninit<T> {
-        let index = unsafe { state.pop_front(self.extent().get()) };
-        self.at(index).cast()
-    }
-
-    // SAFETY: the matching state admits this insertion through a vacancy or a reservation.
-    unsafe fn write<const FRONT: bool>(&self, state: &mut State<u32>, value: T) {
-        let index = unsafe { state.push::<FRONT>(self.extent().get()) };
-        unsafe { self.at(index).write(value) };
-    }
-
-    fn spans(&self, state: State<u32>) -> [*mut [T]; 2] {
-        let (start, [front, back]) = runs(state.head(), self.extent().get(), state.len());
-        [
-            ptr::slice_from_raw_parts_mut(self.at(start), front),
-            ptr::slice_from_raw_parts_mut(self.at(0), back),
-        ]
-    }
-
-    // SAFETY: the exclusive owner surrenders exactly these initialized runs.
-    unsafe fn drop_values(&mut self, state: State<u32>) {
-        let [front, back] = self.spans(state);
+// SAFETY: the exclusive owner surrenders exactly these initialized runs.
+pub(super) fn retire<T, S>(storage: &mut ring::Storage<T, S>, state: State<u32>) {
+    if mem::needs_drop::<T>() {
+        let [front, back] = spans(storage, state);
         unsafe {
             ptr::drop_in_place(front);
             ptr::drop_in_place(back);
@@ -200,65 +202,205 @@ impl<T, S> Storage<T, S> {
 /// `index` is in this FIFO's initialized logical range for the shared borrow.
 pub(crate) unsafe fn get<T>(queue: &ring::Fifo<T>, index: usize) -> &T {
     let position = queue.state.position(queue.capacity(), index);
-    unsafe { &*queue.storage.at(position) }
+    unsafe { &*at(&queue.storage, position) }
 }
 
-impl<T> Storage<T> {
-    pub(super) fn front(queue: &ring::Fifo<T>) -> Option<&T> {
-        let state = queue.state;
-        if state.is_empty() {
+pub(super) fn edge<const LAST: bool, T>(
+    storage: &ring::Storage<T, impl Copy>,
+    state: State<u32>,
+) -> Option<&T> {
+    let last = state.len().checked_sub(1)?;
+    let index = if LAST {
+        state.position(storage.extent().get(), last)
+    } else {
+        state.head()
+    };
+    Some(unsafe { &*at(storage, index) })
+}
+
+pub(super) fn slices<T>(storage: &ring::Storage<T, impl Copy>, state: State<u32>) -> (&[T], &[T]) {
+    let [front, back] = spans(storage, state);
+    // SAFETY: the FIFO retains both initialized runs for the shared loan.
+    unsafe { (&*front, &*back) }
+}
+
+pub(super) fn slices_mut<T>(queue: &mut ring::Fifo<T>) -> (&mut [T], &mut [T]) {
+    let [front, back] = spans(&queue.storage, queue.state);
+    // SAFETY: this exclusive loan owns both disjoint initialized runs.
+    unsafe { (&mut *front, &mut *back) }
+}
+
+pub(super) fn take<T>(pool: &ring::Pool<T>) -> Option<T> {
+    let mut state = pool.state.get();
+    if state.is_empty() {
+        return None;
+    }
+    let value = unsafe { unlink(&pool.storage, &mut state) }.into_inner();
+    pool.state.set(state);
+    Some(value)
+}
+
+pub(super) fn publish<T>(permit: ring::Permit<'_, T>, value: T) {
+    let pool = permit.pool;
+    let mut state = pool.state.get();
+    state::Space(&pool.storage, &mut state).write::<false>(value);
+    pool.state.set(state);
+    mem::forget(permit);
+}
+
+#[must_use]
+pub struct Growth<'a, T> {
+    ring: &'a mut Window<T>,
+    spare: Option<ring::Storage<T>>,
+}
+
+#[must_use]
+pub struct Tail<'a, T>(&'a mut Window<T>);
+
+#[must_use]
+pub struct Pending<'a, T> {
+    slot: slot::Occupied<'a, T>,
+    len: &'a mut u32,
+}
+
+impl<'a, T> Growth<'a, T> {
+    pub fn commit(self) -> Tail<'a, T> {
+        let ring = self.ring;
+        if let Some(spare) = self.spare {
+            let (head, [first, second]) = runs(ring.state.head(), ring.capacity(), ring.len());
+            unsafe {
+                ring.storage
+                    .relocate(spare, [(head, 0, first), (0, first, second)]);
+            }
+            ring.state.head = 0;
+        }
+        unsafe { ring.vacant() }
+    }
+}
+
+impl<'a, T> Tail<'a, T> {
+    pub fn insert(self, value: T) -> Pending<'a, T> {
+        let ring = self.0;
+        let index = ring.state.position(ring.capacity(), ring.len());
+        let slot = unsafe { slot::raw::Guard::vacant(at(&ring.storage, index)) };
+        Pending {
+            slot: slot.insert(value),
+            len: &mut ring.state.len,
+        }
+    }
+}
+
+impl<T> Pending<'_, T> {
+    pub fn get_mut(&mut self) -> &mut T {
+        self.slot.get_mut()
+    }
+
+    pub fn publish(self) {
+        self.slot.detach();
+        *self.len += 1;
+    }
+}
+
+pub struct Sweep<'a, T, const REVERSE: bool> {
+    ring: &'a mut Window<T>,
+    original: State<u32>,
+    step: usize,
+    edge: usize,
+    holes: usize,
+}
+
+pub struct Item<'s, 'a, T, const REVERSE: bool> {
+    scan: &'s mut Sweep<'a, T, REVERSE>,
+    ptr: *mut T,
+}
+
+impl<'a, T, const REVERSE: bool> Sweep<'a, T, REVERSE> {
+    pub fn entry(&mut self) -> Option<Item<'_, 'a, T, REVERSE>> {
+        if self.step == self.original.len() {
             return None;
         }
-        // SAFETY: nonempty occupancy admits the initialized physical head.
-        Some(unsafe { &*queue.storage.at(state.head()) })
+        let ptr = self.slot(self.step);
+        Some(Item { scan: self, ptr })
     }
 
-    pub(super) fn slices(queue: &ring::Fifo<T>) -> (&[T], &[T]) {
-        let [front, back] = queue.storage.spans(queue.state);
-        // SAFETY: the FIFO retains both initialized runs for the shared loan.
-        unsafe { (&*front, &*back) }
+    fn slot(&self, step: usize) -> *mut T {
+        let offset = if REVERSE {
+            self.original.len() - 1 - step
+        } else {
+            step
+        };
+        let index = self.original.position(self.ring.capacity(), offset);
+        at(&self.ring.storage, index)
     }
 
-    pub(super) fn slices_mut(queue: &mut ring::Fifo<T>) -> (&mut [T], &mut [T]) {
-        let [front, back] = queue.storage.spans(queue.state);
-        // SAFETY: this exclusive loan owns both disjoint initialized runs.
-        unsafe { (&mut *front, &mut *back) }
+    fn transfer(&self, ptr: *mut T, step: usize) {
+        unsafe { ptr.copy_to_nonoverlapping(self.slot(step), 1) };
     }
 
-    pub(super) fn retire(queue: &mut ring::Fifo<T>) {
-        // SAFETY: take the initialized span from its owner before dropping any value.
-        let state = mem::replace(&mut queue.state, State::EMPTY);
-        unsafe { queue.storage.drop_values(state) };
+    pub fn finish(self) -> usize {
+        self.edge + self.holes
     }
 }
 
-impl<T> Storage<T, Cell<u32>> {
-    pub(super) fn free(&self) -> &Cell<u32> {
-        self.block.state()
+impl<'s, T, const REVERSE: bool> Item<'s, '_, T, REVERSE> {
+    pub fn get_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.ptr }
     }
 
-    pub(super) fn take(pool: &ring::Pool<T>) -> Option<T> {
-        let mut state = pool.state.get();
-        if state.is_empty() {
-            return None;
+    pub fn keep(self) {
+        let scan = self.scan;
+        if scan.holes != 0 {
+            scan.transfer(self.ptr, scan.step - scan.holes);
         }
-        let value = unsafe { (*pool.storage.unlink(&mut state)).assume_init_read() };
-        pool.state.set(state);
-        Some(value)
+        scan.step += 1;
     }
 
-    pub(super) fn publish(permit: ring::Permit<'_, T>, value: T) {
-        let pool = permit.pool;
-        let mut state = pool.state.get();
-        // SAFETY: this consumed reservation admits one write in the original pool.
-        unsafe { pool.storage.write::<false>(&mut state, value) };
-        pool.state.set(state);
-        mem::forget(permit);
-    }
-
-    pub(super) fn retire_pool(pool: &mut ring::Pool<T>) {
-        // SAFETY: exclusive ownership surrenders every resident value exactly once.
-        let state = pool.state.replace(State::EMPTY);
-        unsafe { pool.storage.drop_values(state) };
+    pub fn detach(self) -> slot::Occupied<'s, T> {
+        let scan = self.scan;
+        if scan.step == scan.edge {
+            scan.edge += 1;
+        } else {
+            scan.holes += 1;
+        }
+        scan.step += 1;
+        unsafe { slot::raw::Guard::occupied(self.ptr) }
     }
 }
+
+impl<T, const REVERSE: bool> Drop for Sweep<'_, T, REVERSE> {
+    fn drop(&mut self) {
+        let len = self.original.len();
+        let removed = self.edge + self.holes;
+        if removed == len {
+            return;
+        }
+        let kept = self.step - removed;
+        let shift = kept < len - self.step;
+        if self.holes != 0 {
+            if shift {
+                for step in (self.edge..self.edge + kept).rev() {
+                    self.transfer(self.slot(step), step + self.holes);
+                }
+            } else {
+                for step in self.step..len {
+                    self.transfer(self.slot(step), step - self.holes);
+                }
+            }
+        }
+        let advance = match (REVERSE, shift) {
+            (true, true) => 0,
+            (true, false) => self.holes,
+            (false, true) => removed,
+            (false, false) => self.edge,
+        };
+        self.ring.state = State {
+            head: self.original.position(self.ring.capacity(), advance) as u32,
+            len: (len - removed) as u32,
+        };
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Window<u64>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Growth<'_, u64>>() == 3 * size_of::<usize>());
+};

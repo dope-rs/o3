@@ -1,4 +1,4 @@
-use crate::buffer::{write, write::consume};
+use crate::buffer::write::{self, consume, sealed};
 
 /// Exclusive editable prefix and staged writes for one buffer owner.
 #[must_use = "commit the staged suffix after editing the prefix"]
@@ -27,7 +27,8 @@ impl<'a, const N: usize> Edit<'a, N> {
     /// Unlike editing an existing prefix, `len` includes earlier staged bytes and
     /// this new prefix; `commit` publishes the complete staged write.
     pub fn try_new(spare: write::raw::Spare<'a>, prefix: &[u8; N]) -> Result<Self, consume::Error> {
-        write::raw::edit(spare, prefix)
+        let (prefix, spare) = sealed::try_prefix(spare, prefix)?;
+        Ok(Self::new(prefix, spare))
     }
 
     pub(in crate::buffer) fn new(prefix: &'a mut [u8; N], spare: write::raw::Spare<'a>) -> Self {

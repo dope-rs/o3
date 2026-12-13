@@ -19,13 +19,17 @@ impl<T, E: alloc::raw::Extent> Plan<T, E> {
         })
     }
 
+    pub(in crate::alloc) fn layout(&self) -> Layout {
+        alloc::raw::Layout::array(self)
+    }
+
     /// Reuses the layout proof; each new allocation can still exhaust memory.
     pub fn try_allocate<S>(
         self,
         state: S,
     ) -> Result<array::raw::Block<mem::MaybeUninit<T>, E, S>, alloc::Exhausted> {
         Ok(array::raw::Block {
-            pointer: alloc::raw::LayoutExt::try_allocate(array::raw::layout(&self))?,
+            pointer: alloc::raw::Layout::try_allocate(self.layout())?,
             extent: self.extent,
             state,
         })
@@ -63,7 +67,7 @@ impl<T> Plan<T, usize> {
 
     /// Allocates an empty vector while retaining this plan's checked capacity.
     pub fn try_vec(self) -> Result<Vec<T>, alloc::Exhausted> {
-        self.try_allocate(()).map(array::raw::spare)
+        self.try_allocate(()).map(array::raw::Block::spare)
     }
 }
 

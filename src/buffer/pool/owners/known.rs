@@ -10,6 +10,12 @@ impl Known for [u8] {
     }
 }
 
+impl<const N: usize, const WIDTH: usize> Known for [&[u8; WIDTH]; N] {
+    fn len(&self) -> usize {
+        const { N * WIDTH }
+    }
+}
+
 impl<T: Known + ?Sized> Known for &T {
     fn len(&self) -> usize {
         T::len(self)

@@ -126,12 +126,12 @@ impl<T, const MAX: u32> Core<T, MAX, Exclusive> {
                 match slot.metadata.state.get() {
                     slab::State::Occupied => {
                         Some(slab::Entry::Occupied(slab::raw::Occupied::new(unsafe {
-                            slab::raw::Entry::new(core, index)
+                            slab::raw::Position::new(core, index)
                         })))
                     }
                     slab::State::Free => {
                         // SAFETY: this free slot's header and reciprocal links belong to this exact core.
-                        let reserved = unsafe { slab::raw::Free::new(core, index).unlink(slot) };
+                        let reserved = unsafe { slab::raw::Free::new(core, index, slot) }.take();
                         Some(slab::Entry::Vacant(slab::raw::Vacant::new(reserved)))
                     }
                     slab::State::Reserved | slab::State::Retired(()) => None,
@@ -184,16 +184,7 @@ where
     /// # Safety
     /// This owner's indexed slot is initialized for the returned shared loan.
     pub(in crate::depot) unsafe fn read(&self, index: links::Index) -> &T {
-        unsafe { self.slots.as_ref().get_unchecked(index.get()).value() }
-    }
-
-    /// # Safety
-    /// This exact initialized slot retains the exclusive owner loan.
-    pub(in crate::depot) unsafe fn project(
-        &self,
-        index: links::Index,
-    ) -> slab::raw::Entry<'_, T, MAX, Exclusive<RECYCLE, L>, PARTITIONS, S, true, false> {
-        unsafe { slab::raw::Entry::new(self, index) }
+        unsafe { self.header(index.raw()).value() }
     }
 }
 
@@ -254,24 +245,29 @@ where
         &'a self,
         index: u32,
     ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
-        if index >= self.slots.built() {
-            return None;
-        }
-        unsafe { self.allocated(index) }
+        let slot = self.slots.get(index)?;
+        unsafe { self.allocated(index, slot) }
     }
 
     /// # Safety
     /// Index names an initialized backing slot in this retained owner.
-    pub(in crate::depot) unsafe fn allocated(
+    pub(in crate::depot::arena::slab) unsafe fn header(
+        &self,
+        index: u32,
+    ) -> &slab::Slot<T, MAX, M> {
+        unsafe { self.slots.as_ref().get_unchecked(index as usize) }
+    }
+
+    pub(in crate::depot::arena::slab) unsafe fn allocated(
         &'a self,
         index: u32,
+        slot: &'a slab::Slot<T, MAX, M>,
     ) -> Option<slab::raw::Entry<'a, T, MAX, M, PARTITIONS, S, false, false>> {
-        let slot = unsafe { self.slots.as_ref().get_unchecked(index as usize) };
         if slot.metadata.state.get() != slab::State::Free {
             return None;
         }
         // SAFETY: this exact initialized slot is free and its reciprocal links are intact.
-        Some(unsafe { slab::raw::Free::new(self, links::Index::new_raw(index)).unlink(slot) })
+        Some(unsafe { slab::raw::Free::new(self, links::Index::new_raw(index), slot) }.take())
     }
 
     pub(in crate::depot) fn is_full(&self) -> bool {

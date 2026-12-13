@@ -8,7 +8,6 @@ use o3::{
         arena::slab::{
             self, entries,
             external::{self, errors, shared},
-            key::{self, cycle},
             lookup,
         },
         capacity,
@@ -58,7 +57,7 @@ impl<T, G: num::Step, Tag> Slots<T, G, Tag> {
 
     fn place(&self, index: u32) -> Place<'_, T, G, Tag> {
         assert!(index < self.count);
-        unsafe { depot::raw::Proof::new((&self.storage, index)) }
+        unsafe { depot::raw::Proof::initialized((&self.storage, index)) }
     }
 
     pub fn try_entry(
@@ -88,41 +87,5 @@ impl<T, G: num::Step, Tag> ops::Deref for Slots<T, G, Tag> {
 
     fn deref(&self) -> &Self::Target {
         &self.storage
-    }
-}
-
-pub trait Occupy<T>: Sized {
-    type Key;
-    type Live;
-
-    fn occupy(self, value: T) -> (Self::Key, Self::Live);
-
-    fn insert(self, value: T) -> Self::Key {
-        self.occupy(value).0
-    }
-}
-
-impl<'a, T, Tag, const MAX: u32, const RECYCLE: bool, const N: usize, S> Occupy<T>
-    for slab::raw::Anchored<'a, T, Tag, MAX, RECYCLE, N, S, false>
-where
-    cycle::Mode<RECYCLE>: cycle::Policy,
-    S: slab::Storage,
-{
-    type Key = key::Handle<Tag, MAX>;
-    type Live = slab::raw::Anchored<'a, T, Tag, MAX, RECYCLE, N, S>;
-
-    fn occupy(mut self, value: T) -> (Self::Key, Self::Live) {
-        self.uninit().write(value);
-        unsafe { self.publish() }
-    }
-}
-
-impl<'a, T, G: num::Step, Tag> Occupy<T> for external::raw::Anchor<'a, T, G, Tag> {
-    type Key = external::Key<G, Tag>;
-    type Live = external::raw::Anchored<'a, T, G, Tag>;
-
-    fn occupy(mut self, value: T) -> (Self::Key, Self::Live) {
-        self.uninit().write(value);
-        unsafe { self.publish() }
     }
 }

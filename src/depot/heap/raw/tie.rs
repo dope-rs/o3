@@ -2,15 +2,8 @@ use std::cmp;
 
 use crate::depot;
 
+#[derive(Clone, Copy)]
 pub struct Tie<'a, K, const INDEXED: bool>(pub &'a K);
-
-impl<K, const INDEXED: bool> Clone for Tie<'_, K, INDEXED> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K, const INDEXED: bool> Copy for Tie<'_, K, INDEXED> {}
 
 impl<K: depot::raw::Address, const INDEXED: bool> PartialEq for Tie<'_, K, INDEXED> {
     fn eq(&self, other: &Self) -> bool {

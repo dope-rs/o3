@@ -1,5 +1,7 @@
 use std::marker;
 
+use crate::{base::num, depot};
+
 pub mod bitmap;
 mod domain;
 mod ordinal;
@@ -25,7 +27,7 @@ pub struct Unborrowed<P>(marker::PhantomData<fn(P) -> P>);
 
 /// A native dense ordinal whose maximum representation is the absent sentinel.
 pub trait Position:
-    crate::depot::raw::Word + crate::depot::raw::Link<Item = Self> + Ord + crate::depot::raw::Numeric
+    num::raw::Word + depot::raw::Link<Item = Self> + Ord + depot::raw::Numeric
 {
 }
 

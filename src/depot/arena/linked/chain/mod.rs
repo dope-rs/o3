@@ -1,6 +1,7 @@
 use crate::alloc::tail;
 use std::mem::ManuallyDrop;
 
+pub(in crate::depot::arena) mod raw;
 pub use sealed::list::List;
 mod sealed;
 

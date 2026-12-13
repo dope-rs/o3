@@ -16,6 +16,11 @@ fn fills_disjoint_residents() {
         first.get_mut().get_mut().copy_from_slice(&[10, 11]);
         second.get_mut().get_mut().copy_from_slice(&[20, 21]);
         assert!(header.take().is_none());
+        drop(second);
+        // SAFETY: first still holds one slot and dropping second just recycled the only other slot.
+        let recycled = unsafe { Unique::take(header) };
+        assert_eq!(recycled.get().get_ref(), &[20, 21]);
+        assert!(header.take().is_none());
     }
     let first = header.take().expect("recycled resident");
     let second = header.take().expect("second recycled resident");

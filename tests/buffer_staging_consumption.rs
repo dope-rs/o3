@@ -1,7 +1,7 @@
 pub mod common;
 
-use std::{mem::MaybeUninit, num::NonZero};
 use o3::mem::slot;
+use std::{mem::MaybeUninit, num::NonZero};
 
 use common::{
     alloc::system::Tracker,
@@ -54,13 +54,15 @@ fn preserves_owner_policy() {
                         0 => source.try_consume(capacity).expect("complete prefix"),
                         1 => assert_eq!(source.consume_max(usize::MAX), capacity),
                         _ => {
-                            Input::from(&mut source)
+                            let start = capacity - 1;
+                            let selected = Input::from(&mut source)
                                 .try_prefix::<8>(
-                                    0,
+                                    start,
                                     NonZero::new(capacity).expect("nonempty source"),
                                 )
-                                .expect("complete prefix")
-                                .commit();
+                                .expect("complete prefix");
+                            assert_eq!(selected.view().as_slice(), &b"abcd"[start..capacity]);
+                            selected.commit();
                         }
                     }
                     let released = !shared && capacity > 1;
@@ -145,11 +147,7 @@ fn retains_ranges() {
                     assert!(o3::buffer::Residency::resident(&tail) == 0);
                     let mut output = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
                     let result = Tracker::assert_idle(|| {
-                        hold::raw::Retain::try_retain(
-                            tail,
-                            budget,
-                            slot::Vacant::new(&mut output),
-                        )
+                        hold::raw::Retain::try_retain(tail, budget, slot::Vacant::new(&mut output))
                     });
                     assert!(match result {
                         Ok(output) => output.into_inner().as_ref().is_empty(),
@@ -190,13 +188,10 @@ fn empty<'d>(source: &staging::Buf<'d, ()>, budget: resident::Budget<'d, ()>) {
         assert!(view.is_empty());
         assert_eq!(view.resident(), 0);
         let mut retained = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let retained = hold::raw::Retain::try_retain(
-            view,
-            budget,
-            slot::Vacant::new(&mut retained),
-        )
-        .expect("empty retention")
-        .into_inner();
+        let retained =
+            hold::raw::Retain::try_retain(view, budget, slot::Vacant::new(&mut retained))
+                .expect("empty retention")
+                .into_inner();
         assert!(retained.is_empty());
         assert_eq!(retained.resident(), 0);
     });

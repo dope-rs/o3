@@ -1,5 +1,7 @@
 use std::{marker, mem};
 
+use crate::base::num;
+
 /// A dense ordinal carrying its semantic domain and exact storage width.
 #[repr(transparent)]
 pub struct Ordinal<Tag = (), Raw = usize> {
@@ -7,7 +9,7 @@ pub struct Ordinal<Tag = (), Raw = usize> {
     tag: Identity<Tag>,
 }
 
-impl<Tag, Raw: crate::depot::raw::Word> Ordinal<Tag, Raw> {
+impl<Tag, Raw: num::raw::Word> Ordinal<Tag, Raw> {
     #[must_use]
     pub const fn new(raw: Raw) -> Self {
         Self {
@@ -22,17 +24,17 @@ impl<Tag, Raw: crate::depot::raw::Word> Ordinal<Tag, Raw> {
     }
 
     pub(in crate::depot) fn offset(self) -> usize {
-        <Raw as crate::depot::raw::Word>::offset(self.raw)
+        self.raw.offset()
     }
 }
 
-impl<Tag, Raw: crate::depot::raw::Word> Clone for Ordinal<Tag, Raw> {
+impl<Tag, Raw: num::raw::Word> Clone for Ordinal<Tag, Raw> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<Tag, Raw: crate::depot::raw::Word> Copy for Ordinal<Tag, Raw> {}
+impl<Tag, Raw: num::raw::Word> Copy for Ordinal<Tag, Raw> {}
 
 const _: () = {
     assert!(mem::size_of::<Ordinal<(), u8>>() == mem::size_of::<u8>());

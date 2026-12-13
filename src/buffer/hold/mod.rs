@@ -6,8 +6,9 @@ pub use charge::Charge;
 pub use error::Error;
 pub(in crate::buffer) use owner::Backing;
 pub use owner::Owner;
+pub use sealed::copies::{CopyError, Retention};
 
-use crate::buffer::{self, resident, storage};
+use crate::buffer;
 
 mod charge;
 mod error;
@@ -16,6 +17,7 @@ pub mod limits;
 mod owner;
 pub mod ranges;
 pub mod raw;
+mod sealed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
@@ -71,57 +73,3 @@ pub enum Overflow {
 }
 
 const _: () = assert!(core::mem::size_of::<Overflow>() == 3 * core::mem::size_of::<usize>());
-
-/// Copy authority for one retained-owner family.
-#[derive(Debug)]
-pub struct Retention<C: buffer::raw::Segment> {
-    authority: C::Retention,
-}
-
-impl<C: buffer::raw::Segment> Default for Retention<C> {
-    fn default() -> Self {
-        Self {
-            authority: C::Retention::default(),
-        }
-    }
-}
-
-impl<C: buffer::raw::Segment> Retention<C> {
-    /// Copies bytes into this owner family, preserving its allocation authority.
-    /// Empty input needs neither an authority nor an allocation.
-    pub fn try_copy(&self, bytes: &[u8]) -> Result<C, CopyError> {
-        let Some(source) = buffer::raw::Slices::try_new([bytes]).transpose() else {
-            return Ok(C::EMPTY);
-        };
-        Ok(C::try_copy(source, &self.authority)?.into_storage())
-    }
-
-    pub(in crate::buffer) fn try_item(
-        &self,
-        source: buffer::raw::Slices<'_, 1>,
-    ) -> Result<storage::NonEmpty<C>, CopyError> {
-        C::try_copy(Ok(source), &self.authority)
-    }
-}
-
-impl<'d> Retention<storage::Shared<resident::State<'d>>> {
-    pub const fn bound(budget: resident::Budget<'d>) -> Self {
-        Self {
-            authority: Some(budget),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyError {
-    Storage(storage::AllocError),
-    Resident(resident::AllocError),
-    Authority(resident::BindError),
-}
-
-const _: () = {
-    assert!(size_of::<Retention<storage::Shared>>() == 0);
-    assert!(
-        size_of::<Retention<storage::Shared<resident::State<'static>>>>() == size_of::<usize>()
-    );
-};

@@ -12,14 +12,12 @@ use vacant::gap::Gap;
 use crate::{
     alloc,
     base::{cell::region, marker::ThreadBound},
+    depot::capacity::Full,
     depot::map::{
         Entry,
         keyed::{
-            Cell, Cells, Full, Homes, Probe, Sealed, Store, Uneven,
-            pool::{
-                Allot, Clear, Cut, Held, Listed, Live, Loose, Owner, Park, Planned, Pool, Room,
-                Steady,
-            },
+            Cell, Cells, Dense, Homes, Probe, Sealed, Store, Uneven,
+            pool::{Allot, Cut, Evict, Held, Listed, Live, Owner, Park, Planned, Pool, Steady},
             sealed::cells::{Test, walk},
         },
     },
@@ -28,7 +26,6 @@ use crate::{
 mod link;
 mod occupied;
 mod plot;
-pub mod raw;
 mod spare;
 mod stay;
 mod vacant;
@@ -43,13 +40,6 @@ pub struct Table<P: Pool, S, B = (), const M: usize = 0> {
 pub struct Seat<B> {
     pub(in crate::depot::map::keyed::linked) slot: NonZero<u32>,
     pub(in crate::depot::map::keyed::linked) brand: PhantomData<B>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Seats(pub(in crate::depot::map::keyed::linked) u32);
-
-pub trait Side<S, const I: usize>: Sealed {
-    fn side(&self) -> &Cells<S>;
 }
 
 pub trait Plane<S, const I: usize>: Sealed {
@@ -89,12 +79,6 @@ impl<S, const M: usize> Plane<S, 0> for [Cells<S>; M] {
 
 impl<S> Plane<S, 1> for [Cells<S>; 1] {
     fn plane<'a>(&'a self, _: &'a Cells<S>) -> &'a Cells<S> {
-        self.side()
-    }
-}
-
-impl<S> Side<S, 1> for [Cells<S>; 1] {
-    fn side(&self) -> &Cells<S> {
         let [cells] = self;
         cells
     }
@@ -106,6 +90,13 @@ impl<'r, P: Pool, Q: Probe<P::Record, I>, const I: usize> ByLink<'r, P, Q, I> {
             pool,
             key,
             hash: key.hash() as u32,
+        }
+    }
+
+    fn find<S: Store<Option<Link>>>(&self, cells: &Cells<S>) -> Option<&'r P::Record> {
+        match walk(cells.thin(), self) {
+            Entry::Occupied((_, record)) => Some(record),
+            Entry::Vacant(_) => None,
         }
     }
 }
@@ -134,24 +125,12 @@ where
     where
         [Cells<S>; M]: Plane<S, I>,
     {
-        let cells = self.rest.plane(&self.first);
-        match walk(cells.thin(), &ByLink::new(&self.pool, key)) {
-            Entry::Occupied((_, record)) => Some(record),
-            Entry::Vacant(()) => None,
-        }
+        ByLink::<_, _, I>::new(&self.pool, key).find(self.rest.plane(&self.first))
     }
 
-    pub fn occupied<Q: Probe<P::Record>>(
-        &mut self,
-        key: Q,
-    ) -> Option<Occupied<'_, P, S, B, M>> {
-        match walk(self.first.wide(), &ByLink::<_, _, 0>::new(&self.pool, key)) {
-            Entry::Occupied((held, _)) => Some(Occupied {
-                pool: &mut self.pool,
-                held,
-                rest: &mut self.rest,
-                brand: PhantomData,
-            }),
+    pub fn occupied<Q: Probe<P::Record>>(&mut self, key: Q) -> Option<Occupied<'_, P, S, B, M>> {
+        match Gap::seek(self, key) {
+            Entry::Occupied(found) => Some(found),
             Entry::Vacant(_) => None,
         }
     }
@@ -162,10 +141,13 @@ where
     {
         match Gap::seek(self, key) {
             Entry::Occupied(found) => Ok(Entry::Occupied(found)),
-            Entry::Vacant(gap) => match Room::of(&*gap.pool) {
-                Some(room) => Ok(Entry::Vacant(gap.room(room))),
-                None => Err(Full),
-            },
+            Entry::Vacant(gap) => {
+                let slot = gap.pool.room().ok_or(Full)?;
+                Ok(Entry::Vacant(Vacant {
+                    gap: gap.at(slot),
+                    key,
+                }))
+            }
         }
     }
 
@@ -173,22 +155,13 @@ where
     where
         P: Allot,
     {
-        let room = Room::of(&self.pool)?;
-        Some(Spare { table: self, room })
-    }
-
-    pub fn held(&mut self, slot: NonZero<u32>) -> Option<Held<'_, Self>> {
-        let slot = self.pool.listed(slot)?.slot();
-        Some(Held::of(self, slot))
+        let slot = self.pool.room()?;
+        Some(Spare { table: self, slot })
     }
 
     pub fn find<Q: Probe<P::Record>>(&mut self, key: Q) -> Option<Held<'_, Self>> {
         let slot = self.occupied(key)?.slot();
         Some(Held::of(self, slot))
-    }
-
-    pub fn pool(&self) -> &P {
-        &self.pool
     }
 
     fn rows(&mut self) -> (&mut P, Rows<'_, S, M>) {
@@ -200,22 +173,30 @@ where
     }
 }
 
-impl<P: Pool, S, B, const M: usize> Owner for Table<P, S, B, M> {
+impl<P: Pool, S: Store<Option<Link>>, B, const M: usize> Owner for Table<P, S, B, M>
+where
+    P::Record: Cell + Homes<M>,
+{
     type Pool = P;
 
     fn pool(&self) -> &P {
         &self.pool
     }
+}
 
-    fn pool_mut(&mut self) -> &mut P {
-        &mut self.pool
-    }
+impl<P: Pool, S: Store<Option<Link>>, const M: usize> Evict for Table<P, S, (), M> where
+    P::Record: Cell + Homes<M>
+{
 }
 
 impl<P: Pool, S: Store<Option<Link>>, const M: usize> Cut for Table<P, S, (), M>
 where
     P::Record: Cell + Homes<M>,
 {
+    fn pool_mut(&mut self) -> &mut P {
+        &mut self.pool
+    }
+
     fn cut(&mut self, slot: Listed<P>) {
         let (pool, mut rows) = self.rows();
         rows.cut(pool.live(slot.live()), &slot);
@@ -250,7 +231,7 @@ where
     }
 }
 
-impl<P: Clear, S: Store<Option<Link>>, const M: usize> Table<P, S, (), M> {
+impl<T, S: Store<Option<Link>>, const M: usize> Table<Dense<T>, S, (), M> {
     pub fn clear(&mut self) {
         self.pool.clear();
         self.first.clear();
@@ -277,9 +258,12 @@ where
 
 impl<P: Steady, S: Store<Option<Link>>, const M: usize> Table<P, S, (), M>
 where
-    P::Record: Cell + Homes<M> + AsMut<Seats>,
+    P::Record: Cell + Homes<M>,
 {
-    pub fn brand<B: region::Brand>(self, _: region::Token<B>) -> Table<P, S, B, M> {
+    pub fn brand<'id, const ID: u8, X>(
+        self,
+        _: region::Token<region::Identity<'id, ID, X>>,
+    ) -> Table<P, S, region::Identity<'id, ID, X>, M> {
         Table {
             pool: self.pool,
             first: self.first,
@@ -289,84 +273,54 @@ where
     }
 }
 
-impl<P: Steady, S: Store<Option<Link>>, B: region::Brand, const M: usize> Table<P, S, B, M>
+impl<P: Steady, S: Store<Option<Link>>, B: region::Sealed, const M: usize> Table<P, S, B, M>
 where
-    P::Record: Cell + Homes<M> + AsMut<Seats>,
+    P::Record: Cell + Homes<M>,
 {
     pub fn seated(&mut self, seat: &Seat<B>) -> &mut P::Record {
         self.pool.live_mut(Live::new(seat.slot))
     }
 
+    pub fn seats(&mut self, seat: &Seat<B>) -> u32 {
+        let (pool, mut rows) = self.rows();
+        let listed = Listed::new(seat.slot);
+        rows.locate(pool.live(listed.live()), &listed)
+            .as_ref()
+            .seats
+    }
+
     pub fn leave(&mut self, seat: Seat<B>) -> Option<P::Record> {
-        let seats = self.pool.live_mut(Live::new(seat.slot)).as_mut();
-        seats.0 -= 1;
-        if seats.0 == 0 {
-            let (pool, rows) = self.rows();
-            Some(rows.evict(pool, Listed::new(seat.slot)))
-        } else {
-            None
+        let (pool, mut rows) = self.rows();
+        let listed = Listed::new(seat.slot);
+        let record = pool.live(listed.live());
+        let mut first = rows.locate(record, &listed);
+        let link = first.get_mut();
+        if link.seats > 1 {
+            link.seats -= 1;
+            return None;
         }
+        first.close();
+        rows.cut_rest(record, &listed);
+        Some(rows.settle(pool, seat.slot))
     }
 }
 
-impl Seats {
-    pub const fn count(self) -> u32 {
-        self.0
-    }
-}
-
-impl<'a, P: Pool, S: Store<Option<Link>>, const M: usize> Loose<'a, Table<P, S, (), M>>
-where
-    P::Record: Cell + Homes<M>,
-{
-    pub(in crate::depot::map::keyed) fn bind(self) -> Occupied<'a, P, S, (), M> {
-        let table = self.owner;
-        let record = table.pool.live(Live::new(self.slot));
-        let hash = record.home() as u32;
-        Link::bind_rest(&mut table.rest, record, self.slot);
-        let held = table.first.wide().bind(Link {
-            hash,
-            slot: self.slot,
-        });
-        Occupied {
-            pool: &mut table.pool,
-            held,
-            rest: &mut table.rest,
-            brand: PhantomData,
-        }
-    }
-}
-
-impl<'a, P: Park, S: Store<Option<Link>>, const M: usize> Loose<'a, Table<P, S, (), M>>
+impl<'a, P: Park, S: Store<Option<Link>>, const M: usize> Held<'a, Table<P, S, (), M>, false>
 where
     P::Record: Cell + Homes<M>,
 {
     pub fn link(self) -> Occupied<'a, P, S, (), M> {
         self.owner.pool.list(Live::new(self.slot));
-        self.bind()
+        Occupied::bind(self.owner, Live::new(self.slot))
     }
 
     pub fn entry<Q: Probe<P::Record>>(
         self,
         key: Q,
     ) -> Entry<Occupied<'a, P, S, (), M>, Stay<'a, P, S, M>> {
-        let table = self.owner;
-        let test = ByLink::<_, _, 0>::new(&table.pool, key);
-        let hash = test.hash;
-        match walk(table.first.wide(), &test) {
-            Entry::Occupied((held, _)) => Entry::Occupied(Occupied {
-                pool: &mut table.pool,
-                held,
-                rest: &mut table.rest,
-                brand: PhantomData,
-            }),
-            Entry::Vacant(free) => Entry::Vacant(Stay {
-                pool: &mut table.pool,
-                free,
-                rest: &mut table.rest,
-                slot: self.slot,
-                hash,
-            }),
+        match Gap::seek(self.owner, key) {
+            Entry::Occupied(found) => Entry::Occupied(found),
+            Entry::Vacant(gap) => Entry::Vacant(Stay(gap.at(self.slot))),
         }
     }
 }

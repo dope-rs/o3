@@ -9,7 +9,7 @@ use common::{alloc::system::Tracker, buffer::scatter::Source};
 use o3::buffer::{
     self, Residency as _,
     bytes::window::Snapshot,
-    storage::{self, inline},
+    storage::{self, alloc::Error::Allocation, inline},
     write::{self, Init as _, Sink as _, consume::Consume as _},
 };
 
@@ -125,8 +125,14 @@ fn snapshot_admits_init() {
         (&b""[..], Some(1))
     );
     let failed = Tracker::fail_after(0, || empty.try_init(&Source(b"ab", &calls)));
-    assert!(matches!(failed, Err(storage::AllocError::Exhausted(_))));
+    assert!(matches!(
+        failed,
+        Err(storage::AllocError::Alloc(Allocation(_)))
+    ));
     assert_eq!((empty.as_ref(), calls.get()), (&b""[..], Some(0)));
     empty.try_init(b"<ab>").expect("allocation");
     assert_eq!(empty.as_ref(), b"<ab>");
+    Tracker::fail_after(0, || empty.try_init(&Source(b"e", &calls))).expect("exact retry");
+    assert_eq!(empty.as_ref(), b"<ab>e");
+    assert_eq!((empty.resident(), calls.get()), (5, Some(1)));
 }

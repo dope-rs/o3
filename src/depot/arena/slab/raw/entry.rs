@@ -1,12 +1,8 @@
-use std::{
-    mem::{self, ManuallyDrop},
-    ops::Deref,
-    ptr,
-};
+use std::{marker, mem, ops::Deref};
 
 use crate::depot::{
     arena::slab::{
-        self, Plane, entries,
+        self, Plane, Written, entries,
         key::{self, cycle, cycle::Policy},
     },
     capacity,
@@ -66,18 +62,10 @@ impl<
         }
     }
 
-    pub(in crate::depot::arena::slab) fn into_place(
-        self,
-    ) -> slab::raw::Position<'a, T, MAX, M, N, S, LIVE> {
-        let held = ManuallyDrop::new(self);
-        // SAFETY: the consuming operation transfers this one position and disarms the old Drop.
-        unsafe { ptr::read(&held.position) }
-    }
-
     fn phase<const NEXT_LIVE: bool, const NEXT_ISSUED: bool>(
         self,
     ) -> Entry<'a, T, MAX, M, N, S, NEXT_LIVE, NEXT_ISSUED> {
-        let prior = self.into_place();
+        let prior = slab::raw::Position::recover(self);
         // SAFETY: the owning transition established the destination phase before transfer.
         unsafe { Entry::new(prior.core(), prior.index()) }
     }
@@ -109,18 +97,17 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
     }
 
     pub(in crate::depot) fn remove(self) -> T {
-        let member = slab::raw::Retirement::new(&self.into_place());
-        // SAFETY: this live loan owns the value; detach transfers only physical retirement.
-        let value = unsafe { member.slot.take_value() };
-        // SAFETY: the value was transferred and no payload borrow survives.
-        unsafe { member.recycle::<true>() };
-        value
+        let member = slab::raw::Retirement::new(&slab::raw::Position::recover(self));
+        // SAFETY: the consumed live entry owns the unpinned value and its retirement.
+        unsafe { member.take() }
     }
 
     /// # Safety
     /// Destruction or transfer is complete and no value or pin loan remains.
     pub(in crate::depot::arena::slab) unsafe fn release(self) {
-        unsafe { slab::raw::Retirement::new(&self.into_place()).recycle::<true>() };
+        unsafe {
+            slab::raw::Retirement::new(&slab::raw::Position::recover(self)).recycle::<true>()
+        };
     }
 }
 
@@ -129,7 +116,7 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
 {
     pub(in crate::depot::arena::slab) fn commit(self) -> Entry<'a, T, MAX, M, N, S, true, false> {
         Entry {
-            position: self.into_place(),
+            position: slab::raw::Position::recover(self),
         }
     }
 }
@@ -139,24 +126,33 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
 {
     pub(in crate::depot) fn issue(self) -> Entry<'a, T, MAX, M, N, S, LIVE, true> {
         Entry {
-            position: self.into_place(),
+            position: slab::raw::Position::recover(self),
         }
     }
 }
 
-impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
-    Entry<'a, T, MAX, M, N, S, false, false>
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, const OWNED: bool>
+    Entry<'a, T, MAX, M, N, slab::Heap, true, OWNED>
 {
-    /// # Safety
-    /// This exact reserved value is initialized and unborrowed.
-    pub(in crate::depot::arena::slab) unsafe fn publish_key<Tag>(
+    pub(in crate::depot::arena::slab) fn occupied<Tag, const ROOT: bool>(
+        self,
+        tag: marker::PhantomData<fn() -> Tag>,
+    ) -> slab::raw::Occupied<'a, T, Tag, MAX, M, N, ROOT, OWNED> {
+        slab::raw::Occupied { entry: self, tag }
+    }
+}
+
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage>
+    Written<Entry<'a, T, MAX, M, N, S, false, false>>
+{
+    pub(in crate::depot::arena::slab) fn publish_key<Tag>(
         self,
     ) -> (
         key::Handle<Tag, MAX>,
         Entry<'a, T, MAX, M, N, S, true, false>,
     ) {
-        let key = key::Handle::new(self.index().raw(), self.generation());
-        (key, unsafe { self.publish() })
+        let key = key::Handle::new(self.0.index().raw(), self.0.generation());
+        (key, self.publish())
     }
 }
 
@@ -173,29 +169,32 @@ impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, 
         value: T,
     ) -> Entry<'a, T, MAX, M, N, S, true, STAGED> {
         self.uninit().write(value);
-        // SAFETY: this reservation now contains the initialized value without outstanding loans.
-        unsafe { self.publish() }
+        Written(self).publish()
     }
+}
 
-    /// # Safety
-    /// The reserved value is complete and unborrowed.
-    pub(in crate::depot::arena::slab) unsafe fn publish<const STAGED: bool>(
+impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize, S: slab::Storage, const ISSUED: bool>
+    Written<Entry<'a, T, MAX, M, N, S, false, ISSUED>>
+{
+    pub(in crate::depot::arena::slab) fn publish<const STAGED: bool>(
         self,
     ) -> Entry<'a, T, MAX, M, N, S, true, STAGED> {
-        let pos = self.core().live.get().raw();
-        let slot = self.slot();
+        let entry = self.0;
+        let pos = entry.core().live.get().raw();
+        let slot = entry.slot();
         // SAFETY: the retained reservation leaves room at the end of the live prefix.
         unsafe {
-            self.core()
+            entry
+                .core()
                 .slots
                 .tail()
                 .get_unchecked(pos as usize)
-                .set(mem::MaybeUninit::new(self.index().raw()))
+                .set(mem::MaybeUninit::new(entry.index().raw()))
         };
-        self.core().live.set(capacity::Count::new(pos + 1));
+        entry.core().live.set(capacity::Count::new(pos + 1));
         slot.metadata.position.set(pos);
         slot.metadata.state.set(M::TAKEN);
-        self.phase()
+        entry.phase()
     }
 }
 
