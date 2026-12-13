@@ -119,11 +119,6 @@ impl<P, T, A, B, Q: Copy> Grouped<P, T, A, B, Q> {
         room(self.limit, &self.nodes)
     }
 
-    pub fn resident(&self) -> usize {
-        self.groups.capacity().get() * Self::GROUP_SIZE
-            + self.nodes.capacity().get() * Self::NODE_SIZE
-    }
-
     pub fn try_grow(&mut self, added: Count, floor: NonZero<u32>) -> Result<(), Reason> {
         let limit = Count::new(u32::from(self.limit));
         let groups = self.groups.try_grow(added, limit, floor)?;

@@ -11,7 +11,10 @@ use crate::{
             self,
             keyed::exact::{self, phase},
         },
-        queue::{indexed::lanes::entry, links, pool},
+        queue::{
+            indexed::{Live, lanes::entry},
+            links, pool,
+        },
     },
 };
 
@@ -317,11 +320,20 @@ impl<'a, S> Position<'a, S> {
         table: &'a mut Table<K, V, N, S>,
         lane: Index<N>,
     ) -> Option<(Occupied<'a, K, V, N>, Self)> {
-        let index = lane.get(&table.values.head().0).first()?.get();
+        let index = lane.get(&table.values.head().0).first()?;
+        Some(Self::adopt(unsafe {
+            depot::raw::Proof::initialized((table, index))
+        }))
+    }
+
+    pub fn adopt<K: exact::Index, V, const N: usize>(
+        live: Live<&'a mut Table<K, V, N, S>, links::Index>,
+    ) -> (Occupied<'a, K, V, N>, Self) {
+        let (table, index) = live.into_inner();
         let seat = exact::Table::adopt(unsafe {
-            depot::raw::Proof::initialized((&mut table.values, index))
+            depot::raw::Proof::initialized((&mut table.values, index.get()))
         });
-        Some(Self::selected(seat, &mut table.side))
+        Self::selected(seat, &mut table.side)
     }
 
     pub fn entry<K: exact::Index, V, const N: usize>(
