@@ -15,9 +15,6 @@ pub struct Anchored<'a, T, G: num::Step, Tag = ()> {
     pub(in crate::depot::arena::slab::external) tag: marker::PhantomData<fn() -> Tag>,
 }
 
-type Retirement<'a, T, G> =
-    slab::raw::Retirement<'a, Stamped<T, G>, 1, entries::Exclusive<true>, 1, slab::Lazy, true>;
-
 impl<'a, T, G: num::Step, Tag> Anchored<'a, T, G, Tag> {
     pub(in crate::depot::arena::slab::external) fn parts(
         owner: Pin<&'a mut external::Pinned<T, G, Tag>>,
@@ -42,6 +39,19 @@ impl<'a, T, G: num::Step, Tag> Anchored<'a, T, G, Tag> {
             tag: marker::PhantomData,
         }
     }
+
+    pub fn index(&self) -> links::Index {
+        self.entry.index()
+    }
+
+    pub fn value(&mut self) -> Pin<&mut T> {
+        // SAFETY: this initialized stamp stays pinned under the original owner loan.
+        unsafe { Pin::new_unchecked(&mut self.entry.value_mut().value) }
+    }
+
+    pub fn discard(self) {
+        self.entry.issue();
+    }
 }
 
 impl<T, G: num::Step> Anchored<'_, T, G> {
@@ -63,34 +73,6 @@ impl<T, G: num::Step> Anchored<'_, T, G> {
     }
 }
 
-impl<'a, T, G: num::Step, Tag> Anchored<'a, T, G, Tag> {
-    pub fn index(&self) -> links::Index {
-        self.entry.index()
-    }
-
-    pub fn value(&mut self) -> Pin<&mut T> {
-        // SAFETY: this initialized stamp stays pinned under the original owner loan.
-        unsafe { Pin::new_unchecked(&mut self.entry.value_mut().value) }
-    }
-
-    pub fn into_value(self) -> Pin<&'a mut T> {
-        // SAFETY: the original exclusive pinned owner loan outlives this projection.
-        unsafe { Pin::new_unchecked(&mut self.entry.into_mut().value) }
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut T {
-        Retirement::payload(self.entry.slot())
-    }
-
-    pub fn retire(self) -> Retirement<'a, T, G> {
-        Retirement::new(&slab::raw::Position::recover(self.entry))
-    }
-
-    pub fn discard(self) {
-        self.entry.issue();
-    }
-}
-
 /// A detached physical reservation whose drop destroys the payload while it is initialized.
 pub struct Withdrawn<'a, T, G: num::Step, const N: usize> {
     entry: external::Entry<'a, T, G, entries::Exclusive<true>, N, false, true>,
@@ -103,11 +85,6 @@ impl<'a, T, G: num::Step, const N: usize> Withdrawn<'a, T, G, N> {
         Self {
             entry: owner.0.entry.withdraw(),
         }
-    }
-
-    pub fn get_mut(&mut self) -> &mut T {
-        // SAFETY: the detached value is initialized and exclusively held.
-        unsafe { &mut (*self.entry.slot().value_ptr()).value }
     }
 
     pub fn split<R>(self, take: impl FnOnce(super::Placed<'_, T, ()>) -> R) -> R {

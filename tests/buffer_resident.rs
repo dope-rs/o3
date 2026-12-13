@@ -35,7 +35,6 @@ fn slices_use_one_alloc() {
         let exact = exact.expect("six-byte resident owner");
         assert_eq!((allocs[0], allocs[2]), (1, 0));
         assert_eq!(exact.as_ref(), b"pretag");
-        assert_eq!(exact.bytes(), 6);
         let exact = {
             let clone = exact.try_clone().expect("second exact edge");
             drop(exact);

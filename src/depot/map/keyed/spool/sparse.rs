@@ -2,7 +2,11 @@ use std::marker::PhantomData;
 
 use crate::{
     alloc,
-    base::{cell::region, marker::ThreadBound, num::Generation},
+    base::{
+        cell::region,
+        marker::ThreadBound,
+        num::{Generation, bounded},
+    },
     depot::{
         capacity::Full,
         map::{
@@ -16,13 +20,18 @@ use crate::{
                 spool::{
                     self,
                     scope::{Fresh, Lease, Retire, Scope},
-                    sparse::{Hash, Id},
                 },
             },
         },
         queue::links::Index,
     },
 };
+
+type Id = bounded::U64<0, { u64::MAX >> 2 }>;
+
+pub trait Hash {
+    fn hash(&self, id: &Id) -> u64;
+}
 
 type Scan<'a, T, const MAX: u32> = Entry<(At, Index, Generation<MAX>, &'a T), At>;
 type Found<'a, T, H, const MAX: u32> = Entry<Occupied<'a, T, H, MAX>, Vacant<'a, T, H, MAX>>;
@@ -139,10 +148,6 @@ impl<T, H: Hash, const MAX: u32> Table<T, H, MAX> {
         let index = key.slot().into();
         let (epoch, value, tag) = self.rows.at(index, id)?;
         (epoch.get() == (key.raw().get() >> 32) as u32).then_some((index, value, tag))
-    }
-
-    pub fn get(&self, key: Grip<MAX>) -> Option<&T> {
-        Some(self.record(key, None)?.1)
     }
 
     pub fn lookup(&self, key: Grip<MAX>, id: Id) -> Option<&T> {
@@ -275,11 +280,8 @@ impl<'id, T, H, const MAX: u32> Occupied<'_, T, H, MAX, region::Seed<'id>> {
 }
 
 impl<'id, T, H: Hash, const MAX: u32> Retire<'_, 'id, Table<T, H, MAX>> {
-    pub fn occupied(
-        &mut self,
-        fresh: Fresh<'id, Table<T, H, MAX>, Table<T, H, MAX>>,
-    ) -> Occupied<'_, T, H, MAX> {
-        self.spool.held(fresh.slot.into(), None)
+    pub fn occupied(&mut self, fresh: Fresh<'id, Table<T, H, MAX>>) -> Occupied<'_, T, H, MAX> {
+        self.spool.held(fresh.0.slot().into(), None)
     }
 }
 

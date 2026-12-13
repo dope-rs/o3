@@ -130,19 +130,6 @@ pub struct Error {
 
 impl<const MAX: usize> Usize<MAX> {
     pub const ZERO: Self = Self(0);
-    pub const MAX: Self = Self(MAX);
-
-    pub const fn new(value: usize) -> Option<Self> {
-        if value <= MAX {
-            Some(Self(value))
-        } else {
-            None
-        }
-    }
-
-    pub const fn prefix(value: usize, limit: Self) -> Self {
-        Self(prefix(value, limit.0))
-    }
 
     pub const fn get(self) -> usize {
         self.0

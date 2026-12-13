@@ -1,58 +1,44 @@
 use crate::{
     alloc,
-    depot::map::{
-        Plan,
-        keyed::{Rows, Sealed, Store},
-    },
+    depot::map::keyed::{Rows, Sealed, Store},
 };
 
-pub struct Fixed<T, const N: usize, const BY_ITEMS: bool = false> {
+pub struct Fixed<T, const N: usize> {
     rows: Box<[T]>,
 }
 
-impl<T, const N: usize, const BY_ITEMS: bool> Fixed<T, N, BY_ITEMS> {
-    const SHAPE: (usize, u32) = if BY_ITEMS {
-        let plan = Plan::fixed::<N>();
-        (plan.cells(), plan.capacity().raw())
-    } else {
-        assert!(N.is_power_of_two());
-        (N, (N / 2) as u32)
-    };
-
+impl<T, const N: usize> Fixed<T, N> {
     pub(in crate::depot::map::keyed) fn try_new() -> Result<Self, alloc::Error>
     where
         T: alloc::Blank,
     {
+        const { assert!(N.is_power_of_two()) };
         Ok(Self {
-            rows: alloc::Global.try_blank(Self::SHAPE.0)?,
+            rows: alloc::Global.try_blank(N)?,
         })
     }
 }
 
-impl<T, const N: usize, const BY_ITEMS: bool> Sealed for Fixed<T, N, BY_ITEMS> {}
+impl<T, const N: usize> Sealed for Fixed<T, N> {}
 
-impl<T, const N: usize, const BY_ITEMS: bool> AsRef<[T]> for Fixed<T, N, BY_ITEMS> {
+impl<T, const N: usize> AsRef<[T]> for Fixed<T, N> {
     fn as_ref(&self) -> &[T] {
         &self.rows
     }
 }
 
-impl<T, const N: usize, const BY_ITEMS: bool> AsMut<[T]> for Fixed<T, N, BY_ITEMS> {
+impl<T, const N: usize> AsMut<[T]> for Fixed<T, N> {
     fn as_mut(&mut self) -> &mut [T] {
         &mut self.rows
     }
 }
 
-impl<T, const N: usize, const BY_ITEMS: bool> Rows<T> for Fixed<T, N, BY_ITEMS> {
+impl<T, const N: usize> Rows<T> for Fixed<T, N> {
     fn count(&self) -> usize {
-        Self::SHAPE.0
+        N
     }
 }
 
-impl<T, const N: usize, const BY_ITEMS: bool> Store<T> for Fixed<T, N, BY_ITEMS> {
+impl<T, const N: usize> Store<T> for Fixed<T, N> {
     type Limit = ();
-
-    fn limit((): (), _: usize) -> u32 {
-        Self::SHAPE.1
-    }
 }

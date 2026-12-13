@@ -19,7 +19,9 @@ use o3::{
             scope::Source as _,
             window::reserve::{Append, Plan, Prefix, Ring},
         },
-        pool, resident, storage, write,
+        pool, resident,
+        storage::{self, range},
+        write,
     },
 };
 
@@ -81,7 +83,10 @@ fn retains_vec_backing() {
         bytes = Tracker::assert_idle(|| {
             region::Seed::scope(&mut (), |seed, ()| {
                 let owner = scope::Owner::new(bytes, seed);
-                let range = owner.view().try_get(bounds).expect("interior range");
+                let range = owner
+                    .view()
+                    .select(&owner.as_ref()[bounds])
+                    .expect("interior range");
                 owner.project(range)
             })
         });
@@ -105,10 +110,7 @@ fn returns_rejected_owners() -> Result<(), storage::AllocError> {
             .err()
             .expect("invalid bounds")
             .into_parts();
-        assert_eq!(
-            (error.start(), error.end(), error.len()),
-            (bounds.start, bounds.end, 6)
-        );
+        assert_eq!(error, range::Error::new(bounds, 6));
         assert_eq!(shared.as_ref(), b"abcdef");
         assert_eq!(shared.as_ref().as_ptr(), pointer);
     }
@@ -217,32 +219,6 @@ fn trailer_keeps_owner() {
     let bytes = source.to_vec();
     let capacity = bytes.capacity();
     assert_eq!(trailer(bytes).capacity(), capacity);
-}
-
-#[test]
-fn clones_scoped_ranges() {
-    let source = storage::Shared::try_copy(b"abcdef").expect("source allocation");
-    let pointer = source.as_ref().as_ptr();
-    let source = storage::Shared::<resident::State<'_>>::from(source);
-    let (left, right) = Tracker::assert_idle(|| {
-        region::Seed::scope(&mut (), |seed, ()| {
-            let owner = scope::Owner::new(source, seed);
-            let cloned = owner.try_clone().expect("same source retention");
-            let view = owner.view();
-            let bytes = &view.as_slice()[1..3];
-            let first = view.select(bytes).expect("first selection");
-            let second = view.try_get(3..6).expect("second selection");
-            assert_eq!(bytes, b"bc");
-            (cloned.project(first), owner.project(second))
-        })
-    });
-    let bytes = region::Seed::scope(&mut (), |seed, ()| {
-        scope::Owner::new(&left, seed).borrow().as_slice()
-    });
-    assert_eq!(bytes, b"bc");
-    assert_eq!(bytes.as_ptr(), pointer.wrapping_add(1));
-    assert_eq!(right.as_ref(), b"def");
-    assert_eq!(right.as_ref().as_ptr(), pointer.wrapping_add(3));
 }
 
 #[test]

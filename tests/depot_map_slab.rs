@@ -3,15 +3,13 @@ pub mod common;
 use common::{
     Counted,
     depot::{
-        map::{Id, Odd, Record},
+        map::{Id, Odd, Record, Select},
         model::Lcg,
     },
 };
 use std::{cell, collections::HashMap, num::NonZero, rc::Rc};
 
-use o3::base::cell::region;
 use o3::depot::{
-    self,
     arena::slab::{Lodged, Vacancy},
     capacity::{self, Full},
     map::{
@@ -19,10 +17,7 @@ use o3::depot::{
         keyed::{
             Cells, Dense, Slab, inline, linked,
             pool::{Allot, Live, Lodger, Lodging, Owner as _, Planned, Pool, Room, Sight},
-            spool::{
-                Spool, Tie,
-                scope::{Lease, Scope},
-            },
+            spool::{Spool, Tie},
         },
     },
 };
@@ -130,7 +125,7 @@ fn parking_matches_model() {
                         assert_eq!(loose.into_inner(), Row { id, body });
                         assert!(Sight::lodged(&mut table, slot).is_none());
                     } else {
-                        let found = loose.link();
+                        let found = loose.entry(Id(id)).vacant().expect("vacant").link();
                         assert_eq!(found.slot(), slot);
                         assert_eq!(table.pool().seen(slot), Lodging::Listed);
                         model.insert(id, (body, slot));
@@ -229,23 +224,13 @@ fn exact_reads_listed() {
     let (key, slot) = (found.key(), found.slot());
     let seen = Lodger::exact(table.pool(), key).expect("listed");
     assert_eq!((seen.slot(), seen.get().id, seen.key()), (slot, 3, key));
-    let listed = unsafe { depot::raw::Proof::initialized((&mut table, slot)) };
-    let Entry::Occupied(held) = Sight::from_live::<(), _>(listed) else {
-        panic!("listed")
-    };
-    assert_eq!(held.key(), key);
     let loose = table.held(slot).expect("listed").unlink(1);
     assert_eq!(loose.key(), key);
-    let live = unsafe { depot::raw::Proof::initialized((&mut table, slot)) };
-    let Entry::Vacant((loose, mark)) = Sight::from_live::<(), _>(live) else {
-        panic!("parked")
-    };
-    assert_eq!((loose.key(), mark), (key, 1));
     assert!(Lodger::exact(table.pool(), key).is_none());
     let Some(Entry::Vacant((loose, 1))) = Sight::lodged(&mut table, slot) else {
         panic!("parked");
     };
-    loose.link();
+    loose.entry(Id(3)).vacant().expect("vacant").link();
     assert!(Lodger::exact(table.pool(), key).is_some());
     table.held(slot).expect("listed").discard();
     assert!(Lodger::exact(table.pool(), key).is_none());
@@ -290,8 +275,8 @@ fn generations_run_out() {
 fn ageless_never_retires() {
     let mut table = table::<Ageless>();
     let kept = open(&mut table, 1, 10).expect("room").expect("vacant");
+    let next = table.pool().room().expect("room");
     let spare = table.spare().expect("room");
-    let next = spare.slot();
     assert!(matches!(spare.entry(Id(1)), Entry::Occupied(_)));
     assert_eq!(table.pool().rows().len().get(), 1);
     assert_eq!(table.pool().room(), Some(next));
@@ -367,68 +352,4 @@ fn spool_over_slab() {
     }
     assert!(opened <= LIMIT as u32 * AGES);
     assert!(opened > LIMIT as u32 * (AGES - 1));
-}
-
-fn stage<'id>(
-    scope: &mut Scope<'_, 'id, Spool<Aging, Odd, Ties, Spare>>,
-    id: Odd,
-    body: u64,
-) -> Lease<'id, Aging> {
-    match scope.entry(id) {
-        Ok(Entry::Vacant(free)) => {
-            let row = Row {
-                id: u64::from(id.0.get()),
-                body,
-            };
-            free.insert(row).publish().0
-        }
-        _ => panic!("vacant"),
-    }
-}
-
-#[test]
-fn scope_exact_by_handle() {
-    let pool = Aging::try_new(plan()).expect("memory");
-    let mut streams: Spool<Aging, Odd, Ties, Spare> =
-        Spool::new(pool, Cells::new(), inline::Table::new());
-    let id = Odd::nth(4);
-    let mut stale = Vec::new();
-    for age in 0..AGES {
-        let (key, slot) = region::Seed::scope(&mut streams, |seed, streams| {
-            let mut scope = Scope::new(streams, seed);
-            for (old, _) in &stale {
-                assert!(scope.exact(*old).is_none());
-            }
-            let lease = stage(&mut scope, id, u64::from(age));
-            let other = stage(&mut scope, Odd::nth(5), 50);
-            let key = scope.key(&lease);
-            assert_eq!(key.index() + 1, lease.slot().get());
-            assert_ne!(scope.key(&other), key);
-            let again = scope.exact(key).expect("the handle is current");
-            assert_eq!(again.slot(), lease.slot());
-            assert_eq!(scope.get(&again).body, u64::from(age));
-            scope.get_mut(&again).body += 100;
-            assert_eq!(scope.get(&lease).body, u64::from(age) + 100);
-            (key, lease.slot())
-        });
-        for (old, place) in &stale {
-            assert_eq!(*place, slot);
-            assert_ne!(*old, key);
-        }
-        assert_eq!(streams.remove(Odd::nth(5)).map(|row| row.body), Some(50));
-        assert_eq!(
-            streams.remove(id).map(|row| row.body),
-            Some(u64::from(age) + 100)
-        );
-        stale.push((key, slot));
-    }
-    region::Seed::scope(&mut streams, |seed, streams| {
-        let mut scope = Scope::new(streams, seed);
-        for (old, _) in &stale {
-            assert!(scope.exact(*old).is_none());
-        }
-        let lease = stage(&mut scope, id, 9);
-        assert!(stale.iter().all(|(_, place)| *place != lease.slot()));
-    });
-    assert_eq!(streams.pool().rows().remaining().get(), LIMIT - 2);
 }

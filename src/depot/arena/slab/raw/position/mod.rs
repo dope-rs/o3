@@ -163,10 +163,6 @@ where
         // SAFETY: the observed slot retains its exclusive owner's shared loan.
         unsafe { self.slot().value() }
     }
-
-    pub(in crate::depot) fn mark(&self) -> Option<L> {
-        self.slot().metadata.state.get().busy()
-    }
 }
 
 impl<'a, T, const MAX: u32, M: entries::Mode, const N: usize> From<Position<'a, T, MAX, M, N>>

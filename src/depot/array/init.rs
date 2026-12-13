@@ -136,10 +136,6 @@ impl<'a, 'source, T, V> Rows<'a, 'source, T, V> {
             storage: &mut self.storage,
         })
     }
-
-    pub fn as_slice(&self) -> &[T] {
-        self.storage.as_slice()
-    }
 }
 
 impl<'a, T, V> IntoIterator for Rows<'a, '_, T, V> {

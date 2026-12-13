@@ -7,7 +7,10 @@ use crate::{
         arena::slab::external::Key,
         array,
         capacity::{Count, Reason},
-        map::keyed::{Compact, Growth, Sealed, Selected, sealed::rows::Rows},
+        map::keyed::{
+            Growth, Sealed, Selected,
+            sealed::{compact::Compact, rows::Rows},
+        },
         queue::{indexed::planes, links, tagged},
     },
 };
@@ -23,10 +26,8 @@ pub struct Record<T, K, const A: usize> {
     hook: tagged::raw::Hook,
 }
 
-struct Seed<T, K>(T, K);
-
-impl<T, K, const A: usize> From<(links::Index, Seed<T, K>)> for Record<T, K, A> {
-    fn from((at, Seed(value, route)): (links::Index, Seed<T, K>)) -> Self {
+impl<T, K, const A: usize> Record<T, K, A> {
+    fn new(at: links::Index, value: T, route: K) -> Self {
         Self {
             node: planes::Node::new(at, value),
             route,
@@ -230,7 +231,8 @@ impl<T, G: Step, Tag, const N: usize, const B: usize, const A: usize, K: Route<B
 
     pub fn vacant(&mut self, route: K) -> Option<Reservation<'_, T, G, Tag, K, N, A>> {
         Some(Reservation {
-            slot: self.rows.vacant()?,
+            slot: self.rows.rows.probe()?,
+            rows: &mut self.rows,
             root: route.root().get(&self.roots).root(),
             route,
         })

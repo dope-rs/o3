@@ -5,7 +5,7 @@ pub use key::Key;
 pub use sealed::count::Count;
 
 use crate::alloc;
-use crate::depot::array::{self, Len, bits};
+use crate::depot::array::{self, bits};
 
 mod domain;
 mod key;
@@ -66,10 +66,6 @@ impl<const MAX: usize> Limit<MAX> {
             return None;
         }
         Some(Self(NonZero::<u32>::MIN.saturating_add(value as u32 - 1)))
-    }
-
-    pub fn from_len(len: Len<MAX>) -> Option<Self> {
-        NonZero::new(len.get() as u32).map(Self)
     }
 
     pub fn take_first<I: array::raw::BitIndex<MAX>>(

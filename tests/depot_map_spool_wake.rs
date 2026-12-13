@@ -37,8 +37,9 @@ fn parks_and_reuses() {
         *held.split().1 += 1;
         Queued::push_back(&mut held);
     }
-    Queued::push_back(&mut table.occupied(Odd::nth(0)).expect("first"));
-    let next = table.slot(Odd::nth(0));
+    let mut first = table.occupied(Odd::nth(0)).expect("first");
+    Queued::push_back(&mut first);
+    let next = Some(first.slot());
     let parked = table
         .occupied(Odd::nth(1))
         .expect("second")
@@ -46,7 +47,7 @@ fn parks_and_reuses() {
         .slot();
     assert!(table.entry(Odd::nth(4)).is_err());
     assert_eq!(table.pool().pool.len(), plan.capacity());
-    *table.get_mut(Odd::nth(3)).expect("fourth") = Owner {
+    *table.occupied(Odd::nth(3)).expect("fourth").detach() = Owner {
         drops: Counted(&drops),
         value: 9,
     };

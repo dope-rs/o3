@@ -2,7 +2,6 @@ use std::{
     cell::{Cell, UnsafeCell},
     collections,
     num::NonZero,
-    pin::Pin,
 };
 
 use o3::{
@@ -15,12 +14,18 @@ use o3::{
         storage::provided,
     },
 };
-use provided::{account, native, view};
+use provided::{Arenas as _, Roots, account, native, view};
 
 use crate::common::Counted;
 
-pub mod scope;
-use scope::Scoped as _;
+#[derive(Debug)]
+pub struct Inline<D>(pub [u8; 4], pub D);
+
+impl<D> AsMut<[u8]> for Inline<D> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
 
 #[derive(Debug)]
 pub struct Item<'a> {
@@ -59,11 +64,8 @@ impl<'a> Item<'a> {
             .map_err(Error::Allocation)?
             .initialize(());
         let mut domain = resident::Domain::new();
-        arena.scope(Pin::new(&mut domain), |seed, arena, domain| {
-            let budget = domain
-                .get_mut()
-                .try_budget(7, seed)
-                .map_err(Error::Budget)?;
+        arena.scope(&mut domain, |seed, Roots(arena), domain| {
+            let budget = domain.try_budget(7, seed).map_err(Error::Budget)?;
             let slot = arena.vacant().ok_or(Error::SlotEmpty)?;
             let unique = slot
                 .try_insert(*b"exactly", 7)
@@ -84,7 +86,6 @@ impl AsMut<[u8]> for Item<'_> {
 pub enum Error {
     Allocation(alloc::Error),
     Budget(resident::Reuse),
-    Buffer(collections::TryReserveError),
     SlotEmpty,
     Projection(view::LengthError),
     NativeIndex(native::raw::Index),
@@ -114,26 +115,5 @@ unsafe impl native::raw::Context for Native {
 
     fn buffer_ptr(&self, bid: u16, _: NonZero<u32>) -> *mut u8 {
         UnsafeCell::raw_get(self.0.as_ptr().wrapping_add(usize::from(bid))).cast()
-    }
-}
-
-#[derive(Debug)]
-pub struct Fixed {
-    pub len: usize,
-    pub resident: NonZero<u32>,
-}
-
-impl buffer::raw::Fixed<Item<'_>> for Fixed {
-    fn resident(&self) -> NonZero<u32> {
-        self.resident
-    }
-
-    unsafe fn project<'a, 'id>(
-        &'a self,
-        item: &'a mut Item<'_>,
-        limit: buffer::raw::Limit<'id>,
-    ) -> buffer::raw::Projection<'a, 'id> {
-        // SAFETY: the context admits this initialized prefix and fixed ceiling.
-        unsafe { limit.project(item.as_mut().get_unchecked_mut(..self.len)) }
     }
 }

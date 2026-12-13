@@ -3,13 +3,13 @@ pub mod common;
 use std::{collections::HashMap, iter, num::NonZero, rc::Rc};
 
 use common::depot::{
-    map::{Id, Record, Slots},
+    map::{Id, Record, Select},
     model::Lcg,
 };
 use o3::depot::map::{
     Entry, Plan,
     keyed::{
-        Cell, Cells, Dense, Fixed, Homes, Key, Probe, Store, exact, inline, linked,
+        Cell, Cells, Dense, Fixed, Homes, Key, Probe, Slab, Store, exact, inline, linked,
         pool::{Live, Owner as _, Room, Sight},
         raw::Adopt,
         ring::Ring,
@@ -92,9 +92,11 @@ impl Key<Node> for Name {
 }
 
 type Guest = Record<(), 3>;
+type Links = Box<[Option<linked::Link>]>;
+type Nodes = linked::Table<Slab<Node, (), { u32::MAX }, false, u8>, Links, (), 1>;
 
 fn sit<'id>(
-    table: &mut linked::Table<Slots<Guest>, [Option<linked::Link>; 16], region::Identity<'id>>,
+    table: &mut linked::Table<Slab<Guest, (), 1, true>, Links, region::Identity<'id>>,
     ip: u64,
 ) -> Option<linked::Seat<region::Identity<'id>>> {
     match table.entry(Id(ip)) {
@@ -107,22 +109,18 @@ fn sit<'id>(
 #[test]
 fn seats_keep_the_record() {
     region::Seed::scope(&mut (), |seed, _| {
-        let mut table = linked::Table::with(Slots::new(2), Cells::new(), [])
-            .expect("planes exceed the pool")
+        let mut table = linked::Table::try_new(Plan::fixed::<2>())
+            .expect("room")
             .brand(seed.token());
         let first = sit(&mut table, 7).expect("room for one guest");
         let again = sit(&mut table, 7).expect("the same guest sits twice");
         let other = sit(&mut table, 10).expect("room for a second guest");
-        assert_eq!(table.seats(&other), 1);
         assert!(sit(&mut table, 13).is_none());
-        assert_eq!(table.seats(&first), 2);
         assert!(sit(&mut table, 7).is_none());
-        assert_eq!(table.seats(&first), 2);
         assert!(table.leave(first).is_none());
-        assert_eq!(table.seats(&again), 1);
         assert_eq!(table.leave(other).map(|guest| guest.id), Some(10));
         assert!(table.get(Id(10)).is_none());
-        assert_eq!(table.seated(&again).id, 7);
+        assert!(table.get(Id(7)).is_some());
         assert_eq!(table.leave(again).map(|guest| guest.id), Some(7));
         assert!(table.get(Id(7)).is_none());
         assert!(sit(&mut table, 13).is_some());
@@ -193,7 +191,6 @@ fn drive<S: Store<Option<Item>>>(table: &mut inline::Table<Item, S>, seed: u64) 
             model.get(&id).copied()
         );
     }
-    assert_eq!(table.values().count(), model.len());
     table.clear();
     assert!(table.is_empty());
     assert!(table.get(Id(1)).is_none());
@@ -206,9 +203,6 @@ fn inline_matches_model() {
     drive(&mut boxed, 3);
     let mut fixed = inline::Table::<Item, [Option<Item>; 16]>::new();
     drive(&mut fixed, 4);
-    let mut rows = [const { None }; 32];
-    let mut lent = inline::Table::over(&mut rows[..]).expect("an empty power of two");
-    drive(&mut lent, 5);
 }
 
 #[test]
@@ -240,20 +234,6 @@ fn limit_by_kind() {
     }
     assert!(fixed.entry(Id(8)).is_err());
     assert!(matches!(fixed.entry(Id(3)), Ok(Entry::Occupied(_))));
-    let mut rows = [const { None::<Item> }; 32];
-    let lent = inline::Table::over(&mut rows[..]).expect("an empty power of two");
-    assert_eq!(lent.limit(), 16);
-}
-
-#[test]
-fn lent_rows_are_checked() {
-    let mut odd = [const { None::<Item> }; 12];
-    assert!(inline::Table::over(&mut odd[..]).is_err());
-    let mut used = [const { None::<Item> }; 8];
-    used[3] = Some(Id(3).make(0));
-    assert!(inline::Table::over(&mut used[..]).is_err());
-    let mut none: [Option<Item>; 0] = [];
-    assert!(inline::Table::over(&mut none[..]).is_err());
 }
 
 type Kept = Record<Rc<()>, 4>;
@@ -400,9 +380,8 @@ fn dense_matches_model() {
                 }
                 match table.spare() {
                     Some(spare) => {
-                        let named = spare.slot();
-                        let slot = spare.push(node);
-                        assert_eq!(slot, named);
+                        let place = spare.entry(Name(name)).vacant().expect("new");
+                        let slot = place.push(node).slot();
                         let held = table.held(slot).expect("a pushed record is listed");
                         assert_eq!((held.slot(), held.get().name), (slot, name));
                         model.insert(name, step);
@@ -425,11 +404,12 @@ fn two_boxed_planes() {
     )
     .expect("a small table allocates");
     for name in 0..4u64 {
-        let node = Node {
-            name,
-            tag: 40 + name,
-        };
-        table.spare().expect("four rows fit").push(node);
+        table
+            .entry(Name(name))
+            .expect("room")
+            .vacant()
+            .expect("new")
+            .insert(40 + name);
     }
     assert!(table.spare().is_none());
     assert_eq!(table.get(Tag(42)).map(|node| node.name), Some(2));
@@ -440,28 +420,12 @@ fn two_boxed_planes() {
     assert!(table.get(Tag(41)).is_none());
     assert!(table.get(Name(1)).is_none());
     assert_eq!(table.get(Name(3)).map(|node| node.tag), Some(43));
-    table.clear();
-    assert!(table.pool().rows().is_empty());
-    assert!(table.get(Name(3)).is_none());
-    assert!(table.get(Tag(42)).is_none());
-    for name in 0..4u64 {
-        let node = Node {
-            name,
-            tag: 60 + name,
-        };
-        table.spare().expect("a cleared table has room").push(node);
-    }
-    assert_eq!(table.get(Tag(62)).map(|node| node.name), Some(2));
-    assert_eq!(table.get(Name(0)).map(|node| node.tag), Some(60));
 }
 
 #[test]
 fn two_indexes_stay_in_step() {
     let mut rng = Lcg::new(29);
-    let first = Cells::<[Option<linked::Link>; 16]>::new();
-    let other = Cells::<[Option<linked::Link>; 16]>::new();
-    let mut table =
-        linked::Table::with(Slots::<Node>::new(6), first, [other]).expect("planes exceed the pool");
+    let mut table = Nodes::try_new(Plan::fixed::<6>()).expect("room");
     let mut model: HashMap<u64, (u64, NonZero<u32>)> = HashMap::new();
     let mut parked: Vec<(NonZero<u32>, u64, u64)> = Vec::new();
     for step in 0..60_000u64 {
@@ -493,9 +457,8 @@ fn two_indexes_stay_in_step() {
                     assert!(table.held(slot).is_none());
                     assert!(table.get(Tag(tag)).is_none());
                 } else if let Some(spare) = table.spare() {
-                    let slot = spare.slot();
                     let loose = spare.park(Node { name, tag }, tag as u8);
-                    assert_eq!(loose.slot(), slot);
+                    let slot = loose.slot();
                     assert!(matches!(
                         Sight::lodged(&mut table, slot),
                         Some(Entry::Vacant((_, mark))) if mark == tag as u8
@@ -559,7 +522,6 @@ fn two_indexes_stay_in_step() {
                         Entry::Vacant(mut stay) => {
                             assert!(!model.contains_key(&name));
                             assert_eq!(stay.get_mut().tag, tag);
-                            assert_eq!(stay.hash(), u64::from(Name(name).hash() as u32));
                             assert_eq!(stay.link().slot(), slot);
                             assert!(matches!(
                                 Sight::lodged(&mut table, slot),
@@ -579,14 +541,6 @@ fn two_indexes_stay_in_step() {
         }
         assert!(table.get(Name(99)).is_none());
     }
-}
-
-#[test]
-fn linked_planes_checked() {
-    let small = Cells::<[Option<linked::Link>; 4]>::new();
-    assert!(linked::Table::with(Slots::<Node>::new(4), small, []).is_err());
-    let wide = Cells::<[Option<linked::Link>; 8]>::new();
-    assert!(linked::Table::with(Slots::<Node>::new(4), wide, []).is_ok());
 }
 
 #[test]
@@ -729,12 +683,7 @@ fn ring_matches_model() {
 #[test]
 fn unlink_link_keep_seats() {
     region::Seed::scope(&mut (), |seed, _| {
-        let mut table = linked::Table::with(
-            Slots::<Node>::new(6),
-            Cells::<[Option<linked::Link>; 16]>::new(),
-            [Cells::new()],
-        )
-        .expect("planes exceed the pool");
+        let mut table = Nodes::try_new(Plan::fixed::<6>()).expect("room");
         for (name, tag) in [(10, 13), (7, 16)] {
             let Ok(Entry::Vacant(place)) = table.entry(Name(name)) else {
                 unreachable!("vacant")
@@ -755,9 +704,7 @@ fn unlink_link_keep_seats() {
             .expect("relisted row")
             .seat(NonZero::<u32>::MIN)
             .expect("second seat");
-        assert_eq!(table.seats(&seat), 1);
         assert_eq!(table.leave(first).map(|node| node.name), Some(10));
-        assert_eq!(table.seats(&seat), 1);
         let mut row = table.occupied(Name(7)).expect("shifted row");
         assert_eq!((row.slot(), row.get().tag), (slot, 16));
         assert!(row.seat(NonZero::<u32>::MIN).is_none());

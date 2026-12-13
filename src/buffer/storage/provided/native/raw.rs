@@ -93,6 +93,16 @@ impl<C: Context> provided::raw::Arena<(), C, Ring> {
         let resident = self.context().resident();
         self.prepare(accounts, resident)
     }
+
+    /// # Safety
+    /// Native completion ended every projection, account and root borrow from enter.
+    /// Reclaim once before reentry or release, with the original paying budgets live.
+    pub unsafe fn refund_ended(&mut self) {
+        for slot in self.entries.as_mut_slice() {
+            // SAFETY: enter initialized every entry; the terminal ended all issued access.
+            unsafe { slot.assume_init_ref().entry.refund_live() };
+        }
+    }
 }
 
 impl<'d, C> provided::raw::Root<'d, (), C, Ring> {
@@ -139,10 +149,6 @@ impl<C: Context, N> Pending<'_, C, N> {
 }
 
 impl<'d, C: Context> Pending<'d, C, u32> {
-    pub fn truncate(&mut self, len: u32) {
-        self.count = self.count.min(len);
-    }
-
     pub fn publish(self) -> Result<Value<provided::Loan<'d, ()>>, (Self, view::LengthError)> {
         let len = self.count as usize;
         let slot = self.slot;

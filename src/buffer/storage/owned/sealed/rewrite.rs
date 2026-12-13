@@ -28,10 +28,6 @@ impl<'a> Rewrite<'a> {
         })
     }
 
-    pub fn prefix(&mut self) -> &mut [u8] {
-        self.owner.as_mut()
-    }
-
     fn try_start(&self, n: usize) -> Result<u32, consume::Error> {
         consume::Error::check(n, self.back as usize)?;
         Ok(self.back - n as u32)

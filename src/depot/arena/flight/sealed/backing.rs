@@ -4,7 +4,7 @@ use crate::{
     base::{cell::region, num::bounded},
     depot::arena::{
         flight::sealed::{
-            ATTACHED, BOUND, Brand, Entry, Live, Slots, Wire,
+            ATTACHED, BOUND, Entry, Live, Slots, Wire,
             entry::Vacant,
             handles::{Complete, Issuer, Reserved, Stopped, Ticket},
             store::{Cell, Group},
@@ -27,18 +27,6 @@ pub struct Place<'s, 'd, P, T: Copy, const I: u32, const G: u32, B: 'd, J> {
 pub struct Staged<'s, 'q, 'd, P, T: Copy, const I: u32, const G: u32, B: 'd, J> {
     filled: slot::Occupied<'s, B, J>,
     reserved: Reserved<'q, 'd, P, T, I, G>,
-}
-
-#[repr(transparent)]
-pub struct Key<'d, P, T: Copy, const I: u32, const G: u32> {
-    wire: Wire<T, I, G>,
-    owner: Brand<'d, P, T>,
-}
-
-impl<P, T: Copy, const I: u32, const G: u32> Key<'_, P, T, I, G> {
-    pub fn wire(&self) -> Wire<T, I, G> {
-        self.wire
-    }
 }
 
 type Grant<'s, 'd, P, T, const I: u32, const G: u32, B, J> =
@@ -173,13 +161,6 @@ impl<'s, 'd, P, T: Copy, const I: u32, const G: u32, B: 'd, J> Place<'s, 'd, P, 
 impl<'d, P, T: Copy, const I: u32, const G: u32, B: 'd, J> Staged<'_, '_, 'd, P, T, I, G, B, J> {
     pub fn wire(&self) -> Wire<T, I, G> {
         self.reserved.wire()
-    }
-
-    pub fn key(&self) -> Key<'d, P, T, I, G> {
-        Key {
-            wire: self.wire(),
-            owner: PhantomData,
-        }
     }
 
     pub fn backing(&mut self) -> &mut B {

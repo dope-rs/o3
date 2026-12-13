@@ -8,7 +8,7 @@ use crate::{
     depot::map::{
         Entry, Plan,
         keyed::{
-            Cell, Fixed, HasSlot, Key, Probe, Rows, Store, Uneven,
+            Cell, Fixed, HasSlot, Key, Probe, Rows, Store,
             inline::{Gap, Occupied, Vacant},
         },
     },
@@ -123,29 +123,11 @@ impl<C, const N: usize> Default for Cells<[Option<C>; N]> {
 }
 
 impl<S> Cells<S> {
-    pub fn over<C>(rows: S) -> Result<Self, Uneven>
-    where
-        S: Store<Option<C>>,
-    {
-        let cells = rows.as_ref();
-        if !cells.len().is_power_of_two() || cells.iter().any(Option::is_some) {
-            return Err(Uneven);
-        }
-        Ok(Self { rows })
-    }
-
     pub fn count<C>(&self) -> usize
     where
         S: Rows<Option<C>>,
     {
         self.rows.count()
-    }
-
-    pub(in crate::depot::map::keyed) fn values<'a, C: 'a>(&'a self) -> impl Iterator<Item = &'a C>
-    where
-        S: Rows<Option<C>>,
-    {
-        self.rows.as_ref().iter().flatten()
     }
 
     pub fn clear<C>(&mut self)

@@ -23,16 +23,6 @@ impl Cycle {
         self.0.is_empty()
     }
 
-    /// # Safety
-    /// `index` is the live head of this reciprocal ring in `hooks`.
-    pub unsafe fn advance<const PLANE: usize>(
-        &self,
-        hooks: &(impl depot::raw::Hooks<PLANE> + ?Sized),
-        index: links::Index,
-    ) -> links::Index {
-        Self::next(Ring::<_, true, PLANE>(self, hooks, index))
-    }
-
     pub(in crate::depot::queue) fn next<const PLANE: usize>(
         Ring(cycle, hooks, index): Ring<'_, impl depot::raw::Hooks<PLANE> + ?Sized, true, PLANE>,
     ) -> links::Index {

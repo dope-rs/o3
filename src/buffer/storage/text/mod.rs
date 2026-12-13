@@ -6,9 +6,9 @@ pub mod tagged;
 
 pub use sealed::{
     ascii::{Ascii, Byte},
+    cstrings::{InlineNul, Prefixes},
     fields::{Fields, Fold},
     join::{Join, JoinError},
-    nul::{InlineNul, Prefixes},
     parts::{Clean, Parts, Suffix, Terminated},
     prefix::Prefix,
     split::{Split, SplitError},

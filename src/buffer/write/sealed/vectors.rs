@@ -45,19 +45,6 @@ impl<'a> Append<'a> {
         Self { out, start }
     }
 
-    pub fn try_fill(&mut self, len: usize, byte: u8) -> Result<(), alloc::Error> {
-        alloc::Global.try_reserve(self.out, len)?;
-        // SAFETY: the exclusive reservation covers all len bytes before publication.
-        unsafe {
-            self.out
-                .spare_capacity_mut()
-                .as_mut_ptr()
-                .write_bytes(byte, len)
-        };
-        Filled(self.out, len).publish();
-        Ok(())
-    }
-
     pub fn into_mut(self) -> &'a mut [u8] {
         // SAFETY: exclusive ownership retains the saved initialized prefix for this loan.
         unsafe { self.out.get_unchecked_mut(self.start..) }

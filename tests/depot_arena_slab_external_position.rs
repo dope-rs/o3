@@ -40,7 +40,7 @@ fn retained_position() {
         physical: bounded::raw::NonZeroU32::exact::<4>(),
         thread: ThreadBound::NEW,
     };
-    let mut heap = keyed::raw::Table::<_, u32>::try_new(cap).expect("heap");
+    let mut heap = keyed::Table::<_, u32>::try_new(cap).expect("heap");
     let Ok(map::Entry::Vacant(row)) = heap.try_entry(index) else {
         unreachable!("initial")
     };

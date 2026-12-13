@@ -10,10 +10,6 @@ impl<'a, P: Park, S: Store<Option<Link>>, const M: usize> Stay<'a, P, S, M>
 where
     P::Record: Cell + Homes<M>,
 {
-    pub fn hash(&self) -> u64 {
-        u64::from(self.0.hash)
-    }
-
     pub fn get(&self) -> &P::Record {
         self.0.pool.live(Live::new(self.0.slot))
     }

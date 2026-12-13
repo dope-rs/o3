@@ -193,13 +193,17 @@ fn drops_live_payloads() {
     let counts = [const { Cell::new(Some(0)) }; 3];
     let pool = Arena::<_, Tag>::try_new(3).expect("three slots");
     let mut head = head::List::new();
+    let mut reserve = pool.try_reserve(Count::new(3)).expect("three slots");
     for (index, count) in counts.iter().enumerate() {
-        let node = pool.vacant().expect("room").insert((index, Counted(count)));
         unsafe {
             let mut cursor = Arena::cursor(Proof::same(&pool, &mut head));
-            Cursor::insert(Proof::same(&mut cursor, node));
+            Cursor::insert_from(
+                Proof::same(&mut cursor, Proof::available(&mut reserve)),
+                (index, Counted(count)),
+            );
         }
     }
+    drop(reserve);
     assert_eq!(pool.available(), 0);
     let nodes = Arena::iter(unsafe { Proof::same(&pool, &head) });
     assert!(nodes.map(|node| node.0).eq([2, 1, 0]));

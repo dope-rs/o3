@@ -90,10 +90,6 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
         Detached(Lease::open(sealed::unlink(self), ()))
     }
 
-    pub fn remove(self) -> V {
-        self.unlink().remove()
-    }
-
     pub fn take(mut self) -> (V, Vacancy<'a, V, LANES>) {
         let lane = self.lane;
         let ((value, links), slot) = sealed::linked(&mut self).take(lane);
@@ -125,18 +121,9 @@ impl<V, const LANES: usize> ops::Deref for Detached<'_, V, LANES> {
 }
 
 impl<V, const LANES: usize> Detached<'_, V, LANES> {
-    pub fn get_mut(&mut self) -> &mut V {
-        &mut self.0.parts_mut().0.as_mut().0
-    }
-
     pub fn remove(self) -> V {
         let ((value, _), _) = self.0.into_parts().0.into_spare();
         value
-    }
-
-    /// Releases the slot without running the payload's destructor.
-    pub fn forget(self) {
-        self.0.into_parts().0.forget();
     }
 }
 

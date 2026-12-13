@@ -75,10 +75,6 @@ impl<P: Allot, X> Allot for Sided<P, X> {
 }
 
 impl<P: Park, X> Park for Sided<P, X> {
-    fn mark(&self, slot: Live<Self>) -> Option<P::Mark> {
-        self.pool.mark(Live::new(slot.slot()))
-    }
-
     fn park(&mut self, slot: Live<Self>, mark: P::Mark) {
         self.pool.park(Live::new(slot.slot()), mark);
     }

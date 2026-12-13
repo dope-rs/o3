@@ -12,13 +12,6 @@ pub struct Link<K: crate::depot::raw::Address, P = ()> {
     invariant: keyed::Domain<K, P>,
 }
 
-impl<K: crate::depot::raw::Address, P> Link<K, P> {
-    /// Reports whether this link is attached to its one eligible queue.
-    pub fn is_linked(&self, key: K) -> bool {
-        self.raw.is_linked(key.index())
-    }
-}
-
 impl<K: crate::depot::raw::Address, P> From<links::Index> for Link<K, P> {
     fn from(index: links::Index) -> Self {
         Self {

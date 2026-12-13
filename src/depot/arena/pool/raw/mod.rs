@@ -140,15 +140,6 @@ impl<T> Detached<T> {
     pub(super) unsafe fn from_ptr(value: ptr::NonNull<T>) -> Self {
         Self(value.cast())
     }
-
-    /// # Safety
-    /// Keep the original store live through 'a and end all conflicting loans before attachment.
-    pub unsafe fn attach<'a>(self) -> Unique<'a, T>
-    where
-        T: 'a,
-    {
-        unsafe { Unique::from_entry(mem::ManuallyDrop::new(self).0) }
-    }
 }
 
 impl<T> Drop for Detached<T> {

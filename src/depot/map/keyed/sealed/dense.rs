@@ -22,16 +22,6 @@ impl<T> Dense<T> {
         unsafe { slice::from_raw_parts(self.rows.as_ptr().cast(), *self.rows.state() as usize) }
     }
 
-    pub(in crate::depot::map::keyed) fn clear(&mut self) {
-        Self::release::<true>(&mut self.rows);
-    }
-
-    fn release<const REUSE: bool>(rows: &mut Rows<T>) {
-        let (len, data) = rows.parts_mut();
-        let end = if REUSE { mem::take(len) } else { *len };
-        unsafe { data.get_unchecked_mut(..end as usize).assume_init_drop() };
-    }
-
     fn close(&mut self, slot: Live<Self>) -> Option<NonZero<u32>> {
         let at = (slot.slot().get() - 1) as usize;
         let len = *self.rows.state();
@@ -53,7 +43,8 @@ impl<T> Planned for Dense<T> {
 
 impl<T> Drop for Dense<T> {
     fn drop(&mut self) {
-        Self::release::<false>(&mut self.rows);
+        let (len, data) = self.rows.parts_mut();
+        unsafe { data.get_unchecked_mut(..*len as usize).assume_init_drop() };
     }
 }
 

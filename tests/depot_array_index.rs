@@ -1,4 +1,4 @@
-use std::{array::from_fn, convert::identity, mem, num, pin::Pin};
+use std::{mem, num};
 
 use o3::depot::{
     Bounds,
@@ -8,14 +8,12 @@ use o3::depot::{
 #[test]
 fn retains_wide_positions() {
     let indices = array::Vacancy::<256>::build(|slot| array::Index::from(&slot));
-    let mut values = from_fn(identity);
     for (offset, index) in indices.into_iter().enumerate() {
         assert_eq!(array::Index::try_from(offset), Ok(index));
         let encoded = num::NonZero::<u16>::from(index);
         assert_eq!(usize::from(encoded.get()), offset + 1);
         let slot = array::Vacancy::from(index);
         assert_eq!(slot.index(), offset);
-        assert_eq!(*slot.pin_mut(Pin::new(&mut values)), offset);
     }
     let last = array::Index::from(&array::Vacancy::<65535>::at::<65534>());
     assert_eq!(array::Vacancy::from(last).commit().get(), 65535);

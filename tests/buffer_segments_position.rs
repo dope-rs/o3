@@ -11,7 +11,7 @@ use o3::{
         segments::scatter::lanes::{Lanes, Member},
         storage,
     },
-    depot::{self, array, queue::pool},
+    depot::{self, queue::pool},
 };
 
 #[test]
@@ -22,19 +22,15 @@ fn retains_anchor() {
     let data = runs.try_take(0..8).expect("partition").expect("nonempty");
     let mut lanes = Lanes::try_new(pool::Plan::new(4, 1).expect("plan")).expect("lanes");
     let mut lane = lanes.try_bind_mut(0).expect("lane");
-    let members = array::Vec::from([
+    for member in [
         Member::Owned(Vec::new()),
         Member::Retained(data),
         Member::Copied(Vec::new()),
         Member::Owned(b"ij".to_vec()),
-    ]);
-    lane.try_extend(&mut members.into_iter()).expect("full");
-    let mut extra = array::Vec::from([Member::Owned(b"kl".to_vec())]).into_iter();
-    let error = lane.try_extend(&mut extra).err().expect("no room");
-    assert_eq!(
-        (error.requested.get(), error.available, extra.len()),
-        (1, 0, 1)
-    );
+    ] {
+        lane.vacant().expect("slot").append(member);
+    }
+    assert!(lane.vacant().is_none());
 
     let whole = b"abcdefghij";
     for offset in (0..whole.len() as u64).chain([u64::MAX, 10, 11, 3, 8]) {
@@ -66,7 +62,9 @@ fn retains_anchor() {
         lane.retire::<0>(0, one),
         Some(Ok(ControlFlow::Break((_, 1))))
     ));
-    lane.try_extend(&mut extra).expect("recycled head");
+    lane.vacant()
+        .expect("recycled head")
+        .append(Member::Owned(b"kl".to_vec()));
     assert_eq!(
         lane.retire::<0>(9, one).expect("head").err(),
         Some(depot::Bounds {
@@ -99,7 +97,6 @@ fn retains_anchor() {
         unreachable!("collapse")
     };
     assert_eq!((trim.front, trim.resident, trim.segments), (1, 2, 1));
-    assert!(header.available() == header.capacity());
     let Some(Either::Left(cursor)) = lane.seek(1).expect("collapsed").next() else {
         unreachable!("last")
     };
@@ -111,8 +108,9 @@ fn retains_anchor() {
     assert!(lane.seek(3).is_some());
     while lane.pop_front().is_some() {}
     assert!(lane.seek(0).is_none());
-    lane.try_extend(&mut array::Vec::from([Member::Copied(b"xy".to_vec())]).into_iter())
-        .expect("reuse");
+    lane.vacant()
+        .expect("reuse")
+        .append(Member::Copied(b"xy".to_vec()));
     assert!(matches!(
         lane.seek(1).expect("new owner").next(),
         Some(Either::Right(b"y"))
@@ -171,7 +169,6 @@ fn releases_members() {
             (item.resident, item.segments)
         };
         assert_eq!(counts, (4, 2));
-        assert!(header.available() == header.capacity());
     }
     let bytes = b"cache".to_vec();
     let ptr = bytes.as_ptr();

@@ -4,7 +4,7 @@ use crate::{
         self,
         hold::Charge,
         resident,
-        segments::{assembly, ranges, scatter},
+        segments::{assembly, ranges},
         storage,
     },
     mem::{self, Rejected, slot},
@@ -13,7 +13,6 @@ use std::{
     convert::Infallible,
     mem::{ManuallyDrop, MaybeUninit, take},
     num::NonZero,
-    ops::ControlFlow,
     ptr,
 };
 
@@ -64,63 +63,6 @@ impl<'d, R: Copy> Data<'d, (), R> {
             }
         }
     }
-
-    /// # Safety
-    /// len is this unchanged Data's first-span length, or zero if empty.
-    /// Every target sum fits the original outstanding admission.
-    pub unsafe fn pop_front<const N: usize>(
-        source: &mut Option<Self>,
-        len: usize,
-        mut targets: [&mut Charge; N],
-    ) -> usize {
-        let Some(data) = source.as_mut() else {
-            return 0;
-        };
-        let len = unsafe { NonZero::new_unchecked(len) };
-        let resident = match &mut data.state {
-            super::State::Contiguous { owner, .. } => {
-                let resident = buffer::Residency::resident(owner);
-                *source = None;
-                resident
-            }
-            super::State::Ranges { owner, .. } => {
-                if super::Front(owner, len).pop().is_continue() {
-                    if N != 0 && buffer::Residency::resident(owner) != 0 {
-                        for target in targets {
-                            super::add_charge(target, len.get(), 0, 0);
-                        }
-                    }
-                    return 0;
-                }
-                let resident = buffer::Residency::resident(owner);
-                *source = None;
-                resident
-            }
-            super::State::Plain(held) => {
-                let (next, resident) = unsafe { held.front().pop(len) };
-                if let ControlFlow::Break(tail) = next {
-                    unsafe {
-                        super::Held::replace(ptr::read(&held.root), tail.map(Self::from), source)
-                    };
-                }
-                resident
-            }
-            super::State::Ranged(held, ranges) => {
-                let (next, resident) = unsafe { held.front().pop(len, &mut targets) };
-                if let ControlFlow::Break(tail) = next {
-                    let tail = tail.map(|part| super::into_inline(part, *ranges));
-                    unsafe { super::Held::replace(ptr::read(&held.root), tail, source) };
-                }
-                resident
-            }
-        };
-        if N != 0 && resident != 0 {
-            for target in targets {
-                super::add_charge(target, len.get(), resident, 1);
-            }
-        }
-        resident
-    }
 }
 
 impl<'d, R: Copy> From<super::Run<'d>> for Data<'d, (), R> {
@@ -143,18 +85,6 @@ impl<'d, I: Copy, R: Copy> Data<'d, I, R> {
                 super::State::Ranged(held, ranges) => super::State::Ranged(held, ranges),
             },
         }
-    }
-
-    /// # Safety
-    /// Position is fresh or rebased within this unchanged owner; surviving ranges stay valid.
-    /// Offset is below this owner's nonzero length.
-    pub unsafe fn resume<'a>(
-        &'a self,
-        position: &mut scatter::raw::Position,
-        offset: usize,
-    ) -> super::Cursor<'a, 'd, R> {
-        // SAFETY: the caller admits this offset and checkpoint for the same owner.
-        unsafe { super::Cursor::at::<true, I>(self, position, offset) }
     }
 
     /// # Safety
@@ -307,11 +237,11 @@ impl<'d, I: Copy, R: Copy> buffer::raw::Chunks for Data<'d, I, R> {
         Self: 'a;
 
     fn len(&self) -> usize {
-        Data::len(self).get()
+        self.len().get()
     }
 
     fn chunks(&self) -> Self::Cursor<'_> {
-        unsafe { super::Cursor::at::<false, I>(self, &mut scatter::raw::Position::new(), 0) }
+        super::Cursor::first(self)
     }
 }
 

@@ -97,18 +97,6 @@ impl<T, Tag, const MAX: u32, const PARTITIONS: usize> Store<T, Tag, MAX, PARTITI
         slab::raw::Slots::values(self)
     }
 
-    pub fn try_position(
-        &self,
-        key: key::Handle<Tag, MAX>,
-    ) -> slab::Lookup<
-        slab::raw::Position<'_, T, MAX, entries::Exclusive, PARTITIONS>,
-        Tag,
-        MAX,
-        entries::Exclusive,
-    > {
-        slab::raw::Position::try_key(&self.core, key)
-    }
-
     pub fn remove(&mut self, key: key::Handle<Tag, MAX>) -> Option<T> {
         let entry = slab::raw::Position::key(&self.core, key.parts())?;
         Some(entry.take().remove())

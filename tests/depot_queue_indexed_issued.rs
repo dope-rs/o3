@@ -3,7 +3,8 @@ use o3::depot::{array::Index, capacity, queue::indexed::fifo};
 #[test]
 fn reuses_after_detach() {
     let mut rows =
-        fifo::Issued::<u8, 2, 3>::try_new(capacity::Limit::<2>::fixed::<2>()).expect("rows");
+        fifo::Issued::<u8, 2, 3, 1>::try_grouped::<2, _>(capacity::Limit::<2>::fixed::<2>())
+            .expect("rows");
     let fresh = rows.front().expect("fresh");
     let slot = rows.reserve(fresh).expect("first");
     let first = slot.index();
@@ -42,8 +43,7 @@ fn reuses_after_detach() {
 #[test]
 fn replaces_one_member() {
     let slots = capacity::Limit::<65536>::fixed::<2>();
-    let mut rows =
-        fifo::Issued::<u8, 2, 3, fifo::Groups<9>>::try_grouped::<2, _>(slots).expect("rows");
+    let mut rows = fifo::Issued::<u8, 2, 3, 9>::try_grouped::<2, _>(slots).expect("rows");
     let local = Index::at::<0>();
     let alias = Index::at::<8>();
     let mut row = rows

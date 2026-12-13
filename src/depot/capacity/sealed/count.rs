@@ -71,14 +71,9 @@ impl Count {
     }
 
     pub fn try_nonzero(count: NonZero<usize>) -> Result<NonZero<u32>, Error> {
-        Self::try_narrow(count, Error::new(count.get()))
-    }
-
-    pub(in crate::depot) fn try_narrow<E>(
-        count: NonZero<usize>,
-        error: E,
-    ) -> Result<NonZero<u32>, E> {
-        NonZero::<u32>::try_from(count).ok().ok_or(error)
+        NonZero::<u32>::try_from(count)
+            .ok()
+            .ok_or(Error::new(count.get()))
     }
 }
 

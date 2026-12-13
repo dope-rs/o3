@@ -14,11 +14,10 @@ pub use sealed::{
         journal::{Append, Full, Journal, JournalPlan, Line, Lines},
         planes::{Halves, PlaneError, PlanePlan, PlaneView, Planes},
     },
-    compact::{Compact, Occupied, Vacant},
     dense::Dense,
     fixed::Fixed,
     ranks::{Hashed, Minimum, Node, Ranked},
-    rows::{Chain, Grip, Growth},
+    rows::{Grip, Growth},
     slab::Slab,
 };
 
@@ -80,9 +79,6 @@ pub trait Store<T>: Rows<T> + AsMut<[T]> {
         (count / 2) as u32
     }
 }
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Uneven;
 
 impl<T> Homes<0> for T {
     fn homes(&self) -> [u64; 0] {

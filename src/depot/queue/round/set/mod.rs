@@ -41,10 +41,6 @@ impl<T, Tag, const MAX: u32> Set<T, Tag, MAX> {
         self.values.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.values.len() == capacity::Count::EMPTY
-    }
-
     /// Borrows every resident, including values currently outside the schedule.
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.values.values()

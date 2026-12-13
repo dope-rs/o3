@@ -42,7 +42,6 @@ fn keeps_hot_allocation() {
             head.remove().discard();
         }
     });
-    assert!(owner.is_empty());
     let freed = Tracker::begin();
     drop(owner);
     freed.assert_freed(cold[0], cold[1]);
@@ -54,7 +53,6 @@ fn empty_never_allocates() {
         let mut owner = Tracker::fail_after(0, || set::Set::<u64>::try_new(capacity::Count::EMPTY))
             .expect("empty owner requests no memory");
         assert!(owner.turn().is_none());
-        assert!(owner.is_empty());
     });
 }
 
@@ -74,16 +72,16 @@ fn exhaustion_keeps_failure() {
 
 #[test]
 fn lanes_reject_before_init() {
-    type Queue = values::Values<Payload, 1>;
+    type Queue = values::Values<Payload, 1, 1>;
     Tracker::assert_idle(|| {
         for capacity in [0, 1, 257] {
-            let result = Tracker::fail_after(0, || Queue::try_new(capacity, NonZero::<usize>::MIN));
+            let result = Tracker::fail_after(0, || Queue::try_fixed(capacity));
             assert_eq!(result.err(), Some(alloc::Error::Exhausted));
         }
-        for (capacity, lanes) in [(usize::MAX, 1), (0, usize::MAX)] {
-            let result = Queue::try_new(capacity, NonZero::new(lanes).expect("lanes"));
-            assert_eq!(result.err(), Some(alloc::Error::Overflow));
-        }
+        assert_eq!(
+            Queue::try_fixed(usize::MAX).err(),
+            Some(alloc::Error::Overflow)
+        );
     });
 }
 

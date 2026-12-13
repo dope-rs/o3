@@ -6,7 +6,6 @@ use common::alloc::system::Tracker;
 use o3::alloc;
 use o3::base::num::raw::Word;
 use o3::depot::{
-    self,
     arena::slab::key::{Generation, Handle, Parts},
     capacity::{Count, Limit},
     heap::{self, keyed, raw},
@@ -41,7 +40,7 @@ fn preserves_split_storage() -> Result<(), heap::Error> {
         assert_eq!(unsafe { raw::View::new(&mut heap).remove(0) }.1, value);
     }
     assert!(heap.tail().iter().all(|position| *position == u32::MAX));
-    let lane = unsafe { heap.resident(index) };
+    let lane = &heap.values()[6];
     assert_eq!((ptr::from_ref(lane), *lane), (resident, 99));
     Ok(())
 }
@@ -110,7 +109,7 @@ fn restarts_full() -> Result<(), heap::Error<Limit<3>>> {
 
 #[test]
 fn reuses_sparse_lane() -> Result<(), heap::Error> {
-    let mut heap = keyed::raw::Table::try_lanes(Count::new(2))?;
+    let mut heap = keyed::Table::try_lanes(Count::new(2))?;
     let [low, high] = [0, 1].map(|i| Index::try_new(i).expect("index"));
     for (key, value) in [(high, 9), (low, 3)] {
         let Ok(Entry::Vacant(row)) = heap.try_entry(key) else {
@@ -134,7 +133,7 @@ fn reuses_sparse_lane() -> Result<(), heap::Error> {
 
 #[test]
 fn moves_priority() -> Result<(), heap::Error> {
-    let mut heap = keyed::raw::Table::<Index, _>::try_new(Count::new(3))?;
+    let mut heap = keyed::Table::<Index, _>::try_new(Count::new(3))?;
     let [later, due, old, gone] = [7, 2, 9, 8].map(Rc::new);
     for (key, priority) in Index::positions(0..3).zip([&later, &old, &gone]) {
         let Ok(Entry::Vacant(row)) = heap.try_entry(key) else {
@@ -170,14 +169,12 @@ fn retires_before_reuse() -> Result<(), heap::Error> {
     let old = Handle::<()>::from_parts(Parts::new(0, epoch));
     let other = Handle::from_parts(Parts::new(1, epoch));
     let next = Handle::from_parts(Parts::new(0, epoch.checked_add(1).expect("generation")));
-    let mut heap = keyed::raw::Table::repeat(Count::new(2), 0)?;
+    let mut heap = keyed::Table::repeat(Count::new(2), 0)?;
     for (key, rank) in [(old, 1), (other, 2), (next, 3)] {
         if key == next {
             heap.first_mut().expect("old minimum").row.remove();
         }
-        // SAFETY: both indices are in range and the old member was removed before reuse.
-        let slot = unsafe { depot::raw::Proof::physical(&mut heap, key) };
-        let Entry::Vacant(row) = (unsafe { keyed::raw::Table::entry(slot) }) else {
+        let Ok(Entry::Vacant(row)) = heap.try_entry(key) else {
             unreachable!("vacant")
         };
         *row.insert(rank).into_inner() = rank;

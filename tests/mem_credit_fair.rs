@@ -3,19 +3,6 @@ use std::{cell::Cell, fmt::Debug};
 use o3::mem::{self, credit::fair};
 
 #[test]
-fn splits_retained_request() {
-    let request = fair::Request::<usize, 3, 0, 3>::new([1, 2, 17]);
-    let (data, retained) = request.split::<1, 1, 2>();
-    let (values, bytes) = retained.split::<1, 2, 1>();
-    assert_eq!(data, fair::Request::new([1]));
-    assert_eq!(values, fair::Request::new([2]));
-    assert_eq!(
-        bytes.split::<1, 3, 0>(),
-        (fair::Request::new([17]), fair::Request::new([]))
-    );
-}
-
-#[test]
 fn retains_compact_amounts() {
     use o3::mem::{
         credit::fair::{Bytes, Counted, Data, Units, Value},
@@ -28,7 +15,7 @@ fn retains_compact_amounts() {
     let bytes = u32::MAX as usize;
     assert_eq!(value.get(), [1, 2, bytes]);
     assert_eq!(value.retained().get(), [0, 2, bytes]);
-    assert_eq!(Value::new(Bytes::ZERO).get(), [1, 1, 0]);
+    assert_eq!(Value::new(Bytes::new(0)).get(), [1, 1, 0]);
     assert_eq!(Value::saved([0, bytes]).get(), [0, 0, bytes]);
 
     let held = Cell::new([0; 3]);
@@ -154,11 +141,11 @@ fn rejects_late_axis() -> Result<(), fair::Cause<u32, 2>> {
 }
 
 #[test]
-fn limits_request_axes() -> Result<(), fair::Cause<u32, 3>> {
+fn limits_request_axes() {
     use mem::raw::Amount;
 
     let [_, _, axis] = fair::Axis::ALL;
-    let (suffix, empty) = fair::Request::<u32, 3, 1, 2>::new([2, 17]).split::<2, 3, 0>();
+    let suffix = fair::Value::saved([2, 17]);
     let held = Cell::new([7, 1, 2]);
     let shared = Cell::new([5, 1, 15]);
     let reserve = [0, 2, 3];
@@ -172,8 +159,5 @@ fn limits_request_axes() -> Result<(), fair::Cause<u32, 3>> {
             available: 15,
         })
     );
-    assert_eq!(empty.demand(&held, &reserve), [0; 3]);
-    empty.try_acquire::<true>(&held, &shared, &reserve)?;
     assert_eq!((held.get(), shared.get()), ([7, 1, 2], [5, 1, 15]));
-    Ok(())
 }
