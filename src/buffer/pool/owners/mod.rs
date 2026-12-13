@@ -14,6 +14,7 @@ mod header;
 mod known;
 
 pub mod raw;
+pub mod records;
 mod sealed;
 
 /// One counted pool-slot edge retaining its original root mode.
