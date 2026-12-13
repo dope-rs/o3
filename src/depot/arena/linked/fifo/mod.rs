@@ -51,12 +51,12 @@ const _: [(); mem::size_of::<Fifo>()] = [(); 3 * mem::size_of::<u32>()];
 pub enum Detach {}
 
 /// The live slot is detached from the stable destination in the same store.
-/// At the front it links to the prior head. At the back it has no successor.
+/// It has no successor.
 /// A supplied previous endpoint remains exact and linked through publication.
 #[derive(Debug)]
-pub enum Insert<const FRONT: bool> {}
+pub enum Insert {}
 
-type Insertion<O, I, const FRONT: bool> = depot::raw::Proof<(O, I, Option<I>), Insert<FRONT>>;
+type Insertion<O, I> = depot::raw::Proof<(O, I, Option<I>), Insert>;
 
 /// The exact endpoints delimit a stable nonempty source disjoint from the destination.
 /// Its ownership transfers to that destination in the same store.
@@ -65,5 +65,5 @@ type Insertion<O, I, const FRONT: bool> = depot::raw::Proof<(O, I, Option<I>), I
 pub enum Join {}
 
 impl depot::raw::Sealed for Detach {}
-impl<const FRONT: bool> depot::raw::Sealed for Insert<FRONT> {}
+impl depot::raw::Sealed for Insert {}
 impl depot::raw::Sealed for Join {}

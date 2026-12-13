@@ -27,9 +27,9 @@ const fn pack<S, P: depot::Predicate>(value: S) -> Proof<S, P> {
     }
 }
 
-impl<O, I: Copy + Eq, const FRONT: bool> Proof<(O, I, Option<I>), fifo::Insert<FRONT>> {
+impl<O, I> Proof<(O, I, Option<I>), fifo::Insert> {
     /// # Safety
-    /// Retain the exact prior ends and a detached item in their store, linked to the old head if FRONT or terminated otherwise.
+    /// Retain the exact prior ends and a detached, terminated item in their store.
     pub const unsafe fn insert(ends: O, item: I, previous: Option<I>) -> Self {
         pack((ends, item, previous))
     }
@@ -129,7 +129,7 @@ impl<S, D> Proof<(S, D), linked::Same> {
     }
 }
 
-impl<S, D> Proof<(S, D), fifo::Insert<false>> {
+impl<S, D> Proof<(S, D), fifo::Insert> {
     /// # Safety
     /// Transfer the sole drop right on a detached, terminated singleton to stable exclusive ends in the same store.
     pub const unsafe fn append(source: S, dest: D) -> Self {

@@ -72,7 +72,7 @@ impl<T, H: linked::Source<T>, Tag> Live<T, H, Tag> {
     pub fn append_ends(
         proof: depot::raw::Proof<
             (Self, &mut ends::Exclusive<linked::raw::Index<Tag>>),
-            fifo::Insert<false>,
+            fifo::Insert,
         >,
     ) {
         let (node, ends) = proof.into_inner();
@@ -165,7 +165,7 @@ impl<'a, T, Tag> Live<T, &'a linked::raw::Store<T>, Tag> {
     }
 
     /// Publishes the initialized claim into the FIFO proved to retain its exact store.
-    pub fn push_back(proof: depot::raw::Proof<(Self, &mut fifo::Fifo<Tag>), fifo::Insert<false>>) {
+    pub fn push_back(proof: depot::raw::Proof<(Self, &mut fifo::Fifo<Tag>), fifo::Insert>) {
         let (claim, state) = proof.into_inner();
         let (store, index) = unsafe { claim.0.into_parts() };
         let owner = linked::raw::Bound::<_, _, true> { store, state };
