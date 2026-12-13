@@ -1,7 +1,7 @@
 use crate::buffer::hold::Overflow;
 
 /// Logical ranges, resident admission bytes, and disposable runtime owners.
-/// Split owners may each charge their complete backing: `resident_bytes` is an
+/// Split owners may each charge their complete backing: `resident` is an
 /// admission charge, not a unique-allocation count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Charge {

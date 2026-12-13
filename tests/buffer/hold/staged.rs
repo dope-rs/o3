@@ -2,7 +2,6 @@ use std::{cell::UnsafeCell, mem::MaybeUninit, num::NonZero};
 
 use crate::common::buffer::provided::{Error, Native};
 use o3::{
-    base::cell::region,
     buffer::{
         self, View,
         hold::{
@@ -15,6 +14,7 @@ use o3::{
         storage::{
             Shared,
             provided::{
+                Arenas as _, Roots,
                 native::raw::Ring,
                 raw::{Arena, Paid},
             },
@@ -34,10 +34,8 @@ fn staged_heads() -> Result<(), Error> {
             UnsafeCell::new(*b"more"),
         ]));
     let mut domain = resident::Domain::new();
-    let mut state = (&mut arena, &mut domain);
-    let result = region::Seed::scope(&mut state, |seed, (arena, domain)| {
+    (&mut arena, 2).scope(&mut domain, |seed, Roots(root), domain| {
         let budget = domain.try_budget(8, seed).map_err(Error::Budget)?;
-        let root = unsafe { arena.enter(2) };
         let pending = unsafe { root.select(0, 4) }.map_err(Error::NativeIndex)?;
         let loan = pending
             .publish()
@@ -94,7 +92,5 @@ fn staged_heads() -> Result<(), Error> {
         assert_eq!(budget.resident(), 0);
         assert_eq!(root.pop_returned().map(|pending| pending.bid()), Some(0));
         Ok(())
-    });
-    unsafe { arena.refund_ended() };
-    result
+    })
 }
