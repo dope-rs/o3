@@ -5,7 +5,7 @@ use crate::{
     depot::map::keyed::{
         Cell, Cells, Homes, Store,
         linked::{Link, Seat, Table, link::Rows},
-        pool::{Handled, Live, Pool, Steady},
+        pool::{Handled, Live, Park, Pool, Steady},
         sealed::cells::Spot,
     },
 };
@@ -88,6 +88,15 @@ where
     pub fn discard(self) {
         let (pool, rows, slot) = self.lift();
         rows.shed(pool, slot);
+    }
+
+    pub fn unlink(self, mark: P::Mark) -> &'a mut P::Record
+    where
+        P: Park,
+    {
+        let (pool, _, slot) = self.lift();
+        pool.park(Live::new(slot), mark);
+        pool.live_mut(Live::new(slot))
     }
 }
 
