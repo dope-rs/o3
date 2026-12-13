@@ -8,9 +8,10 @@ use o3::{
             ring,
             spool::{Spool, Tie, sparse},
         },
+        ledger,
     },
 };
-use std::{cell::Cell, num::NonZero};
+use std::{cell::Cell, marker::PhantomData, num::NonZero};
 
 #[derive(Clone, Copy)]
 pub struct Id(pub u64);
@@ -155,6 +156,16 @@ impl<T> Park for Slots<T> {
 }
 
 impl<T, M: Copy> Steady for Slots<T, M> {}
+
+#[derive(Clone, Copy)]
+pub struct Map<M>(PhantomData<M>);
+
+impl<M: ledger::Mode> ledger::Format for Map<M> {
+    type Header = ();
+    type Mode = M;
+    const CHARGE: u32 = 32;
+    const BITS: u32 = 27;
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Odd(pub NonZero<u32>);
