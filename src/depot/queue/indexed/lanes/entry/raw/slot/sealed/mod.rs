@@ -2,17 +2,13 @@ use std::{cell::Cell, ptr};
 
 use crate::{
     depot::{
-        self,
         array::Index,
         map::keyed::exact::{
             self,
             phase::{Occupied, Vacant},
         },
         queue::{
-            indexed::{
-                Live,
-                lanes::{self, entry, sealed::tables},
-            },
+            indexed::lanes::{entry, sealed::tables},
             links,
         },
     },
@@ -39,19 +35,6 @@ fn unlink<'s, K: exact::Index, V, const N: usize>(
     Some(current)
 }
 
-impl<'a, K: exact::Index, V, const N: usize, S>
-    From<Live<&'a mut lanes::Table<K, V, N, S>, links::Index>> for Slot<'a, K, V, N, Occupied>
-{
-    fn from(source: Live<&'a mut lanes::Table<K, V, N, S>, links::Index>) -> Self {
-        let (root, index) = source.into_inner();
-        Self {
-            seat: exact::Table::adopt(unsafe {
-                depot::raw::Proof::initialized((&mut root.values, index.get()))
-            }),
-        }
-    }
-}
-
 impl<'a, K: exact::Index, V, const N: usize> Slot<'a, K, V, N, Occupied> {
     pub fn get(&self) -> &V {
         &self.seat.get().value
@@ -70,7 +53,7 @@ impl<'a, K: exact::Index, V, const N: usize> Slot<'a, K, V, N, Occupied> {
     }
 
     pub fn move_to_back(&mut self, target: Index<N>) {
-        let index = self.seat.position();
+        let index = links::Index::from(&*self);
         let root = self.seat.root();
         let hooks = root.rows();
         let heads = &root.head().0;
@@ -126,6 +109,14 @@ impl<'a, K: exact::Index, V, const N: usize> Slot<'a, K, V, N, Vacant> {
             self.as_mut_ptr().write(value);
             self.assume_init()
         }
+    }
+}
+
+impl<K: exact::Index, V, const N: usize, P: entry::raw::Phase> From<&Slot<'_, K, V, N, P>>
+    for links::Index
+{
+    fn from(slot: &Slot<'_, K, V, N, P>) -> Self {
+        slot.seat.position()
     }
 }
 

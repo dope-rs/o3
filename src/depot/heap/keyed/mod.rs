@@ -2,7 +2,14 @@ use std::{mem::MaybeUninit, ptr::NonNull};
 
 use crate::{
     alloc,
-    depot::{self, capacity::Count, heap, map::Entry},
+    depot::{
+        self,
+        capacity::{Count, Physical},
+        heap,
+        index::Vacant,
+        map::Entry,
+        queue::links::Index,
+    },
 };
 
 mod sealed;
@@ -151,6 +158,25 @@ impl<K: depot::raw::Address, P: Ord, R, X, C: alloc::raw::Extent, const D: bool,
 
     pub fn is_empty(&self) -> bool {
         self.block.state == 0
+    }
+}
+
+impl<P: Ord, R, X> Table<Index, P, R, X> {
+    pub fn entry(
+        proof: depot::raw::Proof<(&mut Self, Index), Physical>,
+    ) -> Selection<'_, Index, P, R, X, Count, true, false> {
+        let (table, key) = proof.into_inner();
+        match sealed::position(table, key) {
+            u32::MAX => Entry::Vacant(table.row(key, ())),
+            index => Entry::Occupied(table.row(key, index)),
+        }
+    }
+
+    pub fn vacant(
+        proof: depot::raw::Proof<(&mut Self, Index), Vacant<Physical>>,
+    ) -> Row<'_, Index, P, R, X, ()> {
+        let (table, key) = proof.into_inner();
+        table.row(key, ())
     }
 }
 

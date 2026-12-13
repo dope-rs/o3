@@ -42,10 +42,6 @@ where
             tag: marker::PhantomData,
         })
     }
-
-    pub fn is_full(&self) -> bool {
-        self.core.is_full()
-    }
 }
 
 impl<T, Tag, const MAX: u32, const PARTITIONS: usize, const N: usize> Default

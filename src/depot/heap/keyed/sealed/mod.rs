@@ -2,11 +2,23 @@ use std::{mem::MaybeUninit, ptr::NonNull};
 
 use crate::{
     alloc,
-    depot::{self, capacity::Count, heap, heap::keyed::Storage},
+    depot::{
+        self,
+        capacity::Count,
+        heap::{
+            self,
+            keyed::{Storage, Table},
+        },
+        queue::links::Index,
+    },
 };
 
 pub(super) mod fair;
 pub(super) mod queues;
+
+pub(super) fn position<P, R, X>(table: &Table<Index, P, R, X>, key: Index) -> u32 {
+    unsafe { table.block.position(key) }
+}
 
 pub(super) fn first<K: depot::raw::Address, P, R, X, C: alloc::raw::Extent, const D: bool>(
     block: &Storage<K, P, R, X, C, D>,
