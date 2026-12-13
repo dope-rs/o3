@@ -8,7 +8,6 @@ use crate::{
 
 pub(super) mod cursor;
 pub(super) mod draft;
-pub(super) mod front;
 pub(super) mod owners;
 pub(super) mod pairs;
 pub(super) mod places;

@@ -2,7 +2,6 @@ use crate::depot::arena::linked::row::sealed::{
     Cells, Index, Ready, Rows, Token,
     cursor::{Acks, Cursor, Position, Published},
     draft::Draft,
-    front::Front,
     pairs::{Charge, Pair},
     places::One,
 };
@@ -194,27 +193,6 @@ impl<'s, 'd, T, K: Copy, L: Copy, B: Book<'d, Ends>, C> Lane<'s, 'd, T, K, L, B,
             cells,
             links: Ends::default(),
             remaining: amount,
-        })
-    }
-}
-
-impl<'s, 'd, T, L: Copy, C> Lane<'s, 'd, T, (), L, credit::Accounts<Ends>, C> {
-    pub fn take_front<'t>(self, token: &'t mut Token<'d>) -> Option<Front<'s, 't, 'd, T, L>>
-    where
-        's: 't,
-    {
-        let account = self.account();
-        let head = account.state().0.front()?;
-        let rows = &self.slab.rows;
-        let index = head.get();
-        let node = rows.cell(Cells::from_token(token), index);
-        node.left = None;
-        let _ = ends::Front::advance(unsafe { depot::raw::Proof::detach(head, node.next) });
-        Some(Front {
-            rows,
-            account,
-            index,
-            node,
         })
     }
 }
