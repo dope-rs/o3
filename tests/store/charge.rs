@@ -45,11 +45,8 @@ fn native_returns() -> Result<(), Error> {
             UnsafeCell::new(*b"wxyz"),
         ]));
     let mut domain = resident::Domain::new();
-    let mut state = (&mut arena, &mut domain);
-    let result = region::Seed::scope(&mut state, |seed, (arena, domain)| {
+    (&mut arena, 2).scope(&mut domain, |seed, Roots(root), domain| {
         let budget = domain.try_budget(8, seed).map_err(Error::Budget)?;
-        // SAFETY: this test owns both cells and all native tokens in this generation.
-        let root = unsafe { arena.enter(2) };
         assert!(matches!(unsafe { root.select(2, 0) }, Err(error) if error.index == 2));
         {
             let pending = unsafe { root.select(0, 5) }.map_err(Error::NativeIndex)?;
@@ -97,10 +94,7 @@ fn native_returns() -> Result<(), Error> {
         }
         assert!(root.pop_returned().is_none());
         Ok(())
-    });
-    // SAFETY: the generative call ended every native token, loan and account.
-    unsafe { arena.refund_ended() };
-    result
+    })
 }
 
 #[test]
@@ -590,11 +584,8 @@ fn reuses_last_registration() {
             UnsafeCell::new(*b"held"),
             UnsafeCell::new(*b"live"),
         ]));
-    let mut state = (&mut arena, &mut domain);
-    region::Seed::scope(&mut state, |seed, (arena, domain)| {
+    (&mut arena, 1).scope(&mut domain, |seed, Roots(root), domain| {
         let budget = domain.try_budget(8, seed).expect("fresh budget");
-        // SAFETY: this generation retains both the arena and its paying domain.
-        let root = unsafe { arena.enter(1) };
         let [first, second] = [0, 1].map(|bid| {
             unsafe { root.select(bid, 4) }
                 .expect("native slot")
@@ -638,8 +629,6 @@ fn reuses_last_registration() {
         drop(held);
         assert_eq!(budget.resident(), 0);
     });
-    // SAFETY: all generation loans ended; this exact paying domain remains live.
-    unsafe { arena.refund_ended() };
 }
 
 #[test]

@@ -319,7 +319,7 @@ fn full_width() {
 
 #[test]
 fn terminal_scope() {
-    use provided::native::raw::Ring;
+    use provided::{Roots, native::raw::Ring};
     use std::cell::UnsafeCell;
 
     let mut arena = provided::raw::Arena::<(), _, Ring>::try_allocate(
@@ -330,14 +330,23 @@ fn terminal_scope() {
         UnsafeCell::new(*b"held"),
         UnsafeCell::new(*b"live"),
     ]));
+    let mut external = provided::raw::Arena::try_allocate(num::NonZero::<u32>::MIN)
+        .expect("external slot")
+        .initialize(());
     let mut domain = resident::Domain::new();
     for limit in [0, 1, 2] {
         let measured = Tracker::begin();
-        let mut state = (&mut arena, &mut domain);
-        let result = region::Seed::scope(&mut state, |seed, (arena, domain)| {
-            let budget = domain.try_budget(8, seed).expect("fresh budget");
-            // SAFETY: both native cells stay exclusive to this generation until refund.
-            let root = unsafe { arena.enter(limit) };
+        let mut arenas = ((&mut arena, limit), &mut external);
+        let result = arenas.scope(&mut domain, |seed, Roots((root, other)), domain| {
+            let budget = domain.try_budget(12, seed).expect("fresh budget");
+            let owner = other
+                .vacant()
+                .expect("external slot")
+                .try_insert(Inline(*b"held", ()), 4)
+                .expect("external value")
+                .bill::<provided::raw::Paid<()>>()
+                .into_shared();
+            mem::forget(owner.try_account(budget)?);
             for bid in 0..2 {
                 let pending = unsafe { root.select(bid, 4) }.expect("native slot");
                 let owner = pending
@@ -353,19 +362,17 @@ fn terminal_scope() {
             }
             Ok::<_, account::Cause>(budget.resident())
         });
-        // SAFETY: all generation loans ended; this exact paying domain remains live.
-        unsafe { arena.refund_ended() };
         measured.finish().assert_idle();
         let expected = match limit {
             0 | 1 => Err(account::Cause::Exhausted {
                 count: limit,
                 limit,
             }),
-            _ => Ok(8),
+            _ => Ok(12),
         };
         assert_eq!(result, expected);
         region::Seed::scope(&mut domain, |seed, domain| {
-            domain.try_budget(8, seed).expect("refunded");
+            domain.try_budget(12, seed).expect("refunded");
         });
     }
 }
