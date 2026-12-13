@@ -28,6 +28,43 @@ pub struct Full<'a, S: Staged>(&'a mut Prefix<S>);
 
 pub struct Node<'a, S, I = usize>(Vacant<'a, S>, I, usize);
 
+/// # Safety
+/// Each key selects a live aligned record in this array. Its first END bytes remain
+/// exclusively writable as raw storage without drop obligations for the entire loan.
+pub unsafe trait Records<const END: usize> {
+    type Record;
+    type Key;
+    fn record(&mut self, key: Self::Key) -> (ptr::NonNull<Self::Record>, usize);
+}
+
+pub struct Field<'a, R, const START: usize, const END: usize>(
+    ptr::NonNull<R>,
+    PhantomData<&'a mut R>,
+);
+
+impl<'a, R, const END: usize> Field<'a, R, 0, END> {
+    pub fn new<S: Records<END, Record = R>>(owner: &'a mut S, key: S::Key) -> Self {
+        const { assert!(END > 0 && END <= size_of::<R>()) };
+        let (base, index) = owner.record(key);
+        Self(unsafe { base.add(index) }, PhantomData)
+    }
+}
+
+impl<'a, R, const START: usize, const END: usize> Field<'a, R, START, END> {
+    pub fn split<const MID: usize>(self) -> (Field<'a, R, START, MID>, Field<'a, R, MID, END>) {
+        const { assert!(START < MID && MID < END) };
+        (Field(self.0, PhantomData), Field(self.0, PhantomData))
+    }
+
+    pub fn write<T: Copy>(self, value: T) {
+        const {
+            assert!(size_of::<T>() == END - START);
+            assert!(align_of::<R>() >= align_of::<T>() && START.is_multiple_of(align_of::<T>()));
+        }
+        unsafe { self.0.byte_add(START).cast::<T>().write(value) }
+    }
+}
+
 type Place<'a, S> = Node<'a, S, &'a mut usize>;
 
 impl<S: Staged> Default for Prefix<S> {

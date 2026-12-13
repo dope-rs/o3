@@ -1,4 +1,5 @@
 mod alloc;
+mod external;
 
 use std::{cell::Cell, collections::VecDeque};
 
