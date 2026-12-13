@@ -690,6 +690,15 @@ fn unlink_link_keep_seats() {
             };
             place.insert(tag);
         }
+        let first = table.occupied(Name(10)).expect("listed");
+        let id = first.slot();
+        first.unlink(5).tag = 19;
+        assert!(table.get(Name(10)).is_none());
+        let Some(Entry::Vacant((loose, 5))) = Sight::lodged(&mut table, id) else {
+            unreachable!("parked")
+        };
+        assert_eq!(loose.link().slot(), id);
+        assert_eq!(table.get(Tag(19)).map(|node| node.name), Some(10));
         let row = table.find(Name(7)).expect("listed");
         let slot = row.slot();
         assert_eq!(row.unlink(3).link().slot(), slot);
