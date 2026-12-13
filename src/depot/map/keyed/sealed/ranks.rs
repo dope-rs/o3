@@ -94,12 +94,6 @@ impl<K: Copy + Eq, P, V> Key<Node<K, P, V>> for Hashed<K> {
     type Rest = (P, V);
 
     fn make(self, (rank, value): (P, V)) -> Node<K, P, V> {
-        self.node(rank, value)
-    }
-}
-
-impl<K> Hashed<K> {
-    pub fn node<P, V>(self, rank: P, value: V) -> Node<K, P, V> {
         Node {
             home: self.hash as u32,
             rank,
@@ -193,24 +187,6 @@ impl<K, P: Ord, V> Ranked<K, P, V> {
         } else {
             Some(Listed::new(self.rung(0).get()))
         }
-    }
-
-    fn set(&mut self, slot: Live<Self>, rank: P) {
-        let slot = slot.slot();
-        let seat = self.seat(slot);
-        let spot = seat.spot.get();
-        let order = rank.cmp(&seat.node().rank);
-        let at = unsafe { heap::raw::Source::repair(self, spot, (&rank, slot), order) };
-        if at != spot {
-            self.put(at, slot);
-        }
-        self.seat_mut(slot).node_mut().rank = rank;
-    }
-
-    fn swap(&mut self, root: NonZero<u32>, record: Node<K, P, V>) -> Node<K, P, V> {
-        let at = unsafe { sink::<Self, Plan>(self, 0, (&record.rank, root)) };
-        self.put(at, root);
-        mem::replace(self.seat_mut(root).node_mut(), record)
     }
 
     fn pull(&mut self, gone: NonZero<u32>, spot: u32) -> Node<K, P, V> {
@@ -315,10 +291,6 @@ impl<K, P: Ord, V, S: Store<Option<Link>>> Table<Ranked<K, P, V>, S> {
 }
 
 impl<K, P: Ord, V, S: Store<Option<Link>>> Minimum<'_, K, P, V, S> {
-    pub fn slot(&self) -> NonZero<u32> {
-        self.held.slot()
-    }
-
     pub fn get(&self) -> &Node<K, P, V> {
         self.held.get()
     }
@@ -331,22 +303,29 @@ impl<K, P: Ord, V, S: Store<Option<Link>>> Minimum<'_, K, P, V, S> {
 
     pub fn replace(self, record: Node<K, P, V>) -> Node<K, P, V> {
         let root = self.held.slot();
-        self.held.owner.cut(Listed::new(root));
-        let old = self.held.owner.pool.swap(root, record);
-        Occupied::bind(self.held.owner, Live::new(root));
+        let owner = self.held.owner;
+        owner.cut(Listed::new(root));
+        let pool = &mut owner.pool;
+        // SAFETY: the held minimum owns the root hole and Plan bounds this heap.
+        let at = unsafe { sink::<_, Plan>(pool, 0, (&record.rank, root)) };
+        pool.put(at, root);
+        let old = mem::replace(pool.seat_mut(root).node_mut(), record);
+        Occupied::bind(owner, Live::new(root));
         old
     }
 }
 
 impl<K, P: Ord, V, S> Occupied<'_, Ranked<K, P, V>, S> {
     pub fn set(&mut self, rank: P) {
-        self.pool.set(Live::new(self.slot()), rank);
-    }
-}
-
-impl<K, P: Ord, V, S> Held<'_, Table<Ranked<K, P, V>, S>> {
-    pub fn set(&mut self, rank: P) {
-        self.owner.pool.set(Live::new(self.slot), rank);
+        let slot = self.slot();
+        let seat = self.pool.seat(slot);
+        let spot = seat.spot.get();
+        let order = rank.cmp(&seat.node().rank);
+        let at = unsafe { heap::raw::Source::repair(self.pool, spot, (&rank, slot), order) };
+        if at != spot {
+            self.pool.put(at, slot);
+        }
+        self.pool.seat_mut(slot).node_mut().rank = rank;
     }
 }
 

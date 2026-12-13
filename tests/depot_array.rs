@@ -51,40 +51,6 @@ fn length_overflow() {
 }
 
 #[test]
-fn pinned_prefix() {
-    use std::{marker::PhantomPinned, pin::pin};
-
-    use common::depot::arena::slab::external::Pinned;
-
-    let drops = [const { Cell::new(0) }; 4];
-    {
-        let mut items = pin!(drops.each_ref().map(Pinned::new));
-        for item in items.iter() {
-            item.address.set(ptr::from_ref(item));
-        }
-        let (first, second) = {
-            let mut prefix = Len::exact::<3>().pins(items.as_mut());
-            let first = prefix.next().expect("first");
-            let second = prefix.next().expect("second");
-            assert_eq!(prefix.len(), 1);
-            (first, second)
-        };
-        assert!(ptr::eq(first.as_ref().get_ref(), first.address.get()));
-        let address = second.address.get();
-        assert!(ptr::eq(second.as_ref().get_ref(), address));
-        let again = array::Vacancy::at::<1>().pin_mut(items.as_mut());
-        assert!(ptr::eq(again.as_ref().get_ref(), address));
-    }
-    assert_eq!(drops.map(Cell::into_inner), [1; 4]);
-
-    let items = pin!([PhantomPinned; 2]);
-    let mut pair = Len::MAX.pins(items);
-    let first = pair.next().expect("first");
-    let second = pair.next().expect("second");
-    assert!(ptr::eq(first.as_ref().get_ref(), second.as_ref().get_ref()));
-}
-
-#[test]
 fn copy_mutation_bounds() {
     let mut values = copy::Vec::<_, 4>::new();
     values.vacancy().expect("first position").insert(3);
@@ -239,7 +205,6 @@ fn default_is_empty() {
 #[test]
 fn len_proofs() {
     assert_eq!(Len::<4>::ZERO.get(), 0);
-    assert_eq!(Len::<4>::ONE.get(), 1);
     assert_eq!(Len::<4>::MAX.get(), 4);
     assert_eq!(Len::<4>::exact::<3>().get(), 3);
     let mut values = [0; 256];

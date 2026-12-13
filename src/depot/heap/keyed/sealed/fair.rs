@@ -22,7 +22,7 @@ pub enum FairError {
 pub struct Fair<T, B>(set::Set<T, B>);
 
 pub struct Priorities<P, B> {
-    table: keyed::raw::Table<links::Index, P>,
+    table: keyed::Table<links::Index, P>,
     brand: PhantomData<*mut B>,
 }
 
@@ -48,7 +48,7 @@ impl<'id, T, Path> Fair<T, region::Identity<'id, 0, Path>> {
         count: capacity::Count,
         _: region::Seed<'id, Path, N>,
     ) -> Result<Pair<T, P, region::Identity<'id, 0, Path>>, FairError> {
-        let table = keyed::raw::Table::try_new(count).map_err(FairError::Heap)?;
+        let table = keyed::Table::try_new(count).map_err(FairError::Heap)?;
         let records = set::Set::try_new(count).map_err(FairError::Allocation)?;
         Ok((
             Self(records),
@@ -63,10 +63,6 @@ impl<'id, T, Path> Fair<T, region::Identity<'id, 0, Path>> {
 impl<T, B> Fair<T, B> {
     pub fn len(&self) -> capacity::Count {
         self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &T> {

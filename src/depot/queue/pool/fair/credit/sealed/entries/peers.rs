@@ -18,7 +18,7 @@ use crate::{
 };
 use std::marker::PhantomData;
 
-type Selected<'q, 'd, A, Q, S> = Result<Option<(A, fair::raw::Permit<'q, 'd, Q, S>)>, Cause<usize>>;
+type Selected<'q, 'd, A, Q, S> = Result<Option<(A, fair::Permit<'q, 'd, Q, S>)>, Cause<usize>>;
 
 pub struct Peers<'d, P, Q, S = ()> {
     pub(super) queues: fair::Lanes<'d, Q, S>,
@@ -26,9 +26,9 @@ pub struct Peers<'d, P, Q, S = ()> {
 }
 
 impl<'d, P, Q, S> Peers<'d, P, Q, S> {
-    pub fn binding(&self, key: links::raw::Key<'d, P>) -> fair::raw::Binding<'_, 'd, Q, S> {
+    pub fn binding(&self, key: links::raw::Key<'d, P>) -> fair::Binding<'_, 'd, Q, S> {
         let source = unsafe { depot::raw::Proof::physical(&self.queues, key.index().get()) };
-        fair::raw::Binding::from_source(source)
+        fair::Binding::from_source(source)
     }
 }
 

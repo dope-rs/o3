@@ -6,18 +6,14 @@ use o3::depot::{arena::slab, arena::slab::raw::Anchored, capacity::Count};
 fn rollback_before_growth() {
     type Store = slab::Pinned<u8, (), 2, false, 2, slab::Lazy>;
     let mut store = pin!(Store::try_new(Count::new(2)).expect("two slots"));
-    let first = Anchored::vacant(store.as_mut()).expect("first reservation");
-    let index = first.index();
-    drop(first);
-
+    drop(Anchored::vacant(store.as_mut()).expect("first reservation"));
     let first = Anchored::vacant(store.as_mut()).expect("returned reservation");
-    assert_eq!(first.index(), index);
     let (key, value) = first.occupy(7);
     let key = key.parts();
-    let retained = ptr::from_ref(value.into_value().as_ref().get_ref());
+    let retained = ptr::from_ref(value.get());
+    drop(value);
     let second = Anchored::vacant(store.as_mut()).expect("second reservation");
-    assert_ne!(second.index(), index);
-    second.occupy(9);
+    assert_ne!(second.occupy(9).0.index(), key.index());
     assert!(Anchored::vacant(store.as_mut()).is_none());
 
     let mut entry = Anchored::at(store.as_mut(), key).expect("first slot");
@@ -29,8 +25,8 @@ fn rollback_before_growth() {
     entry.discard();
     assert!(Anchored::at(store.as_mut(), key).is_none());
     let vacant = Anchored::vacant(store.as_mut()).expect("discarded slot");
-    assert_eq!(vacant.index(), index);
     let next = vacant.occupy(11).0.parts();
+    assert_eq!(next.index(), key.index());
     assert_eq!(next.generation().get(), key.generation().get() + 1);
     assert!(Anchored::at(store.as_mut(), key).is_none());
     let entry = Anchored::at(store.as_mut(), next).expect("live slot");

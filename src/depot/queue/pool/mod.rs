@@ -20,12 +20,12 @@ pub mod fair;
 
 mod sealed;
 
-pub(in crate::depot) trait Init<C> {
-    fn init(index: capacity::Count) -> Self;
+pub(in crate::depot) trait Init {
+    fn init() -> Self;
 }
 
-impl<S: alloc::Blank> Init<capacity::Count> for depot::raw::QueueSlot<S> {
-    fn init(_: capacity::Count) -> Self {
+impl<S: alloc::Blank> Init for depot::raw::QueueSlot<S> {
+    fn init() -> Self {
         Self::new(S::BLANK)
     }
 }
@@ -59,14 +59,6 @@ impl Plan {
     pub const fn from_counts(slots: capacity::Count, lanes: capacity::Count) -> Self {
         Self { slots, lanes }
     }
-
-    pub const fn slots(self) -> usize {
-        self.slots.get()
-    }
-
-    pub const fn lanes(self) -> usize {
-        self.lanes.get()
-    }
 }
 
 impl Plan<NonZero<u32>> {
@@ -82,7 +74,7 @@ impl Plan<NonZero<u32>> {
         self.slots.raw() - self.lanes.get()
     }
 
-    fn try_block<T, Q: Init<NonZero<u32>>, const FIRST: bool>(
+    fn try_block<T, Q: Init, const FIRST: bool>(
         self,
     ) -> Result<depot::raw::QueueBlock<T, Q, NonZero<u32>, FIRST>, alloc::Error> {
         let block = depot::raw::QueueBlock::try_new(self.slots, self.lanes)?;

@@ -6,10 +6,7 @@ use common::depot::{
 };
 use o3::depot::{
     capacity::Full,
-    map::{
-        Entry, Plan,
-        keyed::{Cells, inline::Table},
-    },
+    map::{Entry, Plan, keyed::inline::Table},
 };
 
 #[test]
@@ -25,7 +22,6 @@ fn rejects_invalid_layouts() {
         Plan::new(start).err().expect("out of domain").requested(),
         start
     );
-    assert!(Cells::over(&mut [None::<usize>; 3][..]).is_err());
 }
 
 #[test]

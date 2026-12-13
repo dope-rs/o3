@@ -8,7 +8,7 @@ use common::{
 };
 use o3::buffer::{
     pool::{self, owners, state},
-    raw::{Backing, Output},
+    raw::{Backing, Target},
 };
 
 #[global_allocator]
@@ -83,7 +83,7 @@ fn retains_exact_output() {
     assert_eq!(lease.as_slice(), b"complete");
     lease.as_mut_slice().make_ascii_uppercase();
     assert_eq!(lease.as_slice(), b"COMPLETE");
-    assert_eq!(Output::from(&mut lease).len(), 0);
+    assert_eq!(unsafe { lease.spare() }.len(), 0);
 }
 
 #[test]
@@ -104,13 +104,13 @@ fn keeps_initialized_bytes() {
     let pool = pool::Pool::<state::Initialized>::try_new(1, 8).expect("pool");
     {
         let mut lease = pool.acquire().expect("slot");
-        assert_eq!(Output::from(&mut lease).as_mut_slice(), &[0; 8]);
+        assert_eq!(unsafe { lease.spare().assume_init_ref() }, &[0; 8]);
         Prefix(b"BODY").fill(&mut lease);
         assert_eq!(lease.as_slice(), b"BODY");
     }
 
     let mut reused = pool.acquire().expect("slot");
-    assert_eq!(&Output::from(&mut reused).as_mut_slice()[..4], b"BODY");
+    assert_eq!(&unsafe { reused.spare().assume_init_ref() }[..4], b"BODY");
     Prefix(b"new").fill(&mut reused);
     let frozen = reused.freeze();
     assert_eq!(frozen.as_ref(), b"new");

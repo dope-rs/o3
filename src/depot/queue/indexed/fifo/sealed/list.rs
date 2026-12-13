@@ -1,10 +1,10 @@
-use std::{marker, mem, num::NonZero};
+use std::{marker, mem};
 
 use crate::depot::{
     Bounds, capacity,
     queue::{
         indexed::{
-            Live, Membership, exact,
+            Live, exact,
             fifo::{self, Plane},
         },
         links,
@@ -15,19 +15,6 @@ use crate::depot::{
 pub struct List<T = (), I: crate::depot::raw::Compact = u32> {
     pub(in crate::depot::queue) store: fifo::raw::Store<T>,
     index: marker::PhantomData<fn() -> I>,
-}
-
-impl<T> List<T> {
-    /// Allocates a nonempty domain and queues its first physical slot.
-    pub fn try_with(count: NonZero<u32>, first: T) -> Result<Self, crate::alloc::Error> {
-        let queue = Self::try_count(count)?;
-        let entry = fifo::raw::Entry {
-            store: &queue.store,
-            index: links::Index::ZERO,
-        };
-        Plane::<_, _, 1, 0, false>(entry).push_back(first);
-        Ok(queue)
-    }
 }
 
 impl<T, I: crate::depot::raw::Compact> List<T, I> {
@@ -68,11 +55,6 @@ impl<T, I: crate::depot::raw::Compact> List<T, I> {
 
     pub fn is_empty(&self) -> bool {
         self.store.chain::<0>().is_empty()
-    }
-
-    pub fn entry(&mut self, index: I) -> Option<Membership<'_, T, (), 1, 0>> {
-        let slot = self.store.get(index.into_raw() as usize)?;
-        Some(fifo::raw::Exclusive(slot).classify())
     }
 }
 

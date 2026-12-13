@@ -1,9 +1,6 @@
 //! Shared storage proofs and operations that consume their exact owning capabilities.
 
-use std::{
-    cell::Cell, marker, marker::PhantomData, mem, mem::MaybeUninit, num::NonZero, ops, pin::Pin,
-    ptr,
-};
+use std::{cell::Cell, marker, marker::PhantomData, mem, mem::MaybeUninit, num::NonZero, ops, ptr};
 
 use crate::{
     alloc::{self, array},
@@ -131,24 +128,6 @@ pub(in crate::depot) use sealed::{
     EndsPop, IndexedBlock, IndexedHook, IndexedMeta, IndexedState, QueueBlock, QueueSlot,
     SetSource, SlabCapacity, SlabLinks, SlabSlot,
 };
-
-/// An exclusively selected head. Abandoning it leaves the FIFO unchanged.
-pub struct Current<'a, T> {
-    owner: &'a Links<T>,
-    entry: Pin<&'a Entry<T>>,
-}
-
-impl<'a, T> Current<'a, T> {
-    pub fn get(&self) -> Pin<&Entry<T>> {
-        self.entry
-    }
-
-    pub fn remove(self) -> Pin<&'a Entry<T>> {
-        // SAFETY: head's exclusive loan preserves this selection and its absent predecessor.
-        unsafe { self.owner.remove::<true>(self.entry) };
-        self.entry
-    }
-}
 
 /// A structurally pinned intrusive-list node and its caller-owned value.
 /// The list never moves or drops the value; remove it before owner movement.

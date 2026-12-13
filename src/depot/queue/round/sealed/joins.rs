@@ -4,53 +4,16 @@ use crate::depot::{
     self, capacity,
     queue::{
         At, Attach, Linked, Ring, links,
-        round::{Track, Value, phase, phase::Ready, values},
+        round::{Track, Value, values},
     },
 };
 
-trait Member<const FRONT: bool>: depot::Predicate {}
-
-impl Member<false> for Ready<phase::Linked> {}
-impl Member<true> for Ready<phase::Head> {}
-
-/// Borrowed projections of one resident lane. Mutation requires a complete source proof.
-#[derive(Debug)]
-pub struct Join<'a, H: ?Sized, L: ?Sized> {
-    pub hooks: &'a H,
-    pub lanes: &'a L,
-    pub entries: &'a links::raw::Chain,
-    pub active: &'a links::raw::Cycle,
-    pub index: links::Index,
-}
-
-impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Join<'a, H, L> {
-    pub fn insert(source: depot::raw::Proof<(Self, links::Index), Ready<phase::Vacant>>) {
-        let (lane, index) = source.into_inner();
-        let vacant = unsafe { At::new(lane.hooks, index) }.claim();
-        Attach(lane, vacant).push();
-    }
-
-    pub fn remove(
-        source: depot::raw::Proof<(Self, links::Index), Ready<phase::Linked>>,
-    ) -> links::raw::Detached<'a> {
-        let member = Self::member::<false, _>(source);
-        member.detach::<false>()
-    }
-
-    pub fn head<const ROTATE: bool>(
-        source: depot::raw::Proof<(Self, links::Index), Ready<phase::Head>>,
-    ) -> links::raw::Detached<'a> {
-        let head = Self::member::<true, _>(source);
-        head.detach::<ROTATE>()
-    }
-
-    fn member<const FRONT: bool, P: Member<FRONT>>(
-        source: depot::raw::Proof<(Self, links::Index), P>,
-    ) -> Linked<'a, Self, FRONT, false> {
-        let (lane, index) = source.into_inner();
-        let hook = unsafe { lane.hooks.hook_raw(index) };
-        Linked(lane, index, hook)
-    }
+pub(in crate::depot::queue) struct Join<'a, H: ?Sized, L: ?Sized> {
+    pub(in crate::depot::queue) hooks: &'a H,
+    pub(super) lanes: &'a L,
+    pub(in crate::depot::queue) entries: &'a links::raw::Chain,
+    pub(super) active: &'a links::raw::Cycle,
+    pub(super) index: links::Index,
 }
 
 impl<'a, H: depot::raw::Hooks + ?Sized, L: depot::raw::Hooks + ?Sized> Attach<'a, Join<'a, H, L>> {

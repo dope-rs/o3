@@ -49,7 +49,7 @@ fn consumes_membership() {
         head.remove().discard();
     }
     assert!(owner.turn().is_none());
-    assert!(owner.is_empty());
+    assert_eq!(owner.len(), capacity::Count::EMPTY);
 }
 
 #[test]
@@ -216,9 +216,7 @@ fn matches_striped_lanes() {
         match (bits >> 16) % 6 {
             0 | 1 if used[index].is_none() => {
                 let slot = queue.try_slot(index).expect("resident");
-                slot.write(index);
-                let place = slot.lane(admitted);
-                values::Snapshot::insert(unsafe { Proof::initialized(&place) });
+                slot.lane(admitted).push(index);
                 model[track].push_back(index);
                 used[index] = Some(track);
             }

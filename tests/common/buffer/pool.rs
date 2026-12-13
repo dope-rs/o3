@@ -1,14 +1,12 @@
 use std::{
     alloc::{GlobalAlloc, Layout},
     cell::{BorrowError, Cell, RefCell},
-    num::NonZero,
 };
 
 use o3::{
     alloc,
     buffer::{
-        self,
-        pool::{self, owners, state},
+        self, pool,
         write::{
             Sink as _,
             consume::{self, Consume},
@@ -31,18 +29,11 @@ impl<const N: usize> Prefix<'_, N> {
         Ok(cursor)
     }
 
-    pub fn fill<L>(self, span: &mut pool::Span<owners::Plain<L>, pool::Owned, state::Initialized>)
-    where
-        owners::Plain<L>: buffer::raw::Backing,
-    {
-        use buffer::raw::Output;
-
-        let Some(count) = NonZero::new(N) else {
-            unreachable!("empty")
-        };
-        let mut output = Output::from(span);
-        output.as_mut_slice()[..N].copy_from_slice(self.0);
-        unsafe { output.complete(count) };
+    pub fn fill(self, span: &mut impl buffer::raw::Target) {
+        unsafe {
+            span.spare()[..N].write_copy_of_slice(self.0);
+            span.complete(N);
+        }
     }
 }
 

@@ -93,15 +93,6 @@ impl<T> Cursor<'_, T> {
         }
         Ok((offset + len) as u32)
     }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub const fn len(&self) -> usize {
-        self.queue.len()
-    }
 }
 
 const _: () = assert!(mem::size_of::<Cursor<'static, u64>>() == 2 * mem::size_of::<u64>());

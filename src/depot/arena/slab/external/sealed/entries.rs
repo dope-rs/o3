@@ -11,13 +11,11 @@ use crate::{
         num,
     },
     depot::{
-        self,
         arena::slab::{
             self, Plane, entries, external,
             external::{errors, sealed::Slot},
             lookup,
         },
-        capacity,
         queue::links,
     },
     mem::slot,
@@ -153,19 +151,15 @@ impl<T, G: num::Step, Tag> From<&Occupied<'_, T, G, Tag>> for links::Index {
     }
 }
 
-impl<'a, T, G: num::Step, Tag, M: entries::Mode, const N: usize, const STAGED: bool>
-    Occupied<'a, T, G, Tag, M, N, STAGED>
-{
-    pub fn get_mut(&mut self) -> &mut T {
-        &mut self.0.get_mut().value
-    }
-}
-
-impl<T, G: num::Step, Tag, const N: usize, const STAGED: bool>
-    Occupied<'_, T, G, Tag, entries::Exclusive<true>, N, STAGED>
+impl<T, G: num::Step, Tag, M: entries::Mode, const N: usize, const STAGED: bool>
+    Occupied<'_, T, G, Tag, M, N, STAGED>
 {
     pub fn get(&self) -> &T {
         &self.0.get().value
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.0.get_mut().value
     }
 }
 
@@ -179,7 +173,7 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
     Occupied<'a, T, G, Tag, entries::Exclusive<true>, N, true>
 {
     pub fn commit(self) -> Occupied<'a, T, G, Tag, entries::Exclusive<true>, N> {
-        Occupied(self.0.commit())
+        Occupied(self.0.entry.commit().occupied(self.0.tag))
     }
 }
 
@@ -213,22 +207,6 @@ impl<'a, T, G: num::Step, Tag, const N: usize>
     pub fn retire(self) -> external::Withdrawn<'a, T, G, N> {
         external::Withdrawn::new(self)
     }
-
-    pub fn recover(
-        proof: depot::raw::Proof<
-            (&'a mut external::Exclusive<T, G, Tag, N>, u32),
-            capacity::Physical,
-        >,
-    ) -> Result<Self, &'a mut external::Exclusive<T, G, Tag, N>> {
-        let (owner, index) = proof.into_inner();
-        let slot = unsafe { owner.core.header(index) };
-        if slot.metadata.state.get() != slab::State::Occupied {
-            return Err(owner);
-        }
-        Ok(external::Anchored::occupied(&owner.core, unsafe {
-            links::Index::new_raw(index)
-        }))
-    }
 }
 
 impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> {
@@ -244,11 +222,6 @@ impl<'a, T, G: num::Step, Tag> Occupied<'a, T, G, Tag, entries::Interior<true>> 
 
     pub fn allocated(proof: Slot<'a, T, G, Tag>) -> Result<Self, lookup::Error<(), Infallible>> {
         Ok(Self(slab::raw::Occupied::new(Self::observe(proof)?)))
-    }
-
-    pub fn forget(self) {
-        // SAFETY: the exclusive entry is consumed and its payload destructor is relinquished.
-        unsafe { self.0.entry.release() };
     }
 
     pub fn try_bound(

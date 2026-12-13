@@ -6,12 +6,13 @@ use crate::depot::{
     array,
     capacity::{Count, Reason},
     map::keyed::{
-        Compact, Selected,
+        Selected,
         sealed::{
             buckets::{
-                Heads, Record, Seed,
+                Heads, Record,
                 entries::{Linked, Plane},
             },
+            compact::Compact,
             rows::Rows,
         },
     },
@@ -354,7 +355,7 @@ impl<'a, P, T, A, B, Q: Copy> Group<'a, P, T, A, B, Q> {
 }
 
 fn linked<A, Q>(at: links::Index, parent: links::Index) -> Place<A, Q> {
-    Place::Linked(Record::from((at, Seed((), parent))))
+    Place::Linked(Record::new(at, (), parent))
 }
 
 pub struct Pair<'a, P, T, A, B, Q> {
@@ -365,10 +366,6 @@ pub struct Pair<'a, P, T, A, B, Q> {
 impl<'a, P, T, A, B, Q: Copy> Pair<'a, P, T, A, B, Q> {
     fn row(&self) -> &Member<T, A, Q> {
         self.group.owner.child(self.at)
-    }
-
-    pub fn key(&self) -> key::Handle<B> {
-        key_for(&self.group.owner.nodes, self.at)
     }
 
     pub fn parent(&self) -> Result<&P, Q> {
@@ -385,10 +382,6 @@ impl<'a, P, T, A, B, Q: Copy> Pair<'a, P, T, A, B, Q> {
 
     pub fn node_mut(&mut self) -> &mut T {
         &mut Rows::update(Selected(&mut self.group.owner.nodes.rows, self.at)).value
-    }
-
-    pub fn group(self) -> Group<'a, P, T, A, B, Q> {
-        self.group
     }
 
     pub fn is_head(&self) -> bool {

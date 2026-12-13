@@ -17,7 +17,7 @@ static ALLOCATOR: Tracker = Tracker;
 #[test]
 fn retains_range() {
     Item::try_scope(|mut owner, _, arena| {
-        let addr = owner.as_slice().as_ptr();
+        let addr = owner.as_ptr();
         let source = owner
             .try_take(NonZero::new(7).expect("length"))
             .expect("loan");

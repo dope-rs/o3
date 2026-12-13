@@ -18,13 +18,13 @@ use std::fmt::Debug;
 fn wraps_physical_epoch() {
     let slab = Slots::<u32, Generation<3>>::try_new(Count::new(1))
         .expect("one physical generation remains recyclable");
-    let mut key = slab.vacancy().expect("initial vacancy").insert(1);
+    let mut key = slab.vacancy_at(0).expect("initial vacancy").insert(1);
     for epoch in 2..=3 {
         let old = key;
         let entry = slab.try_entry(key).expect("current logical identity");
         let value = entry.remove();
         let vacant = slab
-            .vacancy()
+            .vacancy_at(0)
             .expect("next logical identity survives physical wrap");
         assert_eq!(vacant.key().index(), old.index());
         assert_eq!(vacant.key().generation().get(), epoch);
@@ -38,7 +38,7 @@ fn wraps_physical_epoch() {
     let value = slab.try_entry(key).expect("last identity").remove();
     assert_eq!(value, 3);
     assert!(slab.is_empty());
-    assert!(matches!(slab.vacancy(), Err(Vacancy::NoIdentity)));
+    assert!(matches!(slab.vacancy_at(0), Err(Vacancy::NoIdentity)));
 }
 
 #[test]

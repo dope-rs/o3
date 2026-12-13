@@ -51,48 +51,34 @@ fn retains_one_backing() {
     assert!(source.chunks().eq([b"abcd".as_slice(), b"f"]));
     drop(page);
     assert!(source.into_iter().flatten().eq(b"abcdf"));
-    for (len, expected, freed) in [(2, b"cdf".as_slice(), 0), (2, b"f", 0), (1, b"", 2)] {
-        // SAFETY: the original spans are removed in order with their exact lengths and no sum.
-        let (_, counts) =
-            Tracker::counts(|| unsafe { Data::pop_front::<0>(&mut retained, len, []) });
-        assert_eq!(counts, [0, freed]);
-        if expected.is_empty() {
-            assert!(retained.is_none());
-            continue;
-        }
-        let source = retained.as_mut().expect("remaining ranges");
-        assert!(source.into_iter().flatten().eq(expected));
-        assert_eq!(
-            *source.write_charge(&mut MaybeUninit::uninit()),
-            hold::Charge::from_commit(expected.len(), 8, 1)
-        );
-        if expected == b"cdf" {
-            use segments::raw::View;
-
-            let view = View::new(source, 0)
-                .expect("first")
-                .project(1..2)
-                .expect("last byte")
-                .project(0..1)
-                .expect("nested");
-            let byte = address.wrapping_add(4);
-            let bytes = view.as_ref();
-            assert_eq!(bytes, b"d");
-            assert_eq!(bytes.as_ptr(), byte);
-            let part = view.try_project().expect("retain").expect("part");
-            let part = Data::from(part);
-            assert_eq!(part.count().get(), 1);
-            let bytes = part.contiguous().expect("contiguous");
-            assert_eq!((bytes.as_ptr(), bytes.len()), (byte, 1));
-            assert!(View::new(source, 0).expect("first").project(2..3).is_none());
-            let empty = View::new(source, 0)
-                .expect("first")
-                .project(2..2)
-                .expect("end");
-            assert!(empty.as_ref().is_empty());
-            assert!(matches!(empty.try_project(), Ok(None)));
-        }
-    }
+    use segments::raw::View;
+    let source = retained.as_mut().expect("retained ranges");
+    let view = View::new(source, 1)
+        .expect("second")
+        .project(1..2)
+        .expect("last byte")
+        .project(0..1)
+        .expect("nested");
+    let byte = address.wrapping_add(4);
+    let bytes = view.as_ref();
+    assert_eq!((bytes, bytes.as_ptr()), (b"d".as_slice(), byte));
+    let part = Data::from(view.try_project().expect("retain").expect("part"));
+    assert_eq!(part.count().get(), 1);
+    let bytes = part.contiguous().expect("contiguous");
+    assert_eq!((bytes.as_ptr(), bytes.len()), (byte, 1));
+    assert!(
+        View::new(source, 1)
+            .expect("second")
+            .project(2..3)
+            .is_none()
+    );
+    let empty = View::new(source, 1)
+        .expect("second")
+        .project(2..2)
+        .expect("end");
+    assert!(empty.as_ref().is_empty());
+    assert!(matches!(empty.try_project(), Ok(None)));
+    assert_eq!(Tracker::counts(|| drop((part, retained))).1, [0, 2]);
 }
 
 #[test]
@@ -197,8 +183,7 @@ fn moves_inline() {
             Some(source) => {
                 assert_eq!(source.contiguous(), Some(expected));
                 assert_eq!(source.front().as_ref().as_ptr(), address.wrapping_add(1));
-                // SAFETY: the selected two-byte range is unchanged and offset one is inside it.
-                let cursor = unsafe { source.resume(&mut scatter::raw::Position::new(), 1) };
+                let cursor = source.cursor(1).expect("suffix");
                 assert_eq!(cursor.remaining(), 1);
                 assert_eq!(cursor.chunk(), b"b");
                 assert_eq!(cursor.chunk().as_ptr(), address.wrapping_add(2));
@@ -282,7 +267,7 @@ fn returns_rejected_owner() {
         };
         assert_eq!((owner.as_ref(), owner.as_ref().as_ptr()), (bytes, pointer));
         if let Some(second) = &source {
-            let cursor = unsafe { second.resume(&mut scatter::raw::Position::new(), 1) };
+            let cursor = second.cursor(1).expect("suffix");
             assert!(cursor.eq([b"econd".as_slice()]));
         }
     }
@@ -294,10 +279,6 @@ fn absorbs() {
     use segments::{assembly::Error, raw::Lane};
     use std::ptr;
 
-    let full = segments::Plan {
-        segments: 0,
-        chains: 0,
-    };
     for (sizes, cut, needed) in [
         ([2, 5], 2, None),
         ([5, 3], 2, None),
@@ -328,10 +309,6 @@ fn absorbs() {
                 shortage,
                 allocation: o3::alloc::Error::Exhausted,
             } if shortage.requested.get() == needed && shortage.available == 0));
-            for pool in [&first, &last] {
-                let space = pool.capacity();
-                assert!(pool.available() == if space.segments == 1 { space } else { full });
-            }
             let prior = target.as_ref().expect("original left");
             for (data, expected) in [(prior, &pointers[..cut]), (&source, &pointers[cut..])] {
                 let actual = data.into_iter().map(|run| run.as_ptr());
@@ -343,14 +320,9 @@ fn absorbs() {
         } else {
             result.expect("absorb");
         }
-        for (pool, size) in [(&first, sizes[0]), (&last, sizes[1])] {
-            assert!(pool.available() == if size == 5 { full } else { pool.capacity() });
-        }
         let data = target.as_ref().expect("joined");
         assert!(data.into_iter().flatten().eq(b"abcde"));
         assert!(data.into_iter().map(|run| run.as_ptr()).eq(pointers));
-        drop(target);
-        assert!(first.available() == first.capacity() && last.available() == last.capacity());
     }
 }
 
@@ -367,8 +339,6 @@ fn joins_plain() {
         let end = end.expect("last run");
         Tracker::assert_idle(|| Data::try_join(&mut pair, end, &pool)).expect("inline pair");
         let pair = pair.expect("plain pair");
-        let before = pool.available();
-        assert_eq!((before.segments, before.chains), (segments - 2, 0));
         let result = Tracker::assert_idle(|| Data::try_join(&mut left, pair, &pool));
         if segments == 2 {
             let (mut pair, error) = result.err().expect("node shortage").into_parts();
@@ -379,7 +349,6 @@ fn joins_plain() {
                     available: 0,
                 }))
             );
-            assert!(pool.available() == before);
             assert_eq!(
                 left.as_ref().expect("left").contiguous(),
                 Some(b"a".as_slice())
@@ -403,7 +372,6 @@ fn joins_plain() {
                 .expect("foreign target")
                 .into_parts();
             assert_eq!(error, JoinError::Foreign);
-            assert!(pool.available() == before && foreign.available() == foreign.capacity());
 
             let mut other = Some(first);
             let last = Data::new(b"d".as_slice().into()).expect("last");
@@ -416,15 +384,11 @@ fn joins_plain() {
             assert!((&pair).into_iter().flatten().eq(b"bc"));
             let other = other.expect("other");
             assert!((&other).into_iter().flatten().eq(b"ad"));
-            drop(other);
-            assert!(foreign.available() == foreign.capacity());
         } else {
             result.expect("prepend");
             let joined = left.as_ref().expect("joined");
             assert!(joined.into_iter().flatten().eq(b"abc"));
         }
-        drop(left);
-        assert!(pool.available() == pool.capacity());
     }
 }
 
@@ -476,7 +440,7 @@ fn retains_last_header() {
     let root = segments::raw::Header::<u8>::try_new(plan).expect("empty pool");
     let last = root.try_hold().expect("retain header");
     drop(root);
-    assert!(last.available() == plan);
+    assert!(last.capacity() == plan);
 }
 
 #[test]
@@ -503,9 +467,8 @@ fn extends_live_descriptor() {
         .try_take(0..4)
         .expect("take full partition")
         .expect("nonempty partition");
-    let mut position = scatter::raw::Position::new();
     for (offset, expected) in [(1, b"bcd".as_slice()), (2, b"cd")] {
-        let cursor = unsafe { data.resume(&mut position, offset) };
+        let cursor = data.cursor(offset).expect("offset");
         assert_eq!(cursor.remaining(), expected.len());
         assert!(cursor.flatten().eq(expected));
     }
@@ -556,8 +519,6 @@ fn extends_live_descriptor() {
         .expect("strict")
         .discard();
     assert_eq!(data.contiguous(), Some(b"f".as_slice()));
-    drop(data);
-    assert!(pool.available() == pool.capacity());
 
     let pool = Scatter::metadata(2, 1).expect("pool");
     let mut chain = segments::raw::Lane::new(&pool);
@@ -578,10 +539,6 @@ fn extends_live_descriptor() {
         .into_inner();
     assert!((&head).into_iter().flatten().eq(b"abc"));
     assert_eq!(data.contiguous(), Some(b"d".as_slice()));
-    let free = pool.available();
-    assert_eq!((free.segments, free.chains), (0, 0));
-    drop((head, data));
-    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -601,11 +558,15 @@ fn preserves_cursor() {
         let tail = tracked.cursor(4).expect("second run");
         assert_eq!(tail.remaining(), 3);
         assert!(tail.flatten().eq(b"fgh"));
-        let moved = tracked;
-        assert!(moved.cursor(whole.len()).is_none());
-        let all = moved.cursor(0).expect("backward seek");
-        assert_eq!(all.remaining(), whole.len());
-        assert!(all.flatten().eq(whole));
+        assert!(tracked.cursor(whole.len()).is_none());
+        let mut moved = tracked;
+        for offset in [0, 3, 5, 2, 6, 4] {
+            let owner = moved;
+            let cursor = owner.cursor(offset).expect("suffix");
+            assert_eq!(cursor.remaining(), whole.len() - offset);
+            assert!(cursor.flatten().eq(&whole[offset..]));
+            moved = owner;
+        }
         Some(moved.into_inner())
     });
     let input = source.as_ref().expect("mixed source");
@@ -631,39 +592,8 @@ fn preserves_cursor() {
             });
         }
     }
-    let mut position = scatter::raw::Position::new();
-    for offset in [0, 3, 5, 2, 6, 4] {
-        let moved = source;
-        let input = moved.as_ref().expect("moved source");
-        Tracker::assert_idle(|| {
-            // SAFETY: this checkpoint belongs to the same moved source;
-            // every offset is below its unchanged length.
-            let cursor = unsafe { input.resume(&mut position, offset) };
-            assert!(cursor.flatten().eq(&whole[offset..]));
-        });
-        source = moved;
-    }
-    let mut removed = scatter::raw::Position::new();
-    let input = source.as_ref().expect("retained source");
-    // SAFETY: both positions refer to this unchanged retained source.
-    unsafe {
-        let _ = input.resume(&mut position, 4);
-        let _ = input.resume(&mut removed, 1);
-    }
-    // SAFETY: the unchanged first logical span has length two; no sum is retained.
-    unsafe { Data::pop_front::<0>(&mut source, 2, []) };
-    let input = source.as_ref().expect("remaining source");
-    // SAFETY: the complete first logical span was removed; all remaining
-    // range identities, physical parts and bytes are unchanged.
-    unsafe {
-        let consumed = NonZero::<usize>::MIN.saturating_add(1);
-        position.rebase(consumed);
-        removed.rebase(consumed);
-        assert!(input.resume(&mut position, 2).flatten().eq(b"fgh"));
-        assert!(input.resume(&mut removed, 0).flatten().eq(b"cdfgh"));
-    }
     let mut mixed = None;
-    for (bytes, count) in [(b"cdf".as_slice(), 2), (b"g", 1), (b"h", 0)] {
+    for (bytes, count) in [(b"abcdf".as_slice(), 2), (b"g", 1), (b"h", 0)] {
         let part = Part::next(&mut source).expect("physical part");
         let part = Data::from(part);
         assert!((&part).into_iter().flatten().eq(bytes));
@@ -683,22 +613,10 @@ fn preserves_cursor() {
             assert!(rest.chunks().eq([b"h".as_slice()]));
         }
     }
-    let mut charge = hold::Charge::default();
-    for (len, owners, bytes) in [(2, 0, b"fgh".as_slice()), (1, 1, b"gh")] {
-        let resident = if owners == 0 { 0 } else { backing };
-        let expected = hold::Charge::from_commit(5 - bytes.len(), resident, owners);
-        let released = unsafe { Data::pop_front(&mut mixed, len, [&mut charge]) };
-        assert_eq!((released, charge), (resident, expected));
-        let rest = mixed.as_ref().expect("remaining suffix");
-        let (held, logical, nodes) = rest.measure::<true>();
-        let count = bytes.len() as u32;
-        assert_eq!(
-            (held, logical.get(), nodes.get()),
-            (backing - resident, count, count)
-        );
-        assert_eq!(rest.len().get(), bytes.len());
-        assert!(rest.into_iter().eq(bytes.chunks(1)));
-    }
+    let mixed = mixed.expect("rejoined");
+    let (held, logical, nodes) = mixed.measure::<true>();
+    assert_eq!((held, logical.get(), nodes.get()), (backing, 5, 3));
+    assert!((&mixed).into_iter().flatten().eq(whole));
 }
 
 #[test]

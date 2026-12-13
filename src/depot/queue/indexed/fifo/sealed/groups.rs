@@ -15,51 +15,19 @@ pub enum GroupError {
     Heads(alloc::Error),
 }
 
-pub trait Layout: Sized {
-    type Fields: AsRef<[tagged::raw::Hook]>;
-    const WIDTH: usize;
-    fn fields(index: links::Index) -> Self::Fields;
-    fn heads(&self) -> &[links::raw::List];
+pub(super) struct Groups<const R: usize>(pub(super) Box<[links::raw::List]>);
 
-    fn join(row: links::Index, ordinal: usize) -> usize {
+impl<const R: usize> Groups<R> {
+    const WIDTH: usize = R.next_power_of_two();
+
+    pub(super) fn join(row: links::Index, ordinal: usize) -> usize {
         row.get().wrapping_mul(Self::WIDTH) | ordinal
     }
 
-    fn parts(index: links::Index) -> (links::Index, usize) {
-        let row = unsafe { links::Index::new_usize(index.get() / Self::WIDTH) };
-        (row, index.get() % Self::WIDTH)
-    }
-}
-
-impl Layout for () {
-    type Fields = [tagged::raw::Hook; 0];
-    const WIDTH: usize = 1;
-
-    fn fields(_: links::Index) -> Self::Fields {
-        []
-    }
-
-    fn heads(&self) -> &[links::raw::List] {
-        &[]
-    }
-}
-
-pub struct Groups<const R: usize>(pub(super) Box<[links::raw::List]>);
-
-impl<const R: usize> Layout for Groups<R> {
-    type Fields = [tagged::raw::Hook; R];
-    const WIDTH: usize = R.next_power_of_two();
-
-    fn fields(index: links::Index) -> Self::Fields {
+    pub(super) fn fields(index: links::Index) -> [tagged::raw::Hook; R] {
         from_fn(|ordinal| tagged::raw::Hook::new(links::Index::ordinal(Self::join(index, ordinal))))
     }
 
-    fn heads(&self) -> &[links::raw::List] {
-        &self.0
-    }
-}
-
-impl<const R: usize> Groups<R> {
     pub(super) fn try_new<const M: usize, const MAX: usize>(
         count: capacity::Limit<MAX>,
     ) -> Result<Self, alloc::Error> {
@@ -79,7 +47,8 @@ impl<const R: usize> Groups<R> {
     }
 
     pub(super) unsafe fn split(index: links::Index) -> (links::Index, Index<R>) {
-        let (row, ordinal) = Self::parts(index);
+        let row = unsafe { links::Index::new_usize(index.get() / Self::WIDTH) };
+        let ordinal = index.get() % Self::WIDTH;
         (row, Index::from_bit(Ordinal::<R>(ordinal as u8)))
     }
 }

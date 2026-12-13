@@ -7,6 +7,7 @@ use crate::buffer::{
 pub(super) mod cursor;
 mod drop;
 pub(super) mod growing;
+pub(super) mod repair;
 pub(super) mod span;
 
 /// # Safety

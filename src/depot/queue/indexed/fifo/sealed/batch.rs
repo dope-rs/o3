@@ -1,10 +1,7 @@
 use crate::depot::{
     array::copy,
     queue::{
-        indexed::fifo::{
-            Issued, Member,
-            sealed::{groups::Layout, issued::View},
-        },
+        indexed::fifo::{Issued, Member, sealed::issued::View},
         links,
     },
 };
@@ -19,9 +16,9 @@ pub struct Batch<
     const N: usize,
     const P: usize,
     const K: usize,
-    G: Layout,
+    const R: usize,
 > {
-    head: Member<'a, T, Q, N, P, G>,
+    head: Member<'a, T, Q, N, P, R>,
     picks: &'g mut copy::Vec<(links::Index, M), K>,
     next: Option<links::Index>,
 }
@@ -32,14 +29,14 @@ pub struct Candidate<'a, T, M, const K: usize> {
     picks: &'a mut copy::Vec<(links::Index, M), K>,
 }
 
-pub struct Picks<'a, T, M, const Q: usize, const N: usize, const P: usize, G: Layout> {
-    rows: &'a mut Issued<T, Q, N, G>,
+pub struct Picks<'a, T, M, const Q: usize, const N: usize, const P: usize, const R: usize> {
+    rows: &'a mut Issued<T, Q, N, R>,
     picks: &'a [(links::Index, M)],
     detached: usize,
 }
 
-pub struct Rows<'a, T, M, const Q: usize, const N: usize, G: Layout> {
-    rows: &'a mut Issued<T, Q, N, G>,
+pub struct Rows<'a, T, M, const Q: usize, const N: usize, const R: usize> {
+    rows: &'a mut Issued<T, Q, N, R>,
     picks: slice::Iter<'a, (links::Index, M)>,
 }
 
@@ -52,11 +49,11 @@ impl<
     const N: usize,
     const P: usize,
     const K: usize,
-    G: Layout,
-> Batch<'a, 'g, T, M, Q, N, P, K, G>
+    const R: usize,
+> Batch<'a, 'g, T, M, Q, N, P, K, R>
 {
     pub(super) fn new(
-        head: Member<'a, T, Q, N, P, G>,
+        head: Member<'a, T, Q, N, P, R>,
         picks: &'g mut copy::Vec<(links::Index, M), K>,
         payload: M,
     ) -> Self {
@@ -81,11 +78,11 @@ impl<
         self.picks.len()
     }
 
-    pub fn cancel(self) -> Member<'a, T, Q, N, P, G> {
+    pub fn cancel(self) -> Member<'a, T, Q, N, P, R> {
         self.head
     }
 
-    pub fn select(self) -> Picks<'g, T, M, Q, N, P, G> {
+    pub fn select(self) -> Picks<'g, T, M, Q, N, P, R> {
         Picks {
             rows: self.head.rows,
             picks: self.picks,
@@ -105,8 +102,8 @@ impl<T, M: Copy, const K: usize> Candidate<'_, T, M, K> {
     }
 }
 
-impl<'a, T, M, const Q: usize, const N: usize, const P: usize, G: Layout>
-    Picks<'a, T, M, Q, N, P, G>
+impl<'a, T, M, const Q: usize, const N: usize, const P: usize, const R: usize>
+    Picks<'a, T, M, Q, N, P, R>
 {
     pub fn detach(&mut self) -> Option<&mut T> {
         let &(index, _) = self.picks.get(self.detached)?;
@@ -123,7 +120,7 @@ impl<'a, T, M, const Q: usize, const N: usize, const P: usize, G: Layout>
         (index, node.value.metadata().0)
     }
 
-    pub fn into_rows(self) -> Rows<'a, T, M, Q, N, G> {
+    pub fn into_rows(self) -> Rows<'a, T, M, Q, N, R> {
         Rows {
             rows: self.rows,
             picks: unsafe { self.picks.get_unchecked(..self.detached) }.iter(),
@@ -131,7 +128,7 @@ impl<'a, T, M, const Q: usize, const N: usize, const P: usize, G: Layout>
     }
 }
 
-impl<T, M: Copy, const Q: usize, const N: usize, G: Layout> Rows<'_, T, M, Q, N, G> {
+impl<T, M: Copy, const Q: usize, const N: usize, const R: usize> Rows<'_, T, M, Q, N, R> {
     pub fn take(&mut self) -> Option<(links::Index, u32, M, &mut T)> {
         let &(index, payload) = self.picks.next()?;
         let row = &mut unsafe { self.rows.node_mut(index) }.value;

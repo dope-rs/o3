@@ -45,10 +45,6 @@ impl<T, M: Copy + Eq> Queued<T, M> {
         self.rows.rows().len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.rows.rows().is_empty()
-    }
-
     pub fn push_back<X, K, F, S: Store<Option<Tie<K>>>>(
         held: &mut Held<'_, Table<T, M, X, K, F, S>>,
     ) {
@@ -154,12 +150,6 @@ impl<T, M: Copy + Eq> Pool for Queued<T, M> {
 }
 
 impl<T, M: Copy + Eq> Park for Queued<T, M> {
-    fn mark(&self, slot: Live<Self>) -> Option<Self::Mark> {
-        let mark = self.rows.mark(Live::new(slot.slot()))?;
-        let hook = &self.rows.live(Live::new(slot.slot())).1;
-        Some((mark, hook.next_index().map(Index::position)))
-    }
-
     fn park(&mut self, slot: Live<Self>, (mark, next): Self::Mark) {
         let slot = self.detach::<true>(slot, next);
         self.rows.park(slot, mark);

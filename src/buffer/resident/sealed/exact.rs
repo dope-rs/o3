@@ -49,10 +49,6 @@ impl<'d> Exact<'d> {
             storage::raw::Complete::into_buf,
         )
     }
-
-    pub fn bytes(&self) -> usize {
-        self.owner.as_ref().map_or(0, storage::raw::Complete::bytes)
-    }
 }
 
 impl Exact<'_> {

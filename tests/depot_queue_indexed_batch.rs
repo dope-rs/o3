@@ -3,7 +3,8 @@ use o3::depot::{array::copy, capacity, queue::indexed::fifo};
 #[test]
 fn detaches_distinct_picks() {
     let mut rows =
-        fifo::Issued::<u8, 2, 3>::try_new(capacity::Limit::<4>::fixed::<4>()).expect("rows");
+        fifo::Issued::<u8, 2, 3, 1>::try_grouped::<2, _>(capacity::Limit::<4>::fixed::<4>())
+            .expect("rows");
     for value in 1..=4 {
         let front = rows.front().expect("space");
         let row = rows.reserve(front).expect("vacancy").insert(value);

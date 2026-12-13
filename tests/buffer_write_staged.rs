@@ -32,7 +32,8 @@ fn stages_blocks() {
     for (used, &expected) in input.iter().enumerate() {
         let (byte, block) = blocks.take().expect("input byte");
         assert_eq!(byte, expected);
-        block.write([byte, b'!'], Usize::new(used).expect("bounded output"));
+        let count = Usize::ZERO.try_add(used).expect("bounded output");
+        block.write([byte, b'!'], count);
     }
     assert!(blocks.take().is_none());
     let staged = blocks.into_staged();
@@ -265,7 +266,7 @@ fn rollback_after_growth() {
     let mut bytes = b"header".to_vec();
     let capacity = bytes.capacity();
     let mut payload = write::Append::new(&mut bytes);
-    payload.try_fill(1, 0x55).expect("padding");
+    payload.write_byte(0x55).expect("padding");
     assert_eq!(payload.as_ref().len(), 1);
     payload.rollback();
     assert_eq!(bytes, b"header");

@@ -71,46 +71,28 @@ impl<'a, T, Tag> Reserve<T, &'a linked::raw::Store<T>, Tag> {
     }
 }
 
-impl<'a, T, Tag> Reserve<T, linked::raw::Bound<'a, T, Tag>, Tag> {
+impl<'a, T> Reserve<T, linked::raw::Bound<'a, T>> {
     pub(crate) fn take_vacant(
         &mut self,
-    ) -> Option<linked::raw::Vacant<T, linked::raw::Bound<'_, T, Tag>, Tag>> {
+    ) -> Option<linked::raw::Vacant<T, linked::raw::Bound<'_, T>>> {
         self.remaining = self.remaining.checked_sub(1)?;
-        Some(linked::raw::Vacant::claim(Self::debit(self)))
+        Some(linked::raw::Vacant::claim(self.debit()))
     }
 
-    fn debit(reserve: &mut Self) -> linked::raw::Debit<linked::raw::Bound<'_, T, Tag>> {
-        let owner = &mut reserve.owner;
+    fn debit(&mut self) -> linked::raw::Debit<linked::raw::Bound<'_, T>> {
         linked::raw::Debit(linked::raw::Bound {
-            store: owner.store,
-            state: owner.state,
+            store: self.owner.store,
+            state: self.owner.state,
         })
     }
 
-    pub fn vacant<'s>(
-        proof: depot::raw::Proof<&'s mut mem::ManuallyDrop<Self>, linked::Available>,
-    ) -> linked::raw::Vacant<T, linked::raw::Bound<'s, T, Tag>, Tag> {
-        linked::raw::Vacant::claim(Self::debit(proof.into_inner()))
-    }
-
-    pub fn append(
-        proof: depot::raw::Proof<&mut mem::ManuallyDrop<Self>, linked::Available>,
-        value: T,
-    ) {
-        Self::push(Self::debit(proof.into_inner()), value);
-    }
-
-    fn push(debit: linked::raw::Debit<linked::raw::Bound<'_, T, Tag>>, value: T) {
-        linked::raw::Live::claim::<0>(debit, value).publish::<false>();
-    }
-
     pub(in crate::depot) fn try_extend<const N: usize>(
-        owner: linked::raw::Bound<'a, T, Tag>,
+        owner: linked::raw::Bound<'a, T>,
         source: &mut array::IntoIter<T, N>,
     ) -> Result<(), credit::Error> {
         let mut reserve = mem::ManuallyDrop::new(Self::try_new(owner, source.remaining())?);
         for value in source {
-            Self::push(Self::debit(&mut reserve), value);
+            linked::raw::Live::claim::<0>(reserve.debit(), value).publish::<false>();
         }
         Ok(())
     }

@@ -1,8 +1,6 @@
-use std::mem::MaybeUninit;
-
 use crate::{
     base::{Either, num::bounded},
-    buffer::{self, bytes::bounded::Value, storage::sealed},
+    buffer::{self, bytes::bounded::Value},
     mem::slot,
 };
 
@@ -22,18 +20,6 @@ impl<T, const MAX: usize> Input<T, MAX> {
     /// Shared access must preserve the admitted extent.
     pub const unsafe fn new(value: T) -> Self {
         Self(value)
-    }
-}
-
-impl<'a> Input<&'a [u8]> {
-    /// # Safety
-    /// The `len` bytes starting at `start` must lie within `storage` and stay initialized for `'a`.
-    pub unsafe fn initialized(
-        storage: &'a [MaybeUninit<u8>],
-        start: usize,
-        len: bounded::raw::U32<0, { super::MAX as u32 }>,
-    ) -> Self {
-        Self(unsafe { sealed::range(storage.as_ptr().cast(), start, len.into_usize()) })
     }
 }
 

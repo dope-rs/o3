@@ -166,10 +166,6 @@ impl<T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq> Park
 where
     cycle::Mode<RECYCLE>: cycle::Policy,
 {
-    fn mark(&self, slot: Live<Self>) -> Option<L> {
-        slab::raw::Position::from(Self::proven(&self.rows, slot)).mark()
-    }
-
     fn park(&mut self, slot: Live<Self>, mark: L) {
         slab::raw::Occupied::from_live(Self::proven(&mut self.rows, slot)).park(mark);
     }

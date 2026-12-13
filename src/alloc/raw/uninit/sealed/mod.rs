@@ -99,14 +99,6 @@ impl<E: alloc::raw::Shape<Last = ()>> Uninit<E, ((Rooted, plane::Extra), plane::
     }
 }
 
-impl<E: alloc::raw::Shape<Last = ()>> Uninit<E, (((), plane::Extra), plane::Tail)> {
-    pub fn finish<S>(self, state: S) -> alloc::raw::Block<E, S, ptr::NonNull<E::Extra>> {
-        const { assert!(!mem::needs_drop::<(E::Extra, E::Tail)>()) };
-        let extra = self.lot.plane::<plane::Extra>().cast();
-        self.into_lot().block(state, extra)
-    }
-}
-
 impl<E: alloc::raw::Rows<Tail = mem::MaybeUninit<T>>, T>
     Uninit<E, (((), plane::Extra), plane::Last)>
 {

@@ -38,18 +38,17 @@ impl<S> QueueSlot<S> {
 impl<T, Q, C: crate::depot::raw::Count, const TAIL_FIRST: bool> QueueBlock<T, Q, C, TAIL_FIRST> {
     pub(in crate::depot) fn try_new(count: capacity::Count, lanes: C) -> Result<Self, alloc::Error>
     where
-        Q: pool::Init<C>,
+        Q: pool::Init,
     {
         let capacity = linked::raw::Capacity::new(count.get())?;
-        let counted = lanes.count();
-        let len = counted.get();
+        let len = lanes.count().get();
         let bundle = capacity.bundle().try_tail::<Q>(len)?;
         let fields = bundle.try_allocate()?;
         let slots = fields.tail();
         let tail: &mut [mem::MaybeUninit<Q>] =
             unsafe { slice::from_raw_parts_mut(slots.as_ptr().cast(), len) };
-        for (index, slot) in (0..counted.raw()).zip(tail) {
-            slot.write(Q::init(capacity::Count::new(index)));
+        for slot in tail {
+            slot.write(Q::init());
         }
         Ok(Self {
             // SAFETY: the bundle's first region has this exact slot capacity.

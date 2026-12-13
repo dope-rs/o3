@@ -28,14 +28,13 @@ fn retains_physical_entry() -> Result<(), &'static str> {
         Some(10)
     );
     let index = selected.expect("physical identity");
-    let mut entry = map.held(index).ok_or("live")?;
+    let mut entry = map.occupied(Query::collision(3)).ok_or("live")?;
     assert_eq!(entry.slot(), index);
     assert_eq!(*entry.get().key(), 3);
     entry.set(0);
     *entry.get_mut().value_mut() = 31;
     let entry = map.peek_mut().expect("new minimum");
-    assert_eq!(entry.slot(), index);
-    assert_eq!(entry.into_inner().into_parts().2, 31);
+    assert_eq!(entry.into_inner().into_parts(), (3, 0, 31));
     assert!(
         matches!(map.entry(Query::collision(4)),Ok(Entry::Vacant(entry)) if entry.slot()==index)
     );

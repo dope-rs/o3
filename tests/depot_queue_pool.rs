@@ -54,18 +54,10 @@ fn resumes_surviving_suffix() {
 fn move_keeps_address() {
     let plan = pool::Plan::new(1, 1).expect("one lane and slot");
     let mut lanes = pool::Lanes::<Pinned>::try_new(plan).expect("one resident allocation");
-    lanes
-        .try_bind_mut(0)
-        .expect("lane zero")
-        .vacant()
-        .expect("free node")
-        .append(Pinned::default());
     let address = {
-        let resident = lanes
-            .get(0)
-            .expect("lane zero")
-            .front()
-            .expect("resident front");
+        let mut lane = lanes.try_bind_mut(0).expect("lane zero");
+        lane.vacant().expect("free node").append(Pinned::default());
+        let resident = pool::View::from(lane).front().expect("resident front");
         resident.value.set(7);
         ptr::from_ref(resident)
     };
@@ -74,18 +66,11 @@ fn move_keeps_address() {
         .get_mut()
         .as_mut()
         .expect("moved owner");
-    let resident = lanes
-        .get(0)
-        .expect("lane zero")
-        .front()
-        .expect("same resident");
+    let mut lane = lanes.try_bind_mut(0).expect("lane zero");
+    let resident = pool::View::from(&lane).front().expect("same resident");
     assert_eq!(ptr::from_ref(resident), address);
     assert_eq!(resident.value.get(), 7);
-    let resident = lanes
-        .try_bind_mut(0)
-        .expect("lane zero")
-        .pop_front()
-        .expect("movable resident");
+    let resident = lane.pop_front().expect("movable resident");
     assert_eq!(resident.value.get(), 7);
 }
 
@@ -96,7 +81,6 @@ fn admission_is_atomic() {
         let mut queues = pool::Lanes::<_>::try_new(plan).expect("queue allocation");
         let count = capacity::Count::new(count);
         assert_eq!(queues.available(), slots);
-        queues.check(count).expect("first flight fits");
         let first = queues.try_bind_mut(0).expect("first lane");
         let reserved = first.try_reserve(count).expect("first flight fits");
         drop(reserved);
@@ -143,7 +127,6 @@ fn orders_limit() {
     }
     let count = u32::MAX as usize;
     let plan = pool::Plan::new(count, count).expect("full domains");
-    assert_eq!((plan.slots(), plan.lanes()), (count, count));
     assert!(matches!(
         Tracker::fail_after(0, || pool::Lanes::<()>::try_new(plan)),
         Err(o3::alloc::Error::Overflow)
@@ -156,39 +139,21 @@ fn orders_limit() {
 }
 
 #[test]
-fn skips_forgotten_removal() {
-    let drops = [cell::Cell::new(Some(0))];
-    let plan = (pool::Plan::new(2, 1)).expect("two slots and one lane must fit");
-    {
-        let mut lanes =
-            (pool::Lanes::<Tracked<'_>>::try_new(plan)).expect("the lane must allocate");
-        let mut lane = lanes.try_bind_mut(0).expect("allocated lane");
-        lane.vacant()
-            .expect("free node")
-            .append(Tracked::try_new(0, &drops).expect("drop counter exists"));
-        let removed = Front::new(lane).expect("initialized front").remove();
-        let (vacant, value) = removed.into_parts();
-        drop(value);
-        assert_eq!(drops[0].get(), Some(1));
-        mem::forget(vacant);
-    }
-    assert_eq!(drops[0].get(), Some(1));
-}
-
-#[test]
 fn rejects_missing_lanes() {
     let plan = pool::Plan::new(3, 2).expect("two lanes");
     let mut lanes = pool::Lanes::<u64>::try_new(plan).expect("allocated lanes");
     let mut last = lanes.try_bind_mut(1).expect("last lane");
     last.vacant().expect("free node").append(7);
     for index in [2, usize::MAX] {
-        assert!(lanes.get(index).is_none());
         let error = depot::Bounds { index, capacity: 2 };
         assert_eq!(lanes.try_bind_mut(index).err(), Some(error));
     }
     assert_eq!(lanes.available(), 2);
-    assert!(lanes.get(0).expect("first lane").is_empty());
-    assert_eq!(lanes.get(1).expect("last lane").front(), Some(&7));
+    assert!(lanes.try_bind_mut(0).expect("first lane").is_empty());
+    assert_eq!(
+        lanes.try_bind_mut(1).expect("last lane").pop_front(),
+        Some(7)
+    );
 }
 
 #[test]
@@ -216,7 +181,7 @@ fn reuses_bound_lane() {
         assert_eq!(*state, 13);
     });
     assert_eq!(lanes.available(), 3);
-    assert_eq!(*lanes.get(0).expect("first lane").state(), 0);
+    assert_eq!(*lanes.try_bind_mut(0).expect("first lane").into_state(), 0);
 }
 
 #[test]
@@ -224,7 +189,7 @@ fn borrowed_lane_indices() {
     let plan = pool::Plan::new(2, 2).expect("two lanes");
     let mut lanes =
         pool::Lanes::<usize, cell::Cell<usize>>::try_new(plan).expect("allocated lanes");
-    for index in 0..lanes.len() {
+    for index in 0..2 {
         let mut lane = lanes.try_bind_mut(index).expect("allocated lane");
         pool::View::from(&lane).state().set(index);
         let index = pool::View::from(&lane).state().get();
@@ -248,7 +213,7 @@ fn bound_lane() {
     let live = unsafe { Proof::<_, index::Initialized<()>>::initialized((&lanes, last)) };
     let view = Project::project(live);
     assert_eq!((*view.state(), view.front()), (10, Some(&3)));
-    assert!(lanes.get(0).expect("first lane").is_empty());
+    assert!(lanes.try_bind_mut(0).expect("first lane").is_empty());
 }
 
 #[test]
@@ -264,10 +229,7 @@ fn retains_head_transition() {
         .expect("nonempty lane");
     // SAFETY: this exact lane and its current head remain borrowed and unchanged.
     let front = Front::from_source(unsafe { Proof::initialized((lane.borrow_mut(), head)) });
-    drop(front.remove());
-    let front = lane.front_mut().expect("restored head");
-    assert_eq!(*front.get(), 3);
-    assert_eq!(lane.pop_front(), Some(3));
+    assert_eq!(front.pop(), 3);
     assert_eq!(lane.pop_front(), Some(5));
     assert!(lane.is_empty());
 }
@@ -290,17 +252,17 @@ fn withdraws_single_front() {
     drop(lane.pop_front().expect("first value"));
     assert_eq!(drops[0].get(), Some(1));
 
-    let Ok(front) = lane.into_single() else {
+    let Ok(mut front) = lane.into_single() else {
         panic!("one remaining value");
     };
-    let address = ptr::from_ref(front.get());
+    let address = ptr::from_ref(front.get_mut());
     let mut payload = front.into_payload();
     assert_eq!(ptr::from_ref(payload.get_mut()), address);
     assert_eq!(drops[1].get(), Some(0));
     drop(payload);
     assert_eq!(drops[1].get(), Some(1));
     assert_eq!(lanes.available(), 2);
-    assert!(lanes.get(0).expect("first lane").is_empty());
+    assert!(lanes.try_bind_mut(0).expect("first lane").is_empty());
 
     let mut other = lanes.try_bind_mut(1).expect("second lane");
     let mut slot = other.vacant().expect("refunded slot");
@@ -338,7 +300,6 @@ fn mutates_and_takes_front() {
 
     let mut front = lane.front_mut().expect("mutable head");
     front.get_mut().push_str("-mutated");
-    assert_eq!(ptr::from_ref(front.get()), pointer);
     let head = pool::View::from(&lane).front().expect("retained head");
     assert_eq!(head, "head-mutated");
     assert_eq!(ptr::from_ref(head), pointer);
@@ -348,14 +309,14 @@ fn mutates_and_takes_front() {
     assert_eq!(value, "head-mutated");
     assert_eq!(lane.count().get(), 1);
     assert_eq!(Front::new(lane).expect("second head").pop(), "tail");
-    assert!(pool.get(0).expect("lane zero").is_empty());
-    let other = pool.get(1).expect("neighboring lane");
-    assert_eq!(other.len(), 1);
+    assert!(pool.try_bind_mut(0).expect("lane zero").is_empty());
+    let other = pool::View::from(pool.try_bind_mut(1).expect("neighboring lane"));
+    assert_eq!(other.count().get(), 1);
     assert_eq!(other.front().map(String::as_str), Some("other"));
 }
 
 #[test]
-fn restore_or_discard_front() {
+fn cancels_vacancy() {
     let plan = pool::Plan::new(2, 1).expect("two slots and one lane");
     let mut pool = pool::Lanes::<String>::try_new(plan).expect("lane storage");
     let mut lane = pool.try_bind_mut(0).expect("only lane");
@@ -372,24 +333,7 @@ fn restore_or_discard_front() {
         .expect("free node")
         .append(String::from("second"));
 
-    let first = Front::new(lane).expect("full lane");
-    assert_eq!(first.remove().item(), "first");
-
-    let lane = pool.try_bind_mut(0).expect("only lane");
-    let front = Front::new(lane).expect("rollback");
-    assert_eq!(front.get(), "first");
-    let (vacant, value) = front.remove().into_parts();
-    vacant.return_item(value + "-restored");
-
-    let lane = pool.try_bind_mut(0).expect("only lane");
-    let front = Front::new(lane).expect("restored front");
-    assert_eq!(front.get(), "first-restored");
-    {
-        let removed = front.remove().into_parts();
-        assert_eq!(removed.1, "first-restored");
-    }
-    let lane = pool.get(0).expect("only lane");
-    assert_eq!(lane.front().map(String::as_str), Some("second"));
+    assert!(pool::View::from(lane).iter().eq(["first", "second"]));
 }
 
 #[test]
@@ -402,7 +346,6 @@ fn zero_lanes_are_inert() {
         capacity: 0,
     };
     assert_eq!(pool.try_bind_mut(0).err(), Some(error));
-    assert!(pool.get(0).is_none());
 }
 
 #[test]

@@ -2,9 +2,7 @@ use std::num::NonZero;
 
 use crate::depot::map::{
     Entry,
-    keyed::pool::{
-        Cut, Handled, Held, Live, Lodged, Lodger, Lodging, Mark, Owner, Park, Pool, Slotted,
-    },
+    keyed::pool::{Cut, Handled, Held, Live, Lodged, Lodger, Lodging, Mark, Owner, Park, Pool},
 };
 
 pub struct Sight<P: Pool> {
@@ -61,16 +59,6 @@ impl<P: Park> Sight<P> {
         P: Handled,
     {
         Some(owner.pool().found(key)?.bind(owner))
-    }
-
-    pub fn from_live<X, O: Owner<Pool = P>>(live: Slotted<&mut O, X>) -> Selected<'_, O> {
-        let (owner, slot) = live.into_inner();
-        let mark = owner.pool().mark(Live::new(slot));
-        Self {
-            live: Live::new(slot),
-            mark,
-        }
-        .bind(owner)
     }
 
     pub fn lodged<O: Cut<Pool = P>>(owner: &mut O, slot: NonZero<u32>) -> Option<Selected<'_, O>> {

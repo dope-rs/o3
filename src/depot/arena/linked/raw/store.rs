@@ -1,8 +1,5 @@
 use crate::{
-    depot::{
-        arena::linked::{self, fifo},
-        capacity::Count,
-    },
+    depot::{arena::linked, capacity::Count},
     mem::credit,
 };
 use std::{cell, marker, mem, num::NonZero, ptr};
@@ -86,34 +83,11 @@ impl<'s, T, Tag, const TRACK: bool> Removed<'s, T, linked::raw::Borrow<'s, T, TR
 }
 
 impl<'s, T, Tag> Removed<'s, T, linked::raw::Borrow<'s, T, true>, Tag, true> {
-    fn vacancy(
-        self,
-    ) -> (
-        T,
-        Removed<'s, T, linked::raw::Borrow<'s, T, true>, Tag, false>,
-    ) {
+    pub(in crate::depot) fn vacate(self) -> (T, linked::raw::Vacant<T, &'s Store<T>, Tag>) {
         let value = unsafe { self.value_ptr().read() };
         self.node.next.set(self.index.raw());
-        (value, unsafe { self.empty() })
-    }
-
-    pub(in crate::depot) fn vacate(self) -> (T, linked::raw::Vacant<T, &'s Store<T>, Tag>) {
-        let (value, row) = self.vacancy();
         (value, unsafe {
-            linked::raw::Vacant::detached(row.store, row.index)
-        })
-    }
-}
-
-impl<'s, T> Removed<'s, T, linked::raw::Borrow<'s, T, true>, (), true> {
-    pub(in crate::depot) unsafe fn bind(
-        self,
-        state: &'s mut fifo::Fifo,
-    ) -> (T, linked::raw::Vacant<T, linked::raw::Bound<'s, T>>) {
-        let (value, row) = self.vacancy();
-        let owner = unsafe { linked::raw::Bound::new(state, row.store) };
-        (value, unsafe {
-            linked::raw::Vacant::detached(owner, row.index)
+            linked::raw::Vacant::detached(self.store, self.index)
         })
     }
 }

@@ -2,7 +2,7 @@ use std::{num::NonZero, ptr};
 
 use o3::buffer::{
     pool::{Span, packed},
-    storage::{range, raw::Select},
+    storage::{Shared, range, raw::Select},
 };
 
 #[test]
@@ -17,20 +17,10 @@ fn selects_prefix() {
         .into_parts();
     assert_eq!(cause, range::Error::new(7..8, 7));
     assert!(ptr::eq(prefix, &wire[..7]));
-    let mut fields =
-        Select::try_new(prefix, [Some((path, 6)), None, Some((end, 0))]).expect("head");
-    assert!(fields.narrow::<1>((first, 0)).is_none());
-    assert!(fields.narrow::<0>((first, 1)).is_none());
-    let route = fields.narrow::<0>((path, 4)).expect("route");
-    assert_eq!(route.as_slice(), b"/one");
-    assert!(fields.narrow::<0>((path, 5)).is_none());
-    let copied = fields.try_copy().expect("copy prefix");
-    let source = copied.source().as_ref();
-    assert_eq!(source, prefix);
-    assert!(copied.view::<1>().is_none());
-    let view = copied.borrow();
-    for (field, range) in [(view.get::<0>(), 1..5), (view.get::<2>(), 7..7)] {
-        assert!(ptr::eq(field.expect("present"), &source[range]));
+    let fields = Select::try_new(prefix, [Some((path, 4)), None, Some((end, 0))]).expect("head");
+    assert!(fields.get::<1>().is_none());
+    for (field, range) in [(fields.get::<0>(), 1..5), (fields.get::<2>(), 7..7)] {
+        assert!(ptr::eq(field.expect("present"), &prefix[range]));
     }
 }
 
@@ -48,12 +38,14 @@ fn selects_required() {
     let fields = Select::try_both(wire, [None], [id, (end, 0)]).expect("matched");
     assert_eq!(fields.extent::<0>(), id);
     assert!(fields.view::<0>().is_none());
-    let empty = fields.borrow().exact::<1>();
-    assert!(ptr::eq(empty, &source[3..]));
-    let copy = fields.try_copy().expect("copy");
-    let value = copy.fixed::<0>().try_retain().expect("retain");
-    assert!(ptr::eq(value.as_ref(), &copy.source().as_ref()[1..]));
-    drop(copy);
+    assert!(ptr::eq(fields.exact::<1>(), &source[3..]));
+    let owner = Shared::try_copy(wire).expect("copy");
+    let selected = Select::try_both(owner, [], [id])
+        .map_err(|err| err.into_parts().1)
+        .expect("required");
+    let value = selected.fixed::<0>().try_retain().expect("retain");
+    assert!(ptr::eq(value.as_ref(), &selected.source().as_ref()[1..]));
+    drop(selected);
     assert_eq!(value.as_ref(), b"42");
 }
 
@@ -70,10 +62,6 @@ fn retains_pool() {
     let pointer = fields.view::<0>().expect("value").as_slice().as_ptr();
     let fields = fields.freeze().retain();
     assert_eq!(fields.source().get(b"X"), Some(b"abc".as_slice()));
-    let fields = fields.into_inner();
-    let value = fields.view::<0>().expect("value");
-    let retained = value.try_retain().expect("retain");
-    drop(fields);
-    assert_eq!(retained.as_ref(), b"abc");
-    assert_eq!(retained.as_ref().as_ptr(), pointer);
+    let value = fields.view::<0>().expect("retained field");
+    assert_eq!(value.as_slice().as_ptr(), pointer);
 }

@@ -19,9 +19,24 @@ fn folds_records() {
     }
     let empty = Records::<_, 16>::try_new(pool::Span::try_new(16).expect("slot")).expect("prefix");
     let absent = Cursor::new(empty).freeze();
-    assert_eq!(absent.records().present::<true>(), None);
+    assert_eq!(absent.as_str(), None);
     assert_eq!(absent.records().present::<false>(), None);
     assert!(absent.records().second().is_empty());
+    let pool = pool::Pool::try_new(1, 32).expect("pool");
+    let mut empty = Records::<_, 16>::try_new(pool.acquire().expect("slot")).expect("prefix");
+    empty
+        .try_append([b"x", b""], [b"", b""], false)
+        .expect("empty")
+        .commit();
+    let mut cursor = Cursor::new(empty);
+    cursor
+        .field()
+        .expect("field")
+        .expect("x")
+        .repair::<b'%'>(octet)
+        .expect("empty");
+    assert_eq!(cursor.freeze().as_str(), Some(""));
+    assert_eq!(pool.available(), 1);
     let mut owner =
         Records::<_, 17>::try_new(pool::Span::try_new(200).expect("slot")).expect("prefix");
     for (name, value) in [
@@ -37,6 +52,7 @@ fn folds_records() {
             .expect("capacity")
             .commit();
     }
+    let address = owner.owner().as_slice().as_ptr();
     let mut cursor = Cursor::new(owner);
     assert_eq!(
         cursor.field().expect("next").expect("skip").parts::<1>().1,
@@ -80,6 +96,7 @@ fn folds_records() {
     let records = text.records();
     assert_eq!(records.present::<false>(), Some(b"c".as_slice()));
     assert_eq!(records.second(), b"c");
+    assert_eq!(records.suffix::<1>().as_ptr(), address.wrapping_add(16));
     assert_eq!(records.suffix::<1>(), &[7]);
     let mut iter = fold::Records::entries(Some(records));
     let first = iter.next().expect("expanded");

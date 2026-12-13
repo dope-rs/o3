@@ -61,13 +61,6 @@ impl<T: Copy, const I: u32, const G: u32> Entry<T, I, G> {
         self.word.get().addr() & PENDING != 0
     }
 
-    pub(super) fn pending(&self, wire: Wire<T, I, G>) -> Option<T> {
-        if !self.is_pending() || self.wire.get() != wire {
-            return None;
-        }
-        Some(unsafe { self.value.get().assume_init() })
-    }
-
     pub(super) fn is_attached<const STOPPED: bool>(&self) -> bool {
         let address = self.word.get().addr();
         let claims = if STOPPED { ATTACHED } else { RESERVED };

@@ -138,25 +138,7 @@ impl<E: alloc::raw::Shape, S, X, R> AsMut<[R]> for Block<E, S, X, R> {
     }
 }
 
-type Split<'a, S, R, T, X> = (
-    &'a mut S,
-    &'a mut [mem::MaybeUninit<R>],
-    &'a mut [T],
-    &'a mut [X],
-);
-
 impl<E: alloc::raw::Shape, S> Block<E, S, ptr::NonNull<E::Extra>, mem::MaybeUninit<E::Root>> {
-    unsafe fn plane_mut<'a>(extra: ptr::NonNull<E::Extra>, len: usize) -> &'a mut [E::Extra] {
-        unsafe { slice::from_raw_parts_mut(extra.as_ptr(), len) }
-    }
-
-    pub fn split_mut(&mut self) -> Split<'_, S, E::Root, E::Tail, E::Extra> {
-        let extra = self.extra;
-        let (state, root, tail) = self.parts_mut();
-        let values = unsafe { Self::plane_mut(extra, root.len()) };
-        (state, root, tail, values)
-    }
-
     pub fn values(&self) -> &[E::Extra] {
         // SAFETY: the `Uninit::finish` contract retains this initialized
         // `len`-element Extra plane at its admitted address; the borrow
@@ -165,7 +147,7 @@ impl<E: alloc::raw::Shape, S> Block<E, S, ptr::NonNull<E::Extra>, mem::MaybeUnin
     }
 
     pub fn values_mut(&mut self) -> &mut [E::Extra] {
-        unsafe { Self::plane_mut(self.extra, self.extent.len()) }
+        unsafe { slice::from_raw_parts_mut(self.extra.as_ptr(), self.extent.len()) }
     }
 }
 

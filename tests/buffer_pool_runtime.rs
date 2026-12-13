@@ -205,9 +205,7 @@ fn reject_keeps_payload() {
         }
         {
             let framing = slot.framing();
-            let frame = framing.try_reserve(8, 8).expect("frame");
-            assert_eq!(frame.len(), 32);
-            assert_eq!(frame.payload_end(), 24);
+            framing.try_reserve(8, 8).expect("frame");
         }
         assert_eq!(slot.len(), 16);
         assert_eq!(slot.as_slice().as_ptr(), base);
@@ -223,10 +221,11 @@ fn reject_keeps_payload() {
         assert_eq!(wire.len(), 28);
         wire[12..].fill(0x43);
         let frozen = slot.freeze();
-        assert_eq!(frozen.as_slice().as_ptr().wrapping_add(4), base);
-        assert_eq!(&frozen.as_ref()[..4], [0x41; 4]);
-        assert_eq!(&frozen.as_ref()[4..12], [0x42; 8]);
-        assert_eq!(&frozen.as_ref()[12..], [0x43; 16]);
+        let bytes = frozen.as_ref();
+        assert_eq!(bytes.as_ptr().wrapping_add(4), base);
+        assert_eq!(&bytes[..4], [0x41; 4]);
+        assert_eq!(&bytes[4..12], [0x42; 8]);
+        assert_eq!(&bytes[12..], [0x43; 16]);
         assert_eq!(frozen.resident(), 32);
         assert!(source.acquire().is_none());
         drop(frozen);

@@ -32,14 +32,6 @@ impl Error {
     pub const fn end(&self) -> usize {
         self.end
     }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len
-    }
 }
 
 const _: () = assert!(size_of::<Error>() == 3 * size_of::<usize>());

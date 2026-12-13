@@ -4,7 +4,7 @@ use o3::{
         Entry,
         keyed::{
             self, Hashed,
-            pool::{Allot, Gone, Live, Lodging, Park, Pool, Room, Steady},
+            pool::Steady,
             ring,
             spool::{Spool, Tie, sparse},
         },
@@ -52,111 +52,6 @@ impl ring::Serial for Id {
     }
 }
 
-pub struct Slots<T, M = u8> {
-    rows: Vec<Option<(Option<M>, T)>>,
-    free: Vec<u32>,
-}
-
-impl<T, M> Slots<T, M> {
-    pub fn new(limit: u32) -> Self {
-        Self {
-            rows: (0..limit).map(|_| None).collect(),
-            free: (0..limit).rev().collect(),
-        }
-    }
-
-    pub fn held(&self) -> usize {
-        self.rows.iter().flatten().count()
-    }
-
-    fn row(&self, slot: NonZero<u32>) -> Option<&(Option<M>, T)> {
-        self.rows.get(slot.get() as usize - 1)?.as_ref()
-    }
-
-    fn row_mut(&mut self, slot: NonZero<u32>) -> &mut (Option<M>, T) {
-        let Some(row) = self.rows[slot.get() as usize - 1].as_mut() else {
-            unreachable!("live")
-        };
-        row
-    }
-}
-
-impl<T, M: Copy> Allot for Slots<T, M> {
-    fn room(&self) -> Option<NonZero<u32>> {
-        NonZero::new(self.free.last()? + 1)
-    }
-}
-
-impl<T, M: Copy> Pool for Slots<T, M> {
-    type Record = T;
-    type Mark = M;
-
-    fn limit(&self) -> usize {
-        self.rows.len()
-    }
-
-    fn fill(room: Room<'_, Self>, record: T) {
-        let (owner, slot) = room.into_parts();
-        assert_eq!(owner.free.pop().map(|at| at + 1), Some(slot.get()));
-        let row = &mut owner.rows[slot.get() as usize - 1];
-        assert!(row.replace((None, record)).is_none());
-    }
-
-    fn live(&self, slot: Live<Self>) -> &T {
-        let Some((_, record)) = self.row(slot.slot()) else {
-            unreachable!("live")
-        };
-        record
-    }
-
-    fn live_mut(&mut self, slot: Live<Self>) -> &mut T {
-        &mut self.row_mut(slot.slot()).1
-    }
-
-    fn take(&mut self, slot: Live<Self>) -> Gone<Self> {
-        let at = slot.slot().get() - 1;
-        self.free.push(at);
-        let Some((_, record)) = self.rows[at as usize].take() else {
-            unreachable!("live")
-        };
-        Gone {
-            record,
-            moved: None,
-        }
-    }
-
-    fn seen(&self, slot: NonZero<u32>) -> Lodging<M> {
-        match self.row(slot) {
-            Some((Some(mark), _)) => Lodging::Parked(*mark),
-            Some((None, _)) => Lodging::Listed,
-            None => Lodging::Absent,
-        }
-    }
-}
-
-impl<T> Park for Slots<T> {
-    fn mark(&self, slot: Live<Self>) -> Option<u8> {
-        let Some((mark, _)) = self.row(slot.slot()) else {
-            unreachable!("live")
-        };
-        *mark
-    }
-
-    fn park(&mut self, slot: Live<Self>, mark: u8) {
-        self.row_mut(slot.slot()).0 = Some(mark);
-    }
-
-    fn list(&mut self, slot: Live<Self>) {
-        self.row_mut(slot.slot()).0 = None;
-    }
-
-    fn set(&mut self, slot: Live<Self>, mark: u8) {
-        self.row_mut(slot.slot()).0 = Some(mark);
-    }
-}
-
-impl<T, M: Copy> Steady for Slots<T, M> {}
-
 #[derive(Clone, Copy)]
 pub struct Map<M>(PhantomData<M>);
 
@@ -178,7 +73,7 @@ impl Odd {
         span: u32,
     ) -> usize {
         (0..span)
-            .filter(|ordinal| table.slot(Self::nth(*ordinal)).is_some())
+            .filter(|ordinal| table.get(Self::nth(*ordinal)).is_some())
             .count()
     }
 

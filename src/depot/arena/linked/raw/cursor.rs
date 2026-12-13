@@ -44,47 +44,23 @@ impl<'a, T, Tag> Cursor<'a, T, Tag> {
         self.current = unsafe { self.store.next(current) };
     }
 
-    /// Publishes the initialized detached claim into its proved original node set.
-    pub fn insert(proof: Member<'_, 'a, Self, T, Tag>) {
-        let (cursor, claim) = proof.into_inner();
-        let inserted = unsafe { claim.into_index() };
-        unsafe {
-            cursor.store.set_next(inserted, cursor.current);
-            cursor.publish(inserted);
-        }
-    }
-
     pub fn insert_from(
         proof: depot::raw::Proof<(&mut Self, Credit<'_, '_, T, Tag>), linked::Same>,
         value: T,
     ) {
         let (cursor, credit) = proof.into_inner();
         let debit = linked::raw::Reserve::spend(credit);
-        unsafe {
-            let (_, inserted) = debit.place::<T, Tag, 0>(cursor.current, value);
-            cursor.publish(inserted);
-        }
-    }
-
-    unsafe fn publish(&mut self, inserted: linked::raw::Index<Tag>) {
-        if self.previous.get().is_none() {
-            self.state.head = inserted;
+        let (_, inserted) = unsafe { debit.place::<T, Tag, 0>(cursor.current, value) };
+        if cursor.previous.get().is_none() {
+            cursor.state.head = inserted;
         } else {
-            unsafe { self.store.set_next(self.previous, inserted) };
+            unsafe { cursor.store.set_next(cursor.previous, inserted) };
         }
-        self.previous = inserted;
+        cursor.previous = inserted;
     }
 }
 
 const _: () = assert!(mem::size_of::<Cursor<'_, u64, ()>>() == 3 * mem::size_of::<usize>());
-
-type Member<'s, 'a, S, T, Tag> = depot::raw::Proof<
-    (
-        &'s mut S,
-        linked::raw::Live<T, &'a linked::raw::Store<T>, Tag>,
-    ),
-    linked::Same,
->;
 
 type Credit<'s, 'a, T, Tag> = depot::raw::Proof<
     &'s mut linked::raw::Reserve<T, &'a linked::raw::Store<T>, Tag>,

@@ -4,7 +4,7 @@ pub mod resident;
 mod sealed;
 
 pub use sealed::{
-    groups::{GroupError, Groups},
+    groups::GroupError,
     issued::{Front, Issued, Member, Membership, Resident},
     lane::Lane,
     list::List,

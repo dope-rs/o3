@@ -13,7 +13,6 @@ fn places_retained() {
     let target = place.as_ptr();
     let retained = live.take_into(slot::Vacant::new(&mut place), Order(&order, 2));
     assert!(ptr::eq(target, &*retained));
-    assert_eq!(retained.value().1, 1);
     let vacant = nodes.vacant().expect("returned source");
     drop(vacant.insert((Order(&order, 3), 0)));
     assert_eq!(order.get(), Some(3));

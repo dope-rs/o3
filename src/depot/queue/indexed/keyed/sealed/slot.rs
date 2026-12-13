@@ -14,15 +14,6 @@ pub struct Slot<O: depot::raw::KeyOwner<P>, P = (), const LINKED: bool = true> {
 }
 
 impl<O: depot::raw::KeyOwner<P>, P> Slot<O, P> {
-    pub fn try_new(owner: O) -> Result<Self, Slot<O, P, false>> {
-        let (index, hook) = owner.parts();
-        if index.is_linked(&hook.raw) {
-            Ok(Self::new(owner))
-        } else {
-            Err(Slot::new(owner))
-        }
-    }
-
     pub fn key(&self) -> O::Key {
         self.owner.key()
     }
@@ -31,15 +22,6 @@ impl<O: depot::raw::KeyOwner<P>, P> Slot<O, P> {
         let index = self.parts().1.next_index()?;
         // SAFETY: membership retains this neighbor's initialization in the same owner and plane.
         Some(unsafe { depot::raw::Proof::initialized((&self.owner, index)) })
-    }
-
-    /// Transfers the original owner into its successor, retaining the tail otherwise.
-    pub fn advance(self) -> Result<depot::raw::Proof<(O, links::Index), Initialized<P>>, Self> {
-        let Some(index) = self.parts().1.next_index() else {
-            return Err(self);
-        };
-        // SAFETY: the exclusive owner retains both linked slots in the same plane.
-        Ok(unsafe { depot::raw::Proof::initialized((self.owner, index)) })
     }
 
     pub fn move_to_back(self) -> Self {
@@ -58,13 +40,6 @@ impl<O: depot::raw::KeyOwner<P>, P> Slot<O, P> {
 }
 
 impl<O: depot::raw::KeyOwner<P>, P> Slot<O, P, false> {
-    pub fn try_vacant(owner: O) -> Result<Self, Slot<O, P>> {
-        match Slot::<O, P>::try_new(owner) {
-            Ok(linked) => Err(linked),
-            Err(vacant) => Ok(vacant),
-        }
-    }
-
     pub fn push<const FRONT: bool>(self) -> Slot<O, P> {
         let (index, hook) = self.parts();
         let fifo = &self.owner.fifo().raw;

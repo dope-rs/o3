@@ -186,7 +186,7 @@ impl<'a, T: buffer::raw::Retained> Iter<'a, T> {
         if self.start == self.end {
             return Some((first, NonZero::<u32>::MIN, len));
         }
-        let past = if self.end as usize == self.location.len() {
+        let past = if self.end as usize == self.location.queue.len() {
             self.location.queue.segments() as u32
         } else {
             let mut last = Cursor { ..self.location };

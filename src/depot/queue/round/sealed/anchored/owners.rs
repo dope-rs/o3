@@ -8,7 +8,7 @@ use crate::{
             At, Attach, Linked,
             links::{self, Index},
             resident,
-            round::{Join, Position, phase},
+            round::{Join, Position},
         },
     },
 };
@@ -154,7 +154,8 @@ impl<'a, C, E> Lane<'a, C, E> {
     }
 
     pub(super) fn enqueue(&self, index: Index) {
-        Join::insert(unsafe { depot::raw::Proof::round(self.join(), index, phase::Vacant) });
+        let vacant = unsafe { At::new(self.owners, index) }.claim();
+        Attach(self.join(), vacant).push();
     }
 
     pub(super) fn unlink<const FRONT: bool>(&self, index: Index) {

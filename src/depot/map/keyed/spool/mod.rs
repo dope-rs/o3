@@ -5,7 +5,7 @@ use crate::depot::map::{
     Entry,
     keyed::{
         Cell, Cells, Dense, HasSlot, Key, Probe, Store, inline,
-        pool::{Allot, Cut, Handled, Held, Listed, Live, Owner, Pool, Room, Steady},
+        pool::{Allot, Cut, Held, Listed, Live, Owner, Pool, Room, Steady},
         ring::{Place, Ring, Serial},
     },
 };
@@ -39,7 +39,7 @@ pub struct Vacant<'a, P: Pool, K, F, S: Store<Option<Tie<K>>>> {
 #[derive(Clone, Copy)]
 pub(in crate::depot) struct Seek<K>(pub(in crate::depot) K);
 
-type Issued<'id, P, O = P> = (scope::Lease<'id, P>, scope::Fresh<'id, P, O>);
+type Issued<'id, P> = (scope::Lease<'id, P>, scope::Fresh<'id, P>);
 
 type Found<'a, P, K, F, S> = Entry<Held<'a, Spool<P, K, F, S>>, Vacant<'a, P, K, F, S>>;
 
@@ -110,33 +110,16 @@ where
         &self.pool
     }
 
-    pub fn slot(&self, key: K) -> Option<NonZero<u32>> {
+    fn slot(&self, key: K) -> Option<NonZero<u32>> {
         Some(self.ring.get(Seek(key))?.slot)
     }
 
     pub fn get(&self, key: K) -> Option<&P::Record> {
-        let slot = self.ring.get(Seek(key))?.slot;
-        Some(self.pool.live(Live::new(slot)))
-    }
-
-    pub fn get_mut(&mut self, key: K) -> Option<&mut P::Record> {
-        let slot = self.ring.get(Seek(key))?.slot;
-        Some(self.pool.live_mut(Live::new(slot)))
-    }
-
-    pub fn found(&self, key: K) -> Option<(P::Handle, &P::Record)>
-    where
-        P: Handled,
-    {
-        let slot = self.ring.get(Seek(key))?.slot;
-        Some((
-            self.pool.key(Live::new(slot)),
-            self.pool.live(Live::new(slot)),
-        ))
+        Some(self.pool.live(Live::new(self.slot(key)?)))
     }
 
     pub fn occupied(&mut self, key: K) -> Option<Held<'_, Self>> {
-        let slot = self.ring.get(Seek(key))?.slot;
+        let slot = self.slot(key)?;
         Some(Held::of(self, slot))
     }
 

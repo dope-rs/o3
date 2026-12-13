@@ -10,15 +10,6 @@ pub enum Error<const LANES: usize> {
     Tagged { requested: usize },
 }
 
-impl<const LANES: usize> Error<LANES> {
-    pub const fn requested(self) -> usize {
-        match self {
-            Self::Domain(error) => error.requested(),
-            Self::Tagged { requested: value } => value,
-        }
-    }
-}
-
 /// A count representable by this fixed number of tagged lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]

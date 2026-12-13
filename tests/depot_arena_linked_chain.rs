@@ -10,8 +10,8 @@ use o3::{
     alloc::tail,
     depot::{
         arena::linked::{
-            chain, head,
-            raw::{Cursor, Reserve},
+            chain, fifo, head,
+            raw::{Cursor, Live, Reserve},
         },
         capacity,
         raw::{Arena, Proof},
@@ -52,33 +52,19 @@ fn reuses_one_admission() {
 #[test]
 fn recycles_detached_slot() {
     let nodes = Arena::<i32>::try_new(1).expect("one node");
-    let mut head = head::List::new();
-    let mut slot = nodes.vacant().expect("initial vacancy");
-    // SAFETY: head, slot, and every reinserted node belong to this arena.
+    let mut queue = fifo::Fifo::new();
+    let slot = nodes.vacant().expect("initial vacancy");
     unsafe {
-        for expected in [17, 23] {
-            let mut cursor = Arena::cursor(Proof::same(&nodes, &mut head));
-            Cursor::insert(Proof::same(&mut cursor, slot.insert(expected)));
-            let value;
-            (value, slot) = Arena::front_entry(Proof::same(&nodes, &mut head))
-                .expect("inserted")
-                .take();
-            assert_eq!(value, expected);
-            assert!(Arena::front_entry(Proof::same(&nodes, &mut head)).is_none());
-            assert_eq!(nodes.available(), 0);
-        }
         let mut reserve = nodes.try_reserve(capacity::Count::EMPTY).expect("empty");
         Reserve::recycle(Proof::same(&mut reserve, slot));
         assert_eq!(nodes.available(), 0);
         let claim = Reserve::claim(Proof::available(&mut reserve), 29);
-        let mut cursor = Arena::cursor(Proof::same(&nodes, &mut head));
-        Cursor::insert(Proof::same(&mut cursor, claim));
+        Live::push_back(Proof::append(claim, &mut queue));
     }
     assert_eq!(nodes.available(), 0);
-    assert_eq!(
-        Arena::pop_front(unsafe { Proof::same(&nodes, &mut head) }),
-        Some(29)
-    );
+    let mut bound = Arena::queue(unsafe { Proof::same(&nodes, &mut queue) });
+    assert_eq!(bound.pop_front(), Some(29));
+    assert_eq!(bound.pop_front(), None);
     assert_eq!(nodes.available(), 1);
 }
 

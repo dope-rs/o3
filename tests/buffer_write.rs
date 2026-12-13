@@ -80,7 +80,7 @@ fn rollback_keeps_frames() {
     let mut frame = write::Append::new(&mut bytes);
     frame.write_byte(0xff).expect("frame type");
     frame.write_slice(&[0x11, 0x22]).expect("frame body");
-    frame.try_fill(4, 0).expect("padding");
+    frame.write_slice(&[0; 4]).expect("padding");
     assert_eq!(frame.as_ref().len(), 7);
     frame.rollback();
     assert_eq!(bytes, b"headerfirst");
@@ -103,9 +103,6 @@ fn rejects_vector_growth() {
     let activity = Tracker::begin();
     let error = Tracker::fail_after(0, || bytes.write_slices([b"x", b"yz"]));
     assert_eq!(error, Err(alloc::Error::Exhausted));
-    let mut append = write::Append::new(&mut bytes);
-    assert_eq!(append.try_fill(usize::MAX, 0), Err(alloc::Error::Overflow));
-    assert!(append.as_ref().is_empty());
     assert_eq!(bytes, b"header");
 
     let error = Tracker::fail_after(0, || bytes.write_pair(b"x", b"yz"));

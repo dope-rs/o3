@@ -4,7 +4,7 @@ use crate::{
     buffer::{
         self,
         pool::{self, owners, packed::Records},
-        storage::{self, Shared, range},
+        storage::{Shared, range},
     },
     mem::Rejected,
 };
@@ -12,7 +12,7 @@ use crate::{
 type Slot = (NonZero<u32>, u32);
 type Frozen = pool::Span<owners::Plain, pool::Owned, pool::Frozen>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Slots<const N: usize, const M: usize> {
     optional: [Option<Slot>; N],
     fixed: [Slot; M],
@@ -93,23 +93,6 @@ impl<S: buffer::raw::Source, const N: usize, const M: usize> Select<S, N, M> {
     pub fn fixed<const I: usize>(&self) -> buffer::View<'_, S> {
         unsafe { self.source.view(bounds(self.extent::<I>())) }
     }
-
-    pub fn narrow<const I: usize>(&mut self, slot: Slot) -> Option<buffer::View<'_, S>> {
-        let parent = self.slot::<I>()?;
-        if slot.0 < parent.0 || bounds(slot).end > bounds(parent).end {
-            return None;
-        }
-        self.slots.optional[I] = Some(slot);
-        self.view::<I>()
-    }
-
-    pub fn borrow(&self) -> Select<&[u8], N, M> {
-        self.slots.bind(self.source.as_ref())
-    }
-
-    pub fn try_copy(&self) -> Result<Select<Shared, N, M>, storage::AllocError> {
-        Ok(self.slots.bind(Shared::try_copy(self.source.as_ref())?))
-    }
 }
 
 impl<'a, const N: usize, const M: usize> Select<&'a [u8], N, M> {
@@ -126,12 +109,6 @@ impl<'a, const N: usize, const M: usize> Select<&'a [u8], N, M> {
 impl<S: buffer::raw::Freeze, const N: usize, const M: usize> Select<S, N, M> {
     pub fn freeze(self) -> Select<S::Output, N, M> {
         self.slots.bind(self.source.freeze())
-    }
-}
-
-impl<S, const PREFIX: usize, const N: usize, const M: usize> Select<Records<S, PREFIX>, N, M> {
-    pub fn into_inner(self) -> Select<S, N, M> {
-        self.slots.bind(self.source.into_inner())
     }
 }
 

@@ -29,8 +29,7 @@ use groups::Group;
 
 type Index = bounded::raw::U32<0, { u32::MAX / 2 - 1 }>;
 type Store<T> = slab::Store<Member<T>>;
-type Vacancy<'p, T> =
-    slab::raw::Vacant<'p, Member<T>, (), { u32::MAX }, Exclusive, 1, false, false, true>;
+type Vacancy<'p, T> = slab::raw::Vacant<'p, Member<T>, (), { u32::MAX }, Exclusive, 1, false>;
 
 struct Member<T> {
     value: T,

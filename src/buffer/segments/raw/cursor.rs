@@ -30,12 +30,11 @@ pub struct Cursor<'a, 'd, R: Copy = ()> {
 }
 
 impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
-    pub(super) unsafe fn at<const SAVE: bool, I: Copy>(
-        source: &'a super::Data<'d, I, R>,
-        position: &mut scatter::raw::Position,
-        offset: usize,
-    ) -> Self {
-        let Ok(cursor) = unsafe { Self::open::<Infallible, SAVE, I>(source, position, offset) };
+    pub(super) fn first<I: Copy>(source: &'a super::Data<'d, I, R>) -> Self {
+        // SAFETY: a fresh checkpoint starts at the first byte of a nonempty owner.
+        let Ok(cursor) = unsafe {
+            Self::open::<Infallible, false, I>(source, &mut scatter::raw::Position::new(), 0)
+        };
         cursor
     }
 
@@ -181,7 +180,7 @@ impl<R: Copy> iter::FusedIterator for Cursor<'_, '_, R> {}
 impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
     /// # Safety
     /// The checkpoint is fresh or rebased on this same live owner.
-    pub(in crate::buffer) unsafe fn select<I: Copy>(
+    pub(in crate::buffer::segments) unsafe fn select<I: Copy>(
         source: &'a super::Data<'d, I, R>,
         position: &mut scatter::raw::Position,
         offset: usize,

@@ -88,10 +88,6 @@ pub struct Retained<T, H> {
 }
 
 impl<T, H> Retained<T, H> {
-    pub fn value(&self) -> &T {
-        &self.value
-    }
-
     pub fn into_parts(self) -> (T, H) {
         (self.value, self.held)
     }

@@ -16,10 +16,6 @@ impl<'a, T, S, const TRACK: bool> View<'a, T, S, TRACK> {
         Self { store, slot }
     }
 
-    pub const fn len(self) -> usize {
-        self.count().get()
-    }
-
     pub const fn count(self) -> capacity::Count {
         self.slot.queue.count()
     }

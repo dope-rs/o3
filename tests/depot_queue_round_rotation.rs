@@ -3,7 +3,7 @@ pub mod common;
 use common::alloc::system::Tracker;
 use o3::{
     base::num::bounded,
-    depot::{Bounds, queue::round::values, raw::Proof},
+    depot::{Bounds, queue::round::values},
 };
 
 #[global_allocator]
@@ -75,8 +75,7 @@ fn retains_fixed_lanes() {
     let lane = queue.lane(LANES[1]);
     Tracker::assert_idle(|| {
         for _ in 0..128 {
-            first.write(0);
-            values::Snapshot::insert(unsafe { Proof::initialized(&placed) });
+            placed.push(0);
             peer.push(1);
             placed.push(0);
             assert_eq!(lane.pop_front(), Some(1));

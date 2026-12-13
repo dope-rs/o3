@@ -19,7 +19,7 @@ impl<'frame, 'pool> Framing<'frame, 'pool> {
         self,
         prefix: usize,
         suffix: usize,
-    ) -> Result<borrowed::Frame<'frame, 'pool>, borrowed::Error> {
+    ) -> Result<Frame<'frame, 'pool>, borrowed::Error> {
         if prefix > self.headroom as usize {
             return Err(borrowed::Error::Prefix {
                 requested: prefix,
@@ -33,10 +33,27 @@ impl<'frame, 'pool> Framing<'frame, 'pool> {
                 available: spare,
             });
         }
-        Ok(borrowed::Frame {
+        Ok(Frame {
             payload: self.payload,
             prefix: prefix as u32,
             suffix: suffix as u32,
         })
     }
 }
+
+/// One admitted framing change borrowing its original exclusive slot.
+pub struct Frame<'frame, 'pool> {
+    payload: &'frame mut borrowed::Slice<'pool>,
+    prefix: u32,
+    suffix: u32,
+}
+
+impl<'frame> Frame<'frame, '_> {
+    pub fn join(self) -> &'frame mut [u8] {
+        self.payload.data = self.payload.data.wrapping_sub(self.prefix as usize);
+        self.payload.span.len += self.prefix + self.suffix;
+        self.payload.as_mut_slice()
+    }
+}
+
+const _: () = assert!(size_of::<Frame<'static, 'static>>() == 2 * size_of::<usize>());

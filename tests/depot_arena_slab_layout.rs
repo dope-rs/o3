@@ -30,15 +30,11 @@ fn identity_follows_insert() {
     assert_eq!(first.generation().get(), 1);
     assert_eq!(table.remove(first), Some(1));
 
-    let stale = {
-        let vacant = Vacant::try_new(&mut table).expect("reusable slot");
-        assert_eq!(vacant.index().raw(), first.index());
-        let staged = vacant.stage(0);
-        assert_eq!(*staged.get(), 0);
-        staged.key()
-    };
+    let stale = table.insert(0).expect("reusable slot");
+    assert_eq!(stale.index(), first.index());
     assert_eq!(stale.generation().get(), 2);
-    let live = table.insert(2).expect("discarded staging");
+    assert_eq!(table.remove(stale), Some(0));
+    let live = table.insert(2).expect("final generation");
     assert_eq!(stale.index(), live.index());
     assert_eq!(live.generation().get(), 3);
     assert!(Occupied::try_new(&mut table, stale).is_err());
@@ -47,7 +43,6 @@ fn identity_follows_insert() {
 
 #[test]
 fn keeps_allocation_layout() {
-    type Staged = Occupied<'static, u64, (), { u32::MAX }, Exclusive, 1, true, true>;
     type Marked = Parked<'static, u64, (), { u32::MAX }, Exclusive<false, u8>>;
     type Reused = Vacant<'static, u64, (), 1, Exclusive<true>>;
     let pair = size_of::<[usize; 2]>();
@@ -56,7 +51,6 @@ fn keeps_allocation_layout() {
     niche::<Store<u64>>(32);
     assert_eq!(size_of::<Vacant<'static, u64>>(), 16);
     niche::<Vacant<'static, u64, (), { u32::MAX }, Interior>>(16);
-    assert_eq!(size_of::<Staged>(), 16);
     assert_eq!(size_of::<slab::Entry<'static, u64>>(), 24);
     let sequence = [0u64, 1, 2, 3, 4, 5, 6, 7, 8];
     for count in [0, 1, 3, 8] {
@@ -157,21 +151,20 @@ fn retains_owner_and_plane() {
         };
         // SAFETY: this shared view retains the original slab and the same initialized slot and plane.
         let index = unsafe { links::Index::from_offset(live.key().index() as usize) };
+        let (owner, _) = live.into_inner();
         let read = unsafe {
-            depot::raw::Proof::<_, Initialized<Sent>>::initialized((live.source().owner(), index))
+            depot::raw::Proof::<_, Initialized<Sent>>::initialized((owner.owner(), index))
         };
         let read = slab::raw::Position::from(read).read();
         assert_eq!(*read, 17);
         // SAFETY: this splits the retained root without changing its slot or plane.
-        let (owner, _) = live.into_inner();
         let live = unsafe { depot::raw::Proof::initialized((owner.into_owner(), index)) };
         let mut slot = Occupied::from_live::<Sent>(live);
         assert_eq!(*slot.get(), 17);
         *slot.get_mut() = 43;
         context += 1;
         let observed = slot.key();
-        let (vacant, value) = slot.take();
-        (vacant.occupy(value).remove(), observed)
+        (slot.remove(), observed)
     });
     assert_eq!((value, context), (43, 30));
     assert!(observed == key);

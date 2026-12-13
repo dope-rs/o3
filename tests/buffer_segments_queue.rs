@@ -83,7 +83,6 @@ fn projects_suffixes() -> Result<(), &'static str> {
                 metadata.try_bound(&suffix, &retain, copy).err(),
                 Some(expected)
             );
-            assert!(metadata.available() == metadata.capacity());
         }
 
         for (range, count) in [(0..9, 3), (3..9, 2), (4..9, 2), (4..8, 2), (9..9, 0)] {
@@ -103,12 +102,7 @@ fn projects_suffixes() -> Result<(), &'static str> {
             assert_eq!(&output.as_ref()[start..], prefix);
             assert!(held.chunks().flatten().eq(suffix));
             let count = suffix.len().div_ceil(3);
-            let free = pool.available();
             assert_eq!(held.count().into_raw() as usize, count);
-            assert_eq!(
-                (free.segments, free.chains),
-                (3 - count, usize::from(count < 2))
-            );
             let rest = held.take();
             assert_eq!(rest.as_ref().map_or(0, |data| data.resident()), 3 * count);
             if let Some(data) = rest {
@@ -121,7 +115,6 @@ fn projects_suffixes() -> Result<(), &'static str> {
                 unsafe { Data::release(Vacant::new(&mut place).insert(data), &mut total) };
                 assert_eq!(total, expected);
             }
-            assert!(pool.available() == pool.capacity());
         }
     }
     Ok(())
@@ -174,7 +167,6 @@ fn projects_mixed_owners() {
     let mut place = MaybeUninit::uninit();
     unsafe { Data::release(Vacant::new(&mut place).insert(source), &mut charge) };
     assert_eq!(charge, hold::Charge::from_commit(5, 5, 3));
-    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -194,8 +186,7 @@ fn restores_projection() -> Result<(), &'static str> {
             )
             .expect("queue");
             let pool = Scatter::metadata(5, 1).expect("pool");
-            let mut sibling = Scatter::lane(&pool, [b"x".as_slice().into()]).expect("sibling");
-            let spare = pool.available();
+            let sibling = Scatter::lane(&pool, [b"x".as_slice().into()]).expect("sibling");
             let slice = queue
                 .prefix(usize::MAX)
                 .get(0..14)
@@ -211,7 +202,6 @@ fn restores_projection() -> Result<(), &'static str> {
                 )) if cause.into_parts().0.get() == 2 && cause.into_parts().1 == 0
             ));
             assert_eq!(budget.resident(), 0);
-            assert!(pool.available() == spare);
             let mut bytes = [0; 14];
             queue::Array::try_new(&queue.cursor(), 0)
                 .expect("unchanged source range")
@@ -222,12 +212,8 @@ fn restores_projection() -> Result<(), &'static str> {
                 .try_bound(&slice, &retain, hold::Policy::new(0, usize::MAX))
                 .expect("all metadata was returned");
             assert_eq!(held.count().into_raw(), 4);
-            let free = pool.available();
-            assert_eq!((free.segments, free.chains), (0, 0));
             drop(held);
             assert_eq!(sibling.contiguous(), Some(b"x".as_slice()));
-            sibling.clear();
-            assert!(pool.available() == pool.capacity());
             Ok(())
         })
         .expect("two copied bytes")
@@ -252,13 +238,9 @@ fn replaces_full_partition() {
     assert_eq!(error, Scatter::NO_NODE);
     body.try_replace(Some(output)).expect("reuse occupied tail");
     assert_eq!(body.contiguous(), Some(b"decoded".as_slice()));
-    let free = pool.available();
-    assert_eq!((free.segments, free.chains), (1, 1));
     body.try_replace(None).expect("release the final node");
     assert_eq!(body.count(), segments::Count::EMPTY);
     assert_eq!(sibling.contiguous(), Some(b"x".as_slice()));
-    drop(sibling);
-    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -430,13 +412,9 @@ fn pops_head() {
         Scatter::lane(&pool, [first.into(), b"d".as_slice().into(), last.into()]).expect("lane");
     assert_eq!(lane.pop().expect("head").as_ref(), b"abc");
     assert_eq!((lane.count().into_raw(), lane.len()), (2, 3));
-    let free = pool.available();
-    assert_eq!((free.segments, free.chains), (1, 0));
     let data = lane.try_take(0..3).expect("range").expect("suffix");
     assert!((&data).into_iter().flatten().eq(b"def"));
     assert_eq!(data.resident(), 2);
-    drop(data);
-    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -448,13 +426,10 @@ fn retire_fit() {
             .copied()
             .map(Shared::<resident::State<'_>>::from);
         let mut lane = Scatter::lane(&pool, owners).expect("lane");
-        let free = pool.available();
         Capacity(4).rejects(lane.try_consume(5), 5);
         assert!(lane.chunks().flatten().eq(b"abcd"));
-        assert!(pool.available() == free);
         lane.try_consume(4).expect("exact skip");
         assert!(lane.is_empty());
-        assert!(pool.available() == pool.capacity());
 
         for (room, expected) in [(4, b"#abcd"), (1, b"#fula"), (2, b"#fuab"), (3, b"#fabc")] {
             let mut source = Scatter::held(&pool, parts).expect("projection");
@@ -463,7 +438,6 @@ fn retire_fit() {
                 source.copy_prefix(&mut output);
                 assert_eq!(output.as_ref(), b"#full");
                 assert!(source.chunks().flatten().eq(b"abcd"));
-                assert!(pool.available() == free);
             }
             output.truncate(5 - room);
             source.copy_prefix(&mut output);
@@ -471,13 +445,6 @@ fn retire_fit() {
             assert!(source.chunks().flatten().eq(&b"abcd"[room..]));
             let live = usize::from(room < 4) + usize::from(parts.len() == 2 && room < 2);
             assert_eq!(source.count().into_raw() as usize, live);
-            let avail = pool.available();
-            assert_eq!(
-                (avail.segments, avail.chains),
-                (2 - live, usize::from(live < 2))
-            );
-            drop(source);
-            assert!(pool.available() == pool.capacity());
         }
     }
 }
@@ -512,8 +479,6 @@ fn retires() {
                     .expect("range")
                     .expect("suffix")
             };
-            let free = pool.available();
-            assert_eq!((free.segments, free.chains), (2, 0));
             assert_eq!(
                 (data.len().get(), data.count().get(), data.resident()),
                 (suffix.len(), 2, 4)
@@ -523,8 +488,6 @@ fn retires() {
                 *data.write_charge(&mut MaybeUninit::uninit()),
                 hold::Charge::from_commit(suffix.len(), 4, 2)
             );
-            drop(data);
-            assert!(pool.available() == pool.capacity());
         }
     }
 }
@@ -538,34 +501,24 @@ fn joins_same_pool() {
         let pool = Scatter::metadata(segments, chains).expect("pool");
         let mut left = Scatter::held(&pool, &parts[..cut]).expect("projection");
         let mut right = Scatter::held(&pool, &parts[cut..]).expect("projection");
-        let free = pool.available();
-        assert_eq!((free.segments, free.chains), (segments - 3, chains - 1));
         let mut empty = segments::raw::Retained::new();
         left.try_join(&mut empty).expect("empty source");
         left.try_join(&mut right).expect("same pool");
         assert!(right.is_empty());
-        drop(right);
-        assert!(pool.available() == free);
         assert_eq!((left.len(), left.count().into_raw()), (4, 3));
         assert!(left.chunks().flatten().eq(b"abcd"));
         empty.try_join(&mut left).expect("empty target");
         assert!(left.is_empty());
         assert!(empty.chunks().flatten().eq(b"abcd"));
-        drop(empty);
-        assert!(pool.available() == pool.capacity());
     }
 
     let pool = Scatter::metadata(4, 1).expect("pool");
     let foreign = Header::try_new(pool.capacity()).expect("foreign");
     let mut other = Scatter::held(&foreign, &[b"z"]).expect("projection");
     let mut left = Scatter::held(&pool, &[b"ab"]).expect("projection");
-    let free = pool.available();
     assert_eq!(left.try_join(&mut other), Err(JoinError::Foreign));
     assert!(left.chunks().flatten().eq(b"ab"));
     assert!(other.chunks().flatten().eq(b"z"));
-    assert!(pool.available() == free && foreign.available() == free);
-    drop(other);
-    assert!(foreign.available() == foreign.capacity());
 
     let blocker = Scatter::held(&pool, &[b"x", b"y"]).expect("projection");
     let mut right = Scatter::held(&pool, &[b"cd"]).expect("projection");
@@ -573,8 +526,6 @@ fn joins_same_pool() {
         left.try_join(&mut right),
         Err(JoinError::Segments(Scatter::NO_CHAIN))
     );
-    let free = pool.available();
-    assert_eq!((free.segments, free.chains), (0, 0));
     assert!(left.chunks().flatten().eq(b"ab"));
     assert!(right.chunks().flatten().eq(b"cd"));
     drop(blocker);
@@ -583,8 +534,6 @@ fn joins_same_pool() {
     drop(right);
     let joined = left.take().expect("joined");
     assert!((&joined).into_iter().flatten().eq(b"abcd"));
-    drop(joined);
-    assert!(pool.available() == pool.capacity());
 }
 
 #[test]
@@ -618,7 +567,6 @@ fn moves_into_empty() {
         }
         assert_eq!(source.try_move(&mut output, &target, usize::MAX), Ok(rest));
         assert!(source.is_empty());
-        assert!(origin.available() == origin.capacity());
         assert!(output.chunks().flatten().eq(bytes));
         drop(output);
         assert!(target.capacity() == origin.capacity());
@@ -638,8 +586,6 @@ fn moves_into_empty() {
     );
     assert!(output.chunks().flatten().eq(b"a"));
     assert!(source.chunks().flatten().eq(b"b"));
-    drop((output, source));
-    assert!(origin.available() == origin.capacity());
 }
 
 #[test]
@@ -668,7 +614,6 @@ fn rejects_bad_ranges() {
     assert!((&data).into_iter().flatten().eq(b"d"));
     drop(data);
     assert!(body.is_empty());
-    assert!(pool.available() == pool.capacity());
     for (count, range, nodes, expected, tail) in [
         (3, 3..6, 2, b"def".as_slice(), b"".as_slice()),
         (2, 1..3, 2, b"bc", b"d"),
@@ -682,14 +627,10 @@ fn rejects_bad_ranges() {
             (data.len().get(), data.count().get()),
             (expected.len(), nodes)
         );
-        if nodes == 1 {
-            assert!(pool.available() == pool.capacity());
-        }
         assert!((&data).into_iter().flatten().eq(expected));
         assert_eq!(body.contiguous(), Some(tail));
         drop(data);
         body.clear();
-        assert!(pool.available() == pool.capacity());
     }
 }
 
@@ -743,6 +684,5 @@ fn inbox_returns_owner() {
         assert_eq!(occupied.pop().expect("sibling").as_ref(), sibling);
         assert_eq!(waiting.pop().expect("second").as_ref(), b"b");
         assert!(waiting.is_empty());
-        assert!(origin.available() == origin.capacity());
     }
 }
