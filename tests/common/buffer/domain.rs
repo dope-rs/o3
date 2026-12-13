@@ -3,7 +3,7 @@ use std::num::NonZero;
 use o3::{
     alloc,
     base::{Either, cell::region},
-    buffer::{bytes::window::reserve, resident, write::consume},
+    buffer::{bytes::window::reserve, resident, storage::text::nested, write::consume},
 };
 
 /// Capacity of a scoped resident test domain.
@@ -41,4 +41,23 @@ impl Capacity {
             Ok(op(budget))
         })
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct Domain;
+
+impl nested::Grammar for Domain {
+    const SHAPES: &'static [nested::Shape; 256] = &{
+        let mut tags = [nested::Shape::Invalid; 256];
+        tags[0] = nested::Shape::Empty;
+        tags[1] = nested::Shape::One;
+        tags[2] = nested::Shape::Two;
+        tags[4] = nested::Shape::Four;
+        tags[5] = nested::Shape::Split;
+        tags[8] = nested::Shape::Eight;
+        tags[9] = nested::Shape::Bytes;
+        tags[10] = nested::Shape::Array;
+        tags[11] = nested::Shape::Table;
+        tags
+    };
 }
