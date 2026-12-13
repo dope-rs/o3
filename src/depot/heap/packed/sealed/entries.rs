@@ -100,15 +100,6 @@ struct Planes<'a> {
     bytes: NonNull<u8>,
 }
 
-impl<H> Rows<'_, H> {
-    fn planes(&self) -> Planes<'_> {
-        Planes {
-            layout: &self.head.layout,
-            bytes: self.bytes,
-        }
-    }
-}
-
 impl Planes<'_> {
     fn at<T>(&self, offset: u32, index: u32) -> *mut T {
         self.bytes
@@ -420,6 +411,13 @@ pub(in crate::depot::heap::packed) fn withdraw<const ALL: bool, K: keyed::Cell +
 }
 
 impl<H> Rows<'_, H> {
+    fn planes(&self) -> Planes<'_> {
+        Planes {
+            layout: &self.head.layout,
+            bytes: self.bytes,
+        }
+    }
+
     pub fn advance(self, from: u64, to: u64) {
         let queues = &mut self.head.queues;
         if queues.active == 0 || from == to {

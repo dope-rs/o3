@@ -320,12 +320,6 @@ impl<'a, T, const Q: usize, const N: usize, const P: usize, const R: usize>
         Resident { rows, index }
     }
 
-    pub fn pop(self) -> (links::Index, u32, &'a mut T) {
-        let Resident { rows, index } = self.pop_resident();
-        let row = &mut unsafe { rows.node_mut(index) }.value;
-        (index, row.metadata().0, unsafe { row.project_mut() })
-    }
-
     pub fn batch<'g, M: Copy, const K: usize>(
         self,
         picks: &'g mut copy::Vec<(links::Index, M), K>,

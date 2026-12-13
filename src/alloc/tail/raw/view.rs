@@ -2,8 +2,6 @@ use std::{marker::PhantomData, ptr};
 
 use crate::alloc::{self, tail};
 
-mod clone;
-
 /// Pointer-sized borrow retaining provenance over the entire allocation.
 #[repr(transparent)]
 pub struct View<'a, H, T, N: alloc::raw::TailExtent = usize> {
@@ -69,6 +67,12 @@ impl<'a, H, T, N: alloc::raw::TailExtent> View<'a, H, T, N> {
     pub fn as_slice(&self) -> &'a [T] {
         // SAFETY: the retained extent covers the initialized, immutably borrowed tail.
         unsafe { &*self.parts().1 }
+    }
+}
+
+impl<H, T, N: alloc::raw::TailExtent> Clone for View<'_, H, T, N> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 

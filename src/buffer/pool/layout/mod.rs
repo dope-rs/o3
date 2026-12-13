@@ -83,6 +83,30 @@ impl Layout {
     pub(super) const fn capacity(self) -> num::NonZero<u32> {
         self.capacity
     }
+
+    pub(in crate::buffer::pool) fn try_prefix(
+        self,
+        slots: num::NonZero<u32>,
+    ) -> Result<NonEmpty, pool::GrowingError> {
+        if slots.get() > self.slots {
+            return Err(pool::GrowingError::Warm {
+                requested: slots,
+                maximum: self.slots,
+            });
+        }
+        Ok(NonEmpty {
+            slots,
+            capacity: self.capacity,
+        })
+    }
+
+    pub(in crate::buffer::pool) fn next(self, used: u32) -> NonEmpty {
+        let slots = used.min(self.slots - used);
+        NonEmpty {
+            slots: num::NonZero::<u32>::MIN.saturating_add(slots - 1),
+            capacity: self.capacity,
+        }
+    }
 }
 
 impl Tally {
@@ -167,32 +191,6 @@ impl NonEmpty {
     pub(in crate::buffer::pool) const fn into_layout(self) -> Layout {
         Layout {
             slots: self.slots.get(),
-            capacity: self.capacity,
-        }
-    }
-}
-
-impl Layout {
-    pub(in crate::buffer::pool) fn try_prefix(
-        self,
-        slots: num::NonZero<u32>,
-    ) -> Result<NonEmpty, pool::GrowingError> {
-        if slots.get() > self.slots {
-            return Err(pool::GrowingError::Warm {
-                requested: slots,
-                maximum: self.slots,
-            });
-        }
-        Ok(NonEmpty {
-            slots,
-            capacity: self.capacity,
-        })
-    }
-
-    pub(in crate::buffer::pool) fn next(self, used: u32) -> NonEmpty {
-        let slots = used.min(self.slots - used);
-        NonEmpty {
-            slots: num::NonZero::<u32>::MIN.saturating_add(slots - 1),
             capacity: self.capacity,
         }
     }

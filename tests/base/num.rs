@@ -36,8 +36,6 @@ fn nonzero_bounds() {
         assert_eq!(Length::new(n as u32).map(Length::into_usize), expected);
         assert_eq!(Count::new(n).map(Count::get), expected);
     }
-    let min = Count::new(3).expect("inclusive lower bound");
-    assert_eq!(min.into_count().get(), 3);
     let max = Length::from_usize(7).expect("inclusive upper bound");
     assert_eq!(max.nonzero().get(), 7);
     assert_eq!(max.into_u32().get(), 7);
@@ -66,9 +64,9 @@ fn retains_positive_extent() {
 #[test]
 fn count_preserves_bounds() {
     let one = NonZeroUsize::<1, 1>::new(1).expect("single capacity");
-    assert_eq!(one.into_count().get(), 1);
+    assert_eq!(one.get(), 1);
     let max = NonZeroUsize::<1, { usize::MAX }>::new(usize::MAX).expect("full capacity");
-    assert_eq!(max.into_count().get(), usize::MAX);
+    assert_eq!(max.get(), usize::MAX);
     assert_eq!(Usize::<0>::ZERO.get(), 0);
     for value in [0, 2, 3, usize::MAX] {
         let short = U32::<0, 7>::prefix(value, U32::exact::<7>());

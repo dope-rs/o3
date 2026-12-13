@@ -2,7 +2,7 @@ use std::{cell::Cell, mem::MaybeUninit, num::NonZero};
 
 use crate::common::{
     alloc::system::Tracker,
-    buffer::{Counted, domain::Capacity},
+    buffer::{Counted, Destination, domain::Capacity},
 };
 use o3::{
     base::cell::region,
@@ -282,11 +282,10 @@ fn keeps_both_charges() {
         buf.write_slice(b"abcdefghijkl").expect("accounted append");
         let ptr = buf.as_ref().as_ptr();
         {
-            let mut kept = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            let kept =
-                staging::Buf::try_retain(View::new(&buf), target, slot::Vacant::new(&mut kept))
-                    .expect("staged bytes must fit the target budget")
-                    .into_inner();
+            let kept = Destination::uninit()
+                .try_retain(View::new(&buf), target)
+                .expect("staged bytes must fit the target budget")
+                .into_inner();
 
             assert_eq!(kept.as_ref().as_ptr(), ptr);
             assert_eq!(target.resident(), 12);

@@ -37,10 +37,12 @@ fn detaches_distinct_picks() {
     assert!(entries.take().is_none());
     assert_eq!(picks.len(), 2);
     for value in [2, 4] {
-        assert_eq!(*rows.head::<0>().expect("remaining").pop().2, value);
+        let row = rows.head::<0>().expect("remaining").pop_resident();
+        assert_eq!(*row.get(), value);
     }
     assert!(rows.head::<0>().is_none());
     for value in [12, 2, 34, 4] {
-        assert_eq!(*rows.head::<1>().expect("other plane").pop().2, value);
+        let row = rows.head::<1>().expect("other plane").pop_resident();
+        assert_eq!(*row.get(), value);
     }
 }

@@ -34,6 +34,25 @@ impl Domain {
             resident: crate::mem::raw::Account::held(0),
         }
     }
+
+    /// Activates an empty counter for the exact region carried by `proof`.
+    pub fn try_budget<'d, P, N>(
+        &'d mut self,
+        capacity: usize,
+        _: region::Seed<'d, P, N>,
+    ) -> Result<Budget<'d, P>, Reuse> {
+        if let Some(retained) = num::NonZero::new(self.resident.get()) {
+            return Err(Reuse {
+                retained,
+                previous: self.resident.limit(),
+                requested: capacity,
+            });
+        }
+        self.resident = crate::mem::raw::Account::held(capacity);
+        Ok(Budget {
+            core: (self, marker::PhantomData),
+        })
+    }
 }
 
 const _: () = assert!(size_of::<Domain>() == size_of::<usize>() * 2);
@@ -74,27 +93,6 @@ impl<'d, P> Budget<'d, P> {
         Budget {
             core: (self.core.0, marker::PhantomData),
         }
-    }
-}
-
-impl Domain {
-    /// Activates an empty counter for the exact region carried by `proof`.
-    pub fn try_budget<'d, P, N>(
-        &'d mut self,
-        capacity: usize,
-        _: region::Seed<'d, P, N>,
-    ) -> Result<Budget<'d, P>, Reuse> {
-        if let Some(retained) = num::NonZero::new(self.resident.get()) {
-            return Err(Reuse {
-                retained,
-                previous: self.resident.limit(),
-                requested: capacity,
-            });
-        }
-        self.resident = crate::mem::raw::Account::held(capacity);
-        Ok(Budget {
-            core: (self, marker::PhantomData),
-        })
     }
 }
 

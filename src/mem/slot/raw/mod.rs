@@ -194,6 +194,25 @@ impl<'p, T> Guard<'p, T> {
     pub(super) fn uninit(self) -> &'p mut MaybeUninit<T> {
         unsafe { &mut *ptr::from_mut(self.detach()).cast() }
     }
+
+    /// # Safety
+    pub unsafe fn vacant(ptr: *mut T) -> Vacant<'p, T> {
+        Vacant::new(unsafe { &mut *ptr.cast::<MaybeUninit<T>>() })
+    }
+
+    /// # Safety
+    pub unsafe fn occupied(ptr: *mut T) -> Occupied<'p, T> {
+        Occupied::live(Guard::new(unsafe { &mut *ptr }), ThreadBound::NEW)
+    }
+
+    /// # Safety
+    /// This slot contains one valid, exclusively owned T with no prior pinning obligation.
+    pub unsafe fn assume_init<B>(vacant: Vacant<'p, T, B>) -> Occupied<'p, T, B> {
+        Occupied::live(
+            Guard::new(unsafe { vacant.value.assume_init_mut() }),
+            vacant.bound,
+        )
+    }
 }
 
 impl<T> Drop for Guard<'_, T> {
@@ -222,25 +241,4 @@ pub(crate) fn fields<'p, T, U>(pair: Vacant<'p, (T, U)>) -> (Vacant<'p, T>, Vaca
         Vacant::place(first, pair.bound),
         Vacant::place(second, pair.bound),
     )
-}
-
-impl<'p, T> Guard<'p, T> {
-    /// # Safety
-    pub unsafe fn vacant(ptr: *mut T) -> Vacant<'p, T> {
-        Vacant::new(unsafe { &mut *ptr.cast::<MaybeUninit<T>>() })
-    }
-
-    /// # Safety
-    pub unsafe fn occupied(ptr: *mut T) -> Occupied<'p, T> {
-        Occupied::live(Guard::new(unsafe { &mut *ptr }), ThreadBound::NEW)
-    }
-
-    /// # Safety
-    /// This slot contains one valid, exclusively owned T with no prior pinning obligation.
-    pub unsafe fn assume_init<B>(vacant: Vacant<'p, T, B>) -> Occupied<'p, T, B> {
-        Occupied::live(
-            Guard::new(unsafe { vacant.value.assume_init_mut() }),
-            vacant.bound,
-        )
-    }
 }

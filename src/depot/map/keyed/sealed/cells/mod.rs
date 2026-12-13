@@ -269,6 +269,55 @@ impl<'a, C> Wide<'a, C> {
             };
         }
     }
+
+    pub(in crate::depot::map::keyed) fn mend(self, hole: At) -> Self
+    where
+        C: Cell,
+    {
+        self.mend_by(hole, &())
+    }
+
+    pub(in crate::depot::map::keyed) fn mend_by(
+        mut self,
+        mut hole: At,
+        owner: &impl Origin<C>,
+    ) -> Self {
+        let mask = self.rows.len().wrapping_sub(1);
+        let mut next = hole;
+        loop {
+            next = At(next.0.wrapping_add(1) & mask);
+            let source = self.lend().cell(next);
+            let Some(cell) = source else {
+                return self;
+            };
+            let home = owner.home(cell) as usize;
+            if next.0.wrapping_sub(home) & mask > hole.0.wrapping_sub(home) & mask {
+                let moved = source.take();
+                mem::forget(mem::replace(self.lend().cell(hole), moved));
+                hole = next;
+            }
+        }
+    }
+
+    fn entry<Q: Key<C>, F: From<Vacant<'a, C, Q, ()>>>(
+        self,
+        key: Q,
+    ) -> Entry<Occupied<'a, C, ()>, F> {
+        match walk(self, &ByKey { key }) {
+            Entry::Occupied((held, Met)) => Entry::Occupied(Occupied { len: (), held }),
+            Entry::Vacant(free) => Entry::Vacant(F::from(Vacant { len: (), free, key })),
+        }
+    }
+
+    pub(in crate::depot::map::keyed) fn bind(self, cell: C) -> Spot<'a, C, C>
+    where
+        C: Cell,
+    {
+        match walk(self, &Never { home: cell.home() }) {
+            Entry::Occupied((_, never)) => match never {},
+            Entry::Vacant(free) => free.fill(cell),
+        }
+    }
 }
 
 impl<'a, C> Lane<C> for Wide<'a, C> {
@@ -346,37 +395,6 @@ impl<C: Cell> Origin<C> for () {
     }
 }
 
-impl<'a, C> Wide<'a, C> {
-    pub(in crate::depot::map::keyed) fn mend(self, hole: At) -> Self
-    where
-        C: Cell,
-    {
-        self.mend_by(hole, &())
-    }
-
-    pub(in crate::depot::map::keyed) fn mend_by(
-        mut self,
-        mut hole: At,
-        owner: &impl Origin<C>,
-    ) -> Self {
-        let mask = self.rows.len().wrapping_sub(1);
-        let mut next = hole;
-        loop {
-            next = At(next.0.wrapping_add(1) & mask);
-            let source = self.lend().cell(next);
-            let Some(cell) = source else {
-                return self;
-            };
-            let home = owner.home(cell) as usize;
-            if next.0.wrapping_sub(home) & mask > hole.0.wrapping_sub(home) & mask {
-                let moved = source.take();
-                mem::forget(mem::replace(self.lend().cell(hole), moved));
-                hole = next;
-            }
-        }
-    }
-}
-
 impl<C, Q: Probe<C>> Test<C> for ByKey<Q> {
     type Hit = Met;
 
@@ -404,28 +422,6 @@ impl<C> Test<C> for Never {
 impl<'s, C> Cells<&'s mut [Option<C>]> {
     pub fn into_entry<Q: Key<C>>(self, key: Q) -> Entry<Occupied<'s, C, ()>, Gap<'s, C, Q>> {
         Wide { rows: self.rows }.entry(key)
-    }
-}
-
-impl<'a, C> Wide<'a, C> {
-    fn entry<Q: Key<C>, F: From<Vacant<'a, C, Q, ()>>>(
-        self,
-        key: Q,
-    ) -> Entry<Occupied<'a, C, ()>, F> {
-        match walk(self, &ByKey { key }) {
-            Entry::Occupied((held, Met)) => Entry::Occupied(Occupied { len: (), held }),
-            Entry::Vacant(free) => Entry::Vacant(F::from(Vacant { len: (), free, key })),
-        }
-    }
-
-    pub(in crate::depot::map::keyed) fn bind(self, cell: C) -> Spot<'a, C, C>
-    where
-        C: Cell,
-    {
-        match walk(self, &Never { home: cell.home() }) {
-            Entry::Occupied((_, never)) => match never {},
-            Entry::Vacant(free) => free.fill(cell),
-        }
     }
 }
 

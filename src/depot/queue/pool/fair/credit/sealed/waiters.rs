@@ -182,35 +182,7 @@ impl<'d, K: Copy, S> WaitList<'d, K, Accounts<S>> {
             demand,
         })
     }
-}
 
-impl<K: Copy, S> Selected<'_, '_, K, S> {
-    pub fn key(&self) -> K {
-        unsafe { self.record.request.assume_init_ref().key }
-    }
-
-    pub fn commit<E>(self, woke: Result<(), E>) -> Result<(), E> {
-        if let Some(count) = self.bypass {
-            *count += 1;
-        }
-        let wait = self.wait;
-        unsafe { wait.tree.remove(self.nodes, self.index) };
-        self.queue.pending.set(!wait.tree.is_empty());
-        let row = self.record;
-        row.kind = if woke.is_ok() {
-            let amount = unsafe { row.request.assume_init_ref().amount };
-            let accounts = &self.queue.accounts;
-            let balance = accounts.balance(Position(self.index));
-            balance.debit(&accounts.shared, amount.0, self.demand);
-            Kind::Granted
-        } else {
-            Kind::Idle
-        };
-        woke
-    }
-}
-
-impl<'d, K: Copy, S> WaitList<'d, K, Accounts<S>> {
     pub(super) fn cancel(&self, position: Position, gate: &mut region::Token<Identity<'d>>) {
         let (wait, rows, nodes) = gate.borrow_mut(&self.table).parts_mut();
         let row = unsafe { rows.get_unchecked_mut(offset(position.0)) };
@@ -286,6 +258,32 @@ impl<'d, K: Copy, S> WaitList<'d, K, Accounts<S>> {
         row.kind = Kind::Waiting;
         unsafe { wait.tree.insert(nodes, index, demand, ticket) };
         Poll::Pending
+    }
+}
+
+impl<K: Copy, S> Selected<'_, '_, K, S> {
+    pub fn key(&self) -> K {
+        unsafe { self.record.request.assume_init_ref().key }
+    }
+
+    pub fn commit<E>(self, woke: Result<(), E>) -> Result<(), E> {
+        if let Some(count) = self.bypass {
+            *count += 1;
+        }
+        let wait = self.wait;
+        unsafe { wait.tree.remove(self.nodes, self.index) };
+        self.queue.pending.set(!wait.tree.is_empty());
+        let row = self.record;
+        row.kind = if woke.is_ok() {
+            let amount = unsafe { row.request.assume_init_ref().amount };
+            let accounts = &self.queue.accounts;
+            let balance = accounts.balance(Position(self.index));
+            balance.debit(&accounts.shared, amount.0, self.demand);
+            Kind::Granted
+        } else {
+            Kind::Idle
+        };
+        woke
     }
 }
 

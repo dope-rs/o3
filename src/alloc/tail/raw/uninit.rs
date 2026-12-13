@@ -2,8 +2,6 @@ use std::{mem, ptr};
 
 use crate::alloc::{self, array, tail};
 
-mod drop;
-
 /// Allocation with no initialized header or tail.
 #[must_use = "initialize the allocation or release it"]
 pub struct Uninit<H, T, N: alloc::raw::TailExtent = usize> {
@@ -41,5 +39,12 @@ impl<H, T, N: alloc::raw::TailExtent> Uninit<H, T, N> {
         let mut block = self.init(header);
         block.as_mut_slice().fill(mem::MaybeUninit::new(value));
         tail::raw::Sealed(block).finish()
+    }
+}
+
+impl<H, T, N: alloc::raw::TailExtent> Drop for Uninit<H, T, N> {
+    fn drop(&mut self) {
+        // SAFETY: the allocation has this exact layout and contains no live values.
+        unsafe { alloc::raw::Layout::deallocate(self.layout.layout(), self.memory) };
     }
 }

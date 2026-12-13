@@ -60,17 +60,6 @@ impl Mode for Direct {
     }
 }
 
-impl Chain {
-    pub(super) fn remove(self, index: &mut Halves<'_, Option<Tip>>, at: NonZero<u32>) {
-        let halves = index.split();
-        for ((mut half, tag), prior) in halves.into_iter().zip(self.tags).zip(self.older) {
-            if prior & RETIRED == 0 {
-                half.remove(Tip { tag, at });
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Chain {
     pub(super) tags: [u32; 2],
@@ -226,6 +215,15 @@ impl<S: Source, const N: usize> Find<'_, S, N> {
 }
 
 impl Chain {
+    pub(super) fn remove(self, index: &mut Halves<'_, Option<Tip>>, at: NonZero<u32>) {
+        let halves = index.split();
+        for ((mut half, tag), prior) in halves.into_iter().zip(self.tags).zip(self.older) {
+            if prior & RETIRED == 0 {
+                half.remove(Tip { tag, at });
+            }
+        }
+    }
+
     pub(super) fn bind(
         source: impl Source,
         cells: &mut Halves<'_, Option<Tip>>,
