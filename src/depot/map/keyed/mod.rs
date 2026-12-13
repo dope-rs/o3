@@ -11,6 +11,7 @@ pub use sealed::{
     },
     cells::{
         Cells,
+        journal::{Append, Full, Journal, JournalPlan, Line, Lines},
         planes::{Halves, PlaneError, PlanePlan, PlaneView, Planes},
     },
     compact::{Compact, Occupied, Vacant},
