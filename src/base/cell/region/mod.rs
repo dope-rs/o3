@@ -2,8 +2,8 @@ use std::marker;
 
 mod sealed;
 
-pub(in crate::base::cell) use sealed::Sealed;
-pub use sealed::tokens::{Brand, Identity, Seed, Token, Value};
+pub(crate) use sealed::Sealed;
+pub use sealed::tokens::{Cells, Identity, Seed, Token, Value};
 
 pub trait Ordinal {
     const AT: usize;

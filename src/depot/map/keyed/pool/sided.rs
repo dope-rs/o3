@@ -32,8 +32,9 @@ impl<P: Pool, X> Pool for Sided<P, X> {
         self.pool.limit()
     }
 
-    fn fill(&mut self, room: Room<Self>, record: P::Record) {
-        self.pool.fill(Room::new(room.slot()), record);
+    fn fill(room: Room<'_, Self>, record: P::Record) {
+        let (owner, slot) = room.into_parts();
+        P::fill(Room::new(&mut owner.pool, slot), record);
     }
 
     fn live(&self, slot: Live<Self>) -> &P::Record {
@@ -74,6 +75,10 @@ impl<P: Allot, X> Allot for Sided<P, X> {
 }
 
 impl<P: Park, X> Park for Sided<P, X> {
+    fn mark(&self, slot: Live<Self>) -> Option<P::Mark> {
+        self.pool.mark(Live::new(slot.slot()))
+    }
+
     fn park(&mut self, slot: Live<Self>, mark: P::Mark) {
         self.pool.park(Live::new(slot.slot()), mark);
     }

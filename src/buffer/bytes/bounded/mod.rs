@@ -3,14 +3,14 @@
 pub mod raw;
 
 pub use rejected::Rejected;
+pub use sealed::{suffix::Suffix, text::Text, value::Value};
 pub(in crate::buffer) use source::Source;
-pub use value::Value;
 
 /// Largest admitted byte extent.
 pub const MAX: usize = i32::MAX as usize;
 
 mod rejected;
 
-mod value;
+mod sealed;
 
 mod source;

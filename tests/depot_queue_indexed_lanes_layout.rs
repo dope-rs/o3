@@ -1,4 +1,3 @@
-use o3::depot::array::Index;
 pub mod common;
 
 #[global_allocator]
@@ -6,135 +5,122 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::mem;
 
-use common::{alloc::system::Tracker, depot::index::key::Id};
+use common::{alloc::system::Tracker, depot::index::identity::Id};
 use o3::depot::{
+    array::Index,
     map::{self, keyed::exact::phase},
-    queue::indexed::lanes::{self, entry},
+    queue::indexed::lanes::{Table, entry::raw::Slot},
 };
 
 #[test]
 fn allocation_is_shared() {
-    const LANES: usize = 3;
-    let (table, counts) = Tracker::measure(|| {
-        lanes::Table::<Id<'static>, u64, LANES>::try_new(map::Plan::fixed::<4>())
-    });
-    assert_eq!(counts[0], 1);
-    let mut table = (table).expect("the four-entry lane table must allocate");
+    type Row<P, const N: usize> = Slot<'static, Id<'static>, u64, N, P>;
+    let (table, calls) = Tracker::count(|| Table::<_, u64, 3>::try_new(map::Plan::fixed::<4>()));
+    assert_eq!(calls, 1);
+    let mut table = table.expect("four entries");
     assert_eq!(mem::size_of_val(&table), 5 * mem::size_of::<usize>());
-    assert_eq!(
-        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, phase::Occupied>>(),
-        3 * mem::size_of::<usize>()
-    );
-    assert_eq!(
-        mem::size_of::<entry::raw::Slot<'static, Id<'static>, u64, LANES, phase::Vacant>>(),
-        3 * mem::size_of::<usize>()
-    );
-    type Vacancy = entry::raw::Slot<'static, Id<'static>, u64, 2, phase::Vacant>;
-    assert_eq!(mem::size_of::<Vacancy>(), 3 * mem::size_of::<usize>());
-    assert_eq!(mem::size_of::<Option<Vacancy>>(), mem::size_of::<Vacancy>());
-    let first = Id::try_new(0, 1).expect("identity components fit");
-    let second = Id::try_new(1, 1).expect("identity components fit");
-    let third = Id::try_new(2, 1).expect("identity components fit");
+    let size = 3 * mem::size_of::<usize>();
+    assert_eq!(mem::size_of::<Row<phase::Occupied, 3>>(), size);
+    assert_eq!(mem::size_of::<Row<phase::Vacant, 3>>(), size);
+    assert_eq!(mem::size_of::<Row<phase::Vacant, 2>>(), size);
+    assert_eq!(mem::size_of::<Option<Row<phase::Vacant, 2>>>(), size);
+    let [first, second, third] = [0, 1, 2].map(|index| Id::try_new(index, 1).expect("key"));
     let ready = Index::at::<0>();
     let wait = Index::at::<1>();
 
     Tracker::assert_idle(|| {
-        let vacant = (table.try_vacant(first)).expect("first key is vacant");
-        let entry = vacant.insert(10);
-        assert!(entry.key() == first);
+        let entry = table.try_vacant(first).expect("vacant").insert(10);
+        assert_eq!(entry.key(), first);
         assert!(entry.lane().is_none());
         assert_eq!(*entry.detach(), 10);
-        table
-            .try_vacant(second)
-            .expect("the selected slot must be vacant")
-            .insert(20)
-            .idle();
-        table
-            .try_vacant(third)
-            .expect("the selected slot must be vacant")
-            .insert(30)
-            .idle();
-        for (key, lane) in [(first, ready), (second, ready), (third, wait)] {
-            table
-                .occupied(key)
-                .expect("inserted entry exists")
-                .move_to_back(lane);
+        for (key, value) in [(second, 20), (third, 30)] {
+            table.try_vacant(key).expect("vacant").insert(value).idle();
         }
-        assert!(table.front(ready).map(|entry| entry.key()) == Some(first));
-        table
-            .front(ready)
-            .expect("ready lane retains its front")
-            .move_to_back(ready);
-        assert!(table.front(ready).map(|entry| entry.key()) == Some(second));
-        assert!(table.back(ready) == Some(first));
+        for (key, lane) in [(first, ready), (second, ready), (third, wait)] {
+            table.occupied(key).expect("inserted").move_to_back(lane);
+        }
+        let mut front = table.front(ready).expect("ready");
+        assert_eq!(front.key(), first);
+        front.move_to_back(ready);
+        assert_eq!(table.front(ready).expect("rotated").key(), second);
+        assert_eq!(table.back(ready), Some(first));
         assert_eq!(table.move_all(ready, wait), 2);
+        let front = table.front(wait).expect("waiting");
+        assert_eq!(front.key(), third);
+        assert_eq!(front.remove(), 30);
+        assert_eq!(table.front(wait).expect("moved").key(), second);
+        assert_eq!(table.back(wait), Some(first));
+        assert_eq!(table.move_all(wait, ready), 2);
+        assert!(table.is_vacant(wait));
+        assert_eq!(table.move_all(ready, ready), 0);
+        assert_eq!(table.front(ready).expect("restored").key(), second);
+        assert_eq!(table.back(ready), Some(first));
     });
-
-    assert!(table.front(wait).map(|entry| entry.key()) == Some(third));
-    assert_eq!(table.front(wait).map(|entry| entry.remove()), Some(30));
-    assert!(table.front(wait).map(|entry| entry.key()) == Some(second));
-    assert!(table.back(wait) == Some(first));
 }
 
 #[test]
 fn entries_are_atomic() {
-    let mut table = (lanes::Table::<Id<'static>, usize, 2>::try_new(map::Plan::fixed::<2>()))
-        .expect("the two-entry lane table must allocate");
-    let old = Id::try_new(0, 1).expect("identity components fit");
-    let next = Id::try_new(0, 2).expect("identity components fit");
+    let mut table = Table::<_, usize, 2>::try_new(map::Plan::fixed::<2>()).expect("two entries");
+    let [old, next] = [1, 2].map(|epoch| Id::try_new(0, epoch).expect("key"));
     let ready = Index::at::<0>();
 
-    table
-        .try_vacant(old)
-        .expect("the selected slot must be vacant")
-        .insert(7)
-        .idle();
-    assert!(table.occupied(old).map(|entry| entry.lane()) == Some(None));
-    table
-        .occupied(old)
-        .expect("inserted generation exists")
-        .move_to_back(ready);
-    assert!(table.occupied(old).map(|entry| entry.lane()) == Some(Some(ready)));
-    *table
-        .occupied(old)
-        .expect("linked generation exists")
-        .detach() = 8;
-    assert_eq!(table.occupied(old).map(|entry| entry.remove()), Some(8));
-    assert!(table.occupied(old).map(|entry| entry.lane()).is_none());
+    table.try_vacant(old).expect("vacant").insert(7).idle();
+    let mut entry = table.occupied(old).expect("inserted");
+    assert!(entry.lane().is_none());
+    entry.move_to_back(ready);
+    let entry = table.occupied(old).expect("linked");
+    assert_eq!(entry.lane(), Some(ready));
+    *entry.detach() = 8;
+    assert_eq!(table.occupied(old).expect("edited").remove(), 8);
+    assert!(table.occupied(old).is_none());
 
-    table
-        .try_vacant(next)
-        .expect("the selected slot must be vacant")
-        .insert(9)
-        .idle();
+    table.try_vacant(next).expect("vacant").insert(9).idle();
     assert!(table.values().eq([&9]));
     assert_eq!(table.get(old), None);
     assert_eq!(table.get(next), Some(&9));
 }
 
 #[test]
+fn withdraw_in_place() {
+    let mut table = Table::<_, Box<u64>, 1>::try_new(map::Plan::fixed::<1>()).expect("one row");
+    let key = Id::try_new(0, 1).expect("first key");
+    let lane = Index::at::<0>();
+    let mut row = table.try_vacant(key).expect("vacant").insert(Box::new(7));
+    row.move_to_back(lane);
+    let mut row = unsafe { row.assume_init() };
+    assert!(row.lane() == Some(lane));
+    let address = row.as_mut_ptr();
+    let freed = Tracker::begin();
+    let mut payload = row.into_payload();
+    assert_eq!(std::ptr::NonNull::from(payload.get_mut()), address);
+    assert_eq!(**payload, 7);
+    drop(payload);
+    freed.assert_freed(1, mem::size_of::<u64>());
+    assert!(table.front(lane).is_none());
+    assert!(table.is_empty());
+    assert!(table.try_vacant(key).is_ok());
+}
+
+#[test]
 fn removes_before_drop() {
-    let mut table = (lanes::Table::<Id<'static>, Box<u64>, 1>::try_new(map::Plan::fixed::<2>()))
-        .expect("two occupied values must allocate");
-    let first = Id::try_new(0, 1).expect("identity components fit");
-    let second = Id::try_new(1, 1).expect("identity components fit");
+    let mut table = Table::<_, Box<u64>, 1>::try_new(map::Plan::fixed::<2>()).expect("two rows");
+    let [first, second] = [0, 1].map(|index| Id::try_new(index, 1).expect("key"));
     let lane = Index::at::<0>();
     for (key, value) in [(first, 7), (second, 11)] {
-        let mut vacant = (table.try_vacant(key)).expect("distinct keys must be vacant");
+        let mut vacant = table.try_vacant(key).expect("vacant");
         unsafe { vacant.as_mut_ptr().as_ptr().write(Box::new(value)) };
         unsafe { vacant.assume_init() }.move_to_back(lane);
     }
-    let front = (table.front(lane)).expect("first value must be linked");
-    let ((), counts) = Tracker::measure(|| {
-        let value = front.remove();
-        assert_eq!(*value, 7);
-    });
-    assert_eq!(counts, [0, 0, 1, mem::size_of::<u64>()]);
-    assert!(table.front(lane).map(|front| front.key()) == Some(second));
-    assert!(table.back(lane) == Some(second));
+    let front = table.front(lane).expect("first");
+    let freed = Tracker::begin();
+    assert_eq!(*front.remove(), 7);
+    freed.assert_freed(1, mem::size_of::<u64>());
+    assert_eq!(table.front(lane).expect("remaining").key(), second);
+    assert_eq!(table.back(lane), Some(second));
     assert!(table.get(first).is_none());
     assert_eq!(table.len(), 1);
-    let ((), counts) = Tracker::measure(|| table.clear());
-    assert_eq!(counts, [0, 0, 1, mem::size_of::<u64>()]);
+    let freed = Tracker::begin();
+    table.clear();
+    freed.assert_freed(1, mem::size_of::<u64>());
     assert!(table.is_vacant(lane));
 }

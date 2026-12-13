@@ -4,51 +4,57 @@ pub mod common;
 static ALLOCATOR: Tracker = Tracker;
 
 use common::{alloc::system::Tracker, depot::model::Lcg};
-use o3::depot::{map, queue::indexed::fifo};
-
-fn queued<T: Copy + Eq>(queue: &mut fifo::List<T, u32>, index: u32) -> Option<T> {
-    match queue.entry(index)? {
-        map::Entry::Occupied(plane) => Some(*plane.get()),
-        map::Entry::Vacant(_) => None,
-    }
-}
+use o3::depot::{map::Entry::Occupied, queue::indexed::fifo, raw::Project};
 
 #[test]
 fn rejects_bounds() {
     for capacity in [0, 1, 3] {
         let mut queue = fifo::List::<u64, u32>::try_new(capacity).expect("bounded queue");
         for index in [capacity as u32, u32::MAX] {
-            let error = queue
-                .try_entry(index)
-                .err()
-                .expect("index outside allocation");
-            assert_eq!(error.index, index);
-            assert_eq!(error.capacity, capacity);
+            let error = queue.try_entry(index).err().expect("out of bounds");
+            assert_eq!((error.index, error.capacity), (index, capacity));
             assert!(queue.is_empty());
         }
     }
 }
 
 #[test]
+fn compact_keys() {
+    use o3::{alloc, base::num::bounded};
+
+    type Queue = fifo::List<(), bounded::raw::U32<0, 1>>;
+    assert!(matches!(Queue::try_new(3), Err(alloc::Error::Overflow)));
+
+    let mut queue = Queue::try_new(2).expect("two physical identities");
+    let key = bounded::raw::U32::exact::<1>();
+    queue
+        .try_entry(key)
+        .expect("last slot")
+        .schedule::<true>(());
+    let (source, ()) = queue.pop().expect("queued slot");
+    assert_eq!(*source.key(), key);
+    assert_eq!(Project::project(source).index().raw(), 1);
+}
+
+#[test]
 fn preserves_order() {
-    let mut queue = fifo::List::<_, u32>::try_new(3).expect("three physical identities");
-    for index in 0..3 {
-        queue
-            .try_entry(index)
-            .expect("admission")
-            .schedule::<true>((index, 1));
+    let mut queue = fifo::List::<_, u32>::try_new(3).expect("slots");
+    for i in 0..3 {
+        queue.try_entry(i).expect("slot").schedule::<true>((i, 1));
     }
     let mut entry = queue.try_entry(0).expect("admission");
     entry.schedule::<true>((0, 1));
     entry.unlink((0, 2));
-    assert_eq!((queue.len(), queued(&mut queue, 0)), (3, Some((0, 1))));
+    assert_eq!(queue.len(), 3);
+    assert!(matches!(queue.entry(0), Some(Occupied(row)) if *row.get() == (0, 1)));
     queue
         .try_entry(0)
         .expect("admission")
         .schedule::<true>((0, 2));
     assert_eq!(queue.pop_front(), Some((1, 1)));
     assert_eq!(queue.pop_front(), Some((2, 1)));
-    assert_eq!((queue.len(), queued(&mut queue, 0)), (1, Some((0, 2))));
+    assert_eq!(queue.len(), 1);
+    assert!(matches!(queue.entry(0), Some(Occupied(row)) if *row.get() == (0, 2)));
     let mut entry = queue.try_entry(0).expect("admission");
     entry.unlink((0, 2));
     entry.unlink((0, 2));
@@ -57,18 +63,25 @@ fn preserves_order() {
 
 #[test]
 fn requeues_admitted_head() {
-    let mut queue = fifo::List::<_, u32>::try_new(3).expect("three physical identities");
-    for index in 0..3 {
-        queue
-            .try_entry(index)
-            .expect("admission")
-            .schedule::<true>(index + 10);
+    use o3::depot::{self, index::Initialized};
+
+    let mut rows = [1, 2, 3];
+    let mut queue = fifo::List::<_, u32>::try_new(rows.len()).expect("slots");
+    for i in 0..3 {
+        queue.try_entry(i).expect("slot").schedule::<true>(i + 10);
     }
     queue.try_entry(0).expect("admission").schedule::<false>(10);
     let (source, value) = queue.pop().expect("queued head keeps its admission");
-    assert_eq!(*source.key(), 1);
-    assert_eq!(value, 11);
-    let mut entry = source.into();
+    let key = *source.key();
+    assert_eq!((key, value), (1, 11));
+    // SAFETY: this initialized slice has the queue's exact extent and is exclusively borrowed.
+    let slot = unsafe {
+        depot::raw::Proof::<_, Initialized<()>>::initialized((rows.as_mut_slice(), key as usize))
+    };
+    *Project::project(slot) = value;
+    assert_eq!(rows, [1, 11, 3]);
+    let mut entry = Project::project(source);
+    assert_eq!(entry.index().raw(), 1);
     entry.schedule::<false>(value);
     entry.schedule::<false>(value);
     assert_eq!(queue.len(), 3);
@@ -109,7 +122,9 @@ fn matches_model() {
             _ => assert_eq!(queue.pop_front(), model.pop_front()),
         }
         if let Some(&(head, value)) = model.front() {
-            assert_eq!(queued(&mut queue, head), Some((head, value)));
+            assert!(
+                matches!(queue.entry(head), Some(Occupied(row)) if *row.get() == (head, value))
+            );
         }
         assert_eq!(queue.len(), model.len());
     }
@@ -136,7 +151,7 @@ fn exact_allocates_once() {
             entry.schedule::<true>(9);
             for _ in 0..1_000 {
                 let (source, value) = queue.pop().expect("queued admission");
-                let mut entry = source.into();
+                let mut entry = Project::project(source);
                 entry.schedule::<false>(value);
                 entry.schedule::<false>(value);
             }

@@ -1,14 +1,21 @@
-use std::ptr;
+pub mod common;
 
+use std::{ptr, rc::Rc};
+
+use common::alloc::system::Tracker;
+use o3::alloc;
+use o3::base::num::raw::Word;
 use o3::depot::{
     self,
     arena::slab::key::{Generation, Handle, Parts},
-    capacity::Count,
+    capacity::{Count, Limit},
     heap::{self, keyed, raw},
     map::Entry,
     queue::links::Index,
-    raw::Word,
 };
+
+#[global_allocator]
+static ALLOCATOR: Tracker = Tracker;
 
 #[test]
 fn preserves_split_storage() -> Result<(), heap::Error> {
@@ -40,6 +47,124 @@ fn preserves_split_storage() -> Result<(), heap::Error> {
 }
 
 #[test]
+fn decreases_priority() -> Result<(), heap::Error> {
+    let mut heap =
+        raw::Capacity::<(Index, Rc<u32>), u32, ()>::try_new(Count::new(2))?.allocate()?;
+    let [first, second] = [0, 1].map(|i| Index::try_new(i).expect("index"));
+    let original = Rc::new(7);
+    // SAFETY: the two distinct indices fill this admitted extent in increasing priority order.
+    unsafe {
+        raw::View::new(&mut heap).append((first, Rc::new(5)));
+        raw::View::new(&mut heap).append((second, Rc::clone(&original)));
+    }
+    for proposed in [7, 8].map(Rc::new) {
+        // SAFETY: the second key remains in place after a refused decrease.
+        unsafe { raw::View::decrease(&mut heap, 1, (second, proposed.clone())) };
+        assert_eq!(Rc::strong_count(&proposed), 1);
+        assert_eq!(Rc::strong_count(&original), 2);
+        assert_eq!(heap.tail(), &[0, 1]);
+    }
+    // SAFETY: the same key is still at one and rises to the root.
+    unsafe { raw::View::decrease(&mut heap, 1, (second, Rc::new(3))) };
+    assert_eq!(Rc::strong_count(&original), 1);
+    assert_eq!(heap.tail(), &[1, 0]);
+    // SAFETY: the second key owns the root, and both removals have a live minimum.
+    unsafe {
+        raw::View::decrease(&mut heap, 0, (second, Rc::new(2)));
+        for expected in [(second, 2), (first, 5)] {
+            let (key, rank) = raw::View::new(&mut heap).remove(0);
+            assert_eq!((key, *rank), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn restarts_full() -> Result<(), heap::Error<Limit<3>>> {
+    let capacity = Limit::<3>::fixed::<3>();
+    let mut heap = keyed::Queues::<_, Rc<Index>, 3>::try_new(capacity, 7)?;
+    let [low, mid, high, outside] = [0, 1, 2, 3].map(|i| Index::try_new(i).expect("index"));
+    let resident = Rc::clone(heap.get_mut(1).expect("resident"));
+    assert!(heap.occupied(outside).is_none() && heap.vacant(outside).is_none());
+    assert_eq!(heap.first(), Some((low, 7)));
+    heap.occupied(mid).expect("occupied").remove();
+    assert_eq!(heap.clear(), 2);
+    for count in 0..=3 {
+        for key in [high, low, mid].into_iter().take(count) {
+            let mut row = heap.vacant(key).expect("vacant");
+            assert_eq!(**row.resident(), key);
+            row.insert(2);
+        }
+        assert_eq!(heap.first(), (count != 0).then_some((high, 2)));
+        assert_eq!(heap.clear(), count as u32);
+    }
+    assert!(Rc::ptr_eq(&resident, heap.get(1).expect("retained")));
+    let result = Tracker::fail_after(0, || {
+        let reverse = alloc::Global.try_repeat(capacity.get(), None::<Index>)?;
+        Ok((heap, reverse))
+    });
+    assert!(matches!(result, Err(alloc::Error::Exhausted)));
+    assert_eq!(Rc::strong_count(&resident), 1);
+    Ok(())
+}
+
+#[test]
+fn reuses_sparse_lane() -> Result<(), heap::Error> {
+    let mut heap = keyed::raw::Table::try_lanes(Count::new(2))?;
+    let [low, high] = [0, 1].map(|i| Index::try_new(i).expect("index"));
+    for (key, value) in [(high, 9), (low, 3)] {
+        let Ok(Entry::Vacant(row)) = heap.try_entry(key) else {
+            unreachable!("vacant")
+        };
+        *row.insert_with(1, value) += 1;
+    }
+    let first = heap.first_mut().expect("physical tie").row;
+    assert_eq!(first.key(), low);
+    assert_eq!(*first.reset(2), 4);
+    let mut second = heap.first_mut().expect("earlier").row;
+    assert_eq!(*second.lane(), 10);
+    second.commit(None);
+    let Ok(Entry::Vacant(row)) = heap.try_entry(high) else {
+        unreachable!("vacant")
+    };
+    row.insert_with(0, 5);
+    assert_eq!(*heap.first_mut().expect("reused").row.lane(), 5);
+    Ok(())
+}
+
+#[test]
+fn moves_priority() -> Result<(), heap::Error> {
+    let mut heap = keyed::raw::Table::<Index, _>::try_new(Count::new(3))?;
+    let [later, due, old, gone] = [7, 2, 9, 8].map(Rc::new);
+    for (key, priority) in Index::positions(0..3).zip([&later, &old, &gone]) {
+        let Ok(Entry::Vacant(row)) = heap.try_entry(key) else {
+            unreachable!("vacant")
+        };
+        row.insert(Rc::clone(priority));
+    }
+    for (key, next) in Index::positions(1..3).zip([Some(Rc::clone(&due)), None]) {
+        let Ok(Entry::Occupied(row)) = heap.try_entry(key) else {
+            unreachable!("occupied")
+        };
+        row.commit(next);
+    }
+    assert_eq!(Rc::strong_count(&old), 1);
+    assert_eq!(Rc::strong_count(&gone), 1);
+    let Ok(Entry::Occupied(row)) = heap.try_entry(Index::try_new(1).expect("key")) else {
+        unreachable!("occupied")
+    };
+    row.decrease(Rc::new(*due));
+    assert!(Rc::ptr_eq(&heap.first_ref().expect("due").1, &due));
+    let (_, taken) = heap.minimum().expect("due").remove();
+    drop(heap);
+    assert!(Rc::ptr_eq(&taken, &due));
+    assert_eq!(Rc::strong_count(&later), 1);
+    drop(taken);
+    assert_eq!(Rc::strong_count(&due), 1);
+    Ok(())
+}
+
+#[test]
 fn retires_before_reuse() -> Result<(), heap::Error> {
     let epoch = Generation::MIN;
     let old = Handle::<()>::from_parts(Parts::new(0, epoch));
@@ -51,7 +176,7 @@ fn retires_before_reuse() -> Result<(), heap::Error> {
             heap.first_mut().expect("old minimum").row.remove();
         }
         // SAFETY: both indices are in range and the old member was removed before reuse.
-        let slot = unsafe { depot::raw::Proof::new((&mut heap, key)) };
+        let slot = unsafe { depot::raw::Proof::physical(&mut heap, key) };
         let Entry::Vacant(row) = (unsafe { keyed::raw::Table::entry(slot) }) else {
             unreachable!("vacant")
         };

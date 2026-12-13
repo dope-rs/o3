@@ -2,40 +2,39 @@
 
 use std::{array::from_fn, marker};
 
-use bitmap::Error;
 pub use id::Id;
-pub use sealed::entry::Entry;
+pub use sealed::entry::{Entry, Fixed};
+pub use sealed::records::{Pair, Pairs};
 
 use crate::{
     alloc::{self, array},
+    base::num,
     depot::{
-        index,
+        Bounds, index,
         index::{bitmap, set},
     },
 };
 
 mod id;
 mod sealed;
-pub(in crate::depot) use sealed::View;
-use sealed::{Extent, NonEmpty};
-pub mod view;
+pub(super) use sealed::Planes;
 
 pub struct State<Tag = (), Raw = usize, const N: usize = 1, M = set::Planar> {
-    block: array::raw::Block<bitmap::Word, set::Extent<Tag, Raw, N>>,
+    block: array::raw::Block<bitmap::Word, Planes<bitmap::Shape, index::Domain<Tag, Raw>, N>>,
     mode: marker::PhantomData<fn(M) -> M>,
 }
 
-impl<Tag, Raw: crate::depot::raw::Word, const N: usize, M> State<Tag, Raw, N, M> {
+impl<Tag, Raw: num::raw::Word, const N: usize, M> State<Tag, Raw, N, M> {
     pub const fn capacity(&self) -> usize {
         self.block.extent().shape().capacity()
     }
 
     pub fn is_empty(&self, id: set::Id<N>) -> bool {
-        bitmap::Access::is_empty(&set::View::new(self), id)
+        bitmap::Access::is_empty(&Planes::new(self), id)
     }
 
     pub fn contains(&self, id: set::Id<N>, index: index::Ordinal<Tag, Raw>) -> bool {
-        bitmap::raw::Row::try_new(set::View::new(self), index.offset())
+        bitmap::raw::Row::try_new(Planes::new(self), index.offset())
             .is_ok_and(|row| row.contains(id))
     }
 
@@ -44,8 +43,8 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize, M> State<Tag, Raw, N, M>
         id: set::Id<N>,
         start: index::Ordinal<Tag, Raw>,
     ) -> Option<set::Entry<&Self, Tag, Raw, N, set::Id<N>>> {
-        let removed = bitmap::Access::pop_from(set::View::new(self), id, start.offset())?;
-        Some(set::Entry::new(removed))
+        let row = bitmap::raw::Row::take(Planes::new(self), id, Some(start.offset()))?;
+        Some(set::Entry { row })
     }
 }
 
@@ -54,12 +53,12 @@ const _: () = assert!(std::mem::size_of::<State<(), u16, 5>>() == 2 * std::mem::
 /// Independently addressable membership planes.
 pub struct Planar;
 
-impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N> {
+impl<Tag, Raw: num::raw::Word, const N: usize> set::State<Tag, Raw, N> {
     pub fn try_new(
         domain: index::Domain<Tag, Raw>,
         fill: [bitmap::Fill; N],
     ) -> Result<Self, alloc::Error> {
-        let block = set::Extent::try_new(domain)?.try_allocate(fill)?;
+        let block = Planes::try_new(domain)?.try_allocate(fill)?;
         Ok(Self {
             block,
             mode: marker::PhantomData,
@@ -77,24 +76,25 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N> 
     pub fn try_entry(
         &self,
         index: index::Ordinal<Tag, Raw>,
-    ) -> Result<set::Entry<&Self, Tag, Raw, N>, Error> {
-        let row = bitmap::raw::Row::try_new(set::View::new(self), index.offset())?;
+    ) -> Result<set::Entry<&Self, Tag, Raw, N>, Bounds> {
+        let row = bitmap::raw::Row::try_new(Planes::new(self), index.offset())?;
         Ok(set::Entry { row })
     }
 
-    pub fn get<const P: usize>(&self) -> view::Plane<'_, Tag, Raw, N> {
-        self.plane(set::Id::at::<P>())
-    }
-
-    pub fn plane(&self, id: set::Id<N>) -> view::Plane<'_, Tag, Raw, N> {
-        view::Plane::new(self, id)
+    pub fn find(
+        &self,
+        plane: set::Id<N>,
+        start: index::Ordinal<Tag, Raw>,
+    ) -> Option<set::Entry<&Self, Tag, Raw, N>> {
+        let row = bitmap::Access::find(Planes::new(self), plane, start.offset())?;
+        Some(set::Entry { row })
     }
 }
 
 /// Disjoint membership planes with affine removed memberships.
 pub struct Disjoint;
 
-impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N, Disjoint> {
+impl<Tag, Raw: num::raw::Word, const N: usize> set::State<Tag, Raw, N, Disjoint> {
     pub fn try_disjoint(
         domain: index::Domain<Tag, Raw>,
         initial: set::Id<N>,
@@ -106,7 +106,7 @@ impl<Tag, Raw: crate::depot::raw::Word, const N: usize> set::State<Tag, Raw, N, 
                 bitmap::Fill::Empty
             }
         });
-        let block = set::Extent::try_new(domain)?.try_allocate(fill)?;
+        let block = Planes::try_new(domain)?.try_allocate(fill)?;
         Ok(Self {
             block,
             mode: marker::PhantomData,

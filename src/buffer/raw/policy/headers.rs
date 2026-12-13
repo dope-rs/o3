@@ -1,15 +1,15 @@
 use std::{ops::ControlFlow, ptr};
 
-use crate::buffer::{
-    self, hold,
-    hold::limits,
-    pool::owners,
-    resident,
-    resident::{staging, staging::State},
-    storage,
+use crate::{
+    buffer::{
+        self,
+        hold::{self, limits},
+        pool::owners,
+        resident::{self, staging, staging::State},
+        storage,
+    },
+    mem::{self, Rejected, slot},
 };
-
-use crate::mem::{self, Rejected, slot};
 
 // SAFETY: the staging count belongs to this exact boxed state.
 unsafe impl mem::raw::Edge for staging::Header<'_> {

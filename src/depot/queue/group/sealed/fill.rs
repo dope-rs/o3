@@ -1,4 +1,4 @@
-use std::{iter, mem, ops, ptr};
+use std::{iter, marker, mem, ops, ptr};
 
 use crate::{
     base::cell::region,
@@ -12,7 +12,7 @@ use crate::{
             links,
         },
     },
-    mem::slot,
+    mem::{Lease, Return, lease, slot},
 };
 
 type Step<'f, S, P, Q, X> = ops::ControlFlow<Cursor<'f, S, P>, (X, Cursor<'f, S, Q>)>;
@@ -28,7 +28,7 @@ pub struct Fill<
     A,
     T,
     B,
-    I: region::Brand,
+    I: region::Sealed,
     const LANES: usize,
     const K: usize,
     const R: usize,
@@ -44,10 +44,9 @@ pub trait Phase<S> {
 }
 
 #[must_use = "dropping a cursor releases its filled places and its reservation"]
-pub struct Cursor<'f, S, P: Phase<S>> {
-    state: slot::Occupied<'f, S>,
-    phase: P,
-}
+pub struct Cursor<'f, S, P: Phase<S>>(Lease<Held<'f, S, P>, lease::Open>);
+
+struct Held<'f, S, P>(slot::Occupied<'f, S>, marker::PhantomData<P>);
 
 #[derive(Debug)]
 pub struct Open<const K: usize>(array::Len<K>);
@@ -60,19 +59,9 @@ pub struct Run<const K: usize, const R: usize> {
 }
 
 #[derive(Debug)]
-pub struct Seat<const K: usize, const R: usize> {
-    run: array::Vacancy<K>,
-    owner: links::Index,
-    index: links::Index,
-    next: Option<array::Vacancy<R>>,
-}
+pub struct Seat<const K: usize, const R: usize>(Run<K, R>, links::Index);
 
-pub struct Lent<'f, const K: usize, const R: usize> {
-    run: array::Vacancy<K>,
-    owner: links::Index,
-    links: slot::Vacant<'f, group::Links>,
-    next: Option<array::Vacancy<R>>,
-}
+pub struct Lent<'f, const K: usize, const R: usize>(Run<K, R>, slot::Vacant<'f, group::Links>);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
@@ -81,76 +70,85 @@ fn take<X, const N: usize>(values: &mut [X; N], at: &array::Vacancy<N>) -> X {
     unsafe { ptr::read(at.get_mut(values)) }
 }
 
-fn cell<const K: usize, const R: usize>(
-    run: &array::Vacancy<K>,
-    next: &Option<array::Vacancy<R>>,
-) -> usize {
-    let within = match next {
-        Some(next) => next.index(),
-        None => R,
-    };
-    run.index() * (R + 1) + within
+impl<const K: usize, const R: usize> Run<K, R> {
+    fn pending(&self) -> (usize, usize) {
+        let within = match &self.next {
+            Some(next) => next.index(),
+            None => R,
+        };
+        let filled = self.run.index() * (R + 1) + within;
+        (filled + 1, filled)
+    }
 }
 
-impl<S, P: Phase<S>> Drop for Cursor<'_, S, P> {
-    fn drop(&mut self) {
-        self.phase.release(self.state.get_mut());
+impl<S, P: Phase<S>> Return for Held<'_, S, P> {
+    type Item = P;
+
+    fn return_item(mut self, phase: P) {
+        phase.release(self.0.get_mut());
     }
 }
 
 impl<'f, S, P: Phase<S>> Cursor<'f, S, P> {
+    fn new(state: slot::Occupied<'f, S>, phase: P) -> Self {
+        Self(Lease::open(Held(state, marker::PhantomData), phase))
+    }
+
     fn into_parts(self) -> (slot::Occupied<'f, S>, P) {
-        let this = mem::ManuallyDrop::new(self);
-        unsafe { (ptr::read(&this.state), ptr::read(&this.phase)) }
+        let (Held(state, _), phase) = self.0.into_parts();
+        (state, phase)
     }
 }
 
-impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
-    Phase<Fill<'_, '_, V, A, T, B, I, LANES, K, R>> for Open<K>
-{
-    fn release(&self, state: &mut Fill<'_, '_, V, A, T, B, I, LANES, K, R>) {
+trait Progress<const K: usize, const R: usize> {
+    fn counts(&self) -> (usize, usize);
+}
+
+impl<const K: usize, const R: usize> Progress<K, R> for Open<K> {
+    fn counts(&self) -> (usize, usize) {
         let done = self.0.get() * (R + 1);
-        state.unwind(done, done);
+        (done, done)
     }
 }
 
-impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
-    Phase<Fill<'_, '_, V, A, T, B, I, LANES, K, R>> for Seat<K, R>
-{
-    fn release(&self, state: &mut Fill<'_, '_, V, A, T, B, I, LANES, K, R>) {
-        let filled = cell(&self.run, &self.next);
-        state.unwind(filled + 1, filled);
+impl<const K: usize, const R: usize> Progress<K, R> for Seat<K, R> {
+    fn counts(&self) -> (usize, usize) {
+        self.0.pending()
     }
 }
 
-impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
-    Phase<Fill<'_, '_, V, A, T, B, I, LANES, K, R>> for Lent<'_, K, R>
-{
-    fn release(&self, state: &mut Fill<'_, '_, V, A, T, B, I, LANES, K, R>) {
-        let filled = cell(&self.run, &self.next);
-        state.unwind(filled + 1, filled);
+impl<const K: usize, const R: usize> Progress<K, R> for Lent<'_, K, R> {
+    fn counts(&self) -> (usize, usize) {
+        self.0.pending()
     }
 }
 
-impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
-    Phase<Fill<'_, '_, V, A, T, B, I, LANES, K, R>> for Run<K, R>
-{
-    fn release(&self, state: &mut Fill<'_, '_, V, A, T, B, I, LANES, K, R>) {
-        let done = cell(&self.run, &self.next) + 1;
-        state.unwind(done, done);
+impl<const K: usize, const R: usize> Progress<K, R> for Run<K, R> {
+    fn counts(&self) -> (usize, usize) {
+        let (done, _) = self.pending();
+        (done, done)
     }
 }
 
-impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
-    Phase<Fill<'_, '_, V, A, T, B, I, LANES, K, R>> for Full
-{
-    fn release(&self, state: &mut Fill<'_, '_, V, A, T, B, I, LANES, K, R>) {
+impl<const K: usize, const R: usize> Progress<K, R> for Full {
+    fn counts(&self) -> (usize, usize) {
         let done = K * (R + 1);
-        state.unwind(done, done);
+        (done, done)
     }
 }
 
-impl<'s, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
+impl<V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize, P>
+    Phase<Fill<'_, '_, V, A, T, B, I, LANES, K, R>> for P
+where
+    P: Progress<K, R>,
+{
+    fn release(&self, state: &mut Fill<'_, '_, V, A, T, B, I, LANES, K, R>) {
+        let (read, filled) = self.counts();
+        state.unwind(read, filled);
+    }
+}
+
+impl<'s, 'a, V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize>
     Fill<'s, 'a, V, A, T, B, I, LANES, K, R>
 {
     pub fn new_in<'f>(
@@ -160,34 +158,13 @@ impl<'s, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, c
         heads: [(A, T); K],
         tails: [[T; R]; K],
     ) -> Cursor<'f, Self, Open<K>> {
-        Cursor {
-            state: out.insert(Fill {
-                owner,
-                heads: mem::ManuallyDrop::new(heads),
-                tails: mem::ManuallyDrop::new(tails),
-                token,
-            }),
-            phase: Open(array::Len::ZERO),
-        }
-    }
-
-    fn place<'f>(
-        &mut self,
-        index: links::Index,
-    ) -> (slot::Vacant<'f, V, I>, slot::Vacant<'f, group::Links>)
-    where
-        Self: 'f,
-    {
-        let entry = self.owner.get_mut();
-        let row = ptr::from_mut(entry::seat(&mut entry.ledger.entries, index));
-        let (value, links) = unsafe {
-            let row = row.cast::<group::Stored<V>>();
-            (
-                slot::raw::Adopt::vacant(ptr::addr_of_mut!((*row).0)),
-                slot::raw::Adopt::vacant(ptr::addr_of_mut!((*row).1)),
-            )
-        };
-        (value.brand(&self.token), links)
+        let state = out.insert(Fill {
+            owner,
+            heads: mem::ManuallyDrop::new(heads),
+            tails: mem::ManuallyDrop::new(tails),
+            token,
+        });
+        Cursor::new(state, Open(array::Len::ZERO))
     }
 
     fn unwind(&mut self, read: usize, filled: usize) {
@@ -219,106 +196,89 @@ impl<'s, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, c
     }
 }
 
-impl<'f, 's, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
+impl<'f, 's, 'a, V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize>
     Cursor<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, Open<K>>
 {
     pub fn next(self) -> Head<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, A, T, K, R> {
         let (mut state, Open(runs)) = self.into_parts();
         let Some(run) = runs.vacancy() else {
-            return ops::ControlFlow::Break(Cursor { state, phase: Full });
+            return ops::ControlFlow::Break(Cursor::new(state, Full));
         };
         let fill = state.get_mut();
         let head = take(&mut fill.heads, &run);
         let entry = fill.owner.get_mut();
         let owner = run.get_mut(&mut entry.bindings).node();
         let index = *run.get_mut(&mut entry.heads);
-        let phase = Seat {
+        let current = Run {
             run,
             owner,
-            index,
             next: array::Len::ZERO.vacancy(),
         };
-        ops::ControlFlow::Continue((head, Cursor { state, phase }))
+        ops::ControlFlow::Continue((head, Cursor::new(state, Seat(current, index))))
     }
 }
 
-impl<'f, 's, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
+impl<'f, 's, 'a, V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize>
     Cursor<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, Run<K, R>>
 {
     pub fn next(self) -> Tail<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, T, K, R> {
         let (mut state, Run { run, owner, next }) = self.into_parts();
         let Some(cell) = next else {
-            let phase = Open(run.commit());
-            return ops::ControlFlow::Break(Cursor { state, phase });
+            return ops::ControlFlow::Break(Cursor::new(state, Open(run.commit())));
         };
         let fill = state.get_mut();
         let value = take(run.get_mut(&mut fill.tails), &cell);
         let index = *cell.get_mut(run.get_mut(&mut fill.owner.get_mut().tails));
-        let phase = Seat {
+        let current = Run {
             run,
             owner,
-            index,
             next: cell.commit().vacancy(),
         };
-        ops::ControlFlow::Continue((value, Cursor { state, phase }))
+        ops::ControlFlow::Continue((value, Cursor::new(state, Seat(current, index))))
     }
 }
 
 type Loan<'f, S, V, I, const K: usize, const R: usize> =
     (slot::Vacant<'f, V, I>, Cursor<'f, S, Lent<'f, K, R>>);
 
-impl<'f, 's, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
+impl<'f, 's, 'a, V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize>
     Cursor<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, Seat<K, R>>
 {
     pub fn vacant(self) -> Loan<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, V, I, K, R> {
-        let (mut state, seat) = self.into_parts();
-        let Seat {
-            run,
-            owner,
-            index,
-            next,
-        } = seat;
-        let (place, links) = state.get_mut().place(index);
-        let phase = Lent {
-            run,
-            owner,
-            links,
-            next,
-        };
-        (place, Cursor { state, phase })
+        let (mut state, Seat(current, index)) = self.into_parts();
+        let fill = state.get_mut();
+        let entry = fill.owner.get_mut();
+        let row = ptr::from_mut(entry::seat(&mut entry.ledger.entries, index));
+        let pair = unsafe { slot::raw::Guard::vacant(row.cast::<group::Stored<V>>()) };
+        let (value, links) = slot::raw::fields(pair);
+        let place = value.brand(&fill.token);
+        (place, Cursor::new(state, Lent(current, links)))
     }
 }
 
-impl<'f, 's, 'a, V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
+impl<'f, 's, 'a, V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize>
     Cursor<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, Lent<'f, K, R>>
 {
     pub fn insert(
         self,
         value: slot::Occupied<'f, V, I>,
     ) -> Cursor<'f, Fill<'s, 'a, V, A, T, B, I, LANES, K, R>, Run<K, R>> {
-        let (mut state, lent) = self.into_parts();
-        let Lent {
-            run,
-            owner,
-            links,
-            next,
-        } = lent;
+        let (mut state, Lent(current, links)) = self.into_parts();
         let entry = state.get_mut().owner.get_mut();
-        let link = match &next {
-            Some(cell) => Some(*cell.get_mut(run.get_mut(&mut entry.tails))),
+        let link = match &current.next {
+            Some(cell) => Some(*cell.get_mut(current.run.get_mut(&mut entry.tails))),
             None => None,
         };
         mem::forget(value);
         mem::forget(links.insert(group::Links {
-            owner: trees::Node::new(owner),
+            owner: trees::Node::new(current.owner),
             next: link.map(trees::Node::new),
         }));
-        let phase = Run { run, owner, next };
-        Cursor { state, phase }
+        Cursor::new(state, current)
     }
 }
 
-impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: usize>
+impl<V, A, T, B, I: region::Sealed, const LANES: usize, const K: usize, const R: usize>
     Cursor<'_, Fill<'_, '_, V, A, T, B, I, LANES, K, R>, Full>
 {
     pub fn publish(self) {
@@ -328,12 +288,7 @@ impl<V, A, T, B, I: region::Brand, const LANES: usize, const K: usize, const R: 
 }
 
 const _: () = {
-    assert!(
-        size_of::<Cursor<'_, Fill<'_, '_, u64, (), u64, (), region::Identity<'_>, 2, 1, 0>, Full>>()
-            == size_of::<usize>()
-    );
-    assert!(
-        size_of::<Fill<'_, '_, u64, (), u64, (), region::Identity<'_>, 2, 1, 0>>()
-            == 2 * size_of::<usize>()
-    );
+    type State<'a> = Fill<'a, 'a, u64, (), u64, (), region::Identity<'a>, 2, 1, 0>;
+    assert!(size_of::<Cursor<'_, State<'_>, Full>>() == size_of::<usize>());
+    assert!(size_of::<State<'_>>() == 2 * size_of::<usize>());
 };

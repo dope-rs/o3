@@ -2,21 +2,18 @@ use std::{mem, num::NonZero};
 
 pub use domain::Domain;
 pub use key::Key;
+pub use sealed::count::Count;
 
 use crate::alloc;
-use crate::depot::array::Len;
+use crate::depot::array::{self, Len, bits};
 
 mod domain;
 mod key;
+mod sealed;
 
 pub(in crate::depot) const fn run_slots<const K: usize, const R: usize>() -> usize {
     K + K * R
 }
-
-/// A count representable by every u32-indexed collection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct Count(u32);
 
 /// A requested count outside the u32 index domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,85 +21,14 @@ pub struct Error {
     requested: usize,
 }
 
-/// The exact demand rejected by a bounded store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shortage {
-    pub requested: NonZero<usize>,
-    pub available: usize,
-}
+#[derive(Debug, PartialEq, Eq)]
+pub struct Full;
 
 /// Why a bounded collection could not reserve capacity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reason {
     Full,
     Allocation(alloc::Error),
-}
-
-impl Shortage {
-    pub(crate) const ONE: Self = Self {
-        requested: NonZero::<usize>::MIN,
-        available: 0,
-    };
-}
-
-impl Count {
-    pub const EMPTY: Self = Self(0);
-    pub const MAX: Self = Self(u32::MAX);
-
-    #[must_use]
-    pub const fn new(count: u32) -> Self {
-        Self(count)
-    }
-
-    /// Admits a count whose last represented index fits the supplied domain.
-    pub(in crate::depot) const fn try_index<E: Copy>(
-        count: usize,
-        maximum: usize,
-        error: E,
-    ) -> Result<Self, E> {
-        if count > u32::MAX as usize || (count != 0 && count - 1 > maximum) {
-            return Err(error);
-        }
-        Ok(Self(count as u32))
-    }
-
-    pub(in crate::depot) const fn try_count<E: Copy>(count: usize, error: E) -> Result<Self, E> {
-        Self::try_index(count, u32::MAX as usize, error)
-    }
-
-    pub fn try_nonzero(count: NonZero<usize>) -> Result<NonZero<u32>, Error> {
-        Self::try_narrow(count, Error::new(count.get()))
-    }
-
-    pub(in crate::depot) fn try_narrow<E>(
-        count: NonZero<usize>,
-        error: E,
-    ) -> Result<NonZero<u32>, E> {
-        NonZero::<u32>::try_from(count).ok().ok_or(error)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> usize {
-        self.0 as usize
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn nonzero(self) -> Option<NonZero<u32>> {
-        NonZero::new(self.0)
-    }
-}
-
-impl TryFrom<usize> for Count {
-    type Error = Error;
-
-    fn try_from(count: usize) -> Result<Self, Self::Error> {
-        Self::try_count(count, Error::new(count))
-    }
 }
 
 impl Error {
@@ -116,7 +42,12 @@ impl Error {
     }
 }
 
-const _: () = assert!(mem::size_of::<Reason>() == 1);
+const _: () = {
+    assert!(mem::size_of::<Reason>() == 1);
+    assert!(mem::size_of::<Full>() == 0);
+    assert!(mem::align_of::<Full>() == 1);
+    assert!(mem::size_of::<Option<Full>>() == 1);
+};
 
 /// A nonzero count bounded by `MAX` and the u32 index domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +70,13 @@ impl<const MAX: usize> Limit<MAX> {
 
     pub fn from_len(len: Len<MAX>) -> Option<Self> {
         NonZero::new(len.get() as u32).map(Self)
+    }
+
+    pub fn take_first<I: array::raw::BitIndex<MAX>>(
+        set: bits::Set<I, MAX>,
+    ) -> Option<(I, bits::Set<I, MAX>, Self)> {
+        let (first, rest, mask) = set.split_first()?;
+        Some((first, rest, Self(mask.count_ones())))
     }
 
     pub const fn fixed<const N: usize>() -> Self {

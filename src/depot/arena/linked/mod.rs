@@ -6,8 +6,12 @@ pub mod chain;
 pub mod fifo;
 pub mod head;
 pub mod raw;
+pub mod row;
 
+pub use sealed::batches::{Batch, Fixed, Released, Row};
+pub use sealed::grants::{Binding, Grant, Grants, Group};
 pub use sealed::iter::Iter;
+pub use sealed::stacks::{Drain, Entry, Pending, Push, Record, Reservation, Scan, Stacks};
 
 /// A closed owner retaining the exact store, accounting policy, and return rights.
 pub trait Source<T>: Sealed<T> {

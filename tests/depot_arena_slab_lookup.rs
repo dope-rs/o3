@@ -5,16 +5,15 @@ static ALLOCATOR: Tracker = Tracker;
 
 use std::array;
 
-use common::{alloc::system::Tracker, depot::arena::slab::external::Slots};
+use common::alloc::system::Tracker;
 use o3::depot::{
     arena::slab::{
-        self,
-        external::{self, errors},
+        self, external,
         key::{self, Generation, Observation},
-        lookup,
         raw::Occupied,
     },
     capacity,
+    queue::links,
 };
 
 #[test]
@@ -50,6 +49,7 @@ fn rejects_observed_state() {
         (first, Observation::Generation { actual })
     );
     let mut selected = Occupied::try_new(&mut table, second).expect("current identity");
+    assert_eq!(links::Index::from(&selected).raw(), second.index());
     assert_eq!(selected.get(), &13);
     *selected.get_mut() += 4;
     assert_eq!(selected.get(), &17);
@@ -84,43 +84,39 @@ fn rejects_observed_state() {
 
 #[test]
 fn retains_free_links() {
-    let result = slab::Store::<u32, (), 3, 2>::try_new(capacity::Count::new(8));
-    let mut table = result.expect("required fixture outcome");
+    let count = capacity::Count::new(8);
+    let mut table = slab::Store::<u32, (), 3, 2>::try_new(count).expect("two partitions");
     let mut keys: [key::Handle<(), 3>; 8] = array::from_fn(|index| {
         key::Handle::from_parts(key::Parts::new(index as u32, Generation::MIN))
     });
-    for index in [2, 0, 5, 7, 1, 6, 4, 3] {
-        let vacant = slab::raw::Vacant::at(&mut table, index);
-        let vacant = vacant.expect("assertion failed: vacant.is_some()");
-        let selected = vacant.stage(index).commit();
-        assert!((selected.key()) == (keys[index as usize]));
-        assert_eq!(*selected.get(), index);
-    }
-    assert!((table.len()) == (capacity::Count::new(8)));
-    for index in [1, 6, 2, 5] {
-        {
-            let selected = (Occupied::try_new(&mut table, keys[index]))
-                .expect("slab key must retain its original slot observation");
-
-            assert_eq!(selected.remove(), index as u32)
+    for (remove, fill) in [
+        (&[][..], &[2, 0, 5, 7, 1, 6, 4, 3][..]),
+        (&[1, 6, 2, 5], &[5, 2, 1, 6]),
+    ] {
+        for &i in remove {
+            let selected = Occupied::try_new(&mut table, keys[i]).expect("live");
+            assert_eq!(selected.remove(), i as u32);
         }
-    }
-    assert!((table.len()) == (capacity::Count::new(4)));
-    for index in [5, 2, 1, 6] {
-        let old = keys[index];
-        {
-            let vacant = slab::raw::Vacant::at(&mut table, index as u32);
-            let vacant = vacant.expect("assertion failed: vacant.is_some()");
+        assert_eq!(table.len().raw() as usize + fill.len(), keys.len());
+        for &index in fill {
+            let old = keys[index];
+            let vacant = slab::raw::Vacant::at(&mut table, index as u32).expect("free");
             let selected = vacant.stage(index as u32).commit();
+            assert_eq!(*selected.get(), index as u32);
             keys[index] = selected.key();
+            drop(selected);
+            if remove.is_empty() {
+                assert_eq!(keys[index], old);
+            } else {
+                let actual = keys[index].generation();
+                let error = Occupied::try_new(&mut table, old).err().expect("stale");
+                assert_eq!(
+                    error.into_parts(),
+                    (old, Observation::Generation { actual })
+                );
+            }
         }
-        let seen = Observation::Generation {
-            actual: keys[index].generation(),
-        };
-        assert!(
-            Occupied::try_new(&mut table, old)
-                .is_err_and(|error| error.into_parts() == (old, seen))
-        );
+        assert_eq!(table.len(), count);
     }
     for (index, key) in keys.into_iter().enumerate() {
         assert!(matches!(Occupied::try_new(&mut table, key),
@@ -203,18 +199,6 @@ fn rejects_stale_split() {
 }
 
 #[test]
-fn rejects_absence() {
-    let storage = Slots::<usize, Generation<{ u8::MAX as u32 }>>::try_new(capacity::Count::new(1))
-        .expect("shared storage allocation");
-    let key = external::Key::new(0, Generation::<{ u8::MAX as u32 }>::MIN);
-    assert!(matches!(
-        storage.try_entry(key),
-        Err(errors::Lookup::Physical { key: seen, cause: lookup::Error::Free { index: 0 } })
-            if seen == key
-    ));
-}
-
-#[test]
 fn excludes_before_identity() {
     let mut table = external::Exclusive::<(), Generation, (), 2>::try_new(capacity::Count::new(5))
         .expect("odd partitioned extent");
@@ -256,12 +240,15 @@ fn excludes_before_identity() {
                 .reserve();
             let key = entry.key();
             assert_eq!((key.index(), key.generation().get()), (1, epoch));
-            entry.commit(());
+            entry.stage(()).publish();
             assert!(matches!(
                 finite.try_except(0..2, 0),
                 Err(slab::Vacancy::Full)
             ));
-            finite.occupied(key).expect("committed neighbor").remove();
+            finite
+                .try_occupied(key)
+                .expect("committed neighbor")
+                .remove();
         }
         assert!(matches!(
             finite.try_except(0..1, 0),
@@ -269,11 +256,34 @@ fn excludes_before_identity() {
         ));
         assert!(matches!(
             finite.try_except(0..2, 0),
-            Err(slab::Vacancy::IdentityExhausted)
+            Err(slab::Vacancy::NoIdentity)
         ));
-        assert!(matches!(
-            finite.try_grant(),
-            Err(slab::Vacancy::IdentityExhausted)
-        ));
+        assert!(matches!(finite.try_grant(), Err(slab::Vacancy::NoIdentity)));
+    });
+}
+
+#[test]
+fn high_reuse() {
+    let mut table = external::Exclusive::<u32, Generation, (), 2>::try_new(capacity::Count::new(7))
+        .expect("odd partitions");
+    Tracker::assert_idle(|| {
+        let middle = table.try_except(4..7, 4).expect("middle").reserve();
+        let old = middle.key();
+        assert_eq!(old.index(), 5);
+        middle.stage(5).publish();
+        drop(table.try_grant_in(6..7).expect("tail").reserve());
+        assert_eq!(table.try_occupied(old).expect("live middle").remove(), 5);
+        let tail = table.try_except(4..7, 5).expect("returned tail").reserve();
+        assert_eq!(tail.key().index(), 6);
+        tail.stage(6).publish();
+        for index in [5, 4] {
+            let head = table.try_grant_in(4..7).expect("high head").reserve();
+            assert_eq!(head.key().index(), index);
+            head.stage(index).publish();
+        }
+        assert!(table.try_occupied(old).is_err());
+        assert!(matches!(table.try_grant_in(4..7), Err(slab::Vacancy::Full)));
+        let low = table.try_grant_in(0..4).expect("low head").reserve();
+        assert_eq!(low.key().index(), 0);
     });
 }

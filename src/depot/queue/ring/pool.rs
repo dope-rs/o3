@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker::PhantomData, mem};
+use std::{cell::Cell, marker::PhantomData};
 
 use crate::{
     alloc,
@@ -7,7 +7,7 @@ use crate::{
 
 /// Exact slots partitioned between available capacity, leases, and queued values.
 pub struct Pool<T> {
-    pub(super) storage: ring::raw::Storage<T, Cell<u32>>,
+    pub(super) storage: ring::Storage<T, Cell<u32>>,
     pub(super) state: Cell<ring::raw::State<u32>>,
     invariant: PhantomData<Cell<T>>,
 }
@@ -15,18 +15,18 @@ pub struct Pool<T> {
 impl<T> Pool<T> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            storage: ring::raw::Storage::try_new(capacity, Cell::new(capacity.raw()))?,
+            storage: ring::Storage::try_new(capacity, Cell::new(capacity.raw()))?,
             state: Cell::new(ring::raw::State::EMPTY),
             invariant: PhantomData,
         })
     }
 
     pub fn try_reserve(&self) -> Result<ring::Permit<'_, T>, ring::Full> {
-        let free = self.storage.free();
+        let free = self.storage.state();
         let current = free.get();
         if current == 0 {
             return Err(ring::Full {
-                capacity: self.storage.extent(),
+                capacity: *self.storage.extent(),
             });
         }
         free.set(current - 1);
@@ -34,7 +34,7 @@ impl<T> Pool<T> {
     }
 
     pub fn take_front(&self) -> Option<(T, ring::Permit<'_, T>)> {
-        Some((ring::raw::Storage::take(self)?, ring::Permit { pool: self }))
+        Some((ring::raw::take(self)?, ring::Permit { pool: self }))
     }
 
     pub fn len(&self) -> usize {
@@ -52,9 +52,7 @@ impl<T> Pool<T> {
 
 impl<T> Drop for Pool<T> {
     fn drop(&mut self) {
-        if mem::needs_drop::<T>() {
-            ring::raw::Storage::retire_pool(self);
-        }
+        ring::raw::retire(&mut self.storage, *self.state.get_mut());
     }
 }
 

@@ -1,28 +1,27 @@
 use std::num::NonZero;
 
+use crate::depot::capacity::Full;
 use crate::depot::map::{
     Entry,
     keyed::{
-        Cell, Cells, Dense, Full, Key, Probe, Store, inline,
+        Cell, Cells, Dense, HasSlot, Key, Probe, Store, inline,
         pool::{Allot, Cut, Handled, Held, Listed, Live, Owner, Pool, Room, Steady},
         ring::{Place, Ring, Serial},
     },
 };
 
 pub mod scope;
-
-pub trait Stamp: Copy + Eq {
-    fn ordinal(self) -> u64;
-    fn hash(self) -> u64;
-}
-
-pub trait Tied<K> {
-    fn stamp(&self) -> K;
-}
+pub mod sparse;
 
 pub struct Tie<K> {
     key: K,
     slot: NonZero<u32>,
+}
+
+impl<K> HasSlot for Tie<K> {
+    fn slot(&self) -> NonZero<u32> {
+        self.slot
+    }
 }
 
 pub struct Spool<P, K, F, S: Store<Option<Tie<K>>>> {
@@ -32,13 +31,15 @@ pub struct Spool<P, K, F, S: Store<Option<Tie<K>>>> {
 
 pub struct Vacant<'a, P: Pool, K, F, S: Store<Option<Tie<K>>>> {
     spool: &'a mut Spool<P, K, F, S>,
-    room: Room<P>,
+    slot: NonZero<u32>,
     key: K,
     place: Place,
 }
 
 #[derive(Clone, Copy)]
-struct Seek<K>(K);
+pub(in crate::depot) struct Seek<K>(pub(in crate::depot) K);
+
+type Issued<'id, P, O = P> = (scope::Lease<'id, P>, scope::Fresh<'id, P, O>);
 
 type Found<'a, P, K, F, S> = Entry<Held<'a, Spool<P, K, F, S>>, Vacant<'a, P, K, F, S>>;
 
@@ -53,18 +54,20 @@ const _: () = {
     assert!(size_of::<Seek<u64>>() == size_of::<u64>());
     assert!(size_of::<Held<'_, Plain<u32>>>() == 2 * size_of::<usize>());
     assert!(size_of::<Option<Held<'_, Plain<u32>>>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Vacant<'_, Dense<u64>, u32, Boxed<u32>, Boxed<u32>>>() == 4 * size_of::<usize>());
+    assert!(
+        size_of::<Vacant<'_, Dense<u64>, u32, Boxed<u32>, Boxed<u32>>>() == 4 * size_of::<usize>()
+    );
 };
 
-impl<K: Stamp> Cell for Tie<K> {
+impl<K: Cell> Cell for Tie<K> {
     fn home(&self) -> u64 {
-        self.key.hash()
+        self.key.home()
     }
 }
 
-impl<K: Stamp> Probe<Tie<K>> for Seek<K> {
+impl<K: Cell + Copy + Eq> Probe<Tie<K>> for Seek<K> {
     fn hash(self) -> u64 {
-        self.0.hash()
+        self.0.home()
     }
 
     fn same(self, item: &Tie<K>) -> Option<&Tie<K>> {
@@ -72,7 +75,7 @@ impl<K: Stamp> Probe<Tie<K>> for Seek<K> {
     }
 }
 
-impl<K: Stamp> Key<Tie<K>> for Seek<K> {
+impl<K: Cell + Copy + Eq> Key<Tie<K>> for Seek<K> {
     type Rest = NonZero<u32>;
 
     fn make(self, rest: NonZero<u32>) -> Tie<K> {
@@ -83,7 +86,7 @@ impl<K: Stamp> Key<Tie<K>> for Seek<K> {
     }
 }
 
-impl<K: Stamp> Serial<Tie<K>> for Seek<K> {
+impl<K: Serial> Serial for Seek<K> {
     fn ordinal(self) -> u64 {
         self.0.ordinal()
     }
@@ -92,7 +95,7 @@ impl<K: Stamp> Serial<Tie<K>> for Seek<K> {
 impl<P, K, F, S> Spool<P, K, F, S>
 where
     P: Steady,
-    K: Stamp,
+    K: Serial + Cell + Eq,
     F: Store<Option<Tie<K>>>,
     S: Store<Option<Tie<K>>>,
 {
@@ -146,26 +149,21 @@ where
                 let slot = tie.slot;
                 Ok(Entry::Occupied(Held::of(self, slot)))
             }
-            Entry::Vacant(place) => match Room::of(&self.pool) {
-                Some(room) => Ok(Entry::Vacant(Vacant {
+            Entry::Vacant(place) => {
+                let slot = self.pool.room().ok_or(Full)?;
+                Ok(Entry::Vacant(Vacant {
                     spool: self,
-                    room,
+                    slot,
                     key,
                     place,
-                })),
-                None => Err(Full),
-            },
+                }))
+            }
         }
     }
 
     pub fn remove(&mut self, key: K) -> Option<P::Record> {
         let slot = self.ring.remove(Seek(key))?.slot;
         Some(self.pool.take(Live::new(slot)).record)
-    }
-
-    pub fn held(&mut self, slot: NonZero<u32>) -> Option<Held<'_, Self>> {
-        let slot = self.pool.listed(slot)?.slot();
-        Some(Held::of(self, slot))
     }
 }
 
@@ -179,23 +177,21 @@ where
     fn pool(&self) -> &P {
         &self.pool
     }
-
-    fn pool_mut(&mut self) -> &mut P {
-        &mut self.pool
-    }
 }
 
 impl<P, K, F, S> Cut for Spool<P, K, F, S>
 where
     P: Steady,
-    P::Record: Tied<K>,
-    K: Stamp,
+    K: Serial + Cell + Eq,
     F: Store<Option<Tie<K>>>,
     S: Store<Option<Tie<K>>>,
 {
+    fn pool_mut(&mut self) -> &mut P {
+        &mut self.pool
+    }
+
     fn cut(&mut self, slot: Listed<P>) {
-        let key = self.pool.live(slot.live()).stamp();
-        self.ring.cut(Seek(key));
+        self.ring.cut(slot.slot());
     }
 
     fn take(&mut self, slot: Live<P>) -> P::Record {
@@ -210,7 +206,7 @@ where
 impl<'a, P, K, F, S> Vacant<'a, P, K, F, S>
 where
     P: Steady,
-    K: Stamp,
+    K: Cell + Copy + Eq,
     F: Store<Option<Tie<K>>>,
     S: Store<Option<Tie<K>>>,
 {
@@ -223,12 +219,12 @@ where
     }
 
     pub fn slot(&self) -> NonZero<u32> {
-        self.room.slot()
+        self.slot
     }
 
     pub fn insert(self, record: P::Record) -> Held<'a, Spool<P, K, F, S>> {
-        let slot = self.room.slot();
-        self.spool.pool.fill(self.room, record);
+        let slot = self.slot;
+        P::fill(Room::new(&mut self.spool.pool, slot), record);
         self.spool.ring.seat(self.place, Seek(self.key).make(slot));
         Held::of(self.spool, slot)
     }

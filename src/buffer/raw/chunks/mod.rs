@@ -1,15 +1,11 @@
-use crate::buffer::{
-    self,
-    segments::{queue, scatter::Take},
-};
+use crate::buffer::{self, segments::scatter::Take};
 
 mod scatter;
 
 /// Immutable scattered bytes with an exact length and borrowed cursor.
 ///
-/// # Safety
 /// `chunks()` has `len()` remaining; offset cursors exist through the end.
-pub unsafe trait Chunks {
+pub trait Chunks {
     type Cursor<'data>: buffer::raw::Scatter<'data>
     where
         Self: 'data;
@@ -40,45 +36,5 @@ pub unsafe trait Chunks {
             );
         }
         Some(output)
-    }
-}
-
-// SAFETY: the ring owns each nonempty fragment through the complete queue borrow.
-unsafe impl<T: buffer::raw::Segment> Chunks for queue::Fifo<T> {
-    type Cursor<'data>
-        = queue::Iter<'data, T>
-    where
-        Self: 'data;
-
-    fn len(&self) -> usize {
-        self.len()
-    }
-
-    fn chunks(&self) -> queue::Iter<'_, T> {
-        self.prefix(usize::MAX).fragments()
-    }
-
-    fn cursor(&self, offset: usize) -> Option<queue::Iter<'_, T>> {
-        self.prefix(usize::MAX).chunks_from(offset)
-    }
-}
-
-// SAFETY: the range retains its exact queue and both admitted byte offsets.
-unsafe impl<T: buffer::raw::Segment> Chunks for queue::Slice<'_, T> {
-    type Cursor<'data>
-        = queue::Iter<'data, T>
-    where
-        Self: 'data;
-
-    fn len(&self) -> usize {
-        self.len()
-    }
-
-    fn chunks(&self) -> queue::Iter<'_, T> {
-        self.fragments()
-    }
-
-    fn cursor(&self, offset: usize) -> Option<queue::Iter<'_, T>> {
-        self.chunks_from(offset)
     }
 }

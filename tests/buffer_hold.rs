@@ -1,18 +1,21 @@
-use std::mem::MaybeUninit;
-
 pub mod common;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
-use std::{cell::Cell, num::NonZero};
+use std::{cell::Cell, mem::MaybeUninit, num::NonZero};
 
-use common::{alloc::system::Tracker, buffer::Counted};
+use common::{
+    alloc::system::Tracker,
+    buffer::{Counted, domain::Capacity},
+};
 use o3::buffer::{
-    self, Residency as _,
+    Residency as _, View,
     hold::{Charge, Overflow},
-    segments, storage,
-    write::consume::scope,
+    raw::Input,
+    segments::raw::Data,
+    storage::Shared,
+    write::consume::{self, Consume as _, scope},
 };
 
 #[test]
@@ -21,13 +24,10 @@ fn validates_at_source() {
         bytes: *b"abc",
         reads: Cell::new(Some(0)),
     };
-    let result = buffer::View::new(&source).try_get(0..4);
-    let error = result.err().expect("the observed range exceeds the source");
+    let error = View::new(&source).try_get(0..4).err().expect("too long");
     assert_eq!((error.start(), error.end(), error.len()), (0, 4, 3));
     assert_eq!(source.reads.get(), Some(1));
-    let plan = buffer::View::new(&source)
-        .try_get(0..3)
-        .expect("the complete source must be admitted");
+    let plan = View::new(&source).try_get(0..3).expect("full range");
     assert_eq!(source.reads.get(), Some(2));
     assert_eq!(plan.as_slice(), b"abc");
     assert_eq!(plan.as_slice().as_ptr(), source.bytes.as_ptr());
@@ -37,28 +37,22 @@ fn validates_at_source() {
     assert_eq!(head, b"ab");
     assert_eq!(head.as_ptr(), source.bytes.as_ptr());
     assert_eq!(tail.as_slice(), b"c");
-    let cause = tail
-        .try_get(0..2)
-        .err()
-        .expect("the one-byte remainder cannot contain two bytes");
-    assert_eq!((cause.start(), cause.end(), cause.len()), (0, 2, 1));
+    let error = tail.try_get(0..2).err().expect("short tail");
+    assert_eq!((error.start(), error.end(), error.len()), (0, 2, 1));
     assert_eq!(head, b"ab");
     assert_eq!(source.reads.get(), Some(2));
     let count = NonZero::<usize>::MIN.saturating_add(2);
-    assert!(matches!(
-        buffer::raw::Input::from(&mut source).try_prefix::<2>(usize::MAX, count),
-        Err(scope::Error::Maximum { count: observed, maximum: 2 }) if observed == count
-    ));
-    let error = buffer::raw::Input::from(&mut source)
-        .try_prefix::<3>(4, count)
-        .err()
-        .expect("the payload range is reversed");
-    assert!(matches!(error, scope::Error::Range(error)
-        if (error.start(), error.end(), error.len()) == (4, 3, 3)));
+    let error = Input::from(&mut source)
+        .try_prefix::<2>(usize::MAX, count)
+        .err();
+    assert_eq!(error, Some(scope::Error::Maximum { count, maximum: 2 }));
+    let error = Input::from(&mut source).try_prefix::<3>(4, count);
+    assert!(matches!(error, Err(scope::Error::Range(e))
+        if (e.start(), e.end(), e.len()) == (4, 3, 3)));
     assert_eq!(source.reads.get(), Some(3));
     let pointer = source.bytes.as_ptr();
     {
-        let selected = buffer::raw::Input::from(&mut source)
+        let selected = Input::from(&mut source)
             .try_prefix::<3>(1, count)
             .expect("payload fits");
         let payload = selected.view();
@@ -70,133 +64,92 @@ fn validates_at_source() {
 }
 
 #[test]
-fn consume_own_prefix() {
-    let mut source = storage::Shared::try_copy(b"abcdef").expect("source allocation");
-    let start = source.as_ref().as_ptr();
-    let (result, activity) = Tracker::activity(|| {
-        let selected = buffer::raw::Input::from(&mut source)
-            .try_prefix::<6>(1, NonZero::<usize>::MIN.saturating_add(2))?;
-        assert_eq!(selected.view().as_slice(), b"bc");
-        selected.commit();
-        Ok::<_, scope::Error>(())
-    });
-    result.as_ref().expect("required fixture outcome");
-    activity.assert_idle();
-    assert_eq!(source.as_ref(), b"def");
-    assert_eq!(source.as_ref().as_ptr(), start.wrapping_add(3));
-
-    {
-        let admitted =
-            buffer::raw::Input::from(&mut source).try_prefix::<6>(0, NonZero::<usize>::MIN);
-        admitted.as_ref().expect("required fixture outcome");
-    }
-    assert_eq!(source.as_ref(), b"def");
-    let rejected = buffer::raw::Input::from(&mut source)
-        .try_prefix::<6>(0, NonZero::<usize>::MIN.saturating_add(3))
-        .err();
-    assert!(matches!(rejected, Some(scope::Error::Range(error))
-        if (error.start(), error.end(), error.len()) == (0, 4, 3)));
-    assert_eq!(source.as_ref(), b"def");
+fn consume_keeps_source() -> Result<(), consume::Error> {
+    let source = Shared::try_copy(b"abcdef").expect("shared bytes");
+    let mut view = View::new(&source).try_get(1..5).expect("middle");
+    let sample = Tracker::begin();
+    view.try_consume(1)?;
+    Capacity(3).rejects(view.try_consume(usize::MAX), usize::MAX);
+    assert_eq!(view.as_slice(), b"cde");
+    assert_eq!(view.as_slice().as_ptr(), source.as_ref()[2..].as_ptr());
+    view.try_consume(0)?;
+    assert_eq!(view.consume_max(usize::MAX), 3);
+    view.try_consume(0)?;
+    assert!(view.is_empty());
+    sample.finish().assert_idle();
+    assert_eq!(source.as_ref(), b"abcdef");
+    Ok(())
 }
 
 #[test]
-fn consume_keeps_source() {
-    use buffer::write::consume::Consume as _;
+fn consume_own_prefix() -> Result<(), scope::Error> {
+    let mut source = Shared::try_copy(b"abcdef").expect("shared bytes");
+    let start = source.as_ref().as_ptr();
+    let count = NonZero::<usize>::MIN.saturating_add(2);
+    let sample = Tracker::begin();
+    let selected = Input::from(&mut source).try_prefix::<6>(1, count)?;
+    assert_eq!(selected.view().as_slice(), b"bc");
+    selected.commit();
+    sample.finish().assert_idle();
+    assert_eq!(source.as_ref(), b"def");
+    assert_eq!(source.as_ref().as_ptr(), start.wrapping_add(3));
 
-    let source = storage::Shared::try_copy(b"abcdef").expect("shared source allocation");
-    let mut view = buffer::View::new(&source)
-        .try_get(1..5)
-        .expect("the middle four bytes fit");
-    Tracker::assert_idle(|| {
-        view.try_consume(1)
-            .expect("one byte fits the selected view");
-        let result = view.try_consume(usize::MAX);
-        assert!(matches!(result, Err(error) if
-            error.into_parts() == (NonZero::<usize>::MAX, 3)
-        ));
-        assert_eq!(view.as_slice(), b"cde");
-        assert_eq!(view.as_slice().as_ptr(), source.as_ref()[2..].as_ptr());
-        view.try_consume(0).expect("an empty prefix always fits");
-        assert_eq!(view.consume_max(usize::MAX), 3);
-        view.try_consume(0)
-            .expect("an empty view admits an empty prefix");
-        assert!(view.is_empty());
-    });
-    assert_eq!(source.as_ref(), b"abcdef");
+    let _prefix = Input::from(&mut source).try_prefix::<6>(0, NonZero::<usize>::MIN)?;
+    assert_eq!(source.as_ref(), b"def");
+    let error = Input::from(&mut source).try_prefix::<6>(0, count.saturating_add(1));
+    assert!(matches!(error, Err(scope::Error::Range(e))
+        if (e.start(), e.end(), e.len()) == (0, 4, 3)));
+    assert_eq!(source.as_ref(), b"def");
+
+    let header = Input::from(&mut source).try_prefix::<6>(count.get(), count)?;
+    assert!(header.view().is_empty());
+    assert_eq!(header.left(), 0);
+    assert!(header.commit().is_empty());
+    Ok(())
 }
 
 #[test]
 fn reports_overflow() {
-    let logical = Charge::from_commit(usize::MAX, 3, 5);
-    assert!(
-        logical.try_add(Charge::from_commit(1, 7, 11))
-            == Err(Overflow::Logical {
-                left: usize::MAX,
-                right: 1,
-            })
-    );
+    use Overflow::{Logical, Owners, Resident};
 
-    let resident = Charge::from_commit(2, usize::MAX, 5);
-    assert!(
-        resident.try_add(Charge::from_commit(3, 1, 11))
-            == Err(Overflow::Resident {
-                left: usize::MAX,
-                right: 1,
-            })
-    );
-
-    let owners = Charge::from_commit(2, 3, usize::MAX);
-    assert!(
-        owners.try_add(Charge::from_commit(5, 7, 1))
-            == Err(Overflow::Owners {
-                left: usize::MAX,
-                right: 1,
-            })
-    );
+    let left = usize::MAX;
+    let right = 1;
+    for ((logical, resident, owners), (bytes, cost, count), error) in [
+        ((left, 3, 5), (right, 7, 11), Logical { left, right }),
+        ((2, left, 5), (3, right, 11), Resident { left, right }),
+        ((2, 3, left), (5, 7, right), Owners { left, right }),
+    ] {
+        let base = Charge::from_commit(logical, resident, owners);
+        let added = Charge::from_commit(bytes, cost, count);
+        assert_eq!(base.try_add(added), Err(error));
+    }
 }
 
 #[test]
 fn projects_retained() -> Result<(), &'static str> {
-    use o3::buffer::resident;
-
-    let owned = storage::Shared::try_copy(b"owned").map_err(|_| "owner")?;
+    let owned = Shared::try_copy(b"owned").map_err(|_| "owner")?;
     let resident = owned.resident();
-    let retained =
-        storage::Shared::<resident::State<'_>>::from(owned.try_clone().map_err(|_| "alias")?);
-    let mut chain: Option<segments::raw::Data<'_>> =
-        segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(owned));
-    segments::raw::Data::try_extend(
-        &mut chain,
-        segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
-            b"borrowed".as_slice(),
-        ))
-        .ok_or("borrowed data")?,
-    )
-    .map_err(|_| "borrowed part")?;
-    segments::raw::Data::try_extend(
-        &mut chain,
-        segments::raw::Data::new(retained).ok_or("retained data")?,
-    )
-    .map_err(|_| "retained part")?;
-    assert_eq!(
-        *chain
-            .as_ref()
-            .ok_or("chain")?
-            .write_charge(&mut MaybeUninit::uninit()),
-        Charge::from_commit(10, resident * 2, 2)
-    );
-    for (bytes, left) in [
-        (b"owned".as_slice(), Charge::from_commit(5, resident, 1)),
-        (b"borrowed".as_slice(), Charge::from_commit(5, resident, 1)),
-        (b"owned".as_slice(), Charge::default()),
+    let retained = owned.try_clone().map_err(|_| "alias")?;
+    let mut chain: Option<Data<'_>> = Data::new(owned.into());
+    let borrowed = b"borrowed".as_slice();
+    for owner in [borrowed.into(), retained.into()] {
+        let part = Data::new(owner).ok_or("empty segment")?;
+        Data::try_extend(&mut chain, part).map_err(|_| "append")?;
+    }
+    let single = Charge::from_commit(5, resident, 1);
+    for (bytes, charge) in [
+        (
+            b"owned".as_slice(),
+            Charge::from_commit(10, resident * 2, 2),
+        ),
+        (borrowed, single),
+        (b"owned".as_slice(), single),
     ] {
-        assert_eq!(chain.as_ref().ok_or("front")?.front().as_ref(), bytes);
+        let owner = chain.as_ref().ok_or("front")?;
+        assert_eq!(*owner.write_charge(&mut MaybeUninit::uninit()), charge);
+        assert_eq!(owner.front().as_ref(), bytes);
         // SAFETY: the unchanged front above has exactly this length; no sum is retained.
-        unsafe { segments::raw::Data::pop_front::<0>(&mut chain, bytes.len(), []) };
-        match chain.as_ref() {
-            Some(owner) => assert_eq!(*owner.write_charge(&mut MaybeUninit::uninit()), left),
-            None => assert_eq!(left, Charge::default()),
-        }
+        unsafe { Data::pop_front::<0>(&mut chain, bytes.len(), []) };
     }
     assert!(chain.is_none());
     Ok(())
@@ -204,11 +157,11 @@ fn projects_retained() -> Result<(), &'static str> {
 
 #[test]
 fn joins_retained_chains() -> Result<(), &'static str> {
-    use o3::buffer::{hold::raw::Set, resident, segments::raw::Data};
+    use o3::buffer::{hold::raw::Set, resident};
     use std::ptr;
 
     let bytes = b"abcd_efg";
-    let page = storage::Shared::<resident::State<'_>>::from(bytes.as_slice());
+    let page = Shared::<resident::State<'_>>::from(bytes.as_slice());
     let mut right = Set::try_new(page, &[(3u16, 4), (5, 6)], 2)
         .map_err(|_| "ranges")?
         .try_retain()
@@ -216,13 +169,14 @@ fn joins_retained_chains() -> Result<(), &'static str> {
     let mut left = None;
     for (chain, suffix) in [(&mut left, &bytes[..3]), (&mut right, &bytes[6..])] {
         for byte in suffix.chunks(1) {
-            let part = Data::new(storage::Shared::<resident::State<'_>>::from(byte))
-                .ok_or("empty segment")?;
+            let part = Data::new(byte.into()).ok_or("empty segment")?;
             Data::try_extend(chain, part).map_err(|_| "append")?;
         }
     }
     Data::try_extend(&mut left, right.ok_or("range chain")?).map_err(|_| "join")?;
     let joined = left.as_ref().ok_or("joined chain")?;
+    let (_, spans, nodes) = joined.measure::<false>();
+    assert_eq!((spans.get(), nodes.get()), (7, 6));
     let actual = joined.into_iter().flatten().map(ptr::from_ref);
     let expected = bytes
         .iter()

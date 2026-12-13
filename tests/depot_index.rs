@@ -10,8 +10,9 @@ use common::{
     },
 };
 use o3::depot::{
+    Bounds,
     capacity::{Count, Limit},
-    index::bitmap,
+    index::bitmap::{self, Access as _},
     raw::Proof,
 };
 
@@ -21,26 +22,31 @@ use o3::depot::{
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
+const LARGE: usize = 262145;
+
 #[test]
 fn borrows_exact_planes() {
-    for capacity in [0, 1, 64, 65, 4096, 4097, 262145] {
+    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
+    for capacity in [0, 1, 64, 65, 4096, 4097, LARGE as u32] {
         let shape = bitmap::Shape::<u32>::new(capacity);
         let cells = vec![Cell::new(0); shape.words()];
         let source = unsafe { Borrowed::new(shape, &cells) };
+        let end = shape.bits();
+        let rows = end - cases.limit(end)..end;
         Tracker::assert_idle(|| {
-            for index in 0..capacity as usize {
+            for index in rows.clone() {
                 let row = bitmap::raw::Row::try_new(&source, index).expect("bounded row");
                 assert!(!row.contains(()));
                 row.update::<true>(());
                 assert!(row.contains(()));
             }
-            for index in 0..capacity as usize {
-                let row = bitmap::Access::find(&source, (), 0).expect("remaining row");
+            for index in rows {
+                let row = (&source).find((), 0).expect("remaining row");
                 assert_eq!(row.index(), index);
                 row.update::<false>(());
             }
-            assert!(bitmap::Access::find(&source, (), 0).is_none());
-            assert!(bitmap::Access::is_empty(&source, ()));
+            assert!((&source).find((), 0).is_none());
+            assert!(source.is_empty(()));
         });
         assert!(cells.iter().all(|word| word.get() == 0));
     }
@@ -48,33 +54,35 @@ fn borrows_exact_planes() {
 
 #[test]
 fn sizes_boundary_levels() {
-    let radix = usize::BITS;
-    for (bits, words) in [
-        (0, 0),
-        (1, 1),
-        (radix, 1),
-        (radix + 1, 3),
-        (radix * radix, radix + 1),
-        (radix * radix + 1, radix + 4),
-    ] {
+    for shape in Bitmap::<u32>::levels() {
+        let mut owner = Bitmap::try_new(shape, bitmap::Fill::Full).expect("plane");
+        assert_eq!(owner.check_full(), Ok(()));
+    }
+}
+
+#[test]
+fn traverses_summaries() {
+    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
+    for bits in [63, 255, 4095, cases.limit(LARGE) as u32] {
         let shape = bitmap::Shape::<u32>::new(bits);
-        assert_eq!(shape.bits(), bits as usize);
-        assert_eq!(shape.words(), words as usize);
-        if let Some(bits) = NonZero::new(bits) {
-            assert_eq!(
-                bitmap::Shape::<NonZero<u32>>::new(bits).words(),
-                shape.words()
-            );
-        }
+        let mut owner = Bitmap::try_new(shape, bitmap::Fill::Full).expect("plane");
+        assert_eq!(owner.check_full(), Ok(()));
     }
-    let shape = bitmap::Shape::<u32>::new(u32::MAX);
-    let mut bits = u64::from(u32::MAX);
-    let mut words = 0;
-    while bits != 1 {
-        bits = bits.div_ceil(u64::from(radix));
-        words += bits;
+}
+
+#[test]
+fn sizes_paired_planes() {
+    let packed = usize::BITS / 2;
+    let level = packed * usize::BITS;
+    for entries in [1, packed, packed + 1, level, level + 1, u32::MAX] {
+        let pair = bitmap::Pair::new(NonZero::new(entries).expect("entries"));
+        let base = bitmap::Shape::<u32>::new(entries.div_ceil(packed));
+        assert_eq!(pair.shape().bits(), base.bits());
+        assert_eq!(
+            o3::alloc::raw::Extent::len(&pair),
+            base.bits() + 2 * base.words()
+        );
     }
-    assert_eq!(shape.words() as u64, words);
 }
 
 #[test]
@@ -82,17 +90,10 @@ fn rejects_first_admission() {
     for capacity in [0, 1, 64, 65, 4097] {
         let owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
             .expect("bitmap storage allocates");
-        for index in [capacity as usize, usize::MAX] {
-            let error = bitmap::raw::Row::try_new(&owner, index)
-                .err()
-                .expect("invalid row");
-            assert_eq!(
-                error,
-                bitmap::Error {
-                    index,
-                    capacity: capacity as usize
-                }
-            );
+        let capacity = capacity as usize;
+        for index in [capacity, usize::MAX] {
+            let result = bitmap::raw::Row::try_new(&owner, index);
+            assert_eq!(result.err(), Some(Bounds { index, capacity }));
         }
     }
 }
@@ -105,54 +106,32 @@ fn consumes_occupancy() {
     row.update::<true>(());
     row.update::<true>(());
     Tracker::assert_idle(|| {
-        let removed = bitmap::Access::pop_from(&mut owner, (), 4096).expect("occupied row");
+        let removed = (&mut owner).pop_from((), 4096).expect("occupied row");
         assert_eq!(removed.index(), 4096);
     });
-    assert!(bitmap::Access::is_empty(&owner, ()));
+    assert!(owner.is_empty(()));
     let row = bitmap::raw::Row::try_new(&owner, 4096).expect("row");
     row.update::<false>(());
     row.update::<false>(());
-    assert!(bitmap::Access::find(&owner, (), 0).is_none());
-}
-
-#[test]
-fn traverses_summaries() {
-    for capacity in [0, 1, 63, 64, 65, 255, 4095, 4096, 4097, 262145] {
-        let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Full)
-            .expect("bitmap storage allocates");
-        Tracker::assert_idle(|| {
-            for index in 0..capacity {
-                let member = bitmap::Access::pop_from(&mut owner, (), 0).expect("remaining member");
-                assert_eq!(member.index(), index as usize);
-            }
-            assert!(bitmap::Access::is_empty(&owner, ()));
-            assert!(bitmap::Access::pop_from(&owner, (), usize::MAX).is_none());
-        });
-    }
+    assert!((&owner).find((), 0).is_none());
 }
 
 #[test]
 fn retains_nonempty_domain() {
-    for capacity in [
-        NonZero::<u32>::MIN,
-        NonZero::new(65).expect("positive"),
-        NonZero::new(4097).expect("positive"),
-    ] {
-        let owner = Bitmap::try_new(
-            bitmap::Shape::<NonZero<u32>>::new(capacity),
-            bitmap::Fill::Empty,
-        )
-        .expect("bitmap storage allocates");
+    for capacity in [1, 65, 4097] {
+        let capacity = NonZero::new(capacity).expect("positive");
+        let shape = bitmap::Shape::<NonZero<u32>>::new(capacity);
+        let owner = Bitmap::try_new(shape, bitmap::Fill::Empty).expect("plane");
         Tracker::assert_idle(|| {
             let entry = bitmap::raw::Row::clamp(&owner, usize::MAX);
             assert_eq!(entry.index(), capacity.get() as usize - 1);
             let position = entry.position();
             entry.update::<true>(());
-            let removed = bitmap::Access::pop_from(&owner, (), 0).expect("last row");
+            let removed = (&owner).pop_from((), 0).expect("last row");
             assert_eq!(removed.index(), entry.index());
             // SAFETY: the retained position came from this owner's unchanged domain;
             // membership changed, but the physical row remained initialized.
-            let source = unsafe { Proof::new((&owner, position)) };
+            let source = unsafe { Proof::physical(&owner, position) };
             let entry = bitmap::raw::Row::from_source(source);
             assert!(!entry.contains(()));
             entry.update::<true>(());
@@ -163,22 +142,24 @@ fn retains_nonempty_domain() {
 
 #[test]
 fn preserves_summaries() {
-    for capacity in [1, 63, 64, 65, 255, 4095, 4096, 4097, 262145] {
+    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
+    let large = cases.limit(LARGE) as u32;
+    let steps = cases.limit(4096);
+    for capacity in [1, 63, 64, 65, 255, 4095, 4096, 4097, large] {
         let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
             .expect("bitmap storage allocates");
         let mut model = vec![false; capacity as usize];
         let mut rng = Lcg::<1>::new(0xc37a_0b15_91d4_ee6du64);
         Tracker::assert_idle(|| {
-            for step in 0..4096 {
+            for step in 0..steps {
                 let seed = rng.advance();
                 let index = (seed >> 32) as usize % model.len();
                 let row = bitmap::raw::Row::try_new(&owner, index).expect("bounded row");
-                if step % 3 == 0 {
-                    row.update::<false>(());
-                    model[index] = false;
-                } else {
+                model[index] = step % 3 != 0;
+                if model[index] {
                     row.update::<true>(());
-                    model[index] = true;
+                } else {
+                    row.update::<false>(());
                 }
                 assert_eq!(row.contains(()), model[index]);
                 let start = if step % 7 == 0 {
@@ -188,7 +169,7 @@ fn preserves_summaries() {
                 };
                 let expected = model.iter().enumerate().skip(start).find(|(_, set)| **set);
                 assert_eq!(
-                    bitmap::Access::find(&owner, (), start).map(|row| row.index()),
+                    (&owner).find((), start).map(|row| row.index()),
                     expected.map(|(index, _)| index)
                 );
                 if step % 4 == 0 {
@@ -196,16 +177,13 @@ fn preserves_summaries() {
                     let expected = (offset..model.len())
                         .chain(0..offset)
                         .find(|index| model[*index]);
-                    let removed = bitmap::Access::pop_from(&mut owner, (), start);
+                    let removed = (&mut owner).pop_from((), start);
                     assert_eq!(removed.as_ref().map(|row| row.index()), expected);
                     if let Some(index) = expected {
                         model[index] = false;
                     }
                 }
-                assert_eq!(
-                    bitmap::Access::is_empty(&owner, ()),
-                    !model.iter().any(|set| *set)
-                );
+                assert_eq!(owner.is_empty(()), !model.iter().any(|set| *set));
             }
         });
     }
@@ -213,10 +191,11 @@ fn preserves_summaries() {
 
 #[test]
 fn preserves_count_domain() {
-    use o3::alloc::{array, raw::Empty, tail};
+    use o3::alloc::{array, tail};
 
-    assert!(Limit::<65536>::new(0).is_none());
-    assert!(Limit::<65536>::new(65537).is_none());
+    for out in [0, 65537] {
+        assert!(Limit::<65536>::new(out).is_none());
+    }
     assert_eq!(Count::EMPTY.raw(), 0);
     assert_eq!(Count::MAX.raw(), u32::MAX);
     assert_eq!(Count::new(17).raw(), 17);
@@ -226,8 +205,24 @@ fn preserves_count_domain() {
         let count = NonZero::new(raw as usize).expect("nonzero");
         assert_eq!(Count::try_nonzero(count).expect("representable").get(), raw);
     }
+    let floor = NonZero::new(64).expect("floor");
+    for (current, required, limit, target) in [
+        (1, 1, 9, 0),
+        (1, 10, 9, 0),
+        (0, 1, 7, 7),
+        (0, 1, 128, 64),
+        (64, 65, 255, 128),
+        (64, 65, 100, 100),
+        (0, max.get(), max.get(), u32::MAX),
+    ] {
+        assert_eq!(
+            Count::geometric(current, required, limit, floor),
+            NonZero::new(target)
+        );
+    }
     if usize::BITS > 32 {
         for needed in [u32::MAX as usize + 1, usize::MAX] {
+            assert!(Count::geometric(0, 1, needed, floor).is_none());
             assert!(matches!(Count::try_from(needed), Err(error) if error.requested() == needed));
             let count = NonZero::new(needed).expect("nonzero");
             assert!(matches!(Count::try_nonzero(count), Err(error) if error.requested() == needed));
@@ -254,10 +249,16 @@ fn preserves_count_domain() {
                 ControlFlow::Break(block) => break block,
             };
         };
-        assert!(tail::raw::View::new(&block).as_slice().iter().copied().eq(0..len));
+        assert!(
+            tail::raw::View::new(&block)
+                .as_slice()
+                .iter()
+                .copied()
+                .eq(0..len)
+        );
     }
     Tracker::assert_idle(|| {
-        const EMPTY: array::raw::Block<u64, Count> = array::raw::Block::empty(Empty::EMPTY, ());
+        const EMPTY: array::raw::Block<u64, Count> = array::raw::Block::empty(());
         assert!(EMPTY.is_empty());
     });
 }

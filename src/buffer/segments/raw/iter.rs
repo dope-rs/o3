@@ -17,10 +17,7 @@ impl<'a, 'd, I: Copy, R: Copy> Iter<'a, 'd, I, R> {
 
     fn next_node(&mut self, node: &'a linked::raw::Node<super::Part<'d>>) {
         self.node = match &self.source.state {
-            super::State::Ranged(held, _) => match node.next::<()>().get() {
-                Some(index) => ptr::from_ref(unsafe { held.root.nodes.slot(index) }).cast(),
-                None => ptr::null(),
-            },
+            super::State::Ranged(held, _) => super::Walk(&held.root.nodes, node.next()).address(),
             _ => ptr::null(),
         };
         if let Some(node) = unsafe {
@@ -44,10 +41,7 @@ impl<'a, 'd, I: Copy, R: Copy> Iterator for Iter<'a, 'd, I, R> {
                     .as_ref()
             }?;
             let owner: &'a super::Run<'d> = unsafe { &*node.value_ptr() };
-            self.node = match node.next::<()>().get() {
-                Some(index) => ptr::from_ref(unsafe { held.root.nodes.slot(index) }).cast(),
-                None => ptr::null(),
-            };
+            self.node = super::Walk(&held.root.nodes, node.next()).address();
             return Some(owner.as_ref());
         }
         loop {
@@ -101,10 +95,8 @@ impl<'a, 'd, I: Copy, R: Copy> From<&'a super::Data<'d, I, R>> for Iter<'a, 'd, 
                 )
             }
             super::State::Ranged(held, _) => {
-                let index = super::Bound::from(held).head();
-                let node = unsafe { held.root.nodes.slot(index.raw()) };
-                let range = Iter::<I, R>::first_range(unsafe { &*node.value_ptr() });
-                (ptr::from_ref(node).cast(), range)
+                let member = super::Bound::from(held).first();
+                (member.address(), Self::first_range(member.get()))
             }
         };
         Iter {

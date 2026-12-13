@@ -1,18 +1,50 @@
 pub mod common;
 
-use std::{alloc::Layout, cell::Cell};
+use std::{alloc::Layout, cell::Cell, num::NonZero, ptr};
 
-use common::alloc::{AlignedZst, Header};
-use o3::alloc::{self, tail};
+use common::alloc::{AlignedZst, Header, tail::Tail};
+use o3::{
+    alloc::{self, tail},
+    depot::{self, index::Initialized},
+    mem,
+};
 
 #[test]
-fn repeats_copy() {
-    let plan = tail::Plan::<Header, u16>::fixed::<3>();
-    let header = Header(5);
-    let memory = (plan.try_allocate()).expect("the fixed repeated tail block must allocate");
-    let block = memory.repeat(header, 9);
-    assert_eq!(tail::raw::View::new(&block).header().0, 5);
-    assert_eq!(tail::raw::View::new(&block).as_slice(), &[9, 9, 9]);
+fn repeats_copy() -> Result<(), alloc::Exhausted> {
+    let block = tail::Plan::<Header, u16>::fixed::<3>()
+        .try_allocate()?
+        .repeat(Header(5), 9);
+    let view = tail::raw::View::new(&block);
+    assert_eq!(view.header().0, 5);
+    assert_eq!(view.as_slice(), &[9, 9, 9]);
+    Ok(())
+}
+
+#[test]
+fn retains_prefix() -> Result<(), alloc::Exhausted> {
+    let mut block = tail::Plan::<Header, u16>::fixed::<3>()
+        .try_allocate()?
+        .repeat(Header(5), 9);
+    *block.as_mut_slice().first_mut().expect("first") = 7;
+    let view = tail::raw::View::new(&block);
+    let count = NonZero::<u32>::MIN.saturating_add(1);
+    assert!(tail::raw::Portion::try_new(view, count.saturating_add(2)).is_none());
+    let full = tail::raw::Portion::try_new(view, count.saturating_add(1)).expect("exact");
+    assert_eq!(full.as_slice(), &[7, 9, 9]);
+    let part = tail::raw::Portion::try_new(view, count).expect("shorter");
+    assert_eq!(std::mem::size_of_val(&part), 2 * size_of::<usize>());
+    assert!(ptr::eq(part.header(), view.header()));
+    assert_eq!(part.count(), count);
+    assert_eq!(part.as_slice(), &[7, 9]);
+    let retired = Cell::new(0);
+    let lease = mem::Lease::new(Tail(&retired), part);
+    let slot = unsafe { depot::raw::Proof::<_, Initialized<()>>::initialized((&lease, 1_usize)) };
+    let (owner, entry) = slot.portion();
+    assert!(ptr::eq(owner, &lease));
+    drop(lease);
+    assert_eq!(retired.get(), 2);
+    assert!(ptr::eq(entry, &view.as_slice()[1]));
+    Ok(())
 }
 
 #[test]
@@ -50,6 +82,10 @@ fn bounds_match_layout() {
 
 fn compare<H, T>() {
     let maximum = isize::MAX as usize;
+    let (prefix, _) = Layout::new::<H>()
+        .extend(Layout::new::<usize>())
+        .expect("header");
+    let prefix = prefix.pad_to_align();
     for len in [
         0,
         1,
@@ -68,20 +104,14 @@ fn compare<H, T>() {
         maximum,
         usize::MAX,
     ] {
-        let expected = Layout::new::<H>()
-            .extend(Layout::new::<usize>())
-            .and_then(|prefix| {
-                let tail = Layout::array::<T>(len)?;
-                prefix.0.pad_to_align().extend(tail)
-            });
-        match tail::Plan::<H, T>::try_new(len) {
-            Ok(plan) => {
-                let layout = expected.expect("accepted tail length must fit Layout");
-                assert_eq!(plan.size(), layout.0.pad_to_align().size(), "length {len}");
-            }
-            Err(alloc::Overflow) => {
-                std::assert_matches!(expected, Err(_), "rejected length {len}");
-            }
-        }
+        let expected = Layout::array::<T>(len)
+            .and_then(|tail| prefix.extend(tail))
+            .map(|(layout, _)| layout.pad_to_align().size())
+            .map_err(|_| alloc::Overflow);
+        assert_eq!(
+            tail::Plan::<H, T>::try_new(len).map(tail::Plan::size),
+            expected,
+            "length {len}"
+        );
     }
 }

@@ -3,13 +3,14 @@ use std::num::NonZero;
 use crate::depot::map::keyed::{
     Cell, Cells, Homes, Store,
     pool::{Listed, Live, Pool},
-    sealed::cells::{Met, Test, Wide},
+    sealed::cells::{Met, Spot, Test, Wide},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Link {
     pub(in crate::depot::map::keyed::linked) hash: u32,
     pub(in crate::depot::map::keyed::linked) slot: NonZero<u32>,
+    pub(in crate::depot::map::keyed::linked) seats: u32,
 }
 
 pub(in crate::depot::map::keyed::linked) struct Rows<'a, S, const M: usize> {
@@ -40,6 +41,14 @@ impl Test<Link> for Link {
 }
 
 impl Link {
+    pub(super) const fn new(home: u64, slot: NonZero<u32>) -> Self {
+        Self {
+            hash: home as u32,
+            slot,
+            seats: 0,
+        }
+    }
+
     pub(in crate::depot::map::keyed::linked) const fn listed<P: Pool>(self) -> Listed<P> {
         Listed::new(self.slot)
     }
@@ -53,13 +62,25 @@ impl Link {
         T: Homes<M>,
     {
         for (cells, home) in rest.iter_mut().zip(record.homes()) {
-            let hash = home as u32;
-            cells.wide().bind(Link { hash, slot });
+            cells.wide().bind(Link::new(home, slot));
         }
     }
 }
 
 impl<S: Store<Option<Link>>, const M: usize> Rows<'_, S, M> {
+    pub(in crate::depot::map::keyed::linked) fn locate<P: Pool>(
+        &mut self,
+        record: &P::Record,
+        listed: &Listed<P>,
+    ) -> Spot<'_, Link, Link>
+    where
+        P::Record: Cell,
+    {
+        self.first
+            .lend()
+            .locate(&Link::new(record.home(), listed.slot()))
+    }
+
     pub(in crate::depot::map::keyed::linked) fn cut<P: Pool>(
         &mut self,
         record: &P::Record,
@@ -67,9 +88,7 @@ impl<S: Store<Option<Link>>, const M: usize> Rows<'_, S, M> {
     ) where
         P::Record: Cell + Homes<M>,
     {
-        let hash = record.home() as u32;
-        let slot = listed.slot();
-        self.first.lend().locate(&Link { hash, slot }).close();
+        self.locate(record, listed).close();
         self.cut_rest(record, listed);
     }
 
@@ -82,32 +101,17 @@ impl<S: Store<Option<Link>>, const M: usize> Rows<'_, S, M> {
     {
         let slot = listed.slot();
         for (cells, home) in self.rest.iter_mut().zip(record.homes()) {
-            let hash = home as u32;
-            cells.wide().locate(&Link { hash, slot }).close();
+            cells.wide().locate(&Link::new(home, slot)).close();
         }
     }
 
     fn mend<T: Cell + Homes<M>>(&mut self, record: &T, from: NonZero<u32>, slot: NonZero<u32>) {
-        let hash = record.home() as u32;
-        let first = self.first.lend().locate(&Link { hash, slot: from });
+        let first = self.first.lend().locate(&Link::new(record.home(), from));
         first.detach().slot = slot;
         for (cells, home) in self.rest.iter_mut().zip(record.homes()) {
-            let hash = home as u32;
-            let side = cells.wide().locate(&Link { hash, slot: from });
+            let side = cells.wide().locate(&Link::new(home, from));
             side.detach().slot = slot;
         }
-    }
-
-    pub(in crate::depot::map::keyed::linked) fn evict<P: Pool>(
-        mut self,
-        pool: &mut P,
-        listed: Listed<P>,
-    ) -> P::Record
-    where
-        P::Record: Cell + Homes<M>,
-    {
-        self.cut(pool.live(listed.live()), &listed);
-        self.settle(pool, listed.slot())
     }
 
     pub(in crate::depot::map::keyed::linked) fn settle<P: Pool>(

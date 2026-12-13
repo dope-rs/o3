@@ -4,7 +4,15 @@ use common::{alloc::system::Tracker, buffer::domain::Capacity};
 use o3::{
     alloc,
     base::cell::region,
-    buffer::{raw::Policy as _, resident, storage, write::Sink as _},
+    buffer::{
+        raw::Policy as _,
+        resident,
+        storage::{
+            self,
+            alloc::Error::{Allocation, Budget},
+        },
+        write::Sink as _,
+    },
 };
 
 #[global_allocator]
@@ -40,11 +48,11 @@ fn rejects_without_change() {
         let pointer = owner.as_ref().as_ptr();
         assert!(matches!(
             owner.try_reserve(budget, 9),
-            Err(storage::AllocError::Budget(_))
+            Err(storage::AllocError::Alloc(Budget(_)))
         ));
         assert_eq!(
             Tracker::fail_after(0, || owner.try_reserve(budget, 8)),
-            Err(storage::AllocError::Exhausted(alloc::Exhausted))
+            Err(storage::AllocError::Alloc(Allocation(alloc::Exhausted)))
         );
         assert!(matches!(
             owner.try_reserve(budget, usize::MAX),
@@ -110,7 +118,7 @@ fn refunds_charge() {
         let output = budget.try_charge(4).expect("output debit");
         assert!(matches!(
             Tracker::fail_after(0, || storage::Owned::try_charge(output)),
-            Err(storage::AllocError::Exhausted(alloc::Exhausted))
+            Err(storage::AllocError::Alloc(Allocation(alloc::Exhausted)))
         ));
         assert_eq!((charge.capacity(), budget.resident()), (4, 4));
         let owner = storage::Owned::try_charge(charge).expect("remaining debit");

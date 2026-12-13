@@ -17,6 +17,9 @@ pub struct Exclusive<L: depot::raw::Link = u32>(pub(in crate::depot::arena::link
 #[repr(transparent)]
 pub struct Cell<L: depot::raw::Link = u32>(pub(in crate::depot::arena::linked) cell::Cell<[L; 2]>);
 
+type Append<'a, L> =
+    depot::raw::Proof<(&'a Cell<L>, L, L, Option<<L as depot::raw::Link>::Item>), fifo::Join>;
+
 /// The observed front and its original endpoint storage.
 #[must_use]
 pub struct Front<'a, L: depot::raw::Link = u32> {
@@ -46,7 +49,7 @@ impl<'a, L: depot::raw::Link> Front<'a, L> {
     }
 }
 
-fn publish<const FRONT: bool, L: Copy>(
+pub(in crate::depot::arena::linked) fn publish<const FRONT: bool, L: Copy>(
     ends: &cell::Cell<[L; 2]>,
     head: L,
     tail: L,
@@ -123,7 +126,7 @@ impl<L: depot::raw::Link> Cell<L> {
         publish::<false, _>(&owner.0, link, link, empty);
     }
 
-    pub fn append(proof: fifo::Joined<&Self, L>) {
+    pub fn append(proof: Append<'_, L>) {
         let (owner, head, tail, previous) = proof.into_inner();
         publish::<false, _>(&owner.0, head, tail, previous.is_none());
     }
@@ -139,3 +142,20 @@ const _: () = {
     assert!(mem::size_of::<Option<Exclusive<u32>>>() == mem::size_of::<Option<[u32; 2]>>());
     assert!(mem::size_of::<Front<'_, u32>>() == 2 * mem::size_of::<usize>());
 };
+
+impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &Cell<L> {
+    unsafe fn advance(self, next: L) {
+        publish::<true, _>(&self.0, next, L::NONE, next == L::NONE);
+    }
+}
+
+impl<L: depot::raw::Link> depot::raw::EndsPop<L> for &mut Exclusive<L> {
+    unsafe fn advance(self, next: L) {
+        publish::<true, _>(
+            cell::Cell::from_mut(&mut self.0),
+            next,
+            L::NONE,
+            next == L::NONE,
+        );
+    }
+}

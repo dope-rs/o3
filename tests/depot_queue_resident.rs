@@ -5,68 +5,51 @@ use std::{mem, num::NonZero};
 use common::alloc::system::Tracker;
 use o3::{
     base::cell::region,
-    depot::{
-        queue::resident::{self, Fixed, fifo},
-        raw,
-    },
+    depot::queue::resident::{self, Fixed, Lease, Reject, fifo},
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker;
 
 #[test]
-fn retains_owner_and_slot() {
+fn retains_owner_and_slot() -> Result<(), Reject> {
     let owner = resident::Lanes::try_new(1, Fixed::<2>).expect("resident owner");
     let other = resident::Lanes::try_new(1, Fixed::<2>).expect("other owner");
-    let mut active = resident::Lease::new();
-    let mut spare = resident::Lease::new();
+    let [left, right] = [owner.lane::<0>(), owner.lane::<1>()];
+    let [mut active, mut spare] = [const { Lease::new() }; 2];
 
-    owner
-        .first()
-        .try_keep(&mut active, 11)
-        .expect("first value");
+    owner.first().try_keep(&mut active, 11)?;
     assert_eq!(
         other.lane::<1>().try_keep(&mut active, 22),
-        Err(resident::Reject::Active { index: 1 }),
+        Err(Reject::Active { index: 1 })
     );
-    owner
-        .lane::<1>()
-        .try_keep(&mut active, 33)
-        .expect("move lane");
-    assert!(owner.lane::<0>().take_one().is_none());
-    assert!(owner.lane::<1>().take_one() == Some(33));
+    right.try_keep(&mut active, 33)?;
+    assert_eq!(left.take_one(), None);
+    assert_eq!(right.take_one(), Some(33));
     assert_eq!(
-        owner.lane::<0>().try_keep(&mut spare, 44),
-        Err(resident::Reject::Full { index: 0 }),
+        left.try_keep(&mut spare, 44),
+        Err(Reject::Full { index: 0 })
     );
-    owner
-        .lane::<0>()
-        .try_keep(&mut active, 55)
-        .expect("rearm slot");
+    left.try_keep(&mut active, 55)?;
     drop(active);
-    owner
-        .lane::<1>()
-        .try_keep(&mut spare, 66)
-        .expect("returned slot");
-    assert!(owner.take_next() == Some(66));
+    right.try_keep(&mut spare, 66)?;
+    assert_eq!(owner.take_next(), Some(66));
     drop(spare);
-    let mut next = resident::Lease::new();
-    owner
-        .lane::<0>()
-        .try_keep(&mut next, 77)
-        .expect("empty slot returned");
-    assert!(owner.take_next() == Some(77));
-    assert!(owner.take_next().is_none());
+    let mut next = Lease::new();
+    left.try_keep(&mut next, 77)?;
+    assert_eq!(owner.take_next(), Some(77));
+    assert_eq!(owner.take_next(), None);
+    Ok(())
 }
 
 #[test]
 fn scope_retains_admission() {
     region::Seed::scope(&mut 91, |seed, source| {
-        let fifo = resident::Lanes::try_new(1, fifo::Scope::new(seed, NonZero::<usize>::MIN))
+        let fifo = resident::Lanes::try_new(1, fifo::Scope::new(NonZero::<usize>::MIN, seed))
             .expect("scoped owner");
         let index = fifo.try_index(0).expect("only lane");
         assert!(fifo.try_index(1).is_err());
-        let mut slot = resident::Lease::new();
+        let mut slot = Lease::new();
         fifo.lane(index)
             .try_keep(&mut slot, *source)
             .expect("scoped value");
@@ -79,149 +62,121 @@ fn compacts_scoped_indices() {
     let max = usize::from(u16::MAX);
     let lanes = NonZero::new(max + 2).expect("lane extent");
     region::Seed::scope(&mut (), |seed, ()| {
-        let fifo = resident::Lanes::<(), _>::try_new(0, fifo::Scope::new(seed, lanes))
+        let fifo = resident::Lanes::<(), _>::try_new(0, fifo::Scope::new(lanes, seed))
             .expect("scoped lane extent");
         for index in [0, max + 1] {
             let index = fifo.try_index(index).expect("admitted lane");
             assert!(fifo::Compact::try_from(index).is_err());
         }
-        let [first, upper, last] = [1, 3, max].map(|position| {
+        for position in [1, 3, max] {
             let index = fifo.try_index(position).expect("admitted lane");
             let compact = fifo::Compact::try_from(index).expect("positive compact lane");
             assert_eq!(usize::from(compact.get().get()), position);
             assert_eq!(fifo::Compact::try_from(index), Ok(compact));
             assert!(fifo.lane(index).take_one().is_none());
-            compact
-        });
-        assert_eq!(first.get(), NonZero::<u16>::MIN);
-        assert_eq!(upper.get(), NonZero::new(3).expect("positive lane"));
-        assert_eq!(last.get(), NonZero::<u16>::MAX);
+        }
     });
 }
 
 #[test]
-fn drains_and_reuses() {
+fn drains_and_reuses() -> Result<(), Reject> {
     let queue =
         resident::Lanes::try_new(3, NonZero::<usize>::MIN.saturating_add(1)).expect("lanes");
     Tracker::assert_idle(|| {
         let lane0 = queue.first();
-        // SAFETY: this exact queue was created with two immutable lanes.
-        let lane1 = resident::raw::View::lane(unsafe { raw::Proof::new((&queue, 1)) });
-        let mut first = resident::Lease::new();
-        let mut second = resident::Lease::new();
-        let mut third = resident::Lease::new();
-        lane0.try_keep(&mut first, 10).expect("first");
-        lane0.try_keep(&mut second, 11).expect("second");
-        lane1.try_keep(&mut third, 20).expect("third");
+        let lane1 = queue.try_lane(1).expect("second lane");
+        let [mut first, mut second, mut third] = [const { Lease::new() }; 3];
+        lane0.try_keep(&mut first, 10)?;
+        lane0.try_keep(&mut second, 11)?;
+        lane1.try_keep(&mut third, 20)?;
         for value in [10, 20, 11] {
             assert_eq!(queue.take_next(), Some(value));
         }
         assert_eq!(queue.take_next(), None);
-        lane0.try_keep(&mut first, 30).expect("reuse first");
-        lane0.try_keep(&mut second, 31).expect("reuse second");
+        lane0.try_keep(&mut first, 30)?;
+        lane0.try_keep(&mut second, 31)?;
         assert_eq!(queue.take_next(), Some(30));
         assert_eq!(queue.take_next(), Some(31));
-        lane0.try_keep(&mut first, 40).expect("drain first");
-        lane0.try_keep(&mut second, 41).expect("drain second");
-        lane1.try_keep(&mut third, 50).expect("drain third");
+        lane0.try_keep(&mut first, 40)?;
+        lane0.try_keep(&mut second, 41)?;
+        lane1.try_keep(&mut third, 50)?;
         queue.begin_drain();
         assert_eq!(
             lane0.try_keep(&mut first, 99),
-            Err(resident::Reject::Draining { index: 0 })
+            Err(Reject::Draining { index: 0 })
         );
-        assert!(queue.take_next().is_none());
+        assert_eq!(queue.take_next(), None);
         for value in [40, 41, 50] {
-            assert!(queue.drain_next() == Some(value));
+            assert_eq!(queue.drain_next(), Some(value));
         }
-        assert!(queue.drain_next().is_none());
+        assert_eq!(queue.drain_next(), None);
         assert!(!queue.is_draining());
-        lane0.try_keep(&mut first, 60).expect("drain ended");
-    });
+        lane0.try_keep(&mut first, 60)
+    })?;
     assert!(!queue.has_waiters());
-    let mut next = resident::Lease::new();
+    let mut next = Lease::new();
     queue
         .try_lane(0)
         .expect("first lane")
-        .try_keep(&mut next, 70)
-        .expect("returned slot");
+        .try_keep(&mut next, 70)?;
     assert_eq!(queue.take_next(), Some(70));
+    Ok(())
 }
 
 #[test]
-fn cancel_taken_lane() {
+fn cancel_taken_lane() -> Result<(), Reject> {
     let queue = resident::Lanes::try_new(4, Fixed::<2>).expect("resident lanes");
-    let mut first = resident::Lease::new();
-    let mut second = resident::Lease::new();
-    let mut third = resident::Lease::new();
-    let mut peer = resident::Lease::new();
+    let [mut first, mut second, mut third, mut peer] = [const { Lease::new() }; 4];
     Tracker::assert_idle(|| {
-        queue.lane::<1>().try_keep(&mut first, 10).expect("first");
-        queue.lane::<1>().try_keep(&mut second, 20).expect("second");
-        queue.lane::<1>().try_keep(&mut third, 30).expect("third");
-        queue.first().try_keep(&mut peer, 90).expect("peer");
-
+        let lane = queue.lane::<1>();
+        lane.try_keep(&mut first, 10)?;
+        lane.try_keep(&mut second, 20)?;
+        lane.try_keep(&mut third, 30)?;
+        queue.first().try_keep(&mut peer, 90)?;
         assert_eq!(second.cancel(), None);
-        queue
-            .lane::<1>()
-            .try_keep(&mut second, 21)
-            .expect("reused slot");
+        lane.try_keep(&mut second, 21)?;
         assert_eq!(queue.take_next(), Some(10));
         assert_eq!(first.cancel(), Some(30));
         assert!(!first.is_active());
         assert_eq!(first.cancel(), None);
         assert_eq!(third.cancel(), Some(21));
         assert_eq!(second.cancel(), None);
-        assert!(queue.first().take_one() == Some(90));
-    });
+        assert_eq!(queue.first().take_one(), Some(90));
+        Ok(())
+    })
 }
 
 #[test]
-fn cancel_drain_rearm() {
+fn cancel_drain_rearm() -> Result<(), Reject> {
     region::Seed::scope(&mut (), |seed, ()| {
-        let lanes = fifo::Scope::new(seed, NonZero::<usize>::MIN.saturating_add(1));
+        let lanes = fifo::Scope::new(NonZero::<usize>::MIN.saturating_add(1), seed);
         let queue = resident::Lanes::try_new(3, lanes).expect("scoped owner");
-        let lane = queue.try_index(1).expect("second lane");
-        let mut first = resident::Lease::new();
-        let mut second = resident::Lease::new();
-        let mut peer = resident::Lease::new();
-        queue
-            .first()
-            .try_keep(&mut first, 10)
-            .expect("initial lane");
-        queue
-            .lane(lane)
-            .try_keep(&mut first, 11)
-            .expect("moved lane");
-        queue.lane(lane).try_keep(&mut second, 20).expect("second");
-        queue.first().try_keep(&mut peer, 90).expect("peer");
-        assert!(queue.lane(lane).take_one() == Some(11));
+        let lane = queue.lane(queue.try_index(1).expect("second lane"));
+        let [mut first, mut second, mut peer] = [const { Lease::new() }; 3];
+        queue.first().try_keep(&mut first, 10)?;
+        lane.try_keep(&mut first, 11)?;
+        lane.try_keep(&mut second, 20)?;
+        queue.first().try_keep(&mut peer, 90)?;
+        assert_eq!(lane.take_one(), Some(11));
 
         queue.begin_drain();
         assert_eq!(first.cancel(), None);
-        assert!(queue.drain_next() == Some(20));
+        assert_eq!(queue.drain_next(), Some(20));
         assert_eq!(second.cancel(), None);
-        assert!(queue.drain_next() == Some(90));
-        assert!(queue.drain_next().is_none());
+        assert_eq!(queue.drain_next(), Some(90));
+        assert_eq!(queue.drain_next(), None);
         assert_eq!(peer.cancel(), None);
 
-        queue
-            .lane(lane)
-            .try_keep(&mut first, 30)
-            .expect("reuse first");
-        queue
-            .lane(lane)
-            .try_keep(&mut second, 40)
-            .expect("reuse second");
-        assert!(queue.lane(lane).take_one() == Some(30));
-        queue
-            .lane(lane)
-            .try_keep(&mut first, 31)
-            .expect("rearmed first");
+        lane.try_keep(&mut first, 30)?;
+        lane.try_keep(&mut second, 40)?;
+        assert_eq!(lane.take_one(), Some(30));
+        lane.try_keep(&mut first, 31)?;
         assert_eq!(first.cancel(), None);
-        assert!(queue.lane(lane).take_one() == Some(40));
+        assert_eq!(lane.take_one(), Some(40));
         assert_eq!(second.cancel(), None);
         assert!(!queue.has_waiters());
-    });
+        Ok(())
+    })
 }
 
 #[test]
@@ -236,14 +191,8 @@ fn storage_is_exact() {
         ],
         [5 * word; 4]
     );
-    assert_eq!(
-        mem::size_of::<resident::Lease<'static, usize, Fixed<1>>>(),
-        2 * word
-    );
-    assert_eq!(
-        mem::size_of::<Option<resident::Lease<'static, usize>>>(),
-        3 * word
-    );
+    assert_eq!(mem::size_of::<Lease<'static, usize, Fixed<1>>>(), 2 * word);
+    assert_eq!(mem::size_of::<Option<Lease<'static, usize>>>(), 3 * word);
     for (capacity, lanes, bytes) in [(0, 3, 48), (1, 3, 64), (3, 2, 80), (5, 1, 96)] {
         let lanes = NonZero::new(lanes).expect("positive extent");
         let (result, cold) =
@@ -252,18 +201,13 @@ fn storage_is_exact() {
         let queue = result.expect("resident allocation");
         assert!(queue.first().take_one().is_none());
         for index in 0..lanes.get() {
-            assert!(
-                queue
-                    .try_lane(index)
-                    .expect("allocated lane")
-                    .take_one()
-                    .is_none()
-            );
+            let lane = queue.try_lane(index).expect("allocated lane");
+            assert_eq!(lane.take_one(), None);
         }
         for index in [lanes.get(), u32::MAX as usize, usize::MAX] {
             let error = queue.try_lane(index).err().expect("outside lane domain");
             assert_eq!(
-                (error.index, error.len.get() as usize),
+                (error.index, error.capacity.get() as usize),
                 (index, lanes.get())
             );
         }
@@ -282,4 +226,69 @@ fn storage_is_exact() {
     });
     assert!(matches!(result, Err(resident::Error::Exhausted(_))));
     activity.assert_idle();
+}
+
+#[test]
+fn reuses_parked_grants() {
+    use fifo::{
+        Grants,
+        State::{Gone, Granted, Stale, Waiting},
+    };
+    use o3::{
+        alloc,
+        base::num::{Epoch, Generation, bounded},
+    };
+
+    assert!(matches!(
+        Grants::<Generation, bounded::raw::U32<0, 1>>::try_new(3),
+        Err(alloc::Error::Overflow)
+    ));
+    let [first, middle] = [1, 2].map(Generation::from_raw);
+    let shared = Generation::INITIAL;
+    let grants = Grants::<Generation, u32>::try_new(3).expect("three slots");
+    assert_eq!(grants.arm(3, first), Err(Stale));
+    assert_eq!(grants.cancel(2, first), Gone);
+    for (slot, key) in [(2, first), (0, middle), (1, shared)] {
+        grants.arm(slot, key).expect("available");
+    }
+    assert_eq!(grants.arm(2, first), Err(Waiting));
+    assert_eq!(grants.take(2, first), Waiting);
+    assert_eq!(grants.cancel(0, middle), Waiting);
+    assert_eq!(grants.take(0, middle), Gone);
+    assert_eq!(grants.grant_one(), Some((2, first)));
+    assert_eq!(grants.arm(2, first), Err(Granted));
+    assert_eq!(grants.take(2, first), Gone);
+    grants.arm(2, shared).expect("reused slot");
+    assert_eq!(grants.cancel(2, first), Stale);
+    for slot in [1, 2] {
+        assert_eq!(grants.grant_one(), Some((slot, shared)));
+    }
+    assert_eq!(grants.grant_one(), None);
+    assert_eq!(grants.cancel(2, first), Stale);
+    assert_eq!(grants.take(2, shared), Granted);
+    assert_eq!(grants.take(2, shared), Gone);
+    assert_eq!(grants.cancel(1, shared), Granted);
+    assert_eq!(grants.take(1, shared), Gone);
+    assert_eq!(grants.grant_one(), None);
+
+    let grants = Grants::<Epoch, u32>::try_new(1).expect("one slot");
+    let low = Epoch::INITIAL;
+    let high = low.checked_add(1 << 32).expect("high bit");
+    assert_eq!(grants.arm(1, low), Err(Stale));
+    assert_eq!(grants.take(1, low), Stale);
+    grants.arm(0, low).expect("available");
+    assert_eq!(grants.arm(0, low), Err(Waiting));
+    assert_eq!(grants.arm(0, high), Err(Stale));
+    for parked in [false, true] {
+        if parked {
+            assert_eq!(grants.grant_one(), Some((0, low)));
+        }
+        assert_eq!(grants.cancel(0, high), Stale);
+        assert_eq!(grants.take(0, high), Stale);
+    }
+    assert_eq!(grants.arm(0, low), Err(Granted));
+    assert_eq!(grants.take(0, low), Gone);
+    grants.arm(0, high).expect("new epoch");
+    assert_eq!(grants.cancel(0, high), Waiting);
+    assert_eq!(grants.cancel(0, high), Gone);
 }

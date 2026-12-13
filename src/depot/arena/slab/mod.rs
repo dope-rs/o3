@@ -17,6 +17,9 @@ pub mod external;
 pub mod key;
 pub mod lookup;
 pub mod raw;
+pub mod sibling;
+
+struct Written<E>(E);
 
 /// Why no identity can currently be reserved from a slab.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,7 +27,7 @@ pub enum Vacancy {
     /// Usable slots are occupied or reserved, or the physical capacity is zero.
     Full,
     /// The admitted non-wrapping identity domain is permanently exhausted.
-    IdentityExhausted,
+    NoIdentity,
 }
 
 const _: () = {
@@ -52,6 +55,16 @@ pub enum State<B, R> {
 }
 
 impl<B, R> State<B, R> {
+    fn admit(self, index: u32) -> Result<(), lookup::Error<B, R>> {
+        match self {
+            Self::Occupied => Ok(()),
+            Self::Free => Err(lookup::Error::Free { index }),
+            Self::Reserved => Err(lookup::Error::Reserved { index }),
+            Self::Busy(borrow) => Err(lookup::Error::Busy { index, borrow }),
+            Self::Retired(retired) => Err(lookup::Error::Retired { index, retired }),
+        }
+    }
+
     fn busy(self) -> Option<B> {
         if const { size_of::<Option<B>>() != 0 }
             && let Self::Busy(busy) = self
@@ -107,9 +120,11 @@ where
         owner: &'a mut Store<T, Tag, MAX, 1, entries::Exclusive<RECYCLE, L>>,
         index: u32,
     ) -> Option<Self> {
-        Some(match raw::Parked::<T, Tag, MAX, _>::seen(&owner.core, index)? {
-            (live, None) => Lodged::Occupied(raw::Occupied::new(live.take())),
-            (live, Some(mark)) => Lodged::Parked(raw::Parked::new(live.take()), mark),
+        let (live, mark) = raw::Parked::<T, Tag, MAX, _>::seen(&owner.core, index)?;
+        let held = raw::Occupied::new(live);
+        Some(match mark {
+            None => Lodged::Occupied(held),
+            Some(mark) => Lodged::Parked(raw::Parked(held), mark),
         })
     }
 }

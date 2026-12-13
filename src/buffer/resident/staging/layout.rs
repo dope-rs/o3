@@ -21,8 +21,8 @@ impl Layout {
         };
         let slots = buffers
             .checked_add(shared)
-            .ok_or(Error::SlotsOverflow { buffers, shared })?;
-        let slots = num::NonZero::<u32>::try_from(slots).map_err(|cause| Error::SlotsTooLarge {
+            .ok_or(Error::SlotsAdd { buffers, shared })?;
+        let slots = num::NonZero::<u32>::try_from(slots).map_err(|cause| Error::SlotsTooWide {
             buffers,
             shared,
             cause,
@@ -35,7 +35,7 @@ impl Layout {
             .checked_mul(limit)
             .and_then(|resident| resident.checked_add(warm))
             .and_then(|resident| resident.checked_add(reserve))
-            .ok_or(Error::ResidentOverflow {
+            .ok_or(Error::ResidentSize {
                 buffers,
                 plan,
                 shared,

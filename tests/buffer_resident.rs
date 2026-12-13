@@ -14,7 +14,7 @@ use o3::{
         pool::{self, state},
         raw::Policy as _,
         resident::{self, staging},
-        storage,
+        storage::{self, alloc::Error::Budget},
         write::{Commit, Sink as _, SpareExt as _},
     },
     mem::slot,
@@ -22,6 +22,12 @@ use o3::{
 
 #[test]
 fn slices_use_one_alloc() {
+    Capacity(0).scope(|budget| {
+        let empty = Tracker::assert_idle(|| resident::Exact::try_slices(budget.any(), [&[], &[]]))
+            .expect("empty slices");
+        assert!(empty.as_ref().is_empty());
+        assert_eq!(budget.resident(), 0);
+    });
     Capacity(6).scope(|budget| {
         let budget = budget.any();
         let (exact, allocs) =
@@ -179,13 +185,10 @@ fn rejects_resident_pool() {
             .expect("fixture payload must fit");
         let pointer = window.as_ref().as_ptr();
         let mut shared = mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let shared = staging::Buf::try_retain(
-            View::new(&window),
-            budget,
-            slot::Vacant::new(&mut shared),
-        )
-        .expect("the received bytes must retain their accounted owner")
-        .into_inner();
+        let shared =
+            staging::Buf::try_retain(View::new(&window), budget, slot::Vacant::new(&mut shared))
+                .expect("the received bytes must retain their accounted owner")
+                .into_inner();
 
         let (detached, count) = Tracker::count(|| shared.try_detach());
         assert_eq!(count, 0);
@@ -308,7 +311,7 @@ fn tracks_resident_owner() {
                 assert_eq!(budget.resident(), 4);
                 assert!(matches!(
                     storage::Owned::try_allocate(budget, 1),
-                    Err(storage::AllocError::Budget(error))
+                    Err(storage::AllocError::Alloc(Budget(error)))
                         if error.into_parts() == (num::NonZero::<usize>::MIN, 0)
                 ));
                 clone

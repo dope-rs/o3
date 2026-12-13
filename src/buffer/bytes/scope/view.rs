@@ -1,6 +1,6 @@
 use std::{marker, num, ops};
 
-use crate::buffer::{bytes::scope, is_within, storage::range, write::consume};
+use crate::buffer::{bytes::scope, storage::range, write::consume};
 
 /// A real source borrow carrying its immutable owner's identity.
 #[derive(Clone, Copy)]
@@ -14,15 +14,8 @@ impl<'a, 'id> View<'a, 'id> {
         self.bytes
     }
 
-    /// Projects an admitted selection from this same immutable source identity.
-    pub fn get<P: scope::raw::Select<'id>>(self, proof: P) -> (&'a [u8], scope::Range<'id>) {
-        scope::raw::get(self, proof)
-    }
-
     pub fn try_get(self, bounds: ops::Range<usize>) -> Result<scope::Range<'id>, range::Error> {
-        if !is_within(&bounds, self.bytes.len()) {
-            return Err(range::Error::new(bounds, self.bytes.len()));
-        }
+        range::Error::check(&bounds, self.bytes.len())?;
         Ok(scope::Range::new(self, bounds))
     }
 

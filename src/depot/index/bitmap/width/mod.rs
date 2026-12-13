@@ -1,8 +1,10 @@
 use std::ops::{BitAnd, BitOr, Not, Shl};
 
+use crate::base::num;
+
 /// Primitive widths supported by bitmap words and hierarchy shapes.
 pub trait Width:
-    crate::depot::raw::Word
+    num::raw::Word
     + Sealed
     + BitAnd<Output = Self>
     + BitOr<Output = Self>

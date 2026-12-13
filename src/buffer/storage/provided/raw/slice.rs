@@ -1,6 +1,6 @@
 use crate::{
     buffer::{
-        self, Accounted, bytes, resident,
+        self, Accounted, resident,
         storage::{
             self,
             provided::{self, Frozen, Mutable, account, sealed},
@@ -131,15 +131,34 @@ impl<'d, A, L: super::Layout> Slice<&'d mut [u8], super::Owner<'d, A, L>> {
     pub fn chunks_mut<'a>(
         &'a mut self,
         size: NonZero<usize>,
-    ) -> impl Iterator<Item = Slice<&'a mut [u8], &'a super::Owner<'d, A, L>>> {
+    ) -> impl ExactSizeIterator<Item = Slice<&'a mut [u8], &'a super::Owner<'d, A, L>>> {
         let owner = &self.owner;
-        bytes::ChunksMut::new(take(&mut self.bytes), size).map(move |bytes| Slice { bytes, owner })
+        take(&mut self.bytes)
+            .chunks_mut(size.get())
+            .map(move |bytes| Slice { bytes, owner })
     }
 
     pub fn into_shared(self) -> storage::Shared<super::Owner<'d, A, L>> {
-        // SAFETY: this slice transfers the initialized slice with the external edge that retains it.
-        unsafe { storage::raw::Extent::from_bytes(self.bytes).bind(self.owner) }
+        storage::Shared {
+            bytes: storage::raw::Extent::from_bytes(self.bytes),
+            owner: self.owner,
+        }
     }
+}
+
+pub(in crate::buffer) struct Field<'a, 'd, P>(&'a mut &'d mut [u8], P);
+
+impl<'a, 'd, P> Field<'a, 'd, P> {
+    pub(in crate::buffer) fn into_parts(self) -> (&'a mut &'d mut [u8], P) {
+        (self.0, self.1)
+    }
+}
+
+fn inner<'a, 'd, O, P>(
+    input: buffer::raw::Input<&'a mut Slice<&'d mut [u8], O>, P>,
+) -> buffer::raw::Input<&'a mut &'d mut [u8], P> {
+    let (source, proof) = input.into_parts();
+    Field(&mut source.bytes, proof).into()
 }
 
 // SAFETY: this slice retains the exact exclusive slice and its provided owner.
@@ -147,21 +166,14 @@ unsafe impl<A, L: super::Layout> buffer::raw::Consume
     for Slice<&'_ mut [u8], super::Owner<'_, A, L>>
 {
     fn consume<const MAX: u32>(prefix: buffer::raw::Input<&mut Self, scope::Prefix<MAX>>) {
-        let (source, proof) = prefix.into_parts();
-        // SAFETY: projection retains this owner's unchanged exclusive byte extent.
-        <&mut [u8] as buffer::raw::Consume>::consume(unsafe {
-            buffer::raw::Input::from_parts(&mut source.bytes, proof)
-        });
+        <&mut [u8] as buffer::raw::Consume>::consume(inner(prefix));
     }
 }
 
 // SAFETY: narrowing this disjoint slice keeps its owned or borrowed slot edge, even when empty.
 unsafe impl<O> buffer::raw::Store for Slice<&mut [u8], O> {
     fn restrict(slice: buffer::raw::Input<&mut Self, ops::Range<usize>>) {
-        let (source, proof) = slice.into_parts();
-        // SAFETY: the selection belongs to these bytes and the owner stays in place.
-        let slice = unsafe { buffer::raw::Input::from_parts(&mut source.bytes, proof) };
-        <&mut [u8] as buffer::raw::Store>::project(slice);
+        <&mut [u8] as buffer::raw::Store>::project(inner(slice));
     }
 }
 
@@ -195,6 +207,7 @@ const _: () = {
     type Source<'d> = Slice<&'d mut [u8], super::Owner<'d, super::Open>>;
     type Reject<'d> = mem::Rejected<Source<'d>, account::Cause>;
     let word = size_of::<usize>();
+    assert!(size_of::<std::slice::ChunksMut<'_, u8>>() == 3 * word);
     assert!(size_of::<Source<'_>>() == 3 * word);
     assert!(size_of::<Reject<'_>>() == 6 * word);
     assert!(size_of::<Result<Accounted<'_, cell::Cell<u32>>, Reject<'_>>>() == 6 * word);

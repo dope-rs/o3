@@ -4,6 +4,7 @@ use crate::depot::arena::pool::{self, shared::Resident};
 
 mod sealed;
 
+pub use sealed::home::{Absent, Fixed, Home, Live, Slots, Staged, Stock, Storage, Ticket};
 pub use sealed::store::Store;
 
 #[derive(Debug)]

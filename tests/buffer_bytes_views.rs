@@ -1,14 +1,9 @@
 pub mod common;
 
-use std::{cell::Cell, ops::Bound};
+use std::{cell::Cell, ops::Bound, ptr};
 
 use common::buffer::{Bounds, Redirect, domain::Capacity};
 use o3::buffer::{self, Residency as _, pool, resident, storage, write::consume::Consume};
-
-fn is_within(outer: &[u8], inner: &[u8]) -> bool {
-    let (outer, inner) = (outer.as_ptr_range(), inner.as_ptr_range());
-    outer.start <= inner.start && inner.end <= outer.end
-}
 
 #[test]
 fn rejects_oversize() {
@@ -26,21 +21,37 @@ fn rejects_oversize() {
 }
 
 #[test]
+fn discards_bounded() {
+    use o3::{
+        base::num::bounded::raw::U32,
+        buffer::{bytes::bounded::Value, raw::Input},
+    };
+
+    let mut bytes = *b"abcdef";
+    let pointer = bytes.as_ptr();
+    let mut owner = Value::try_new(bytes.as_mut_slice())
+        .map_err(|error| error.into_parts().1)
+        .expect("bounded owner");
+    let limit = U32::exact::<3>();
+    assert_eq!(Input::from(&mut owner).discard(limit), None);
+    assert_eq!(owner.as_ref(), b"def");
+    assert_eq!(owner.as_ref().as_ptr(), pointer.wrapping_add(3));
+    assert_eq!(
+        Input::from(&mut owner).discard(limit),
+        Some(U32::exact::<0>())
+    );
+    assert!(owner.as_ref().is_empty());
+    assert_eq!(Input::from(&mut owner).discard(limit), Some(limit));
+}
+
+#[test]
 fn rejects_redirected_bound() {
-    let created = storage::Shared::try_copy(b"x");
-    let target = created.expect("required fixture outcome");
     let mut routed = Redirect {
         source: *b"abc",
-        target,
+        target: storage::Shared::try_copy(b"x").expect("target"),
     };
     assert_eq!(routed.remaining(), 3);
-    assert_eq!(
-        routed.try_consume(2).map_err(|error| {
-            let (required, available) = error.into_parts();
-            (required.get(), available)
-        }),
-        Err((2, 1))
-    );
+    Capacity(1).rejects(routed.try_consume(2), 2);
     assert_eq!(routed.target.as_ref(), b"x");
     assert_eq!(routed.consume_max(2), 1);
     assert!(routed.target.is_empty());
@@ -51,13 +62,11 @@ fn rejects_redirected_bound() {
 fn keeps_source_borrow() {
     let owner = storage::Shared::<resident::State<'_>>::from(b"abcdef".as_slice());
     let narrowed = {
-        let view = buffer::View::new(&owner).get(1..5);
-        let view = view.expect("assertion failed: view.is_some()");
-        view.get(1..3)
+        let view = buffer::View::new(&owner).get(1..5).expect("outer");
+        view.get(1..3).expect("inner")
     };
-    let narrowed = narrowed.expect("assertion failed: narrowed.is_some()");
     assert_eq!(narrowed.as_slice(), b"cd");
-    assert_eq!(narrowed.as_slice().as_ptr(), owner.as_ref()[2..].as_ptr());
+    assert!(ptr::eq(narrowed.as_slice(), &owner.as_ref()[2..4]));
 }
 
 #[test]
@@ -98,48 +107,29 @@ fn projects_vec_range() {
 
 #[test]
 fn keeps_backing_layout() {
-    let shared =
-        (storage::Shared::try_copy(b"0123456789")).expect("the backing-layout owner must allocate");
-    let part = shared
-        .try_get(2..8)
-        .expect("the shared range retains")
-        .expect("the range is contained");
-    let overlap = shared.try_get(3..9).expect("retain").expect("range");
-
-    assert!(is_within(shared.as_ref(), part.as_ref()));
-    assert!(!is_within(part.as_ref(), shared.as_ref()));
-    assert!(!is_within(part.as_ref(), overlap.as_ref()));
-    assert!(is_within(shared.as_ref(), overlap.as_ref()));
-    assert_eq!(part.len(), 6);
+    let shared = storage::Shared::try_copy(b"0123456789").expect("owner");
+    let [part, overlap] =
+        [2..8, 3..9].map(|range| shared.try_get(range).expect("retain").expect("range"));
+    assert!(ptr::eq(part.as_ref(), &shared.as_ref()[2..8]));
+    assert!(ptr::eq(overlap.as_ref(), &shared.as_ref()[3..9]));
     assert_eq!(part.resident(), shared.resident());
     assert_eq!(overlap.resident(), shared.resident());
-}
 
-#[test]
-fn copies_distinct_backing() {
-    let source =
-        (storage::Shared::try_copy(b"materialized")).expect("the source backing must allocate");
-    let copied = (storage::Shared::try_copy(source.as_ref()))
-        .expect("the copied backing must allocate independently");
-
-    assert_eq!(copied.as_ref(), source.as_ref());
-    assert!(!is_within(source.as_ref(), copied.as_ref()));
-    assert!(!is_within(copied.as_ref(), source.as_ref()));
+    let copied = storage::Shared::try_copy(shared.as_ref()).expect("copy");
+    assert_eq!(copied.as_ref(), shared.as_ref());
+    assert_ne!(copied.as_ref().as_ptr(), shared.as_ref().as_ptr());
 }
 
 #[test]
 fn bounds_follow_window() {
-    let owner = storage::Shared::try_copy(b"abcdefgh");
-    let owner = owner.expect("required fixture outcome");
-    let window = buffer::View::new(&owner).try_get(2..6);
-    let window = window.expect("required fixture outcome");
+    let owner = storage::Shared::try_copy(b"abcdefgh").expect("owner");
+    let window = buffer::View::new(&owner).try_get(2..6).expect("window");
     for start in 0..=6 {
         for end in 0..=6 {
             let result = window.try_get(start..end);
             if start <= end && end <= 4 {
-                let view = result.expect("required fixture outcome");
-                let retained = view.try_retain();
-                let retained = retained.expect("required fixture outcome");
+                let view = result.expect("subrange");
+                let retained = view.try_retain().expect("retain");
                 assert_eq!(retained.as_ref(), &b"cdef"[start..end]);
                 if !retained.is_empty() {
                     assert_eq!(retained.as_ref().as_ptr(), view.as_slice().as_ptr());
@@ -165,10 +155,12 @@ fn releases_empty_ranges() {
         .try_get(1..1)
         .expect("empty range needs no retained edge")
         .expect("empty range is contained");
-    let second = buffer::raw::Segment::try_get(&shared, 2..2)
-        .expect("empty range needs no retained edge")
-        .expect("empty range is contained");
-    let third = buffer::raw::Segment::prefix(shared, 0);
+    let second = buffer::View::new(&shared)
+        .get(2..2)
+        .expect("empty range is contained")
+        .try_retain()
+        .expect("empty range needs no retained edge");
+    let third = buffer::raw::Retained::prefix(shared, 0);
     assert_eq!(pool.available(), 1);
     assert!(first.is_empty());
     assert!(second.as_ref().is_empty());

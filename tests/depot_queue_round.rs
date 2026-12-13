@@ -16,108 +16,92 @@ use o3::{
     },
 };
 
-fn vacant<T, const MAX: u32>(
-    owner: &mut set::Set<T, (), MAX>,
-) -> Option<set::Vacant<'_, T, (), MAX>> {
-    owner.entries().find_map(|entry| match entry {
-        set::Entry::Vacant(entry) => Some(entry),
-        set::Entry::Occupied(_) => None,
-    })
-}
-
 #[test]
 fn consumes_membership() {
     let count = capacity::Count::new(3);
     let mut owner = set::Set::<u32>::try_new(count).expect("allocate residents");
     for (value, entry) in owner.entries().enumerate() {
-        let entry = match entry {
-            set::Entry::Vacant(entry) => Some(entry),
-            _ => None,
-        }
-        .expect("fresh resident is vacant");
+        let set::Entry::Vacant(entry) = entry else {
+            panic!("fresh resident");
+        };
         let ready = entry.insert(value as u32).insert();
         let idle = ready.remove();
         assert_eq!(*idle.get(), value as u32);
         idle.insert();
     }
-    assert!((owner.len()) == (capacity::Count::new(3)));
-    let first = (owner.turn()).expect("first turn");
+    assert_eq!(owner.len(), count);
+    let first = owner.turn().expect("first turn");
     assert_eq!(*first.advance(), 0);
-    let second = (owner.turn()).expect("second turn");
+    let second = owner.turn().expect("second turn");
     assert_eq!(*second.get(), 1);
-    second.remove().discard();
-    let third = (owner.turn()).expect("third turn");
+    let (key, index) = {
+        let idle = second.remove();
+        (idle.key(), idle.index())
+    };
+    let idle = set::Occupied::from_live(unsafe { Proof::initialized((&mut owner, index)) });
+    assert_eq!(idle.key(), key);
+    idle.discard();
+    let third = owner.turn().expect("third turn");
     assert_eq!(*third.advance(), 2);
-    let first = (owner.turn()).expect("wrapped turn");
-    assert_eq!(*first.get(), 0);
-    first.remove().discard();
-    let last = (owner.turn()).expect("singleton turn");
-    assert_eq!(*last.get(), 2);
-    last.remove().discard();
+    for expected in [0, 2] {
+        let head = owner.turn().expect("remaining turn");
+        assert_eq!(*head.get(), expected);
+        head.remove().discard();
+    }
     assert!(owner.turn().is_none());
     assert!(owner.is_empty());
 }
+
 #[test]
 fn matches_model() {
-    const CAPACITY: u32 = 31;
-    let count = capacity::Count::new(CAPACITY);
+    let count = capacity::Count::new(CAPACITY as u32);
     let mut owner = set::Set::<u32>::try_new(count).expect("allocate model residents");
-    // SAFETY: all retained keys below were issued by this unchanged physical owner.
-    let keys: Vec<_> = owner
-        .entries()
-        .enumerate()
-        .map(|(index, entry)| {
-            let entry = match entry {
-                set::Entry::Vacant(entry) => Some(entry),
-                _ => None,
-            }
-            .expect("fresh physical slot");
-            entry.insert(index as u32).key()
-        })
-        .collect();
+    let mut keys = Vec::with_capacity(CAPACITY);
+    for (index, entry) in owner.entries().enumerate() {
+        let set::Entry::Vacant(entry) = entry else {
+            panic!("fresh physical slot");
+        };
+        keys.push(entry.insert(index as u32).key());
+    }
     let mut model = VecDeque::new();
     let mut rng = Random::<u64, 7, 9, 8>::try_new(0xa076_1d64_78bd_642f_u64).expect("shifts");
-    for _ in 0..100_000 {
+    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
+    for _ in 0..cases.limit(STEPS) {
         let random = rng.advance();
-        let index = (random % u64::from(CAPACITY)) as usize;
+        let index = (random % CAPACITY as u64) as usize;
         let key = keys[index];
-        match (random >> 16) % 5 {
-            0 | 1 => {
-                let entry = (set::Set::try_entry(unsafe { Proof::new((&mut owner, key)) }))
-                    .expect("slab key must retain its original slot observation");
-                match entry.state() {
-                    set::State::Idle(entry) => {
-                        assert!(!model.contains(&index));
-                        entry.insert();
-                        model.push_back(index);
-                    }
-                    set::State::Ready(_) => assert!(model.contains(&index)),
-                }
+        let action = (random >> 16) % 5;
+        if action == 4 {
+            let expected = model.pop_front();
+            if let Some(index) = expected {
+                model.push_back(index);
             }
-            2 | 3 => {
-                let entry = (set::Set::try_entry(unsafe { Proof::new((&mut owner, key)) }))
-                    .expect("slab key must retain its original slot observation");
-                match entry.state() {
-                    set::State::Idle(_) => assert!(!model.contains(&index)),
-                    set::State::Ready(entry) => {
-                        let position = (model.iter().position(|value| *value == index))
-                            .expect("linked model resident");
-                        assert_eq!(model.remove(position), Some(index));
-                        if (random >> 16) % 5 == 3 {
-                            entry.requeue();
-                            model.push_back(index);
-                        } else {
-                            entry.remove();
-                        }
-                    }
-                }
-            }
-            _ => {
-                let expected = model.pop_front();
-                if let Some(index) = expected {
+            assert_eq!(owner.turn().map(|head| *head.advance() as usize), expected);
+            continue;
+        }
+        let entry = set::Set::try_entry(unsafe { Proof::physical(&mut owner, key) })
+            .expect("slab key must retain its original slot observation");
+        match entry.state() {
+            set::State::Idle(entry) => {
+                assert!(!model.contains(&index));
+                if action < 2 {
+                    entry.insert();
                     model.push_back(index);
                 }
-                assert_eq!(owner.turn().map(|head| *head.advance() as usize), expected);
+            }
+            set::State::Ready(_) if action < 2 => assert!(model.contains(&index)),
+            set::State::Ready(entry) => {
+                let position = model
+                    .iter()
+                    .position(|value| *value == index)
+                    .expect("linked model resident");
+                assert_eq!(model.remove(position), Some(index));
+                if action == 3 {
+                    entry.requeue();
+                    model.push_back(index);
+                } else {
+                    entry.remove();
+                }
             }
         }
     }
@@ -129,23 +113,24 @@ fn reuse_keeps_membership() {
     let old_drop = cell::Cell::new(Some(0));
     let new_drop = cell::Cell::new(Some(0));
     let mut owner = set::Set::<_, (), 2>::try_new(count).expect("one resident");
-    // SAFETY: generation changes never change this owner's one physical slot.
-    let old = vacant(&mut owner)
-        .expect("first slot")
-        .insert(Counted(&old_drop))
-        .insert()
-        .key();
-    assert!(vacant(&mut owner).is_none());
+    let Some(set::Entry::Vacant(slot)) = owner.entries().next() else {
+        panic!("first slot");
+    };
+    let old = slot.insert(Counted(&old_drop)).insert().key();
+    assert!(matches!(
+        owner.entries().next(),
+        Some(set::Entry::Occupied(_))
+    ));
     assert_eq!(owner.entries().count(), 1);
 
     let entry =
-        set::Set::try_entry(unsafe { Proof::new((&mut owner, old)) }).expect("first generation");
+        set::Set::try_entry(unsafe { Proof::physical(&mut owner, old) }).expect("first generation");
     let admitted = entry
         .try_reuse()
         .map_err(|entry| entry.key())
         .expect("successor");
     forget(admitted);
-    let entry = set::Set::try_entry(unsafe { Proof::new((&mut owner, old)) })
+    let entry = set::Set::try_entry(unsafe { Proof::physical(&mut owner, old) })
         .expect("abandoned admitted preserves identity");
     let reuse = entry
         .try_reuse()
@@ -165,16 +150,15 @@ fn reuse_keeps_membership() {
     assert_eq!(retained.key(), key);
     drop(retained);
     assert!(
-        matches!(set::Set::try_entry(unsafe { Proof::new((&mut owner, old)) }), Err((rejected, key::Observation::Generation { actual }))
+        matches!(set::Set::try_entry(unsafe { Proof::physical(&mut owner, old) }), Err((rejected, key::Observation::Generation { actual }))
         if rejected == old && actual == key.generation())
     );
     let head = owner.turn().expect("replacement stays scheduled");
     assert_eq!(head.key(), key);
     head.remove().discard();
-    assert!(vacant(&mut owner).is_none());
     assert_eq!(owner.entries().count(), 0);
     assert!(
-        matches!(set::Set::try_entry(unsafe { Proof::new((&mut owner, key)) }), Err((rejected, key::Observation::Retired { actual, retired: () }))
+        matches!(set::Set::try_entry(unsafe { Proof::physical(&mut owner, key) }), Err((rejected, key::Observation::Retired { actual, retired: () }))
         if rejected == key && actual == key.generation())
     );
     assert_eq!((old_drop.get(), new_drop.get()), (Some(1), Some(1)));
@@ -186,11 +170,9 @@ fn keeps_disjoint_members() {
     let mut owner = set::Set::<u32>::try_new(count).expect("joint owner");
     {
         let mut entries = owner.entries().enumerate().map(|(index, entry)| {
-            let entry = match entry {
-                set::Entry::Vacant(entry) => Some(entry),
-                _ => None,
-            }
-            .expect("fresh resident");
+            let set::Entry::Vacant(entry) = entry else {
+                panic!("fresh resident");
+            };
             entry.insert(index as u32 + 1)
         });
         let first = entries.next().expect("first resident").insert();
@@ -201,10 +183,14 @@ fn keeps_disjoint_members() {
         second.requeue();
         *third.remove().insert().into_mut() = 30;
     }
-    vacant(&mut owner).expect("released first slot").insert(1);
+    let Some(set::Entry::Vacant(first)) = owner.entries().next() else {
+        panic!("released first slot");
+    };
+    first.insert(1);
     assert!(owner.values().copied().eq([1, 2, 30]));
-    assert_eq!(owner.turn().map(|head| *head.advance()), Some(2));
-    assert_eq!(owner.turn().map(|head| *head.advance()), Some(30));
+    for expected in [2, 30] {
+        assert_eq!(owner.turn().map(|head| *head.advance()), Some(expected));
+    }
 }
 
 #[test]
@@ -219,7 +205,8 @@ fn matches_striped_lanes() {
     let mut used = [None; CAPACITY];
     let mut random = Random::<u64, 7, 9, 8>::try_new(0x94d0_49bb_1331_11eb).expect("shifts");
 
-    for _ in 0..STEPS {
+    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
+    for _ in 0..cases.limit(STEPS) {
         let bits = random.advance();
         let index = bits as usize % CAPACITY;
         let track = (bits >> 8) as usize % LANES;
@@ -231,8 +218,7 @@ fn matches_striped_lanes() {
                 let slot = queue.try_slot(index).expect("resident");
                 slot.write(index);
                 let place = slot.lane(admitted);
-                // SAFETY: this same slot was initialized above and no effect intervenes.
-                values::Snapshot::insert(unsafe { Proof::new(&place) });
+                values::Snapshot::insert(unsafe { Proof::initialized(&place) });
                 model[track].push_back(index);
                 used[index] = Some(track);
             }
@@ -245,12 +231,11 @@ fn matches_striped_lanes() {
                 }
             }
             3 => {
-                if let Some(owner) = used[index] {
+                if let Some(owner) = used[index].take() {
                     let gone = queue.try_slot(index).expect("resident").take();
                     let pos = (model[owner].iter().position(|item| *item == index))
                         .expect("an occupied striped entry is in its lane model");
                     assert_eq!(model[owner].remove(pos), gone);
-                    used[index] = None;
                 }
             }
             _ => {}
@@ -274,4 +259,103 @@ fn matches_striped_lanes() {
         }
         assert_eq!(lane.pop_front(), None);
     }
+}
+
+#[test]
+fn ranked_membership() {
+    use o3::depot::{
+        self,
+        queue::{links, round},
+    };
+    use std::num::NonZero;
+
+    type Item<'a> = (u8, Counted<&'a cell::Cell<Option<usize>>>);
+    type Row<'a> = depot::raw::Node<Item<'a>>;
+    type Plan<P> = round::Plan<P, { size_of::<Row<'_>>() }, { align_of::<Row<'_>>() }>;
+
+    let count = NonZero::new(4).expect("slots");
+    let ranks = NonZero::new(66).expect("ranks");
+    let full = Plan::<round::Dual>::try_new::<Item>(count, ranks).expect("layout");
+    let ring = Plan::<round::Rotation>::try_new::<Item>(count, ranks).expect("cycle");
+    let rank = Plan::<round::Priority>::try_new::<Item>(count, ranks).expect("ranks");
+    assert!(ring.size() < rank.size() && rank.size() < full.size());
+    let drops = cell::Cell::new(Some(0));
+    let fresh = ring.try_allocate(()).expect("ring");
+    let start = fresh.next().continue_value().expect("slot");
+    drop(start.insert((0u8, Counted(&drops))).next());
+    assert_eq!(drops.get(), Some(1));
+
+    let mut fill = full.try_allocate(()).expect("owner");
+    for value in 0..4u8 {
+        let slot = fill.next().continue_value().expect("next row");
+        fill = slot.insert((value, Counted(&drops)));
+    }
+    let table = fill.next().break_value().expect("four rows installed");
+    let mut rows = links::Index::positions(0..5).map(|index| table.entry(index));
+    let a = rows.next().flatten().expect("a");
+    let b = rows.next().flatten().expect("b");
+    let c = rows.next().flatten().expect("c");
+    let d = rows.next().flatten().expect("d");
+    assert!(rows.next().flatten().is_none());
+    assert!(table.pick(false).is_none() && table.pick(true).is_none());
+    a.insert(0);
+    assert!(
+        table
+            .pick(true)
+            .expect("single")
+            .remaining()
+            .next()
+            .is_none()
+    );
+    b.insert(0);
+    c.insert(64);
+    d.insert(usize::MAX);
+    let head = table.pick(false).expect("minimum");
+    assert_eq!(head.row().0, 1);
+    assert!(head.remaining().map(|item| item.row().0).eq([0, 2, 3]));
+    assert!(b.remaining().next().is_none());
+    for _ in 0..2 {
+        a.reweight(0);
+    }
+    assert_eq!(table.pick(false).expect("tie").row().0, 0);
+    a.reweight(usize::MAX);
+    b.remove();
+    head.remove();
+    head.reweight(0);
+    assert_eq!(table.pick(false).expect("handoff").row().0, 2);
+    c.remove();
+    assert_eq!(table.pick(false).expect("clamp").row().0, 0);
+    b.insert(0);
+    c.insert(1);
+    let picked = table.pick(true).expect("cycle");
+    assert_eq!(picked.row().0, 0);
+    let mut cursor = picked.remaining();
+    let later = cursor.next().expect("second");
+    assert_eq!(later.row().0, 3);
+    later.remove();
+    assert!(cursor.map(|item| item.row().0).eq([1, 2]));
+    let prior = table.pick(false).expect("rank");
+    let mut rest = prior.remaining();
+    c.remove();
+    assert!(rest.next().is_none());
+    b.remove();
+    b.insert(1);
+    prior.reweight(64);
+    assert_eq!(table.pick(false).expect("new rank").row().0, 1);
+    let first = table.pick(true).expect("first");
+    first.remove();
+    assert_eq!(table.pick(true).expect("retry").row().0, 1);
+
+    a.notify();
+    b.notify();
+    a.notify();
+    let wait = table.pending().expect("pending");
+    wait.finish(true);
+    wait.finish(false);
+    assert_eq!(table.pending().expect("rotated").row().0, 1);
+    b.cancel();
+    table.pending().expect("sole").finish(false);
+    assert!(!table.has_pending());
+    drop(table);
+    assert_eq!(drops.get(), Some(5));
 }

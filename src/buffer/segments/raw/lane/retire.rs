@@ -1,104 +1,146 @@
 use crate::{
     buffer::{
         self, segments,
-        storage::{self, inline},
+        storage::{NonEmpty, inline, sealed},
         write::consume,
     },
-    depot::arena::linked::{self, fifo::ends},
+    depot::arena::linked,
 };
-use std::{marker::PhantomData, mem::replace, num::NonZero, ops::ControlFlow, ptr};
+use std::{marker::PhantomData, num::NonZero, ops::ControlFlow, ptr};
 
-pub(in crate::buffer::segments::raw) struct Retirement<'out, const N: usize> {
-    whole: NonZero<usize>,
+pub(in crate::buffer::segments::raw) struct Retirement<P = ()> {
+    place: P,
     amount: NonZero<usize>,
-    output: [Output<'out>; N],
+    kept: NonZero<usize>,
 }
 
-impl Retirement<'_, 0> {
+impl Retirement {
     pub(super) fn skip(
         lane: super::Lent<'_, '_>,
         amount: NonZero<usize>,
     ) -> Result<(), consume::Error> {
         let pool = lane.pool;
         let target = lane.live.as_mut().ok_or(consume::Error::empty(amount))?;
-        let result = match target.decode() {
-            segments::raw::Occupied::Single(index) => Single::new(index, target, pool).skip(amount),
-            segments::raw::Occupied::Multi(index) => Multi::new(index, target, pool).skip(amount),
+        let bound = segments::raw::Bound {
+            root: pool,
+            state: target.decode(),
+        };
+        let result = match bound.entry() {
+            segments::raw::Occupied::Single(node) => {
+                Single::skip(node.index(), node.get().len(), target, pool, amount)
+            }
+            segments::raw::Occupied::Multi(row) => {
+                Multi::skip(row.index(), row.get().totals.len, target, pool, amount)
+            }
         }?;
         if result.is_break() {
             *lane.live = None;
         }
         Ok(())
     }
-}
 
-impl Retirement<'_, 1> {
-    pub(in crate::buffer::segments::raw) fn copy<const CAP: usize, L: buffer::raw::Length>(
-        held: &mut segments::raw::Held<segments::raw::Run<'_>>,
+    pub(in crate::buffer::segments::raw) fn copy<'d, const CAP: usize, L: buffer::raw::Length>(
+        held: &mut Option<segments::raw::Held<segments::raw::Run<'d>>>,
         bytes: &mut inline::Bytes<CAP, L>,
-    ) -> ControlFlow<()> {
-        let pool = &*held.root;
-        let target = &mut held.key;
-        match target.decode() {
-            segments::raw::Occupied::Single(index) => Single::new(index, target, pool).copy(bytes),
-            segments::raw::Occupied::Multi(index) => Multi::new(index, target, pool).copy(bytes),
+    ) {
+        let Some(source) = held else {
+            return;
+        };
+        let Some(grant) = bytes.spare() else {
+            return;
+        };
+        let result = match segments::raw::Bound::from(&*source).entry() {
+            segments::raw::Occupied::Single(node) => {
+                Single::copy(node.index(), node.get().len(), source, grant)
+            }
+            segments::raw::Occupied::Multi(row) => {
+                Multi::copy(row.index(), row.get().totals.len, source, grant)
+            }
+        };
+        if result.is_break() {
+            drop(held.take().map(segments::raw::Held::into_parts));
         }
     }
 }
 
-trait Place: Sized {
-    fn len(&self) -> NonZero<usize>;
+trait Place<'a, 'd>: Sized {
+    fn new(
+        index: linked::raw::Index,
+        target: &'a mut segments::raw::Live,
+        pool: &'a segments::raw::Plain<'d>,
+    ) -> Self;
+
+    fn skip(
+        index: linked::raw::Index,
+        whole: NonZero<usize>,
+        target: &'a mut segments::raw::Live,
+        pool: &'a segments::raw::Plain<'d>,
+        amount: NonZero<usize>,
+    ) -> Result<ControlFlow<()>, consume::Error> {
+        let kept = whole
+            .get()
+            .checked_sub(amount.get())
+            .ok_or(consume::Error::new(amount, whole.get()))?;
+        let place = Self::new(index, target, pool);
+        let Some(kept) = NonZero::new(kept) else {
+            place.drain(amount, &[]);
+            return Ok(ControlFlow::Break(()));
+        };
+        Self::consume(
+            Retirement {
+                place,
+                amount,
+                kept,
+            },
+            &[],
+        );
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn copy<L: buffer::raw::Length>(
+        index: linked::raw::Index,
+        whole: NonZero<usize>,
+        source: &'a mut segments::raw::Held<segments::raw::Run<'d>>,
+        grant: NonEmpty<inline::Append<'_, L>>,
+    ) -> ControlFlow<()> {
+        let amount = grant.len();
+        let mut grant = grant.into_storage();
+        let fit = grant.fit(whole.get());
+        let place = Self::new(index, &mut source.key, &source.root);
+        let output = &[Output::from(grant.as_mut())];
+        if fit.is_break() {
+            place.drain(whole, output);
+        } else {
+            let Some(kept) = NonZero::new(whole.get() - amount.get()) else {
+                unreachable!("grant")
+            };
+            Self::consume(
+                Retirement {
+                    place,
+                    amount,
+                    kept,
+                },
+                output,
+            );
+        }
+        grant.commit();
+        fit
+    }
 
     fn drain<const N: usize>(self, whole: NonZero<usize>, output: &[Output<'_>; N]);
 
-    fn consume<const N: usize>(
-        self,
-        amount: NonZero<usize>,
-        kept: NonZero<usize>,
-        output: &[Output<'_>; N],
-    );
-
-    fn skip(self, amount: NonZero<usize>) -> Result<ControlFlow<()>, consume::Error> {
-        let whole = self.len();
-        consume::Error::check(amount.get(), whole.get())?;
-        Ok(Retirement {
-            whole,
-            amount,
-            output: [],
-        }
-        .apply(self))
-    }
-
-    fn copy<const CAP: usize, L: buffer::raw::Length>(
-        self,
-        bytes: &mut inline::Bytes<CAP, L>,
-    ) -> ControlFlow<()> {
-        let whole = self.len();
-        let mut slot = bytes.fit(whole.get());
-        let output = slot.as_mut();
-        let Some(amount) = NonZero::new(output.len()) else {
-            return ControlFlow::Continue(());
-        };
-        let result = Retirement {
-            whole,
-            amount,
-            output: [Output::from(output)],
-        }
-        .apply(self);
-        slot.commit();
-        result
-    }
+    fn consume<const N: usize>(step: Retirement<Self>, output: &[Output<'_>; N]);
 }
 
 struct Single<'a, 'd> {
-    index: linked::raw::Index,
-    owner: &'a mut segments::raw::Run<'d>,
-    pool: &'a segments::raw::Plain<'d>,
+    owner: Node<'a, 'd>,
 }
 
 struct Multi<'a, 'd> {
-    index: linked::raw::Index,
-    row: &'a mut segments::raw::Descriptor,
+    row: linked::raw::Live<
+        segments::raw::Descriptor,
+        &'a linked::raw::Store<segments::raw::Descriptor>,
+    >,
     target: &'a mut segments::raw::Live,
     pool: &'a segments::raw::Plain<'d>,
 }
@@ -117,157 +159,128 @@ impl<'out> From<&'out mut [u8]> for Output<'out> {
     }
 }
 
-impl<const N: usize> Retirement<'_, N> {
-    fn apply<P: Place>(self, place: P) -> ControlFlow<()> {
-        let Self {
-            whole,
-            amount,
-            output,
-        } = self;
-        match NonZero::new(whole.get() - amount.get()) {
-            None => {
-                place.drain(whole, &output);
-                ControlFlow::Break(())
-            }
-            Some(kept) => {
-                place.consume(amount, kept, &output);
-                ControlFlow::Continue(())
-            }
+struct Partial<'a, 'd, 'out, const N: usize>(
+    &'a mut segments::raw::Run<'d>,
+    NonZero<usize>,
+    usize,
+    &'a [Output<'out>; N],
+);
+
+impl<const N: usize> Partial<'_, '_, '_, N> {
+    fn apply(self) {
+        let Self(owner, amount, offset, output) = self;
+        unsafe {
+            fill(output, offset, owner, amount.get());
+            sealed::consume(owner, amount);
         }
     }
 }
 
-impl<'a, 'd> Single<'a, 'd> {
+impl<'a, 'd> Place<'a, 'd> for Single<'a, 'd> {
     fn new(
         index: linked::raw::Index,
         _: &'a mut segments::raw::Live,
         pool: &'a segments::raw::Plain<'d>,
     ) -> Self {
         Self {
-            index,
-            owner: unsafe { &mut *pool.nodes.value_ptr(index) },
-            pool,
+            owner: segments::raw::Claim(&pool.nodes, index).live(),
         }
-    }
-}
-
-impl Place for Single<'_, '_> {
-    fn len(&self) -> NonZero<usize> {
-        self.owner.len()
     }
 
     fn drain<const N: usize>(self, whole: NonZero<usize>, output: &[Output<'_>; N]) {
-        unsafe {
-            let node = linked::raw::Live::detached(&self.pool.nodes, self.index);
-            fill(output, 0, node.get(), whole.get());
-        }
+        let Self { owner } = self;
+        unsafe { fill(output, 0, owner.get(), whole.get()) };
+        drop(owner);
     }
 
-    fn consume<const N: usize>(
-        self,
-        amount: NonZero<usize>,
-        _: NonZero<usize>,
-        output: &[Output<'_>; N],
-    ) {
-        unsafe {
-            fill(output, 0, self.owner, amount.get());
-            storage::raw::consume(self.owner, amount);
-        }
+    fn consume<const N: usize>(step: Retirement<Self>, output: &[Output<'_>; N]) {
+        let mut owner = step.place.owner;
+        Partial(owner.get_mut(), step.amount, 0, output).apply();
+        let _ = unsafe { owner.into_index() };
     }
 }
 
-impl<'a, 'd> Multi<'a, 'd> {
+impl<'a, 'd> Place<'a, 'd> for Multi<'a, 'd> {
     fn new(
         index: linked::raw::Index,
         target: &'a mut segments::raw::Live,
         pool: &'a segments::raw::Plain<'d>,
     ) -> Self {
         Self {
-            index,
-            row: unsafe { &mut *pool.rows.value_ptr(index) },
+            row: segments::raw::Claim(&pool.rows, index).live(),
             target,
             pool,
         }
-    }
-}
-
-impl Place for Multi<'_, '_> {
-    fn len(&self) -> NonZero<usize> {
-        self.row.totals.len
     }
 
     fn drain<const N: usize>(self, _: NonZero<usize>, output: &[Output<'_>; N]) {
-        unsafe {
-            let row = linked::raw::Live::detached(&self.pool.rows, self.index);
-            let head = row.get().links.head_raw();
-            drain_before(self.pool, head, linked::raw::Index::NONE, output);
-        }
+        let Self { row, pool, .. } = self;
+        let head = row.get().links.head_raw();
+        Drain(pool, head, linked::raw::Index::NONE, output).run();
+        drop(row);
     }
 
-    fn consume<const N: usize>(
-        self,
-        amount: NonZero<usize>,
-        kept: NonZero<usize>,
-        output: &[Output<'_>; N],
-    ) {
+    fn consume<const N: usize>(step: Retirement<Self>, output: &[Output<'_>; N]) {
+        let Retirement {
+            place,
+            amount,
+            kept,
+        } = step;
         let Self {
-            index,
-            row,
+            mut row,
             target,
             pool,
-        } = self;
-        let mut head = row.links.head_raw();
-        let mut owner = unsafe { &mut *pool.nodes.value_ptr(head) };
+        } = place;
+        let mut head = row.get().links.head_raw();
+        let mut owner = segments::raw::Claim(&pool.nodes, head).borrow();
         let mut len = owner.len().get();
         if amount.get() < len {
-            unsafe {
-                fill(output, 0, owner, amount.get());
-                storage::raw::consume(owner, amount);
-            }
-            row.totals.len = kept;
+            Partial(owner, amount, 0, output).apply();
+            row.get_mut().totals.len = kept;
+            let _ = unsafe { row.into_index() };
             return;
         }
-        let tail = row.links.tail_raw();
-        let last = unsafe { &mut *pool.nodes.value_ptr(tail) };
+        let survivor = segments::raw::Live::tail(row.get());
+        let tail = survivor.index();
+        let last = segments::raw::Claim(&pool.nodes, tail).borrow();
         let last_len = last.len().get();
         if let Some(part) = last_len.checked_sub(kept.get()) {
             if let Some(part) = NonZero::new(part) {
-                unsafe {
-                    fill(output, amount.get() - part.get(), last, part.get());
-                    storage::raw::consume(last, part);
-                }
+                Partial(last, part, amount.get() - part.get(), output).apply();
             }
-            *target = segments::raw::Live::single(tail);
-            drop(unsafe { linked::raw::Live::detached(&pool.rows, index) });
-            unsafe { drain_before(pool, head, tail, output) };
+            *target = survivor;
+            drop(row);
+            Drain(pool, head, tail, output).run();
             return;
         }
-        let mut offset = 0;
+        let mut left = amount;
         let mut removed = 0;
         let mut released = 0;
         loop {
-            let left = amount.get() - offset;
-            unsafe { fill(output, offset, owner, left.min(len)) };
-            if left < len {
-                unsafe { storage::raw::consume(owner, NonZero::new_unchecked(left)) };
+            let offset = amount.get() - left.get();
+            if left.get() < len {
+                Partial(owner, left, offset, output).apply();
                 break;
             }
-            let next = unsafe { pool.nodes.next(head) };
+            unsafe { fill(output, offset, owner, len) };
             released += buffer::Residency::resident(owner);
             removed += 1;
-            drop(unsafe { linked::raw::Live::detached(&pool.nodes, replace(&mut head, next)) });
-            if left == len {
+            drop(Head(pool, &mut head).take());
+            let Some(rest) = NonZero::new(left.get() - len) else {
                 break;
-            }
-            offset += len;
-            owner = unsafe { &mut *pool.nodes.value_ptr(head) };
+            };
+            left = rest;
+            owner = segments::raw::Claim(&pool.nodes, head).borrow();
             len = owner.len().get();
         }
         // SAFETY: the suffix exceeds the last node's extent, so at least two nodes remain.
-        row.links = unsafe { ends::Exclusive::from_ends(head, tail) };
-        row.totals.nodes = unsafe { NonZero::new_unchecked(row.totals.nodes.get() - removed) };
-        row.totals.len = kept;
-        row.totals.resident -= released;
+        let record = row.get_mut();
+        record.totals.nodes =
+            unsafe { NonZero::new_unchecked(record.totals.nodes.get() - removed) };
+        record.totals.len = kept;
+        record.totals.resident -= released;
+        unsafe { segments::raw::Suffix::new(record, head) }.install();
+        let _ = unsafe { row.into_index() };
     }
 }
 
@@ -282,19 +295,36 @@ unsafe fn fill<const N: usize>(
     }
 }
 
-unsafe fn drain_before<const N: usize>(
-    pool: &segments::raw::Plain<'_>,
-    mut head: linked::raw::Index,
-    end: linked::raw::Index,
-    output: &[Output<'_>; N],
-) {
-    let mut offset = 0;
-    while head != end {
-        let node = unsafe { linked::raw::Live::detached(&pool.nodes, head) };
-        head = unsafe { pool.nodes.next(head) };
-        let owner = node.get();
-        let len = owner.len().get();
-        unsafe { fill(output, offset, owner, len) };
-        offset += len;
+type Node<'a, 'd> =
+    linked::raw::Live<segments::raw::Run<'d>, &'a linked::raw::Store<segments::raw::Run<'d>>>;
+
+struct Head<'a, 'd, 'h>(&'a segments::raw::Plain<'d>, &'h mut linked::raw::Index);
+
+impl<'a, 'd> Head<'a, 'd, '_> {
+    fn take(self) -> Node<'a, 'd> {
+        let member = segments::raw::Claim(&self.0.nodes, *self.1);
+        *self.1 = member.next();
+        member.live()
+    }
+}
+
+struct Drain<'a, 'd, 'out, const N: usize>(
+    &'a segments::raw::Plain<'d>,
+    linked::raw::Index,
+    linked::raw::Index,
+    &'a [Output<'out>; N],
+);
+
+impl<const N: usize> Drain<'_, '_, '_, N> {
+    fn run(self) {
+        let Self(pool, mut head, end, output) = self;
+        let mut offset = 0;
+        while head != end {
+            let node = Head(pool, &mut head).take();
+            let owner = node.get();
+            let len = owner.len().get();
+            unsafe { fill(output, offset, owner, len) };
+            offset += len;
+        }
     }
 }

@@ -38,7 +38,7 @@ impl<K: depot::raw::Address, P> Fifo<K, P> {
     ) -> Option<depot::raw::Proof<(S, links::Index), Initialized<P>>> {
         let index = source.fifo().raw.first()?;
         // SAFETY: the source owns this endpoint and its initialized link plane.
-        Some(unsafe { depot::raw::Proof::new((source, index)) })
+        Some(unsafe { depot::raw::Proof::initialized((source, index)) })
     }
 }
 

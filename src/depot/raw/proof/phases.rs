@@ -4,6 +4,7 @@ pub trait Sealed {}
 
 impl Sealed for capacity::Physical {}
 impl<P> Sealed for index::Initialized<P> {}
+impl<P> Sealed for index::Vacant<P> {}
 impl<P> Sealed for index::Unborrowed<P> {}
 
 /// Closed numeric domains with built-in operations.

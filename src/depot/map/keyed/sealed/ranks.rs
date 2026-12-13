@@ -1,5 +1,5 @@
 use std::{
-    cell, cmp,
+    cell,
     convert::Infallible,
     mem::{self, MaybeUninit},
     num::NonZero,
@@ -7,14 +7,14 @@ use std::{
 };
 
 use crate::{
-    alloc::{self, BoxSliceExt, array},
-    depot::heap,
+    alloc::{self, array},
+    depot::heap::{self, sealed::sink},
     depot::map::{
         Plan,
         keyed::{
             Cell, Key, Probe, Store,
             linked::{Link, Occupied, Table},
-            pool::{Allot, Cut, Gone, Held, Listed, Live, Lodging, Loose, Planned, Pool, Room, Steady},
+            pool::{Allot, Cut, Gone, Held, Listed, Live, Lodging, Planned, Pool, Room, Steady},
         },
     },
 };
@@ -94,6 +94,12 @@ impl<K: Copy + Eq, P, V> Key<Node<K, P, V>> for Hashed<K> {
     type Rest = (P, V);
 
     fn make(self, (rank, value): (P, V)) -> Node<K, P, V> {
+        self.node(rank, value)
+    }
+}
+
+impl<K> Hashed<K> {
+    pub fn node<P, V>(self, rank: P, value: V) -> Node<K, P, V> {
         Node {
             home: self.hash as u32,
             rank,
@@ -133,7 +139,7 @@ impl<K, P, V> Drop for Ranked<K, P, V> {
 impl<K, P: Ord, V> Planned for Ranked<K, P, V> {
     fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
         let limit = plan.capacity().get();
-        let seats = Box::try_blank(limit + 1)?;
+        let seats = alloc::Global.try_blank(limit + 1)?;
         let mut fill = array::raw::Fill::new(array::raw::Block::try_new(limit, ())?);
         loop {
             fill = match fill.next() {
@@ -193,22 +199,16 @@ impl<K, P: Ord, V> Ranked<K, P, V> {
         let slot = slot.slot();
         let seat = self.seat(slot);
         let spot = seat.spot.get();
-        match rank.cmp(&seat.node().rank) {
-            cmp::Ordering::Less => {
-                let at = unsafe { heap::raw::Source::rise(self, spot, &rank) };
-                self.put(at, slot);
-            }
-            cmp::Ordering::Equal => {}
-            cmp::Ordering::Greater => {
-                let at = unsafe { heap::raw::Source::sink(self, spot, &rank) };
-                self.put(at, slot);
-            }
+        let order = rank.cmp(&seat.node().rank);
+        let at = unsafe { heap::raw::Source::repair(self, spot, (&rank, slot), order) };
+        if at != spot {
+            self.put(at, slot);
         }
         self.seat_mut(slot).node_mut().rank = rank;
     }
 
     fn swap(&mut self, root: NonZero<u32>, record: Node<K, P, V>) -> Node<K, P, V> {
-        let at = unsafe { heap::raw::Source::sink(self, 0, &record.rank) };
+        let at = unsafe { sink::<Self, Plan>(self, 0, (&record.rank, root)) };
         self.put(at, root);
         mem::replace(self.seat_mut(root).node_mut(), record)
     }
@@ -226,14 +226,14 @@ impl<K, P: Ord, V> Ranked<K, P, V> {
         record
     }
 
-    fn rank(&self, slot: NonZero<u32>) -> &P {
-        &self.seat(slot).node().rank
+    fn rank(&self, slot: NonZero<u32>) -> (&P, NonZero<u32>) {
+        (&self.seat(slot).node().rank, slot)
     }
 }
 
 impl<K, P: Ord, V> heap::raw::Source for Ranked<K, P, V> {
     type Rank<'a>
-        = &'a P
+        = (&'a P, NonZero<u32>)
     where
         Self: 'a;
 
@@ -241,7 +241,7 @@ impl<K, P: Ord, V> heap::raw::Source for Ranked<K, P, V> {
         self.len
     }
 
-    unsafe fn rank(&self, spot: u32) -> &P {
+    unsafe fn rank(&self, spot: u32) -> Self::Rank<'_> {
         self.rank(self.rung(spot).get())
     }
 
@@ -264,12 +264,13 @@ impl<K, P: Ord, V> Pool for Ranked<K, P, V> {
         self.heap.len()
     }
 
-    fn fill(&mut self, room: Room<Self>, record: Self::Record) {
-        let spot = self.len;
-        self.len = spot + 1;
-        let at = unsafe { heap::raw::Source::rise(self, spot, &record.rank) };
-        self.put(at, room.slot());
-        self.seat_mut(room.slot()).node.write(record);
+    fn fill(room: Room<'_, Self>, record: Self::Record) {
+        let (owner, slot) = room.into_parts();
+        let spot = owner.len;
+        owner.len = spot + 1;
+        let at = unsafe { heap::raw::Source::rise(owner, spot, (&record.rank, slot)) };
+        owner.put(at, slot);
+        owner.seat_mut(slot).node.write(record);
     }
 
     fn live(&self, slot: Live<Self>) -> &Self::Record {
@@ -332,7 +333,7 @@ impl<K, P: Ord, V, S: Store<Option<Link>>> Minimum<'_, K, P, V, S> {
         let root = self.held.slot();
         self.held.owner.cut(Listed::new(root));
         let old = self.held.owner.pool.swap(root, record);
-        Loose::of(self.held.owner, root).bind();
+        Occupied::bind(self.held.owner, Live::new(root));
         old
     }
 }

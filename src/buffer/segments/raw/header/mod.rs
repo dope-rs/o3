@@ -14,20 +14,22 @@ use crate::{
         arena::linked::{self, fifo::ends},
         capacity,
     },
-    mem::{self, rc, slot},
+    mem::{self, credit, rc},
 };
-use std::{alloc::Layout, mem::MaybeUninit, num::NonZero, ptr};
+use std::{alloc::Layout, num::NonZero, ptr};
 
 mod totals;
-pub(super) use totals::{Descriptor, Logical, Measure, Total, Totals};
+pub(in crate::buffer::segments::raw) use totals::{
+    Descriptor, Logical, Measure, Suffix, Total, Totals,
+};
 
 pub(in crate::buffer::segments) enum Space {
-    Nodes(capacity::Shortage),
-    Descriptors(capacity::Shortage),
+    Nodes(credit::Error),
+    Descriptors(credit::Error),
 }
 
 impl Space {
-    pub(super) fn reserve<T, L>(
+    pub(in crate::buffer::segments::raw) fn reserve<T, L>(
         self,
         current: u32,
         count: NonZero<u32>,
@@ -52,8 +54,8 @@ impl Space {
 pub struct Header<T, L = ()> {
     block: Layout,
     refs: mem::raw::Count,
-    pub(super) nodes: linked::raw::Store<T>,
-    pub(super) rows: linked::raw::Store<super::Descriptor<L>>,
+    pub(in crate::buffer::segments::raw) nodes: linked::raw::Store<T>,
+    pub(in crate::buffer::segments::raw) rows: linked::raw::Store<super::Descriptor<L>>,
 }
 
 // SAFETY: every published edge belongs to this header's one reference domain.
@@ -73,13 +75,17 @@ unsafe impl<T, L> mem::raw::Target for Header<T, L> {
                 header.nodes.drop_values();
             }
             header.rows.drop_values();
-            alloc::raw::LayoutExt::deallocate(header.block, pointer);
+            alloc::raw::Layout::deallocate(header.block, pointer);
         }
     }
 }
 
 impl<T, L> Header<T, L> {
-    pub(super) fn admit(&self, nodes: capacity::Count, new_row: bool) -> Result<(), Space> {
+    pub(in crate::buffer::segments::raw) fn admit(
+        &self,
+        nodes: capacity::Count,
+        new_row: bool,
+    ) -> Result<(), Space> {
         self.nodes.check(nodes).map_err(Space::Nodes)?;
         if new_row {
             self.rows
@@ -112,10 +118,15 @@ impl<T, L> Header<T, L> {
 
     pub fn try_hold(&self) -> Result<mem::raw::Owner<Self>, rc::Error> {
         unsafe { mem::raw::Edge::try_retain(self) }?;
-        Ok(unsafe { mem::raw::Owner::from_raw(ptr::NonNull::from(self)) })
+        let root = self
+            .nodes
+            .pointer()
+            .cast::<Self>()
+            .with_addr(ptr::NonNull::from(self).addr());
+        Ok(unsafe { mem::raw::Owner::from_raw(root) })
     }
 
-    pub(super) fn try_reserve(
+    pub(in crate::buffer::segments::raw) fn try_reserve(
         current: u32,
         required: NonZero<u32>,
     ) -> Result<mem::raw::Owner<Self>, alloc::Error> {
@@ -146,8 +157,8 @@ impl<T, L> Header<T, L> {
             Header {
                 block: layout,
                 refs: mem::raw::Count::one(),
-                nodes: block.nodes.bind(fields.prior().tail()),
-                rows: block.rows.bind(fields.tail()),
+                nodes: linked::raw::Store::bind(block.nodes, fields.prior().tail()),
+                rows: linked::raw::Store::bind(block.rows, fields.tail()),
             }
         };
         // SAFETY: the uniquely owned header prefix is aligned and uninitialized.
@@ -156,32 +167,68 @@ impl<T, L> Header<T, L> {
     }
 }
 
+pub(super) trait Published {
+    const ROW: bool;
+}
+
+impl Published for super::Run<'_> {
+    const ROW: bool = false;
+}
+
+impl<L> Published for Descriptor<L> {
+    const ROW: bool = true;
+}
+
+struct Ready<'a, 'd, T>(
+    mem::raw::Owner<super::Plain<'d>>,
+    linked::raw::Live<T, &'a linked::raw::Store<T>>,
+);
+
+impl<'d, T: Published> Ready<'_, 'd, T> {
+    fn finish(self) -> super::Retained<'d> {
+        super::Retained::held(self.0, unsafe { super::Live::slot(self.1) })
+    }
+}
+
+pub(in crate::buffer::segments::raw) enum Row<'a, L> {
+    Held(linked::raw::Live<super::Descriptor<L>, &'a linked::raw::Store<super::Descriptor<L>>>),
+    Vacant(linked::raw::Vacant<super::Descriptor<L>, &'a linked::raw::Store<super::Descriptor<L>>>),
+}
+
+impl<'a, L> Row<'a, L> {
+    pub(in crate::buffer::segments::raw) unsafe fn publish(
+        self,
+        value: super::Descriptor<L>,
+    ) -> linked::raw::Live<super::Descriptor<L>, &'a linked::raw::Store<super::Descriptor<L>>> {
+        match self {
+            Self::Held(mut row) => {
+                *row.get_mut() = value;
+                row
+            }
+            Self::Vacant(row) => row.insert(value),
+        }
+    }
+}
+
 impl<'d> Header<super::Run<'d>> {
     pub fn try_retain<S: hold::raw::Retain<'d> + ?Sized, E>(
         &self,
         view: buffer::View<'_, S>,
         budget: resident::Budget<'d, S::Payer>,
-        choice: bool,
+        policy: hold::Policy,
     ) -> Result<super::Retained<'d>, E>
     where
         E: From<segments::Error> + From<hold::Error>,
     {
-        if view.is_empty() {
+        let Ok(view) = storage::NonEmpty::try_new(view) else {
             return Ok(super::Retained::new());
-        }
-        let node = linked::raw::Vacant::try_new(&self.nodes)
-            .ok_or(segments::Error::SegmentCapacity(capacity::Shortage::ONE))?;
-        let edge = self.try_hold().map_err(segments::Error::Retain)?;
-        let mut owner = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
-        let out = slot::Vacant::new(&mut owner);
-        let owner = if choice {
-            S::try_retain(view, budget, out)?
-        } else {
-            S::try_copy(view, budget, out)?
         };
-        let owner = unsafe { storage::raw::present(owner.into_inner()) };
-        let index = unsafe { node.insert(owner).into_index() };
-        Ok(super::Retained::held(edge, super::Live::single(index)))
+        let choice = policy.can_share(view.len(), view.as_inner().source());
+        let node = linked::raw::Vacant::try_new(&self.nodes)
+            .ok_or(segments::Error::SegmentCap(credit::Error::ONE))?;
+        let edge = self.try_hold().map_err(segments::Error::Retain)?;
+        let owner = view.try_hold(budget, choice)?;
+        Ok(Ready(edge, node.insert(owner)).finish())
     }
 
     pub fn try_bound<C>(
@@ -191,21 +238,19 @@ impl<'d> Header<super::Run<'d>> {
         policy: hold::Policy,
     ) -> Result<super::Retained<'d>, queue::RetainError>
     where
-        C: buffer::raw::Segment + Into<storage::Shared<resident::State<'d>>>,
+        C: buffer::raw::Retained + Into<storage::Shared<resident::State<'d>>>,
     {
-        let Some(len) = NonZero::new(source.len()) else {
+        let mut parts = source.fragments();
+        let Some((mut view, count, len)) = parts.front() else {
             return Ok(super::Retained::new());
         };
-        let mut parts = source.fragments();
-        // SAFETY: this cursor covers exactly the admitted nonempty source slice.
-        let (mut view, count) = unsafe { queue::raw::first_and_count(&mut parts, len) };
         let mut reserve =
             linked::raw::Reserve::try_new(&self.nodes, capacity::Count::new(count.get()))
-                .map_err(segments::Error::SegmentCapacity)?;
+                .map_err(segments::Error::SegmentCap)?;
         let row = if count.get() > 1 {
             Some(
                 linked::raw::Vacant::try_new(&self.rows)
-                    .ok_or(segments::Error::ChainCapacity(capacity::Shortage::ONE))?,
+                    .ok_or(segments::Error::ChainCap(credit::Error::ONE))?,
             )
         } else {
             None
@@ -236,24 +281,21 @@ impl<'d> Header<super::Run<'d>> {
                 Ok(owner) => owner,
                 Err(error) => {
                     drop(reserve);
-                    drop(unsafe { linked::raw::Drain::new(&self.nodes, links.head_raw()) });
+                    drop(super::Detached(&self.nodes, links.head_raw()).drain());
                     return Err(error);
                 }
             };
-            let owner = owner.into_storage().into();
-            // SAFETY: sealed Segment's Shared conversions preserve these nonempty bytes.
-            let owner = unsafe { storage::raw::present(owner) };
-            let index = unsafe {
-                linked::raw::Reserve::claim(depot::raw::Proof::new(&mut reserve), owner)
-                    .into_index()
+            let owner = owner.into_run();
+            let node = unsafe {
+                linked::raw::Reserve::claim(depot::raw::Proof::available(&mut reserve), owner)
             };
-            unsafe { links.append_end(&self.nodes, index) };
-            let Some(next) = queue::raw::next_view(&mut parts) else {
+            unsafe { linked::raw::Live::append_ends(depot::raw::Proof::append(node, &mut links)) };
+            let Some(next) = parts.next_view() else {
                 break;
             };
             view = next;
         }
-        let selected = match row {
+        Ok(match row {
             Some(row) => {
                 let totals = super::Totals {
                     logical: (),
@@ -261,13 +303,10 @@ impl<'d> Header<super::Run<'d>> {
                     len,
                     resident,
                 };
-                super::Live::multi(unsafe {
-                    row.insert(super::Descriptor { links, totals }).into_index()
-                })
+                Ready(edge, row.insert(super::Descriptor { links, totals })).finish()
             }
-            None => super::Live::single(links.head_raw()),
-        };
-        Ok(super::Retained::held(edge, selected))
+            None => super::Retained::held(edge, unsafe { super::Live::sole(links) }),
+        })
     }
 }
 
@@ -278,15 +317,15 @@ type Fields<T, L> = alloc::raw::Tail<
 
 struct Allocation<T, L> {
     bundle: alloc::raw::Bundle<Fields<T, L>>,
-    pub(super) nodes: linked::raw::Capacity<T>,
-    pub(super) rows: linked::raw::Capacity<super::Descriptor<L>>,
+    pub(in crate::buffer::segments::raw) nodes: linked::raw::Capacity<T>,
+    pub(in crate::buffer::segments::raw) rows: linked::raw::Capacity<super::Descriptor<L>>,
 }
 
 impl<T, L> Allocation<T, L> {
     fn try_new(plan: segments::Plan) -> Result<Self, alloc::Overflow> {
         let nodes = linked::raw::Capacity::new(plan.segments)?;
         let rows = linked::raw::Capacity::new(plan.chains)?;
-        let bundle = alloc::raw::Bundle::try_root::<Header<T, L>>(1)?
+        let bundle = alloc::raw::Bundle::root::<Header<T, L>>()
             .try_tail::<linked::raw::Node<T>>(nodes.len())?
             .try_tail::<linked::raw::Node<super::Descriptor<L>>>(rows.len())?;
         Ok(Self {
@@ -294,27 +333,5 @@ impl<T, L> Allocation<T, L> {
             nodes,
             rows,
         })
-    }
-}
-
-impl<T, L> Header<T, L> {
-    /// # Safety
-    /// The links own at least two live nodes in this root. The descriptor
-    /// slot is either the retained row or an admitted vacancy.
-    pub(super) unsafe fn publish(
-        &self,
-        links: ends::Exclusive<linked::raw::Index>,
-        totals: super::Totals<L>,
-        row: Option<linked::raw::Index>,
-    ) -> super::Live {
-        let value = super::Descriptor { links, totals };
-        let index = match row {
-            Some(index) => {
-                unsafe { *self.rows.value_ptr(index) = value };
-                index
-            }
-            None => unsafe { linked::raw::Vacant::insert_one(&self.rows, value).into_index() },
-        };
-        super::Live::multi(index)
     }
 }

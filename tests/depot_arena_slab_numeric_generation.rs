@@ -5,12 +5,14 @@ use o3::{
     base::num,
     depot::{
         arena::slab::{
+            Vacancy,
             external::{Exclusive, errors::Lookup},
             key::Generation,
         },
         capacity::Count,
     },
 };
+use std::fmt::Debug;
 
 #[test]
 fn wraps_physical_epoch() {
@@ -36,74 +38,42 @@ fn wraps_physical_epoch() {
     let value = slab.try_entry(key).expect("last identity").remove();
     assert_eq!(value, 3);
     assert!(slab.is_empty());
-    assert!(matches!(
-        slab.vacancy(),
-        Err(o3::depot::arena::slab::Vacancy::IdentityExhausted)
-    ));
+    assert!(matches!(slab.vacancy(), Err(Vacancy::NoIdentity)));
 }
 
 #[test]
 fn exhausts_numeric_keys() {
-    let mut slab = Exclusive::<u32, num::Generation<1>>::try_new(Count::new(1))
-        .expect("one slot must allocate");
-    let first = slab
-        .try_grant()
-        .expect("zero is a valid initial identity")
-        .reserve();
-    let old = first.key();
-    assert_eq!(old.generation().get(), 0);
-    first.commit(10);
-    assert_eq!(slab.occupied(old).map(|entry| entry.remove()), Some(10));
+    fn exhaust<G: num::Step + Debug>(cancel: bool) -> [G; 2] {
+        let mut slots = Exclusive::<u32, G>::try_new(Count::new(1)).expect("one slot");
+        let first = slots.try_grant().expect("first identity").reserve();
+        let old = first.key();
+        if cancel {
+            drop(first);
+        } else {
+            first.stage(10).publish();
+            assert_eq!(slots.try_occupied(old).expect("first").remove(), 10);
+        }
+        let last = slots.try_grant().expect("last identity").reserve();
+        let current = last.key();
+        assert_eq!(old.index(), current.index());
+        last.stage(20).publish();
+        assert_eq!(slots.get(old), None);
+        assert_eq!(slots.get(current), Some(&20));
+        assert_eq!(slots.try_occupied(current).expect("last").remove(), 20);
+        for _ in 0..2 {
+            assert!(matches!(slots.try_grant(), Err(Vacancy::NoIdentity)));
+        }
+        [old.generation(), current.generation()]
+    }
 
-    let last = slab
-        .try_grant()
-        .expect("the final identity must remain available")
-        .reserve();
-    let current = last.key();
-    assert_eq!(current.generation().get(), 1);
-    assert_eq!(old.index(), current.index());
-    last.commit(20);
-    assert_eq!(slab.get(old), None);
-    assert_eq!(slab.get(current), Some(&20));
-    assert_eq!(slab.occupied(current).map(|entry| entry.remove()), Some(20));
-    assert!(matches!(
-        slab.try_grant(),
-        Err(o3::depot::arena::slab::Vacancy::IdentityExhausted)
-    ));
-}
-
-#[test]
-fn narrow_epoch_exhausts() {
-    let mut slab =
-        Exclusive::<u32, num::Epoch<2>>::try_new(Count::new(1)).expect("one physical slot");
-    let aborted = {
-        let vacant = slab.try_grant().expect("initial grant").reserve();
-        vacant.key()
-    };
-    assert_eq!(aborted.generation().get().get(), 1);
-    let current = {
-        let vacant = slab.try_grant().expect("continued grant").reserve();
-        let key = vacant.key();
-        vacant.commit(7);
-        key
-    };
-    assert_eq!(aborted.index(), current.index());
-    assert_eq!(current.generation().get().get(), 2);
-    assert_eq!(
-        Some(current.generation()),
-        aborted.generation().checked_add(1)
-    );
-    assert_eq!(slab.get(aborted), None);
-    assert_eq!(slab.get(current), Some(&7));
-    assert_eq!(slab.occupied(current).map(|entry| entry.remove()), Some(7));
-    assert!(matches!(
-        slab.try_grant(),
-        Err(o3::depot::arena::slab::Vacancy::IdentityExhausted)
-    ));
-    assert!(matches!(
-        slab.try_grant(),
-        Err(o3::depot::arena::slab::Vacancy::IdentityExhausted)
-    ));
+    let [zero, one] = exhaust::<num::Generation<1>>(false);
+    assert_eq!((zero.get(), one.get()), (0, 1));
+    for cancel in [false, true] {
+        let [first, last] = exhaust::<num::Epoch<2>>(cancel);
+        assert_eq!((first.get().get(), last.get().get()), (1, 2));
+        assert_eq!(first.checked_add(1), Some(last));
+    }
+    assert_eq!(size_of::<Option<num::Epoch<2>>>(), size_of::<u64>());
 }
 
 #[test]

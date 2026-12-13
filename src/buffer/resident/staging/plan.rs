@@ -15,10 +15,10 @@ impl Plan {
             return Err(Error::ZeroWarm);
         };
         let Some(limit) = num::NonZero::<usize>::new(limit).filter(|&limit| warm <= limit) else {
-            return Err(Error::WarmExceedsLimit { warm, limit });
+            return Err(Error::WarmTooHigh { warm, limit });
         };
         if limit.get() > u32::MAX as usize {
-            return Err(Error::LimitTooLarge { limit });
+            return Err(Error::LimitTooWide { limit });
         }
         let warm = num::NonZero::<u32>::MIN.saturating_add(warm.get() as u32 - 1);
         let limit = num::NonZero::<u32>::MIN.saturating_add(limit.get() as u32 - 1);

@@ -4,7 +4,7 @@ use crate::{
         self,
         segments::queue::{Capacity, Cursor, Drain, Error, Slice},
         storage::NonEmpty,
-        write::consume::{self, Consume},
+        write::consume::Consume,
     },
     depot::queue::ring,
     mem::Rejected,
@@ -59,11 +59,15 @@ impl<T> Fifo<T> {
 
     #[must_use]
     pub const fn cursor(&self) -> Cursor<'_, T> {
-        Cursor::new(self)
+        Cursor {
+            queue: self,
+            segment: 0,
+            start: 0,
+        }
     }
 }
 
-impl<T: buffer::raw::Segment> Fifo<T> {
+impl<T: buffer::raw::Retained> Fifo<T> {
     /// Appends without copying. Empty segments are discarded and every failed
     /// admission returns the original owner unchanged.
     pub fn try_push(&mut self, seg: T) -> Result<(), Rejected<T, Error>> {
@@ -99,14 +103,9 @@ impl<T: buffer::raw::Segment> Fifo<T> {
     }
 }
 
-impl<T: buffer::raw::Segment> Consume for Fifo<T> {
+impl<T: buffer::raw::Retained> Consume for Fifo<T> {
     fn remaining(&self) -> usize {
         self.len as usize
-    }
-
-    fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        Drain::try_new(self, amount)?.commit();
-        Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {

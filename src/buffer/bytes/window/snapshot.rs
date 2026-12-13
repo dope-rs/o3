@@ -4,7 +4,7 @@ use crate::{
     buffer,
     buffer::{
         storage,
-        write::{self, consume, consume::Consume},
+        write::{self, consume::Consume},
     },
     mem::rc,
 };
@@ -71,12 +71,6 @@ impl<const MAX_CAPACITY: usize> Consume for Snapshot<MAX_CAPACITY> {
             .map_or(0, |state| (state.len() - self.tail) as usize)
     }
 
-    fn try_consume(&mut self, amount: usize) -> Result<(), consume::Error> {
-        consume::Error::check(amount, self.remaining())?;
-        self.skip(amount);
-        Ok(())
-    }
-
     fn consume_max(&mut self, max: usize) -> usize {
         let amount = max.min(self.remaining());
         self.skip(amount);
@@ -106,10 +100,6 @@ impl<const MAX_CAPACITY: usize> buffer::View<'_, Snapshot<MAX_CAPACITY>> {
 }
 
 const _: () = assert!(size_of::<Snapshot<1>>() == 3 * size_of::<usize>());
-
-// SAFETY: Snapshot exposes its retained initialized suffix; appends and consumption
-// require its exclusive borrow and cannot mutate bytes during a source loan.
-unsafe impl<const MAX_CAPACITY: usize> buffer::raw::Source for Snapshot<MAX_CAPACITY> {}
 
 impl<const MAX: usize> write::Sink for Snapshot<MAX> {
     type Error = storage::AllocError;

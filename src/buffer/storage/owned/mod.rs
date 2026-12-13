@@ -4,12 +4,12 @@ use crate::{
 };
 use std::{num, ops};
 
-use storage::alloc;
+use storage::{alloc, sealed::share};
 
-use crate::buffer::{bytes::bounded, resident, storage, write::consume};
+use crate::buffer::{resident, storage, write::consume};
 
 pub(super) mod exact;
-pub(super) mod nonempty;
+pub(super) mod sealed;
 
 /// Construction and ownership transitions for one initialized byte allocation.
 #[derive(Debug)]
@@ -21,20 +21,7 @@ pub struct Owned<P: buffer::raw::Policy = ()> {
 
 impl Owned {
     pub fn try_with(capacity: usize) -> Result<Self, storage::AllocError> {
-        match admit(capacity).map_err(storage::AllocError::Capacity)? {
-            Some(capacity) => Self::try_nonzero(capacity),
-            None => Ok(Self::EMPTY),
-        }
-    }
-
-    pub(in crate::buffer) fn try_nonzero(
-        capacity: num::NonZero<u32>,
-    ) -> Result<Self, storage::AllocError> {
-        let heap = buffer::raw::Heap::try_new((), capacity)?;
-        Ok(Self {
-            allocation: Some(heap),
-            len: 0,
-        })
+        Self::try_admitted((), admit(capacity)?)
     }
 
     /// Reserves a total capacity while preserving the initialized bytes.
@@ -45,26 +32,22 @@ impl Owned {
     ) -> Result<(), crate::alloc::Exhausted> {
         grow(&mut self.allocation, (), target).map_err(alloc::Error::into_alloc)
     }
-}
 
-impl Owned {
     #[must_use]
     pub fn freeze(self) -> storage::Shared {
-        storage::raw::share(self)
-            .map(Into::into)
-            .unwrap_or_default()
+        share(self).map(Into::into).unwrap_or_default()
     }
 }
 
 impl<P: buffer::raw::Policy> AsRef<[u8]> for Owned<P> {
     fn as_ref(&self) -> &[u8] {
-        buffer::raw::Prefix::as_slice(self)
+        self
     }
 }
 
 impl<P: buffer::raw::Policy> AsMut<[u8]> for Owned<P> {
     fn as_mut(&mut self) -> &mut [u8] {
-        buffer::raw::Exclusive::as_mut_slice(self)
+        self
     }
 }
 
@@ -73,9 +56,24 @@ impl<P: buffer::raw::Policy> Owned<P> {
         allocation: None,
         len: 0,
     };
+
+    pub(in crate::buffer) fn try_admitted(
+        seed: P,
+        capacity: Option<num::NonZero<u32>>,
+    ) -> Result<Self, storage::AllocError<P::Failure>> {
+        Ok(Self {
+            allocation: capacity
+                .map(|size| buffer::raw::Heap::try_new(seed, size))
+                .transpose()?,
+            len: 0,
+        })
+    }
 }
 
-impl Owned<resident::Budget<'_>> {
+const _: () = assert!(size_of::<Owned<()>>() == 2 * size_of::<usize>());
+
+/// Unique bytes charged to one resident domain.
+impl<'d> Owned<resident::Budget<'d>> {
     pub fn try_compact(&mut self) -> Result<(), crate::alloc::Exhausted> {
         let Some(heap) = &mut self.allocation else {
             return Ok(());
@@ -86,18 +84,13 @@ impl Owned<resident::Budget<'_>> {
         };
         heap.try_compact(capacity)
     }
-}
 
-const _: () = assert!(size_of::<Owned<()>>() == 2 * size_of::<usize>());
-
-/// Unique bytes charged to one resident domain.
-impl<'d> Owned<resident::Budget<'d>> {
     pub fn try_copy<'p, T: From<Self>, B>(
-        source: &impl bounded::Source,
+        source: Option<buffer::raw::Slices<'_, 1>>,
         budget: resident::Budget<'d>,
         out: slot::Vacant<'p, T, B>,
     ) -> Result<slot::Occupied<'p, T, B>, alloc::Error<credit::Error>> {
-        let owner = match buffer::raw::Slices::from_source(source) {
+        let owner = match source {
             Some(source) => source.try_init(budget)?.into_owned(),
             None => Self::EMPTY,
         };
@@ -109,12 +102,9 @@ impl<'d> Owned<resident::Budget<'d>> {
         bytes: &[u8],
         out: slot::Vacant<'p, T, B>,
     ) -> Result<slot::Occupied<'p, T, B>, resident::AllocError> {
-        let owner =
-            match buffer::raw::Slices::try_new([bytes]).map_err(resident::AllocError::Capacity)? {
-                Some(source) => source.try_init(budget)?.into_owned(),
-                None => Self::EMPTY,
-            };
-        Ok(out.insert(T::from(owner)))
+        let source =
+            buffer::raw::Slices::try_new([bytes]).map_err(resident::AllocError::Capacity)?;
+        Ok(Self::try_copy(source, budget, out)?)
     }
 
     pub fn try_charge(charge: resident::Charge<'d>) -> Result<Self, storage::AllocError> {
@@ -128,14 +118,7 @@ impl<'d> Owned<resident::Budget<'d>> {
         budget: resident::Budget<'d>,
         capacity: usize,
     ) -> Result<Self, storage::AllocError<credit::Error>> {
-        let heap = admit(capacity)
-            .map_err(storage::AllocError::Capacity)?
-            .map(|capacity| buffer::raw::Heap::try_new(budget, capacity))
-            .transpose()?;
-        Ok(Self {
-            allocation: heap,
-            len: 0,
-        })
+        Self::try_admitted(budget, admit(capacity)?)
     }
 
     /// Reserves a total capacity while preserving the initialized bytes.
@@ -145,7 +128,7 @@ impl<'d> Owned<resident::Budget<'d>> {
         seed: resident::Budget<'d>,
         target: usize,
     ) -> Result<(), storage::AllocError<credit::Error>> {
-        if let Some(target) = admit(target).map_err(storage::AllocError::Capacity)? {
+        if let Some(target) = admit(target)? {
             grow(&mut self.allocation, seed, target)?;
         }
         Ok(())
@@ -196,8 +179,8 @@ impl<P: buffer::raw::Policy> Owned<P> {
     }
 }
 
-fn admit(capacity: usize) -> Result<Option<num::NonZero<u32>>, consume::Error> {
-    consume::Error::check(capacity, u32::MAX as usize)?;
+fn admit<E>(capacity: usize) -> Result<Option<num::NonZero<u32>>, storage::AllocError<E>> {
+    consume::Error::check(capacity, u32::MAX as usize).map_err(storage::AllocError::Capacity)?;
     Ok(num::NonZero::new(capacity as u32))
 }
 

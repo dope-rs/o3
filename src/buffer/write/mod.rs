@@ -1,15 +1,71 @@
-use std::{num::NonZero, slice::from_ref};
+use std::{borrow::BorrowMut, num::NonZero, slice::from_ref};
 
-pub use append::Append;
 pub use reserved::Reserved;
-pub use staged::Staged;
+pub use sealed::{
+    block::{Block, Grant, Pair, Parts},
+    digits::Digits,
+    output::{Output, Retained},
+    vectors::{Append, Staged, Suffix},
+};
 
-use crate::buffer;
+use crate::{alloc, buffer};
+
+pub struct Split<'writer, 'target, L = usize, N = usize> {
+    head: raw::Stage<'writer, 'target, L, N>,
+    capacity: usize,
+    written: usize,
+}
+
+impl<L: BorrowMut<N>, N: buffer::raw::Length> Split<'_, '_, L, N> {
+    pub fn head(&mut self) -> raw::Slice<'_, &mut usize> {
+        self.head.body()
+    }
+
+    pub fn body(&mut self) -> raw::Slice<'_, &mut usize> {
+        raw::body(self)
+    }
+
+    pub fn try_commit(self) -> Result<(), consume::Error> {
+        raw::try_commit(self)
+    }
+}
+
+pub struct Blocks<'i, 'o, const N: usize> {
+    input: &'i [u8],
+    out: Staged<'o, usize>,
+}
+
+impl<'i, 'o, const N: usize> Blocks<'i, 'o, N> {
+    pub fn try_new(input: &'i [u8], out: &'o mut Vec<u8>) -> Result<Self, alloc::Error> {
+        let out = Staged::try_reserve(out, input.len().saturating_mul(N))?;
+        Ok(Self { input, out })
+    }
+
+    pub fn take(&mut self) -> Option<(u8, Block<'_, 'o, N>)> {
+        let (&byte, rest) = self.input.split_first()?;
+        self.input = rest;
+        Some((byte, Block(&mut self.out)))
+    }
+
+    pub fn into_staged(self) -> Staged<'o, usize> {
+        self.out
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fill {
     Partial,
     Full,
+}
+
+pub(in crate::buffer) trait Destination {
+    fn writer(&mut self) -> &mut impl raw::Writer;
+}
+
+impl<W: raw::Writer> Destination for W {
+    fn writer(&mut self) -> &mut impl raw::Writer {
+        self
+    }
 }
 
 /// A destination whose individual writes append completely or not at all.
@@ -30,15 +86,6 @@ pub trait Sink {
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error>;
 
-    fn write_framed<const P: usize, const S: usize>(
-        &mut self,
-        prefix: &[u8; P],
-        body: &[u8],
-        suffix: &[u8; S],
-    ) -> Result<(), Self::Error> {
-        self.write_slices([prefix, body, suffix])
-    }
-
     /// Copies exactly `source` into an empty owner, returning that owner on either outcome.
     /// Rejects its existing prefix before writing, or propagates the exact write failure.
     fn try_copy(mut self, source: &[u8]) -> Result<Self, (Self, CopyError<Self::Error>)>
@@ -55,18 +102,10 @@ pub trait Sink {
     }
 }
 
-pub trait Init: Sink {
+pub trait Init<R = ()>: Sink {
     /// Initializes one complete source after capacity admission. A shortfall
     /// leaves the destination unchanged and does not call the initializer.
-    fn try_init<I: buffer::raw::Initializer>(&mut self, source: I) -> Result<(), Self::Error>;
-
-    /// Fixed-capacity writers admit the whole bound before initializing the prefix.
-    fn bounded<B: raw::Bounded>(&mut self, source: B) -> Result<(), Self::Error>
-    where
-        Self: Sized,
-    {
-        source.write(self)
-    }
+    fn try_init<I: buffer::raw::Initializer<R>>(&mut self, source: I) -> Result<(), Self::Error>;
 }
 
 /// Failure to copy an exact source into an empty destination.
@@ -76,13 +115,12 @@ pub enum CopyError<E> {
     Write(E),
 }
 
-mod append;
 pub mod consume;
 pub mod edit;
+pub mod measured;
 pub mod raw;
 mod reserved;
-pub mod spans;
-mod staged;
+mod sealed;
 
 /// Publishes one initialized writer into its original target.
 pub trait Commit: Sized {

@@ -39,7 +39,7 @@ unsafe impl array::raw::BitIndex<4> for Index {
         self.0
     }
 
-    unsafe fn from_index(index: usize) -> Self {
-        Self(index)
+    fn from_index(index: &array::Vacancy<4>) -> Self {
+        Self(index.index())
     }
 }

@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+#[derive(Eq, PartialEq)]
 pub struct Tied<'a, P, T>(pub &'a P, pub T);
 
 impl<P, T: Copy> Clone for Tied<'_, P, T> {
@@ -9,14 +10,6 @@ impl<P, T: Copy> Clone for Tied<'_, P, T> {
 }
 
 impl<P, T: Copy> Copy for Tied<'_, P, T> {}
-
-impl<P: Ord, T: Ord> PartialEq for Tied<'_, P, T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.1 == other.1
-    }
-}
-
-impl<P: Ord, T: Ord> Eq for Tied<'_, P, T> {}
 
 impl<P: Ord, T: Ord> PartialOrd for Tied<'_, P, T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {

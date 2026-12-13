@@ -1,41 +1,24 @@
 //! Region-owned FIFO lanes with fair unit admission embedded in their sidecars.
 
-use std::{cell, mem, num};
+use std::{cell, marker, num::NonZero};
 
-pub use lanes::Lanes;
+use crate::{
+    alloc,
+    base::cell::region,
+    depot::{self, capacity, queue::pool},
+};
 
-use crate::depot::capacity;
-
-mod lanes;
+pub mod credit;
 pub mod raw;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Plan {
-    slots: capacity::Count,
-    lanes: num::NonZero<u32>,
-}
+type Gate<'d, const ID: u8 = 0> = region::Token<region::Identity<'d, ID>>;
+type Slot<S> = cell::UnsafeCell<depot::raw::QueueSlot<State<S>>>;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Error {
     ZeroLanes { capacity: usize },
-    CapacityBelowLanes { capacity: usize, lanes: usize },
+    TooFewSlots { capacity: usize, lanes: usize },
     Capacity(capacity::Error),
-}
-
-const _: [(); mem::size_of::<Plan>()] = [(); 2 * mem::size_of::<u32>()];
-
-impl Plan {
-    pub fn new(capacity: usize, lanes: usize) -> Result<Self, Error> {
-        if capacity < lanes {
-            return Err(Error::CapacityBelowLanes { capacity, lanes });
-        }
-        let lanes = num::NonZero::new(lanes).ok_or(Error::ZeroLanes { capacity })?;
-        let slots = capacity::Count::try_from(capacity).map_err(Error::Capacity)?;
-        Ok(Self {
-            slots,
-            lanes: capacity::Count::try_nonzero(lanes).map_err(Error::Capacity)?,
-        })
-    }
 }
 
 pub struct State<S> {
@@ -44,8 +27,48 @@ pub struct State<S> {
     index: capacity::Count,
 }
 
+impl<S: Default> pool::Init<NonZero<u32>> for Slot<S> {
+    fn init(index: capacity::Count) -> Self {
+        Self::new(depot::raw::QueueSlot::new(State {
+            index,
+            value: S::default(),
+            held: cell::Cell::new(capacity::Count::EMPTY),
+        }))
+    }
+}
+
 impl<S> State<S> {
     pub const fn value(&self) -> &S {
         &self.value
     }
 }
+
+pub struct Lanes<'d, T, S = ()> {
+    inner: depot::raw::QueueBlock<T, Slot<S>, NonZero<u32>>,
+    domain: marker::PhantomData<*mut &'d Gate<'d>>,
+}
+
+impl<'d, T, S> Lanes<'d, T, S> {
+    pub fn try_new(plan: pool::Plan<NonZero<u32>>, _: &Gate<'d>) -> Result<Self, alloc::Error>
+    where
+        S: Default,
+    {
+        Ok(Self {
+            inner: plan.try_block()?,
+            domain: marker::PhantomData,
+        })
+    }
+
+    /// The admitted nonzero extent of this owner's immutable lane domain.
+    pub const fn capacity(&self) -> NonZero<u32> {
+        self.inner.count()
+    }
+
+    pub fn bind(&self, lane: usize) -> Option<raw::Binding<'_, 'd, T, S>> {
+        let slot = self.inner.slots().get(lane)?;
+        Some(raw::Binding { owner: self, slot })
+    }
+}
+
+const _: () =
+    assert!(std::mem::size_of::<Lanes<'static, u64>>() == 5 * std::mem::size_of::<usize>());

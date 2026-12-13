@@ -2,34 +2,52 @@
 
 use std::{borrow, marker, num::NonZero, time};
 
-/// Exact duration arithmetic retaining normalized seconds and nanoseconds.
-pub trait DurationExt: Sized {
-    /// Computes floor(((N - 1) * self + sample) / N), for N = 2, 4 or 8.
-    fn average<const N: u64>(self, sample: Self) -> Self;
-}
+use crate::base::Zero;
 
-enum Amount<const N: u64> {}
+pub enum Amount<const N: u64> {}
 
 impl<const N: u64> Amount<N> {
     const POSITIVE: NonZero<u64> = {
         assert!(N != 0);
         NonZero::<u64>::MIN.saturating_add(N - 1)
     };
-    const AVERAGE: NonZero<u64> = {
-        assert!(matches!(N, 2 | 4 | 8));
-        NonZero::<u64>::MIN.saturating_add(N - 1)
-    };
+
+    pub fn average(current: time::Duration, sample: time::Duration) -> time::Duration {
+        const { assert!(matches!(N, 2 | 4 | 8)) };
+        let count = Self::POSITIVE;
+        let weight = count.get() - 1;
+        let secs = weight * (current.as_secs() / count) + sample.as_secs() / count;
+        let nanos = (weight * (current.as_secs() % count) + sample.as_secs() % count)
+            * (1_000_000_000 / count)
+            + (weight * u64::from(current.subsec_nanos()) + u64::from(sample.subsec_nanos()))
+                / count;
+        time::Duration::new(secs + nanos / 1_000_000_000, (nanos % 1_000_000_000) as u32)
+    }
 }
 
-impl DurationExt for time::Duration {
-    fn average<const N: u64>(self, sample: Self) -> Self {
-        let count = Amount::<N>::AVERAGE;
-        let weight = count.get() - 1;
-        let secs = weight * (self.as_secs() / count) + sample.as_secs() / count;
-        let nanos = (weight * (self.as_secs() % count) + sample.as_secs() % count)
-            * (1_000_000_000 / count)
-            + (weight * u64::from(self.subsec_nanos()) + u64::from(sample.subsec_nanos())) / count;
-        Self::new(secs + nanos / 1_000_000_000, (nanos % 1_000_000_000) as u32)
+pub(crate) fn saturating_add(now: time::Instant, span: time::Duration) -> time::Instant {
+    match now.checked_add(span) {
+        Some(due) => due,
+        None => furthest(now, span),
+    }
+}
+
+#[cold]
+fn furthest(now: time::Instant, mut upper: time::Duration) -> time::Instant {
+    let mut lower = time::Duration::ZERO;
+    let mut at = now;
+    loop {
+        let middle = Amount::<2>::average(lower, upper);
+        if middle == lower {
+            return at;
+        }
+        match now.checked_add(middle) {
+            Some(due) => {
+                lower = middle;
+                at = due;
+            }
+            None => upper = middle,
+        }
     }
 }
 
@@ -38,9 +56,6 @@ impl DurationExt for time::Duration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct Positive(time::Duration);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Zero;
 
 impl Positive {
     pub const fn from_secs<const N: u64>() -> Self {
@@ -88,13 +103,7 @@ pub struct Offset {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Add {
-    Scale(Offset),
-    Range(Offset),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sub {
+pub enum Shift {
     Scale(Offset),
     Range(Offset),
 }
@@ -112,21 +121,21 @@ impl<U> Unix<U> {
 }
 
 impl Unix<Nanos> {
-    pub fn try_add(self, duration: time::Duration) -> Result<Self, Add> {
+    fn scale(self, duration: time::Duration) -> Result<(u64, Offset), Shift> {
         let offset = Offset { at: self, duration };
-        let Ok(ticks) = u64::try_from(duration.as_nanos()) else {
-            return Err(Add::Scale(offset));
-        };
-        let at = self.0.checked_add(ticks).ok_or(Add::Range(offset))?;
+        let ticks = u64::try_from(duration.as_nanos()).map_err(|_range| Shift::Scale(offset))?;
+        Ok((ticks, offset))
+    }
+
+    pub fn try_add(self, duration: time::Duration) -> Result<Self, Shift> {
+        let (ticks, offset) = self.scale(duration)?;
+        let at = self.0.checked_add(ticks).ok_or(Shift::Range(offset))?;
         Ok(Self::new(at))
     }
 
-    pub fn try_sub(self, duration: time::Duration) -> Result<Self, Sub> {
-        let offset = Offset { at: self, duration };
-        let Ok(ticks) = u64::try_from(duration.as_nanos()) else {
-            return Err(Sub::Scale(offset));
-        };
-        let at = self.0.checked_sub(ticks).ok_or(Sub::Range(offset))?;
+    pub fn try_sub(self, duration: time::Duration) -> Result<Self, Shift> {
+        let (ticks, offset) = self.scale(duration)?;
+        let at = self.0.checked_sub(ticks).ok_or(Shift::Range(offset))?;
         Ok(Self::new(at))
     }
 
@@ -147,13 +156,10 @@ const _: () = {
 };
 const _: () = {
     assert!(
-        std::mem::size_of::<Add>() <= std::mem::size_of::<(Unix<Nanos>, time::Duration, u64)>()
+        std::mem::size_of::<Shift>() <= std::mem::size_of::<(Unix<Nanos>, time::Duration, u64)>()
     );
     assert!(
-        std::mem::align_of::<Add>() <= std::mem::align_of::<(Unix<Nanos>, time::Duration, u64)>()
+        std::mem::align_of::<Shift>() <= std::mem::align_of::<(Unix<Nanos>, time::Duration, u64)>()
     );
-    assert!(!std::mem::needs_drop::<Add>());
-    assert!(std::mem::size_of::<Sub>() == std::mem::size_of::<Add>());
-    assert!(std::mem::align_of::<Sub>() == std::mem::align_of::<Add>());
-    assert!(!std::mem::needs_drop::<Sub>());
+    assert!(!std::mem::needs_drop::<Shift>());
 };

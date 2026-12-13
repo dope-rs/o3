@@ -1,18 +1,20 @@
-use std::{cell, marker, ops, slice};
+use std::{cell, marker, num::NonZero, ops, slice};
 
 pub(super) mod entry;
+pub(super) mod records;
 
 use crate::{
     alloc::{self, array},
     depot::index::{self, bitmap, set},
 };
 
-pub(in crate::depot::index::set) struct Extent<Tag, Raw, const N: usize> {
-    shape: bitmap::Shape,
-    domain: marker::PhantomData<index::Domain<Tag, Raw>>,
+#[derive(Clone, Copy)]
+pub(in crate::depot::index) struct Planes<S, D, const N: usize> {
+    source: S,
+    domain: marker::PhantomData<D>,
 }
 
-impl<Tag, Raw, const N: usize> Extent<Tag, Raw, N> {
+impl<Tag, Raw, const N: usize> Planes<bitmap::Shape, index::Domain<Tag, Raw>, N> {
     pub(in crate::depot::index::set) fn try_new(
         domain: index::Domain<Tag, Raw>,
     ) -> Result<Self, alloc::Overflow> {
@@ -22,28 +24,20 @@ impl<Tag, Raw, const N: usize> Extent<Tag, Raw, N> {
             return Err(alloc::Overflow);
         }
         Ok(Self {
-            shape,
+            source: shape,
             domain: marker::PhantomData,
         })
     }
 
     pub(in crate::depot::index::set) const fn shape(&self) -> bitmap::Shape {
-        self.shape
+        self.source
     }
 }
-
-impl<Tag, Raw, const N: usize> Clone for Extent<Tag, Raw, N> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Tag, Raw, const N: usize> Copy for Extent<Tag, Raw, N> {}
 
 // SAFETY: try_new validates the exact immutable packed cell count.
-unsafe impl<Tag, Raw, const N: usize> alloc::raw::Extent for Extent<Tag, Raw, N> {
+unsafe impl<D: Copy, const N: usize> alloc::raw::Extent for Planes<bitmap::Shape, D, N> {
     fn len(&self) -> usize {
-        let shape = self.shape;
+        let shape = self.source;
         if shape.bits() == 0 {
             0
         } else {
@@ -52,7 +46,7 @@ unsafe impl<Tag, Raw, const N: usize> alloc::raw::Extent for Extent<Tag, Raw, N>
     }
 }
 
-impl<Tag, Raw, const N: usize> Extent<Tag, Raw, N> {
+impl<Tag, Raw, const N: usize> Planes<bitmap::Shape, index::Domain<Tag, Raw>, N> {
     pub(in crate::depot::index::set) fn try_allocate(
         self,
         fill: [bitmap::Fill; N],
@@ -79,44 +73,25 @@ impl<Tag, Raw, const N: usize> Extent<Tag, Raw, N> {
 }
 
 /// Retains one nonempty packed set, including its cursor header and all planes.
-pub(in crate::depot::index::set) struct NonEmpty<'a, Tag, Raw, const N: usize, M> {
+struct NonEmpty<'a, Tag, Raw, const N: usize, M> {
     state: &'a set::State<Tag, Raw, N, M>,
 }
 
 impl<'a, Tag, Raw, const N: usize, M> NonEmpty<'a, Tag, Raw, N, M> {
-    pub(in crate::depot::index::set) fn new(state: &'a set::State<Tag, Raw, N, M>) -> Option<Self> {
-        if state.block.extent().shape().bits() == 0 {
-            return None;
-        }
-        Some(Self { state })
-    }
-
-    /// Advances the original source plane from its retained bounded row.
-    pub(in crate::depot::index::set) fn advance<S>(
-        row: &'a bitmap::raw::Row<View<S, Tag, Raw, N>, set::Id<N>>,
-    ) where
-        S: crate::depot::raw::SetSource<Tag, Raw, N, Mode = M>,
-    {
-        let state = row.source().source.planes();
-        let next = row.index() + 1;
-        Self { state }
-            .cursor(row.plane())
-            .set(if next == state.block.extent().shape().bits() {
-                0
-            } else {
-                next
-            });
+    fn new(state: &'a set::State<Tag, Raw, N, M>) -> Option<(Self, NonZero<usize>)> {
+        let bits = NonZero::new(state.block.extent().shape().bits())?;
+        Some((Self { state }, bits))
     }
 
     /// The retained nonempty allocation includes all N initialized cursors.
-    pub(in crate::depot::index::set) fn cursor(&self, plane: set::Id<N>) -> &'a cell::Cell<usize> {
-        // SAFETY: Extent::try_allocate initializes N cursor cells before the
+    fn cursor(&self, plane: set::Id<N>) -> &'a cell::Cell<usize> {
+        // SAFETY: Planes::try_allocate initializes N cursor cells before the
         // planes whenever bits != 0. NonEmpty retains that exact allocation,
         // and Id can only be constructed for an offset strictly below N.
         unsafe { &self.state.block.get_unchecked(plane.offset()).value }
     }
 
-    pub(in crate::depot::index::set) fn words(&self, plane: set::Id<N>) -> &'a [bitmap::Word] {
+    fn words(&self, plane: set::Id<N>) -> &'a [bitmap::Word] {
         let shape = self.state.block.extent().shape();
         // SAFETY: this exact nonempty packed allocation contains every bounded plane.
         unsafe {
@@ -131,30 +106,29 @@ impl<'a, Tag, Raw, const N: usize, M> NonEmpty<'a, Tag, Raw, N, M> {
     }
 }
 
-pub(in crate::depot) struct View<S, Tag, Raw, const N: usize> {
-    pub(in crate::depot::index::set) source: S,
-    tag: Domain<Tag, Raw>,
-}
-
-impl<S, Tag, Raw, const N: usize> View<S, Tag, Raw, N> {
-    pub(in crate::depot) const fn new(source: S) -> Self {
+impl<S, Tag, Raw, const N: usize> Planes<S, index::Domain<Tag, Raw>, N>
+where
+    S: crate::depot::raw::SetSource<Tag, Raw, N>,
+{
+    pub(in crate::depot::index) const fn new(source: S) -> Self {
         Self {
             source,
-            tag: marker::PhantomData,
+            domain: marker::PhantomData,
         }
     }
-}
 
-impl<S: Copy, Tag, Raw, const N: usize> Clone for View<S, Tag, Raw, N> {
-    fn clone(&self) -> Self {
-        *self
+    pub(in crate::depot::index) fn front(
+        &self,
+        plane: set::Id<N>,
+    ) -> Option<(&[bitmap::Word], NonZero<usize>, &cell::Cell<usize>)> {
+        let (view, bits) = NonEmpty::new(self.source.planes())?;
+        Some((view.words(plane), bits, view.cursor(plane)))
     }
 }
 
-impl<S: Copy, Tag, Raw, const N: usize> Copy for View<S, Tag, Raw, N> {}
-
 // SAFETY: the retained source owns every initialized plane in one immutable domain.
-unsafe impl<S, Tag, Raw, const N: usize> crate::depot::raw::Words for View<S, Tag, Raw, N>
+unsafe impl<S, Tag, Raw, const N: usize> bitmap::raw::Words
+    for Planes<S, index::Domain<Tag, Raw>, N>
 where
     S: crate::depot::raw::SetSource<Tag, Raw, N>,
 {
@@ -166,7 +140,7 @@ where
     }
 
     fn words(&self, plane: Self::Plane) -> &[bitmap::Word] {
-        let Some(view) = NonEmpty::new(self.source.planes()) else {
+        let Some((view, _)) = NonEmpty::new(self.source.planes()) else {
             return &[];
         };
         view.words(plane)
@@ -178,5 +152,3 @@ where
         .words(plane)
     }
 }
-
-type Domain<Tag, Raw> = marker::PhantomData<fn(Tag, Raw) -> (Tag, Raw)>;

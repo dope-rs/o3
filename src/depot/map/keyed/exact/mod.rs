@@ -1,12 +1,14 @@
 use std::num::NonZero;
 
-use crate::depot::arena::slab::key::{Handle, Parts};
+use crate::depot::{
+    arena::slab::key::{Handle, Parts},
+    index,
+};
 
 pub mod phase;
-pub mod raw;
 mod sealed;
 
-pub use sealed::tables::{Peer, Row, Seat, Stored, Table};
+pub use sealed::tables::{Peer, Row, Slot, Stored, Table};
 
 pub trait Index: Copy {
     fn index(self) -> usize;
@@ -30,6 +32,6 @@ impl<Tag, const MAX: u32> Index for Handle<Tag, MAX> {
     }
 
     fn key(word: Stored<Self>) -> Self {
-        Self::from_parts(Parts::from_stored::<Tag>(word.raw()))
+        Self::from_parts(Parts::from_stored::<Tag>(index::Stored::exact(word)))
     }
 }

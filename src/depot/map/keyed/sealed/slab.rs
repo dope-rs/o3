@@ -59,7 +59,7 @@ where
     }
 
     fn proven<O>(owner: O, slot: Live<Self>) -> Proven<O, Self> {
-        unsafe { depot::raw::Proof::new((owner, links::Index::from(slot.slot()))) }
+        unsafe { depot::raw::Proof::initialized((owner, links::Index::from(slot.slot()))) }
     }
 }
 
@@ -114,9 +114,10 @@ where
         self.rows.capacity()
     }
 
-    fn fill(&mut self, room: Room<Self>, record: T) {
-        let next = links::Index::from(room.slot());
-        unsafe { slab::raw::Vacant::from_next(&mut self.rows, next) }.insert(record);
+    fn fill(room: Room<'_, Self>, record: T) {
+        let (owner, slot) = room.into_parts();
+        let next = links::Index::from(slot);
+        unsafe { slab::raw::Vacant::from_next(&mut owner.rows, next) }.insert(record);
     }
 
     fn live(&self, slot: Live<Self>) -> &T {
@@ -165,6 +166,10 @@ impl<T, Tag, const MAX: u32, const RECYCLE: bool, L: Copy + Eq> Park
 where
     cycle::Mode<RECYCLE>: cycle::Policy,
 {
+    fn mark(&self, slot: Live<Self>) -> Option<L> {
+        slab::raw::Position::from(Self::proven(&self.rows, slot)).mark()
+    }
+
     fn park(&mut self, slot: Live<Self>, mark: L) {
         slab::raw::Occupied::from_live(Self::proven(&mut self.rows, slot)).park(mark);
     }

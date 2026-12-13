@@ -1,9 +1,13 @@
-use std::{cell::Cell, collections};
+use std::{cell::Cell, collections, num::NonZero};
 
-use o3::depot::{self, index::bitmap};
+use crate::common::alloc::system::Tracker;
+use o3::depot::{
+    self,
+    index::bitmap::{self, Access as _},
+};
 
 pub mod capacity;
-pub mod key;
+pub mod identity;
 
 /// The singleton numeric domain containing only offset zero.
 #[derive(Clone, Copy, Debug)]
@@ -41,8 +45,61 @@ impl<N: Copy + Into<u32>, W: bitmap::Width> Bitmap<N, W> {
     }
 }
 
+impl<W: bitmap::Width> Bitmap<u32, W> {
+    pub fn levels() -> [bitmap::Shape<u32, W>; 6] {
+        let radix = W::BITS;
+        let mut bits = u64::from(u32::MAX);
+        let mut words = 0;
+        while bits != 1 {
+            bits = bits.div_ceil(u64::from(radix));
+            words += bits;
+        }
+        assert_eq!(bitmap::Shape::<u32, W>::new(u32::MAX).words() as u64, words);
+        [
+            (0, 0),
+            (1, 1),
+            (radix, 1),
+            (radix + 1, 3),
+            (radix * radix, radix + 1),
+            (radix * radix + 1, radix + 4),
+        ]
+        .map(|(bits, words)| {
+            let shape = bitmap::Shape::<u32, W>::new(bits);
+            assert_eq!(
+                (shape.bits(), shape.words()),
+                (bits as usize, words as usize)
+            );
+            if let Some(bits) = NonZero::new(bits) {
+                assert_eq!(
+                    bitmap::Shape::<NonZero<u32>, W>::new(bits).words(),
+                    shape.words()
+                );
+            }
+            shape
+        })
+    }
+
+    pub fn check_full(&mut self) -> Result<(), depot::Bounds> {
+        let bits = self.shape.bits();
+        let before = Tracker::begin();
+        for index in 0..bits {
+            let member = (&mut *self).pop_from((), 0);
+            assert_eq!(member.map(|row| row.index()), Some(index));
+        }
+        assert!(self.is_empty(()));
+        assert!((&*self).pop_from((), usize::MAX).is_none());
+        assert!((&*self).find((), bits).is_none());
+        if let Some(last) = bits.checked_sub(1) {
+            bitmap::raw::Row::try_new(&*self, last)?.update::<true>(());
+            assert_eq!((&*self).find((), 0).map(|row| row.index()), Some(last));
+        }
+        before.finish().assert_idle();
+        Ok(())
+    }
+}
+
 // SAFETY: initialization and every mutation preserve the immutable exact shape.
-unsafe impl<N: Copy + Into<u32>, W: bitmap::Width> depot::raw::Words<W> for Bitmap<N, W> {
+unsafe impl<N: Copy + Into<u32>, W: bitmap::Width> bitmap::raw::Words<W> for Bitmap<N, W> {
     type Plane = ();
     type Size = N;
 
@@ -61,7 +118,7 @@ pub struct Borrowed<'a> {
 }
 
 // SAFETY: construction retains this exact initialized hierarchy for the borrowed cells.
-unsafe impl depot::raw::Words for Borrowed<'_> {
+unsafe impl bitmap::raw::Words for Borrowed<'_> {
     type Plane = ();
     type Size = u32;
 

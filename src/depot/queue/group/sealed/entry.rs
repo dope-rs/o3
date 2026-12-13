@@ -1,16 +1,18 @@
 use std::{iter, mem, num::NonZero, ops, ptr};
 
 use crate::{
+    alloc::array,
     depot::{
-        array::{Index, init},
-        capacity::{self, Shortage},
+        self,
+        array::Index,
+        capacity,
         queue::{
-            group::{self, sealed::trees},
+            group::{self, Row, sealed::trees},
             indexed::slab::{self, phase},
             links,
         },
     },
-    mem::slot,
+    mem::{credit, slot},
 };
 
 pub struct Batch<'a, V, const LANES: usize, const K: usize, const R: usize = 0> {
@@ -23,10 +25,7 @@ impl<'a, V, const LANES: usize, const K: usize, const R: usize> Batch<'a, V, LAN
         if let Some(count) = NonZero::new(const { capacity::run_slots::<K, R>() })
             && count.get() > free
         {
-            return Err(group::Error::Entries(Shortage {
-                requested: count,
-                available: free,
-            }));
+            return Err(group::Error::Entries(credit::Error::new(count, free)));
         }
         Ok(Self { ledger })
     }
@@ -45,48 +44,48 @@ impl<'a, V, const LANES: usize, const K: usize, const R: usize> Batch<'a, V, LAN
         owners: [(Index<LANES>, u64); K],
     ) -> Result<slot::Occupied<'s, Entry<'a, V, LANES, K, R>, B>, group::Error<LANES>> {
         let ledger = self.ledger;
-        let place = out.get_mut().as_mut_ptr();
+        let place = out.as_mut_ptr();
         let storage = unsafe { &mut *ptr::addr_of_mut!((*place).bindings).cast() };
-        let bound = match init::Guard::<trees::Binding, K>::new(storage).next() {
+        let bindings = slot::Vacant::<[trees::Binding; K]>::new(storage);
+        let bound = match array::raw::Fill::new(bindings).next() {
             ops::ControlFlow::Break(full) => full,
-            ops::ControlFlow::Continue(slot) => {
-                let &(lane, key) = slot.get(&owners);
-                let (mut root, first) = ledger
+            ops::ControlFlow::Continue(mut slot) => {
+                let &(lane, mut previous) = slot.get(&owners);
+                let (mut root, mut binding) = ledger
                     .map
-                    .intern(key)
-                    .map_err(|cause| group::Error::owner(lane, key, cause))?;
-                let mut bindings = slot.insert(first);
+                    .intern(previous)
+                    .map_err(|cause| group::Error::owner(lane, previous, cause, &ledger.entries))?;
                 loop {
-                    let slot = match bindings.next() {
+                    let owner = trees::Node::new(binding.node());
+                    slot = match slot.insert(binding).next() {
                         ops::ControlFlow::Break(full) => break full,
                         ops::ControlFlow::Continue(slot) => slot,
                     };
                     let &(lane, key) = slot.get(&owners);
-                    let prior = slot
-                        .zip(&owners)
-                        .find_map(|(prior, input)| (input.1 == key).then_some(prior));
-                    let binding = match prior {
-                        Some(prior) => trees::Binding::existing(&prior.owner),
-                        None => match root.intern(key) {
-                            Ok(binding) => binding,
-                            Err(cause) => {
-                                ledger.map.cancel(slot.as_slice());
-                                return Err(group::Error::owner(lane, key, cause));
-                            }
-                        },
+                    if key == previous {
+                        binding = trees::Binding::existing(&owner);
+                        continue;
+                    }
+                    binding = match root.intern(key) {
+                        Ok(binding) => binding,
+                        Err(cause) => {
+                            ledger.map.cancel(slot.as_slice());
+                            return Err(group::Error::owner(lane, key, cause, &ledger.entries));
+                        }
                     };
-                    bindings = slot.insert(binding);
+                    previous = key;
                 }
             }
         };
         mem::forget(bound);
         unsafe {
-            let (heads, tails) = ledger.entries.block.claim();
-            ptr::addr_of_mut!((*place).heads).write(heads);
-            ptr::addr_of_mut!((*place).tails).write(tails);
+            ledger.entries.block.claim::<K, R>(
+                &mut *ptr::addr_of_mut!((*place).heads).cast(),
+                &mut *ptr::addr_of_mut!((*place).tails).cast(),
+            );
             ptr::addr_of_mut!((*place).lanes).write(owners.map(|owner| owner.0));
             ptr::addr_of_mut!((*place).ledger).write(ledger);
-            Ok(slot::raw::Init::assume_init(out))
+            Ok(slot::raw::Guard::assume_init(out))
         }
     }
 }
@@ -158,9 +157,7 @@ fn tie<V, const LANES: usize, const R: usize>(
     tail: &[links::Index; R],
     binding: &trees::Binding,
 ) {
-    let last = unsafe {
-        slab::raw::publish::<false, _, _, _, _, _>(&mut ledger.entries, lane, head, tail)
-    };
+    let last = unsafe { slab::Vacant::publish::<false>(&mut ledger.entries, lane, head, tail) };
     let entry = ledger.map.get_mut(&binding.owner);
     let first = Some(trees::Node::new(head));
     match lane
@@ -168,11 +165,13 @@ fn tie<V, const LANES: usize, const R: usize>(
         .replace(trees::Node::new(last))
     {
         Some(previous) => {
-            previous.bind(&mut ledger.entries).as_mut().1.next = first;
+            let pair = (&mut ledger.entries, previous.index());
+            let live = unsafe { Row::initialized(pair) };
+            depot::raw::Project::project(live).as_mut().1.next = first;
         }
         None => *lane.get_mut(&mut entry.heads) = first,
     }
-    *lane.get_mut(&mut ledger.lane_lengths) += 1 + R as u32;
+    *lane.get_mut(&mut ledger.map.lengths) += 1 + R as u32;
 }
 
 pub(super) fn seat<V, const LANES: usize>(

@@ -8,60 +8,67 @@ use std::{cell::Cell, mem, rc::Rc};
 use common::{
     alloc::system::Tracker,
     depot::{
-        map::{Aligned, AlignedSeed, Collision, Model, Seed},
+        map::{Aligned, Model, Query, Row, Select, Visits},
         model::{Random, drops::Tracked},
     },
 };
-use o3::depot::{
-    capacity::Count,
-    map::{self, Entry, Plan, flat::errors::Insert, priority},
-    raw::Proof,
+use o3::{
+    alloc::{self, array},
+    depot::{
+        capacity::{Count, Full},
+        map::{
+            Entry, Plan,
+            keyed::{Fixed, Ranked, inline, linked, pool::Owner as _},
+        },
+    },
 };
+
+type Priority<K, P, V> = linked::Table<Ranked<K, P, V>, Box<[Option<linked::Link>]>>;
+type Table<V> = inline::Table<Row<V>, Box<[Option<Row<V>>]>>;
 
 #[test]
 fn keeps_element_bounds() {
-    if usize::BITS == 64 {
-        let limit = 1_usize << 30;
-        let excess = limit + 1;
-        priority::Plan::<u8, u8, u8>::new(limit)
-            .as_ref()
-            .expect("required fixture outcome");
-        let Err(expected) = Plan::new(excess) else {
-            panic!("domain rejection");
-        };
-        assert_eq!(expected.requested(), excess);
-        assert!(
-            matches!(priority::Plan::<u8, u8, u8>::new(excess), Err(map::Capacity::Domain(error)) if error == expected)
+    let limit = 1_usize << 30;
+    let plan = Plan::new(limit).expect("inclusive upper bound");
+    assert_eq!(plan.capacity().get(), limit);
+    for excess in [limit + 1, usize::MAX] {
+        assert_eq!(
+            Plan::new(excess).err().expect("outside domain").requested(),
+            excess
         );
     }
-
-    let plan = Plan::fixed::<{ 1 << 30 }>();
-    let (flat, counts) =
-        Tracker::activity(|| map::raw::Flat::<[u8; 1 << (usize::BITS / 2 + 2)]>::try_new(plan));
-    assert!(matches!(flat, Err(o3::alloc::Error::Overflow)));
+    type Bucket = Option<Row<[u8; 1 << (usize::BITS / 2 + 2)]>>;
+    let (rows, counts) = Tracker::activity(|| {
+        array::raw::Block::<mem::MaybeUninit<Bucket>, usize>::try_new(plan.buckets(), ())
+    });
+    assert!(matches!(rows, Err(alloc::Error::Overflow)));
     counts.assert_idle();
+    let table = Tracker::fail_after(0, || Table::<u64>::try_new(plan));
+    assert!(matches!(table, Err(alloc::Error::Exhausted)));
 }
 
 #[test]
 fn allocations_are_exact() {
     let shape = Plan::fixed::<64>();
     let (freed, bytes) = {
-        let (map, alloc) = Tracker::measure(|| map::raw::Flat::try_new(shape));
-        let mut map = map.expect("the sixty-four-slot flat table must allocate");
+        let (map, alloc) = Tracker::measure(|| Table::try_new(shape));
+        let mut map = map.expect("table");
         let [allocs, bytes, frees, freed] = alloc;
         assert_eq!((allocs, frees, freed), (1, 0, 0));
-        assert!(bytes >= 64 * mem::size_of::<u64>());
+        assert_eq!(bytes, shape.buckets() * size_of::<Option<Row<u64>>>());
         Tracker::assert_idle(|| {
             for key in 0..64_u64 {
-                map.try_insert(key & 7, key, |stored| *stored == key)
-                    .as_ref()
-                    .expect("required fixture outcome");
+                map.entry(Query(key & 7, key))
+                    .expect("capacity")
+                    .vacant()
+                    .expect("unused")
+                    .insert(key);
             }
             for key in 0..64_u64 {
-                assert_eq!(map.get(key & 7, |stored| *stored == key), Some(&key));
+                assert_eq!(map.get(Query(key & 7, key)).map(|r| &r.value), Some(&key));
             }
             for key in 0..64_u64 {
-                assert_eq!(map.remove(key & 7, |stored| *stored == key), Some(key));
+                assert_eq!(map.remove(Query(key & 7, key)).map(|r| r.value), Some(key));
             }
         });
         (Tracker::begin(), bytes)
@@ -70,94 +77,124 @@ fn allocations_are_exact() {
 }
 
 #[test]
-fn fingerprints_remain() {
-    let plan = Plan::fixed::<2>();
-    let mut map =
-        map::raw::Flat::try_new(plan).expect("the two-slot fingerprint table must allocate");
-    let compared = Cell::new(false);
-    let first = map.try_insert(u64::MAX, 1, |_| {
-        compared.set(true);
-        false
+fn fixed_bound() {
+    type Map<const N: usize> = inline::Table<Row<u64>, Fixed<Option<Row<u64>>, N, true>>;
+    let bytes = size_of::<Option<Row<u64>>>();
+    let ((), empty) = Tracker::measure(|| {
+        let mut map = Map::<0>::try_fixed().expect("empty table");
+        assert_eq!(map.limit(), 0);
+        assert!(matches!(map.entry(Query(7, 0)), Err(Full)));
     });
-    first.as_ref().expect("required fixture outcome");
-    assert!(!compared.get());
-    map.try_insert(0, 2, |stored| *stored == 2)
-        .as_ref()
-        .expect("required fixture outcome");
-    assert_eq!(map.get(u64::MAX, |value| *value == 1), Some(&1));
-    assert_eq!(map.remove(u64::MAX, |value| *value == 1), Some(1));
-    assert_eq!(map.get(0, |value| *value == 2), Some(&2));
+    assert_eq!(empty, [1, bytes, 1, bytes]);
+    let ((), counts) = Tracker::measure(|| {
+        let mut map = Map::<3>::try_fixed().expect("three items");
+        assert_eq!(map.limit(), 3);
+        for key in 0..3 {
+            let Ok(Entry::Vacant(place)) = map.entry(Query(7, key)) else {
+                unreachable!("vacant")
+            };
+            place.insert(key);
+        }
+        assert!(matches!(map.entry(Query(7, 2)), Ok(Entry::Occupied(_))));
+        assert!(matches!(map.entry(Query(7, 3)), Err(Full)));
+        assert_eq!(map.remove(Query(7, 0)).map(|row| row.value), Some(0));
+        assert_eq!(map.get(Query(7, 2)).map(|row| row.value), Some(2));
+        let Ok(Entry::Vacant(place)) = map.entry(Query(7, 3)) else {
+            unreachable!("vacant")
+        };
+        place.insert(3);
+        assert_eq!(map.len(), 3);
+    });
+    assert_eq!(counts, [1, 8 * bytes, 1, 8 * bytes]);
+}
+
+#[test]
+fn fingerprints_remain() {
+    let mut map = Table::try_new(Plan::fixed::<2>()).expect("table");
+    let compared = Cell::new(0);
+    assert!(map.get(Visits(&compared)).is_none());
+    assert_eq!(compared.get(), 0);
+    for query in [Query(u64::MAX, 1), Query(0, 2)] {
+        map.entry(query)
+            .expect("capacity")
+            .vacant()
+            .expect("vacant")
+            .insert(query.1);
+    }
+    assert_eq!(map.get(Query(u64::MAX, 1)).map(|r| &r.value), Some(&1));
+    assert_eq!(map.remove(Query(u64::MAX, 1)).map(|r| r.value), Some(1));
+    assert_eq!(map.get(Query(0, 2)).map(|r| &r.value), Some(&2));
 }
 
 #[test]
 fn retains_flat_admission() {
-    let mut table = map::raw::Flat::<u32>::try_new(Plan::fixed::<2>()).expect("table");
+    let mut table = Table::try_new(Plan::fixed::<2>()).expect("table");
     for value in [1, 1, 2] {
-        // SAFETY: there is one unused logical slot before every query, including the duplicate.
-        let source = unsafe { Proof::new((&mut table, value)) };
-        let (entry, value) = source.admit(7, |stored| *stored == value);
-        match entry {
-            Entry::Occupied(entry) => assert_eq!(entry.get(), &value),
+        match table.entry(Query(7, value)).expect("room") {
+            Entry::Occupied(entry) => assert_eq!(entry.get().value, value),
             Entry::Vacant(entry) => {
                 entry.insert(value);
             }
         }
     }
-    assert_eq!(table.remove(7, |value| *value == 1), Some(1));
-    // SAFETY: removal released one logical entry in this exact retained table.
-    let source = unsafe { Proof::new((&mut table, String::from("held"))) };
-    let (value, held) = source.insert(7, 3);
-    assert_eq!((*value, held.as_str()), (3, "held"));
+    assert_eq!(table.remove(Query(7, 1)).map(|r| r.value), Some(1));
+    let held = String::from("held");
+    let entry = table
+        .entry(Query(7, 3))
+        .expect("room")
+        .vacant()
+        .expect("free");
+    let value = entry.insert(3).detach();
+    assert_eq!((value.value, held.as_str()), (3, "held"));
     assert_eq!(table.len(), 2);
-    // SAFETY: backshift preserves the remaining entry's stored hash and value;
-    // the exclusive table loan retains it through this exact immutable matcher.
-    let source = unsafe { Proof::new((&mut table, held, 7, |value: &u32| *value == 2)) };
-    let (entry, held) = source.member();
-    assert_eq!((entry.remove(), held.as_str()), (2, "held"));
-    assert_eq!(table.remove(7, |value| *value == 3), Some(3));
+    let entry = table.occupied(Query(7, 2)).expect("member");
+    assert_eq!((entry.into_inner().value, held.as_str()), (2, "held"));
+    assert_eq!(table.remove(Query(7, 3)).map(|r| r.value), Some(3));
 }
 
 #[test]
 fn binds_probe_to_mutation() {
-    let plan = Plan::fixed::<1>();
-    let mut table = (map::raw::Flat::try_new(plan)).expect("the one-slot flat table must allocate");
-
-    let compared = Cell::new(false);
-    let Some(Entry::Vacant(entry)) = table.try_entry(7, |_| compared.replace(true)) else {
-        panic!("the first probe must find the sole slot vacant");
-    };
-    entry.insert(String::from("value"));
-    assert!(!compared.get());
-    assert!(matches!(
-        table.try_insert(7, String::from("duplicate"), |value| value == "value"),
-        Err(Insert::Occupied(value)) if value == "duplicate"
-    ));
-
-    let Some(Entry::Occupied(entry)) = table.try_entry(7, |value| value == "value") else {
-        panic!("inserted probe remains occupied");
-    };
-    entry.into_mut().push_str(" probed");
-
-    assert!(table.try_entry(9, |_| false).is_none());
+    let mut table = Table::try_new(Plan::fixed::<1>()).expect("table");
+    let query = Query(7, 1);
     table
-        .get_mut(7, |value| value == "value probed")
-        .expect("inserted value")
+        .entry(query)
+        .expect("room")
+        .vacant()
+        .expect("free")
+        .insert(String::from("value"));
+    let other = String::from("duplicate");
+    assert!(
+        matches!(table.entry(query),Ok(Entry::Occupied(entry)) if entry.get().value=="value" && other=="duplicate")
+    );
+    table
+        .occupied(query)
+        .expect("inserted")
+        .detach()
+        .value
+        .push_str(" probed");
+    assert!(matches!(table.entry(Query(9, 1)), Err(Full)));
+    table
+        .get_mut(query)
+        .expect("inserted")
+        .value
         .push_str(" direct");
-
-    let mut entry = (table.occupied(7, |value| value == "value probed direct"))
-        .expect("the inserted probe remains occupied");
-    entry.get_mut().push_str(" updated");
-    assert_eq!(entry.get(), "value probed direct updated");
-    assert_eq!(entry.remove(), "value probed direct updated");
+    let mut entry = table.occupied(query).expect("inserted");
+    entry.get_mut().value.push_str(" updated");
+    assert_eq!(entry.get().value, "value probed direct updated");
+    assert_eq!(entry.into_inner().value, "value probed direct updated");
     assert_eq!(table.values().count(), 0);
-
-    let Some(Entry::Vacant(entry)) = table.try_entry(11, |_| false) else {
-        panic!("removal must restore the sole slot's vacancy");
-    };
-    entry.insert(String::from("reused"));
-    assert_eq!(table.get(11, |_| true).map(String::as_str), Some("reused"));
+    table
+        .entry(Query(11, 1))
+        .expect("room")
+        .vacant()
+        .expect("restored")
+        .insert(String::from("reused"));
     assert_eq!(
-        table.values().map(String::as_str).collect::<Vec<_>>(),
+        table.get(Query(11, 1)).map(|r| r.value.as_str()),
+        Some("reused")
+    );
+    assert_eq!(
+        table.values().map(|r| r.value.as_str()).collect::<Vec<_>>(),
         ["reused"]
     );
 }
@@ -165,19 +202,25 @@ fn binds_probe_to_mutation() {
 #[test]
 fn reuses_wrapped_clusters() {
     let plan = Plan::fixed::<8>();
-    assert!(matches!(Plan::new(usize::MAX), Err(error) if error.requested() == usize::MAX));
-    assert!((plan.capacity()) == (Count::new(8)));
-    let mut table = (map::raw::Flat::<(u32, u32)>::try_new(plan))
-        .expect("the eight-slot flat table must allocate");
+    assert!(plan.capacity() == Count::new(8));
+    let mut table = Table::try_new(plan).expect("capacity");
     for epoch in 0..256u32 {
         for key in 0..8u32 {
-            assert!(table.try_insert(15, (epoch, key), |entry| entry.1 == key) == Ok(()));
+            let place = table
+                .entry(Query(15, key.into()))
+                .expect("room")
+                .vacant()
+                .expect("vacant");
+            assert_eq!(place.insert((epoch, key)).get().value, (epoch, key));
         }
         if epoch % 2 == 0 {
             table.clear();
         } else {
-            for key in [3, 0, 7, 1, 6, 2, 5, 4] {
-                assert_eq!(table.remove(15, |entry| entry.1 == key), Some((epoch, key)));
+            for key in [3u32, 0, 7, 1, 6, 2, 5, 4] {
+                assert_eq!(
+                    table.remove(Query(15, key.into())).map(|r| r.value),
+                    Some((epoch, key))
+                );
             }
         }
         assert_eq!(table.values().count(), 0);
@@ -186,44 +229,34 @@ fn reuses_wrapped_clusters() {
 
 #[test]
 fn matcher_releases_capture() {
-    let mut table = map::raw::Flat::try_new(Plan::fixed::<1>()).expect("table");
+    let mut table = Table::try_new(Plan::fixed::<1>()).expect("table");
     let life = Rc::new(());
-    let held = Rc::clone(&life);
-    assert_eq!(
-        table.try_insert(7, 11, move |_| {
-            assert_eq!(Rc::strong_count(&held), 2);
-            false
-        }),
-        Ok(())
-    );
-    assert_eq!(Rc::strong_count(&life), 1);
-
+    let query = Query(7, 11);
+    table
+        .entry(query)
+        .expect("room")
+        .vacant()
+        .expect("vacant")
+        .insert((11, Rc::clone(&life)));
+    assert_eq!(Rc::strong_count(&life), 2);
     for matches in [true, false] {
-        let held = Rc::clone(&life);
-        let result = table.try_insert(7, 12, move |_| {
-            assert_eq!(Rc::strong_count(&held), 2);
-            matches
-        });
-        assert_eq!(
-            result,
-            Err(if matches {
-                Insert::Occupied(12)
-            } else {
-                Insert::Full(12)
-            })
-        );
-        assert_eq!(Rc::strong_count(&life), 1);
-
-        let held = Rc::clone(&life);
-        let found = table.get(7, move |_| {
-            assert_eq!(Rc::strong_count(&held), 2);
-            matches
-        });
-        assert_eq!(found, matches.then_some(&11));
-        assert_eq!(Rc::strong_count(&life), 1);
+        let key = Query(7, if matches { 11 } else { 12 });
+        let rejected = Rc::clone(&life);
+        assert_eq!(Rc::strong_count(&life), 3);
+        match table.entry(key) {
+            Ok(Entry::Occupied(entry)) => assert!(matches && entry.get().value.0 == 11),
+            Err(Full) => assert!(!matches),
+            Ok(Entry::Vacant(_)) => panic!("full"),
+        }
+        drop(rejected);
+        assert_eq!(Rc::strong_count(&life), 2);
+        assert_eq!(table.get(key).map(|r| &r.value.0), matches.then_some(&11));
+        assert_eq!(Rc::strong_count(&life), 2);
     }
     assert_eq!(table.len(), 1);
-    assert_eq!(table.get(7, |_| true), Some(&11));
+    assert_eq!(table.get(query).map(|r| &r.value.0), Some(&11));
+    drop(table);
+    assert_eq!(Rc::strong_count(&life), 1);
 }
 
 #[test]
@@ -231,22 +264,30 @@ fn clear_restores_table() {
     let drops = [Cell::new(Some(0)), Cell::new(Some(0)), Cell::new(Some(0))];
     {
         let plan = Plan::fixed::<2>();
-        let mut table = (map::raw::Flat::<Tracked<'_>>::try_new(plan))
+        let mut table = (Table::<Tracked<'_>>::try_new(plan))
             .expect("the two-slot clearable flat table must allocate");
         for index in 0..2 {
             let value = Tracked::try_new(index, &drops).expect("drop counter exists");
             table
-                .try_insert(u64::from(index), value, |_| false)
-                .expect("available slot");
+                .entry(Query(u64::from(index), 0))
+                .expect("room")
+                .vacant()
+                .expect("available slot")
+                .insert(value);
         }
         table.clear();
         table.clear();
         assert_eq!(table.values().count(), 0);
         assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 0].map(Some));
         let value = Tracked::try_new(2, &drops).expect("drop counter exists");
-        table.try_insert(2, value, |_| false).expect("cleared slot");
+        table
+            .entry(Query(2, 0))
+            .expect("room")
+            .vacant()
+            .expect("cleared slot")
+            .insert(value);
         assert_eq!(table.values().count(), 1);
-        assert!(table.get(2, |_| true).is_some());
+        assert!(table.get(Query(2, 0)).is_some());
         assert_eq!(drops.each_ref().map(Cell::get), [1, 1, 0].map(Some));
     }
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 3]);
@@ -256,83 +297,107 @@ fn clear_restores_table() {
 fn priority_drops_values() {
     let drops = [Cell::new(Some(0)), Cell::new(Some(0))];
     {
-        let plan = priority::Plan::new(2).expect("plan");
-        let mut map = priority::Min::try_new(plan, Seed(0)).expect("map");
+        let plan = Plan::new(2).expect("plan");
+        let mut map = Priority::<u64, u64, _>::try_new(plan).expect("map");
         for key in 0_u64..2 {
             let value = Tracked::try_new(key as u8, &drops).expect("counter");
-            let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
+            let Entry::Vacant(entry) = map.entry(Query::collision(key)).expect("capacity") else {
                 panic!("occupied");
             };
-            entry.insert(key, value);
+            entry.insert((key, value));
         }
-        drop(map.remove(&0).expect("member"));
+        drop(
+            map.occupied(Query::collision(0))
+                .map(|e| e.into_inner().into_parts().2)
+                .expect("member"),
+        );
     }
     assert_eq!(drops.each_ref().map(Cell::get), [Some(1); 2]);
 }
 
 #[test]
 fn moves_only_indices() {
-    let result = priority::Plan::<u64, _, _>::new(4);
+    let result = Plan::new(4);
     let plan = result.expect("four entries must fit the priority-map storage layout");
-    let (result, counts) = Tracker::measure(|| priority::Min::try_new(plan, Seed(0x71)));
+    let (result, counts) = Tracker::measure(|| Priority::<u64, u64, u64>::try_new(plan));
     let mut map = result.expect("the four-entry priority map must allocate");
-    assert_eq!(counts[0], 1);
-    assert_eq!(mem::size_of_val(&map), 72);
+    assert_eq!(counts[0], 3);
+    assert_eq!(mem::size_of_val(&map), 56);
 
     Tracker::assert_idle(|| {
         for (key, rank, value) in [(10, 30, 100), (20, 20, 200)] {
-            let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
+            let Entry::Vacant(entry) = map.entry(Query::collision(key)).expect("capacity") else {
                 panic!("occupied");
             };
-            entry.insert(rank, value);
+            entry.insert((rank, value));
         }
-        let address = (map.occupied(&10).map(|entry| entry.get() as *const _))
-            .expect("inserted priority value");
-        let mut entry = (map.occupied(&10)).expect("inserted priority key must be occupied");
-        *entry.get_mut() += 1;
-        assert_eq!(entry.priority(), &30);
+        let address = (map
+            .occupied(Query::collision(10))
+            .map(|entry| entry.get().value() as *const _))
+        .expect("inserted priority value");
+        let mut entry =
+            (map.occupied(Query::collision(10))).expect("inserted priority key must be occupied");
+        *entry.get_mut().value_mut() += 1;
+        assert_eq!(entry.get().rank(), &30);
         entry.set(5);
-        assert_eq!(entry.priority(), &5);
-        let Entry::Vacant(entry) = map.try_entry(40).expect("capacity") else {
+        assert_eq!(entry.get().rank(), &5);
+        let Entry::Vacant(entry) = map.entry(Query::collision(40)).expect("capacity") else {
             panic!("occupied");
         };
-        entry.insert(40, 400);
+        entry.insert((40, 400));
         assert_eq!(
-            map.occupied(&10).map(|entry| entry.get() as *const _),
+            map.occupied(Query::collision(10))
+                .map(|entry| entry.get().value() as *const _),
             Some(address)
         );
-        assert_eq!(map.len(), 3);
-        assert_eq!(map.peek(), Some((&10, &5, &101)));
-        assert_eq!(map.pop(), Some((10, 5, 101)));
-        assert_eq!(map.remove(&20), Some(200));
-        assert_eq!(map.pop(), Some((40, 40, 400)));
+        assert_eq!(map.pool().len(), 3);
+        assert_eq!(
+            map.peek().map(|e| (e.key(), e.rank(), e.value())),
+            Some((&10, &5, &101))
+        );
+        assert_eq!(
+            map.peek_mut().map(|e| e.into_inner().into_parts()),
+            Some((10, 5, 101))
+        );
+        assert_eq!(
+            map.occupied(Query::collision(20))
+                .map(|e| e.into_inner().into_parts().2),
+            Some(200)
+        );
+        assert_eq!(
+            map.peek_mut().map(|e| e.into_inner().into_parts()),
+            Some((40, 40, 400))
+        );
     });
 }
 
 #[test]
 fn keeps_high_alignment() {
     const CAPACITY: usize = 3;
-    const BYTES: usize = 960;
+    const BYTES: usize = 4 * 320 + 3 * 4 + 8 * 12;
 
-    type Plan = priority::Plan<Aligned, Aligned, Aligned>;
     assert_eq!(mem::size_of::<Plan>(), mem::size_of::<u32>());
     let result = Plan::new(CAPACITY);
     let plan = result.expect("three aligned entries must fit the priority-map storage layout");
-    let (result, counts) = Tracker::measure(|| priority::Min::try_new(plan, AlignedSeed));
+    let (result, counts) =
+        Tracker::measure(|| Priority::<Aligned, Aligned, Aligned>::try_new(plan));
     let mut map = result.expect("the aligned three-entry map must allocate");
-    assert_eq!(counts, [1, BYTES, 0, 0]);
-    let Ok(Entry::Vacant(entry)) = map.try_entry(Aligned(11)) else {
+    assert_eq!(counts, [3, BYTES, 0, 0]);
+    let Ok(Entry::Vacant(entry)) = map.entry(Query::collision(Aligned(11))) else {
         panic!("vacant");
     };
-    entry.insert(Aligned(7), Aligned(13));
-    let (key, priority, value) = map.peek().expect("inserted priority entry");
+    entry.insert((Aligned(7), Aligned(13)));
+    let (key, priority, value) = map
+        .peek()
+        .map(|e| (e.key(), e.rank(), e.value()))
+        .expect("inserted priority entry");
     assert_eq!((key.0, priority.0, value.0), (11, 7, 13));
     assert_eq!((key as *const Aligned).addr() % 64, 0);
     assert_eq!((priority as *const Aligned).addr() % 64, 0);
     assert_eq!((value as *const Aligned).addr() % 64, 0);
 
     let ((), release) = Tracker::measure(|| drop(map));
-    assert_eq!(release, [0, 0, 1, BYTES]);
+    assert_eq!(release, [0, 0, 3, BYTES]);
 }
 
 #[test]
@@ -340,9 +405,9 @@ fn matches_collision_churn() {
     const CAPACITY: usize = 23;
     const STEPS: usize = 50_000;
 
-    let result = priority::Plan::new(CAPACITY);
+    let result = Plan::new(CAPACITY);
     let plan = result.expect("churn capacity must fit the priority-map storage layout");
-    let result = priority::Min::try_new(plan, Collision);
+    let result = Priority::<u64, (u64, u64), u64>::try_new(plan);
     let mut map = result.expect("the 23-entry collision map must allocate");
     let mut model = Vec::<Model>::with_capacity(CAPACITY);
     let mut rng = Random::<u64, 7, 9, 8>::try_new(0xa076_1d64_78bd_642f_u64).expect("shifts");
@@ -355,20 +420,22 @@ fn matches_collision_churn() {
                 let value = step as u64;
                 let priority = (random, value);
                 let found = model.iter().any(|entry| entry.key == key);
-                match map.try_entry(key) {
+                let probe = Query::collision(key);
+                match map.entry(probe) {
                     Ok(Entry::Occupied(entry)) => {
                         assert!(found);
-                        assert_eq!(*entry.key(), key);
+                        assert_eq!(*entry.get().key(), key);
                     }
                     Err(rejected) => {
                         assert!(!found);
                         assert_eq!(model.len(), CAPACITY);
-                        assert_eq!(rejected.into_parts(), (key, priority::errors::Full));
+                        assert_eq!((probe.key, rejected), (key, Full));
+                        assert!(map.occupied(probe).is_none());
                     }
                     Ok(Entry::Vacant(entry)) => {
                         assert!(!found);
                         assert!(model.len() < CAPACITY);
-                        entry.insert(priority, value);
+                        entry.insert((priority, value));
                         model.push(Model {
                             key,
                             value,
@@ -382,7 +449,11 @@ fn matches_collision_churn() {
                     .iter()
                     .position(|entry| entry.key == key)
                     .map(|index| model.swap_remove(index).value);
-                assert_eq!(map.remove(&key), expected);
+                assert_eq!(
+                    map.occupied(Query::collision(key))
+                        .map(|e| e.into_inner().into_parts().2),
+                    expected
+                );
             }
             2 => {
                 let expected = model
@@ -392,15 +463,15 @@ fn matches_collision_churn() {
                         let next = (random.rotate_left(11), step as u64);
                         mem::replace(&mut entry.priority, next)
                     });
-                let occupied = match map.try_entry(key) {
-                    Ok(Entry::Occupied(entry)) => Some(entry),
-                    Ok(Entry::Vacant(_)) | Err(_) => None,
-                };
+                let occupied = map
+                    .entry(Query::collision(key))
+                    .ok()
+                    .and_then(Select::occupied);
                 if let Some(expected) = expected {
                     let mut entry = occupied
                         .expect("a key present in the churn model must be occupied in the map");
                     let next = (random.rotate_left(11), step as u64);
-                    assert_eq!(entry.priority(), &expected);
+                    assert_eq!(entry.get().rank(), &expected);
                     entry.set(next);
                 } else {
                     assert!(occupied.is_none());
@@ -414,20 +485,21 @@ fn matches_collision_churn() {
                     .map(|entry| entry.0);
                 let expected = index.map(|index| model.swap_remove(index));
                 assert_eq!(
-                    map.pop(),
+                    map.peek_mut().map(|e| e.into_inner().into_parts()),
                     expected.map(|entry| (entry.key, entry.priority, entry.value))
                 );
             }
             _ => assert_eq!(
-                map.occupied(&key).map(|entry| *entry.get()),
+                map.occupied(Query::collision(key))
+                    .map(|entry| *entry.get().value()),
                 model
                     .iter()
                     .find_map(|entry| (entry.key == key).then_some(entry.value))
             ),
         }
-        assert_eq!(map.len(), model.len());
+        assert_eq!(map.pool().len(), model.len());
         assert_eq!(
-            map.peek().map(|entry| entry.1),
+            map.peek().map(|entry| entry.rank()),
             model.iter().map(|entry| &entry.priority).min()
         );
     }
@@ -435,24 +507,50 @@ fn matches_collision_churn() {
 
 #[test]
 fn packs_small_planes() {
-    let plan = (priority::Plan::<u32, u32, u32>::new(3)).expect("three small entries must fit");
-    let (built, cold) = Tracker::measure(|| priority::Min::try_new(plan, Seed(7)));
-    assert_eq!(cold, [1, 176, 0, 0]);
+    let plan = (Plan::new(3)).expect("three small entries must fit");
+    let (built, cold) = Tracker::measure(|| Priority::<u32, u32, u32>::try_new(plan));
+    assert_eq!(cold, [3, 188, 0, 0]);
     let freed = {
         let mut map = (built).expect("the measured priority map must allocate");
         Tracker::assert_idle(|| {
             for key in 1..=3 {
-                let Entry::Vacant(entry) = map.try_entry(key).expect("capacity") else {
+                let Entry::Vacant(entry) = map.entry(Query::collision(key)).expect("capacity")
+                else {
                     panic!("occupied");
                 };
-                entry.insert(4 - key, key * 10);
+                entry.insert((4 - key, key * 10));
             }
-            assert_eq!(map.pop(), Some((3, 1, 30)));
-            assert_eq!(map.remove(&1), Some(10));
-            assert_eq!(map.pop(), Some((2, 2, 20)));
-            assert_eq!(map.len(), 0);
+            assert_eq!(
+                map.peek_mut().map(|e| e.into_inner().into_parts()),
+                Some((3, 1, 30))
+            );
+            assert_eq!(
+                map.occupied(Query::collision(1))
+                    .map(|e| e.into_inner().into_parts().2),
+                Some(10)
+            );
+            assert_eq!(
+                map.peek_mut().map(|e| e.into_inner().into_parts()),
+                Some((2, 2, 20))
+            );
+            assert_eq!(map.pool().len(), 0);
         });
         Tracker::begin()
     };
-    freed.assert_freed(1, 176);
+    freed.assert_freed(3, 188);
+}
+
+#[test]
+fn alloc_empty_index() {
+    use o3::depot::map::keyed::{inline::Table, linked::Link};
+
+    for (capacity, buckets) in [(0, 1), (1, 2), (257, 1024), (65_537, 262_144)] {
+        let plan = Plan::new(capacity).expect("capacity fits");
+        let (built, counts) = Tracker::measure(|| Table::<Link, Box<[_]>>::try_new(plan));
+        let table = built.expect("index allocates");
+        assert_eq!(counts, [1, buckets * size_of::<Option<Link>>(), 0, 0]);
+        assert_eq!(table.limit(), capacity);
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.values().count(), 0);
+    }
 }

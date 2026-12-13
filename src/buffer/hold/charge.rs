@@ -5,30 +5,23 @@ use crate::buffer::hold::Overflow;
 /// admission charge, not a unique-allocation count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Charge {
-    pub logical_bytes: usize,
-    pub resident_bytes: usize,
+    pub logical: usize,
+    pub resident: usize,
     pub owners: usize,
 }
 
-impl From<Charge> for [Charge; 0] {
-    fn from(_: Charge) -> Self {
-        []
-    }
-}
-
-impl From<Charge> for [Charge; 1] {
+impl<const N: usize> From<Charge> for [Charge; N]
+where
+    Charge: From<[Charge; N]>,
+{
     fn from(charge: Charge) -> Self {
-        [charge]
+        [charge; N]
     }
 }
 
 impl From<[Charge; 0]> for Charge {
     fn from([]: [Charge; 0]) -> Self {
-        Self {
-            logical_bytes: 0,
-            resident_bytes: 0,
-            owners: 0,
-        }
+        Self::default()
     }
 }
 
@@ -43,14 +36,14 @@ impl Charge {
     /// Partial deltas are valid because the authority has already proved them.
     pub const fn from_commit(logical: usize, resident: usize, owners: usize) -> Self {
         Self {
-            logical_bytes: logical,
-            resident_bytes: resident,
+            logical,
+            resident,
             owners,
         }
     }
 
     pub const fn is_empty(self) -> bool {
-        self.logical_bytes == 0 && self.resident_bytes == 0 && self.owners == 0
+        self.logical == 0 && self.resident == 0 && self.owners == 0
     }
 
     /// Projects one resident owner. Borrowed and static ranges have no resident
@@ -74,27 +67,24 @@ impl Charge {
 
     /// Combines two charges without erasing the first overflowing component.
     pub const fn try_add(self, other: Self) -> Result<Self, Overflow> {
-        let (logical, overflow) = self.logical_bytes.overflowing_add(other.logical_bytes);
-        if overflow {
+        let Some(logical) = self.logical.checked_add(other.logical) else {
             return Err(Overflow::Logical {
-                left: self.logical_bytes,
-                right: other.logical_bytes,
+                left: self.logical,
+                right: other.logical,
             });
-        }
-        let (resident, overflow) = self.resident_bytes.overflowing_add(other.resident_bytes);
-        if overflow {
+        };
+        let Some(resident) = self.resident.checked_add(other.resident) else {
             return Err(Overflow::Resident {
-                left: self.resident_bytes,
-                right: other.resident_bytes,
+                left: self.resident,
+                right: other.resident,
             });
-        }
-        let (owners, overflow) = self.owners.overflowing_add(other.owners);
-        if overflow {
+        };
+        let Some(owners) = self.owners.checked_add(other.owners) else {
             return Err(Overflow::Owners {
                 left: self.owners,
                 right: other.owners,
             });
-        }
+        };
         Ok(Self::from_commit(logical, resident, owners))
     }
 }

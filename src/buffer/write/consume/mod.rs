@@ -1,30 +1,29 @@
 use crate::buffer;
-use std::num::NonZero;
 
 mod error;
+mod sealed;
 
 pub mod scope;
 
 pub use error::Error;
+pub use sealed::rewrite::Rewrite;
+pub use sealed::series::{Replay, Run, Series, Stored};
 
 /// Validates and consumes at the actual storage owner.
 pub trait Consume {
     fn remaining(&self) -> usize;
-    fn try_consume(&mut self, amount: usize) -> Result<(), Error>;
     fn consume_max(&mut self, max: usize) -> usize;
+
+    fn try_consume(&mut self, amount: usize) -> Result<(), Error> {
+        Error::check(amount, self.remaining())?;
+        self.consume_max(amount);
+        Ok(())
+    }
 }
 
 impl Consume for &[u8] {
     fn remaining(&self) -> usize {
         self.len()
-    }
-
-    fn try_consume(&mut self, amount: usize) -> Result<(), Error> {
-        let len = self.len();
-        *self = self
-            .get(amount..len)
-            .ok_or_else(|| Error::new(NonZero::<usize>::MIN.saturating_add(amount - 1), len))?;
-        Ok(())
     }
 
     fn consume_max(&mut self, max: usize) -> usize {
