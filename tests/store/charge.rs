@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::common::{
-    Order,
+    Access, Order, Quiescent,
     alloc::system::Tracker,
     buffer::{
         domain::Capacity,
@@ -24,7 +24,10 @@ use o3::buffer::{
         Shared,
         provided::{
             self, Arenas as _, Frozen as _, Mutable as _, Roots, account,
-            native::{raw::Ring, timer::Clock},
+            native::{
+                raw::{Retained, Ring},
+                timer::Clock,
+            },
             raw::{Arena, Paid},
         },
         range,
@@ -236,19 +239,37 @@ fn reclaims_pool() {
     let native = Native([const { UnsafeCell::new([0; 4]) }; 2]);
     let pool = (native, Order(&order, 2));
     let timers = leased::Storage::try_new(1).expect("timers");
-    let clock = Clock::<_, ()>::new((pool, Order(&order, 1)), timers);
-    let mut arena = Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
-        .expect("native arena")
-        .initialize(clock);
-    region::Seed::scope(&mut arena, |_, arena| {
-        let root = unsafe { arena.enter(2) };
+    let init = Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
+        .expect("native arena");
+    let pair = Retained::new(Order(&order, 3), pool, Access);
+    let (pair, cause) = pair
+        .try_release(Err("setup"))
+        .err()
+        .expect("setup")
+        .into_parts();
+    assert_eq!(cause, "setup");
+    let mut pair = pair.install::<_, ()>(init, Order(&order, 1), timers);
+    let (owner, backing) = pair.parts_mut(Access);
+    let address = ptr::from_ref(backing.context());
+    (backing, 2).scope(owner, |_, Roots(root), owner| {
+        assert!(ptr::eq(root.context(), address));
         drop(root.reserve().expect("timer slot"));
+        owner.1 = 4;
     });
-    unsafe { arena.refund_ended() };
+    let (pair, cause) = pair
+        .try_release(Err("busy"))
+        .err()
+        .expect("retry")
+        .into_parts();
+    assert_eq!(cause, "busy");
+    assert_eq!(order.get(), Some(0));
+    let (owner, arena) = pair.release(Quiescent);
+    assert!(ptr::eq(arena.context(), address));
+    drop(owner);
     let pool = arena.into_pool();
-    assert_eq!(order.get(), Some(1));
+    assert_eq!(order.get(), Some(41));
     drop(pool);
-    assert_eq!(order.get(), Some(12));
+    assert_eq!(order.get(), Some(412));
 }
 
 #[test]
