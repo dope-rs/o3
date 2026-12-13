@@ -89,8 +89,8 @@ impl<L: depot::raw::Link> Exclusive<L> {
         self.head_raw() == L::NONE
     }
 
-    pub fn push_back(proof: fifo::Insertion<&mut Self, L::Item, false>) {
-        let (owner, link, empty) = sealed::inserted::<L, _, false>(proof);
+    pub fn push_back(proof: fifo::Insertion<&mut Self, L::Item>) {
+        let (owner, link, empty) = sealed::inserted::<L, _>(proof);
         publish::<false, _>(cell::Cell::from_mut(&mut owner.0), link, link, empty);
     }
 }
@@ -116,13 +116,8 @@ impl<L: depot::raw::Link> Cell<L> {
         Front::new(&self.0)
     }
 
-    pub fn push_front(proof: fifo::Insertion<&Self, L::Item, true>) {
-        let (owner, link, empty) = sealed::inserted::<L, _, true>(proof);
-        publish::<true, _>(&owner.0, link, link, empty);
-    }
-
-    pub fn push_back(proof: fifo::Insertion<&Self, L::Item, false>) {
-        let (owner, link, empty) = sealed::inserted::<L, _, false>(proof);
+    pub fn push_back(proof: fifo::Insertion<&Self, L::Item>) {
+        let (owner, link, empty) = sealed::inserted::<L, _>(proof);
         publish::<false, _>(&owner.0, link, link, empty);
     }
 

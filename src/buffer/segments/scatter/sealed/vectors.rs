@@ -320,10 +320,6 @@ impl<'a, C: Stream<'a>> Progress<C> {
         unsafe { Bound::from_proven(self.total.get() - self.remaining() as u32) }
     }
 
-    pub fn take(&mut self, limit: usize) -> scatter::Take<'_, 'a, C> {
-        scatter::Take::new(&mut self.cursor, limit)
-    }
-
     pub fn write(&mut self, limit: Bound, writer: &mut impl io::Write) -> io::Result<usize> {
         self.cursor.write_to(limit, writer)
     }

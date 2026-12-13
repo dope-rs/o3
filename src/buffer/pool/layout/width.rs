@@ -17,10 +17,6 @@ impl<const CAPACITY: usize> Width<CAPACITY> {
             Err(error) => Err(error),
         }
     }
-
-    pub const fn slots(self) -> u32 {
-        self.0
-    }
 }
 
 const _: () = assert!(size_of::<Width<1>>() == size_of::<u32>());
