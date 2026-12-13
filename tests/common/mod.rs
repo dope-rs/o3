@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, cell::Cell, num::NonZero, ops::ControlFlow};
 
 use clap::{Command, arg, value_parser};
-use o3::{alloc::array, mem::slot};
+use o3::{alloc::array, buffer::storage::provided::native, mem::slot};
 
 pub mod alloc;
 pub mod buffer;
@@ -36,6 +36,14 @@ pub struct Owner<'a> {
 
 #[derive(Debug)]
 pub struct Order<'a>(pub &'a Cell<Option<u64>>, pub u64);
+
+pub struct Access;
+pub struct Quiescent;
+
+impl native::raw::Dependent for Order<'_> {
+    type Access = Access;
+    type Quiescent = Quiescent;
+}
 
 impl<'a> Order<'a> {
     pub fn fill(
