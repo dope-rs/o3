@@ -5,9 +5,10 @@ use crate::{
         bytes::bounded::{MAX, Value},
         storage::provided::{self, native::timer, sealed, view},
     },
-    depot::{self, index},
+    depot::{self, heap::leased, index},
+    mem::Rejected,
 };
-use std::{marker, mem, mem::size_of, num::NonZero, ptr, slice};
+use std::{cell::Cell, marker, mem, mem::size_of, num::NonZero, ptr, slice, time::Instant};
 
 /// # Safety
 /// `resident()` and each admitted BID's address stay fixed while entered.
@@ -39,6 +40,63 @@ unsafe impl<C: Context, S> Context for (C, S) {
 }
 
 pub struct Ring;
+
+/// Keep Access private to the installer. Issue Quiescent after this pair's last native loan.
+pub trait Dependent {
+    type Access;
+    type Quiescent;
+}
+
+#[must_use]
+pub struct Retained<R, C> {
+    owner: R,
+    backing: C,
+    _thread: ThreadBound,
+}
+
+type Indexed<C> = provided::raw::Arena<(), C, Ring>;
+type Timed<C, S, W> = timer::Clock<(C, S), W>;
+
+impl<R: Dependent, C> Retained<R, C> {
+    pub fn new(owner: R, backing: C, _: R::Access) -> Self {
+        Self {
+            owner,
+            backing,
+            _thread: ThreadBound::NEW,
+        }
+    }
+
+    pub fn parts_mut(&mut self, _: R::Access) -> (&mut R, &mut C) {
+        (&mut self.owner, &mut self.backing)
+    }
+
+    pub fn install<S, W: Copy>(
+        self,
+        init: provided::raw::Allocation<(), Timed<C, S, W>, Ring>,
+        state: S,
+        timers: leased::Storage<Instant, Cell<Option<W>>>,
+    ) -> Retained<R, Indexed<Timed<C, S, W>>> {
+        Retained {
+            owner: self.owner,
+            backing: init.initialize(timer::Clock::new((self.backing, state), timers)),
+            _thread: self._thread,
+        }
+    }
+
+    pub fn release(self, _: R::Quiescent) -> (R, C) {
+        (self.owner, self.backing)
+    }
+
+    pub fn try_release<E>(
+        self,
+        ended: Result<R::Quiescent, E>,
+    ) -> Result<(R, C), Rejected<Self, E>> {
+        match ended {
+            Ok(proof) => Ok(self.release(proof)),
+            Err(error) => Err(Rejected::new(self, error)),
+        }
+    }
+}
 
 type Header<C> = sealed::Header<C, sealed::State<(), Ring>>;
 type Slot = sealed::Slot<(), ()>;
@@ -81,11 +139,11 @@ pub struct Index {
 const _: () = {
     assert!(size_of::<provided::raw::Root<'_, (), (), Ring>>() == size_of::<usize>());
     assert!(size_of::<Pending<'_, ()>>() == size_of::<usize>());
-    assert!(size_of::<provided::raw::Arena<(), (), Ring>>() == size_of::<usize>());
+    assert!(size_of::<Indexed<()>>() == size_of::<usize>());
     assert!(size_of::<Slot>() == 3 * size_of::<usize>());
 };
 
-impl<C: Context> provided::raw::Arena<(), C, Ring> {
+impl<C: Context> Indexed<C> {
     /// # Safety
     /// This inactive arena and mapping are retained for one generative scope.
     /// End all native and issued access before refund_ended or reentry.
