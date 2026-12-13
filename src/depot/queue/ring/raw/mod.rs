@@ -1,15 +1,72 @@
-use std::{mem, ptr};
+use std::{marker::PhantomData, mem, ptr};
 
 use crate::{
     depot::{capacity, queue::ring},
     mem::slot,
 };
 
+mod plane;
 mod state;
 mod window;
 
+pub use plane::Plane;
 pub(crate) use state::State;
 pub use window::Window;
+
+pub trait Access {
+    type Entry;
+    type Permit<Op>;
+}
+
+#[must_use]
+pub struct Peek<'a, A: Access, T>(&'a mut Plane<A>, PhantomData<fn(T) -> T>);
+
+#[must_use]
+pub struct Reservation<'a, A: Access, T, const N: usize>(&'a mut Plane<A>, PhantomData<fn(T) -> T>);
+
+impl<'a, A: Access, T> Peek<'a, A, T> {
+    pub fn read(&self) -> T {
+        unsafe { self.0.base.add(self.0.start()).cast::<T>().read() }
+    }
+
+    pub fn advance(self) -> &'a mut Plane<A> {
+        self.0.position = self.0.position.wrapping_add(1);
+        self.0
+    }
+}
+
+impl<A: Access> Reservation<'_, A, A::Entry, 1> {
+    pub fn get_mut(&mut self) -> &mut A::Entry {
+        unsafe { self.0.base.add(self.0.start()).as_mut() }
+    }
+
+    pub fn advance(self) {
+        self.0.position = self.0.position.wrapping_add(1);
+    }
+}
+
+impl<A: Access, T, const N: usize> Reservation<'_, A, T, N> {
+    pub fn push(self, source: &[T; N]) {
+        let n = capacity::Limit::<N>::fixed::<N>().count().get();
+        let start = self.0.start();
+        let [first, rest] = if N == 1 {
+            [1, 0]
+        } else {
+            runs(start, self.0.mask as usize + 1, N).1
+        };
+        let base = self.0.base.cast::<T>();
+        unsafe {
+            base.add(start)
+                .as_ptr()
+                .copy_from_nonoverlapping(source.as_ptr(), first);
+            if rest != 0 {
+                base.as_ptr()
+                    .copy_from_nonoverlapping(source.as_ptr().add(first), rest);
+            }
+        }
+        self.0.position = self.0.position.wrapping_add(n);
+    }
+}
 
 pub(crate) fn runs(start: usize, capacity: usize, len: usize) -> (usize, [usize; 2]) {
     let first = len.min(capacity - start);
