@@ -78,12 +78,7 @@ impl<'d, S> Authority<'d, S> for Accounts<S> {
     }
 
     fn settle<const REFRESH: bool>(&self, index: Position, _: &mut Cells<'d>, amount: [u32; 2]) {
-        Row {
-            book: self,
-            index,
-            state: PhantomData,
-        }
-        .release(amount);
+        self.balance(index).release(&self.shared, amount);
     }
 }
 
@@ -134,13 +129,6 @@ impl<'a, B, S> Row<'a, B, S> {
         B: Book<'d, S>,
     {
         self.book.settle::<REFRESH>(self.index, gate, amount);
-    }
-}
-
-impl<S> Row<'_, Accounts<S>, S> {
-    pub(crate) fn release(self, amount: [u32; 2]) {
-        let balance = self.book.balance(self.index);
-        balance.release(&self.book.shared, amount);
     }
 }
 

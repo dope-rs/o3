@@ -119,7 +119,7 @@ impl<'a, T, B, Q> Resident<'a, T, B, Q> {
     fn cancel<P: Ord>(&mut self, queue: &mut Priorities<P, B>) {
         let index = self.0.index();
         let table = &mut queue.table;
-        let position = unsafe { table.block.position(index) };
+        let position = super::position(table, index);
         table.row(index, position).remove();
         self.0.hook().next.set(links::Index::END);
     }
