@@ -1,5 +1,6 @@
 use std::{convert::Infallible, marker::PhantomData, mem, num::NonZero, ptr};
 
+pub(in crate::depot::map::keyed) mod journal;
 pub(in crate::depot::map::keyed) mod planes;
 
 use crate::{
