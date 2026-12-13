@@ -4,19 +4,20 @@ mod stage;
 
 use std::{mem, num};
 
-use crate::common::{alloc::system::Tracker, buffer::domain::Capacity};
+use crate::common::{
+    alloc::system::Tracker,
+    buffer::{Destination, domain::Capacity},
+};
 use o3::{
     base::cell::region,
     buffer::{
         Residency as _, View,
-        hold::raw::Retain as _,
         pool::{self, state},
         raw::Policy as _,
         resident::{self, staging},
         storage::{self, alloc::Error::Budget},
         write::{Commit, Sink as _, SpareExt as _},
     },
-    mem::slot,
 };
 
 #[test]
@@ -182,11 +183,10 @@ fn rejects_resident_pool() {
             .as_ref()
             .expect("fixture payload must fit");
         let pointer = window.as_ref().as_ptr();
-        let mut shared = mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let shared =
-            staging::Buf::try_retain(View::new(&window), budget, slot::Vacant::new(&mut shared))
-                .expect("the received bytes must retain their accounted owner")
-                .into_inner();
+        let shared = Destination::uninit()
+            .try_retain(View::new(&window), budget)
+            .expect("the received bytes must retain their accounted owner")
+            .into_inner();
 
         let (detached, count) = Tracker::count(|| shared.try_detach());
         assert_eq!(count, 0);
@@ -344,15 +344,9 @@ fn response_retains_source() {
                         source.try_reserve(capacity).expect("warm or grown backing");
                         source.write_slice(b"body").expect("complete response");
                         let pointer = source.as_ref().as_ptr();
-                        let mut retained =
-                            mem::MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-                        let (result, activity) = Tracker::activity(|| {
-                            staging::Buf::try_retain(
-                                View::new(&source),
-                                budget,
-                                slot::Vacant::new(&mut retained),
-                            )
-                        });
+                        let mut retained = Destination::uninit();
+                        let (result, activity) =
+                            Tracker::activity(|| retained.try_retain(View::new(&source), budget));
                         let retained = result.expect("retain exact response source").into_inner();
                         activity.assert_idle();
                         assert_eq!(retained.as_ref().as_ptr(), pointer);

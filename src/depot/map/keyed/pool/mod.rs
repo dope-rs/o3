@@ -1,7 +1,6 @@
 use std::{convert::Infallible, marker::PhantomData, num::NonZero};
 
 pub use held::Held;
-pub use sided::Sided;
 pub use sight::Sight;
 
 use crate::{
@@ -12,7 +11,6 @@ use crate::{
 mod cut;
 pub mod fifo;
 mod held;
-mod sided;
 mod sight;
 
 pub(in crate::depot::map::keyed) use cut::Cut;

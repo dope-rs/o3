@@ -61,34 +61,7 @@ impl Account {
             links: [const { Cell::new(END) }; 3],
         }
     }
-}
 
-impl Payloads {
-    pub const fn new(reserve: [usize; 3], shared: [usize; 3], limit: [usize; 3]) -> Self {
-        Self {
-            reserve,
-            shared: Cell::new(shared),
-            limit,
-            chains: [const {
-                Round {
-                    front: Cell::new(END),
-                    back: Cell::new(END),
-                    through: Cell::new(END),
-                    dirty: Cell::new(false),
-                }
-            }; 3],
-            next: Cell::new(0),
-        }
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.chains
-            .iter()
-            .any(|chain| chain.through.get() != END || chain.dirty.get())
-    }
-}
-
-impl Account {
     fn arm<H>(
         &self,
         header: &Header<'_, H>,
@@ -142,6 +115,29 @@ impl Account {
 }
 
 impl Payloads {
+    pub const fn new(reserve: [usize; 3], shared: [usize; 3], limit: [usize; 3]) -> Self {
+        Self {
+            reserve,
+            shared: Cell::new(shared),
+            limit,
+            chains: [const {
+                Round {
+                    front: Cell::new(END),
+                    back: Cell::new(END),
+                    through: Cell::new(END),
+                    dirty: Cell::new(false),
+                }
+            }; 3],
+            next: Cell::new(0),
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.chains
+            .iter()
+            .any(|chain| chain.through.get() != END || chain.dirty.get())
+    }
+
     pub(super) fn step<'a, H>(&self, header: &'a Header<'_, H>) -> Option<&'a H> {
         let mut axis = self.next.get();
         for _ in 0..3 {
@@ -176,6 +172,78 @@ impl Payloads {
             return Some(target);
         }
         None
+    }
+
+    fn charge<A: mem::raw::Amount<3, usize>>(
+        &self,
+        account: &Account,
+        held: &mut [usize; 3],
+        amount: A,
+        wait: bool,
+    ) -> Result<(), Refusal> {
+        let add = amount.get();
+        let mut next = [held[0].wrapping_add(add[0]), 0, 0];
+        for index in [2, 1] {
+            let current = held[index];
+            let added = add[index];
+            next[index] = current.checked_add(added).ok_or(Refusal::Arithmetic {
+                axis: fair::Axis::ALL[index],
+                current,
+                added,
+            })?;
+        }
+        let mut blocked = None;
+        for index in [0, 2, 1] {
+            let limit = self.limit[index];
+            let current = held[index];
+            let added = add[index];
+            let fits = if index == 0 {
+                added <= limit - current
+            } else {
+                next[index] <= limit
+            };
+            if fits {
+                continue;
+            }
+            let axis = fair::Axis::ALL[index];
+            if !wait || added > limit {
+                return Err(Refusal::Limit {
+                    axis,
+                    current,
+                    added,
+                    limit,
+                });
+            }
+            blocked.get_or_insert(Refusal::Backpressure {
+                axis,
+                required: added,
+                available: limit - current,
+            });
+        }
+        blocked.map_or(Ok(()), Err)?;
+        self.debit(account, amount).map_err(Refusal::Credit)?;
+        *held = next;
+        Ok(())
+    }
+
+    fn debit<A: mem::raw::Amount<3, usize>>(
+        &self,
+        lane: &Account,
+        amount: A,
+    ) -> Result<(), fair::Cause<usize, 3>> {
+        amount.try_acquire::<true>(&lane.held, &self.shared, &self.reserve)
+    }
+
+    fn refund<A: mem::raw::Amount<3, usize>>(&self, lane: &Account, amount: A) {
+        // SAFETY: only a consuming transition of an original lane charge calls here.
+        unsafe { amount.release(&lane.held, &self.shared, &self.reserve) };
+        let units = amount.get();
+        for axis in A::AXES {
+            let chain = &self.chains[axis];
+            if units[axis] != 0 && chain.front.get() != END {
+                chain.dirty.set(true);
+            }
+        }
     }
 }
 
@@ -249,79 +317,5 @@ fn subtract<A: mem::raw::Amount<3, usize>>(queued: &mut [usize; 3], amount: A) {
     let take = amount.get();
     for axis in A::AXES {
         queued[axis] = queued[axis].wrapping_sub(take[axis]);
-    }
-}
-
-impl Payloads {
-    fn charge<A: mem::raw::Amount<3, usize>>(
-        &self,
-        account: &Account,
-        held: &mut [usize; 3],
-        amount: A,
-        wait: bool,
-    ) -> Result<(), Refusal> {
-        let add = amount.get();
-        let mut next = [held[0].wrapping_add(add[0]), 0, 0];
-        for index in [2, 1] {
-            let current = held[index];
-            let added = add[index];
-            next[index] = current.checked_add(added).ok_or(Refusal::Arithmetic {
-                axis: fair::Axis::ALL[index],
-                current,
-                added,
-            })?;
-        }
-        let mut blocked = None;
-        for index in [0, 2, 1] {
-            let limit = self.limit[index];
-            let current = held[index];
-            let added = add[index];
-            let fits = if index == 0 {
-                added <= limit - current
-            } else {
-                next[index] <= limit
-            };
-            if fits {
-                continue;
-            }
-            let axis = fair::Axis::ALL[index];
-            if !wait || added > limit {
-                return Err(Refusal::Limit {
-                    axis,
-                    current,
-                    added,
-                    limit,
-                });
-            }
-            blocked.get_or_insert(Refusal::Backpressure {
-                axis,
-                required: added,
-                available: limit - current,
-            });
-        }
-        blocked.map_or(Ok(()), Err)?;
-        self.debit(account, amount).map_err(Refusal::Credit)?;
-        *held = next;
-        Ok(())
-    }
-
-    fn debit<A: mem::raw::Amount<3, usize>>(
-        &self,
-        lane: &Account,
-        amount: A,
-    ) -> Result<(), fair::Cause<usize, 3>> {
-        amount.try_acquire::<true>(&lane.held, &self.shared, &self.reserve)
-    }
-
-    fn refund<A: mem::raw::Amount<3, usize>>(&self, lane: &Account, amount: A) {
-        // SAFETY: only a consuming transition of an original lane charge calls here.
-        unsafe { amount.release(&lane.held, &self.shared, &self.reserve) };
-        let units = amount.get();
-        for axis in A::AXES {
-            let chain = &self.chains[axis];
-            if units[axis] != 0 && chain.front.get() != END {
-                chain.dirty.set(true);
-            }
-        }
     }
 }

@@ -245,20 +245,6 @@ impl<P> write::Sink for Buf<'_, P> {
     }
 }
 
-impl<P> Buf<'_, P> {
-    fn append<I: owners::Known>(&mut self, source: I, len: usize) -> Result<(), reserve::Error> {
-        let Some(add) = num::NonZero::new(source.len()) else {
-            return Ok(());
-        };
-        Reserve {
-            buf: self,
-            target: num::NonZero::<u32>::MIN.saturating_add((add.get() + len - 1) as u32),
-            source,
-        }
-        .try_commit::<true>()
-    }
-}
-
 impl<P> buffer::Residency for Buf<'_, P> {
     fn resident(&self) -> usize {
         self.backing.capacity()
@@ -276,15 +262,6 @@ unsafe impl<P> buffer::raw::Prefix for Buf<'_, P> {
 
     fn start(&self) -> u32 {
         self.head
-    }
-}
-
-impl<P> Buf<'_, P> {
-    pub(in crate::buffer) fn advance<const MAX: u32>(
-        prefix: buffer::raw::Input<&mut Self, Prefix<MAX>>,
-    ) {
-        let (source, prefix) = prefix.into_parts();
-        source.consume_len::<false>(prefix.count().get(), 0);
     }
 }
 
@@ -315,6 +292,25 @@ impl<P> Consume for Buf<'_, P> {
 }
 
 impl<P> Buf<'_, P> {
+    fn append<I: owners::Known>(&mut self, source: I, len: usize) -> Result<(), reserve::Error> {
+        let Some(add) = num::NonZero::new(source.len()) else {
+            return Ok(());
+        };
+        Reserve {
+            buf: self,
+            target: num::NonZero::<u32>::MIN.saturating_add((add.get() + len - 1) as u32),
+            source,
+        }
+        .try_commit::<true>()
+    }
+
+    pub(in crate::buffer) fn advance<const MAX: u32>(
+        prefix: buffer::raw::Input<&mut Self, Prefix<MAX>>,
+    ) {
+        let (source, prefix) = prefix.into_parts();
+        source.consume_len::<false>(prefix.count().get(), 0);
+    }
+
     fn consume_len<const MEASURED: bool>(&mut self, amount: u32, len: u32) {
         if amount == 0 {
             return;

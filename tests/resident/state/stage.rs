@@ -1,22 +1,19 @@
-use std::{mem::MaybeUninit, num::NonZero, ops::ControlFlow};
+use std::num::NonZero;
 
 use crate::common::{
     alloc::system::Tracker,
-    buffer::{Local, domain::Capacity},
+    buffer::{Destination, Local, domain::Capacity},
 };
 use o3::base::cell::region;
 use o3::buffer::{
-    Residency as _, View,
-    hold::{self, limits::Bound, raw::Retain as _},
+    Residency as _, View, hold,
     raw::Policy as _,
     resident::{
         self,
         staging::{self, reserve},
     },
-    storage,
     write::{Sink as _, consume::Consume as _},
 };
-use o3::mem::{self, slot};
 
 #[test]
 fn accounted_geometry() {
@@ -43,23 +40,14 @@ fn accounted_geometry() {
                     bytes = (32 + 3 * 16 + 24 + 2 * 24 + 3 * 17_usize).next_multiple_of(8);
                     assert_eq!(build.allocated_bytes, bytes + 32);
                     assert_eq!(budget.resident(), 51);
-                    let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+                    let mut held = Destination::uninit();
                     drop(
-                        staging::Buf::try_retain(
-                            View::new(&window),
-                            budget,
-                            slot::Vacant::new(&mut held),
-                        )
-                        .expect("first account")
-                        .into_inner(),
+                        held.try_retain(View::new(&window), budget)
+                            .expect("first account")
+                            .into_inner(),
                     );
-                    let (result, hot) = Tracker::activity(|| {
-                        staging::Buf::try_retain(
-                            View::new(&window),
-                            budget,
-                            slot::Vacant::new(&mut held),
-                        )
-                    });
+                    let (result, hot) =
+                        Tracker::activity(|| held.try_retain(View::new(&window), budget));
                     retained = result
                         .expect("the account must retain its original slot")
                         .into_inner();
@@ -68,19 +56,11 @@ fn accounted_geometry() {
                     {
                         let mut other = staging::Buf::try_from(&pool).expect("second slot");
                         other.write_slice(b"x").expect("second payload");
-                        let mut second =
-                            MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-                        let second = match staging::Buf::try_share(
-                            View::new(&other),
-                            budget,
-                            Bound::new(85),
-                            slot::Vacant::new(&mut second),
-                        )
-                        .expect("fresh entry after recycled entry")
-                        {
-                            ControlFlow::Continue(second) => second.into_inner(),
-                            ControlFlow::Break(_) => panic!("declined"),
-                        };
+                        let second = Destination::uninit()
+                            .try_share(View::new(&other), budget, 85)
+                            .expect("fresh entry after recycled entry")
+                            .expect("declined")
+                            .into_inner();
                         assert_eq!(second.as_ref().as_ptr(), other.as_ref().as_ptr());
                         assert_eq!(budget.resident(), 85);
                     }
@@ -125,95 +105,62 @@ fn staging_accounts() {
         let mut source = staging::Buf::try_from(&pool).expect("staging owner");
         source.write_slice(b"abcd").expect("first backing");
         let view = View::new(&source);
-        let mut first = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+        let mut first = Destination::uninit();
         assert!(
-            staging::Buf::try_share(view, retained, Bound::new(3), slot::Vacant::new(&mut first))
+            first
+                .try_share(view, retained, 3)
                 .expect("fresh cap")
-                .is_break()
+                .is_none()
         );
         {
             let _charge = retained.any().try_charge(5).expect("competing charge");
             assert!(matches!(
-                staging::Buf::try_share(view, retained, Bound::new(9), slot::Vacant::new(&mut first))
-                    .map_err(mem::Rejected::discard),
+                first.try_share(view, retained, 9),
                 Err(hold::Error::Resident(resident::AllocError::Budget(error)))
                     if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(3), 3)
             ));
             assert_eq!(retained.resident(), 5);
         }
         let (first, hot) = Tracker::activity(|| {
-            match staging::Buf::try_share(
-                view,
-                retained,
-                Bound::new(4),
-                slot::Vacant::new(&mut first),
-            )
-            .expect("fresh account")
-            {
-                ControlFlow::Continue(first) => first,
-                ControlFlow::Break(_) => panic!("admitted"),
-            }
+            first
+                .try_share(view, retained, 4)
+                .expect("fresh account")
+                .expect("admitted")
         });
         let first = first.into_inner();
         hot.assert_idle();
-        let mut reuse = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+        let mut reuse = Destination::uninit();
         let (reuse, hot) = Tracker::activity(|| {
-            match staging::Buf::try_share(
-                view,
-                retained,
-                Bound::new(4),
-                slot::Vacant::new(&mut reuse),
-            )
-            .expect("same account")
-            {
-                ControlFlow::Continue(reuse) => reuse,
-                ControlFlow::Break(_) => panic!("reused"),
-            }
+            reuse
+                .try_share(view, retained, 4)
+                .expect("same account")
+                .expect("reused")
         });
         let reuse = reuse.into_inner();
         hot.assert_idle();
         assert_eq!(retained.resident(), 4);
         assert_eq!(reuse.as_ref().as_ptr(), source.as_ref().as_ptr());
-        let mut unused = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
+        let mut unused = Destination::uninit();
         assert!(
-            staging::Buf::try_share(
-                view,
-                retained,
-                Bound::new(3),
-                slot::Vacant::new(&mut unused)
-            )
-            .expect("occupied cap")
-            .is_break()
+            unused
+                .try_share(view, retained, 3)
+                .expect("occupied cap")
+                .is_none()
         );
-        let (declined, hot) = Tracker::activity(|| {
-            <[u8]>::try_share(
-                View::new(source.as_ref()),
-                foreign.any(),
-                Bound::new(4),
-                slot::Vacant::new(&mut unused),
-            )
-        });
-        assert!(declined.expect("foreign account").is_break());
+        let (declined, hot) =
+            Tracker::activity(|| unused.try_share(View::new(source.as_ref()), foreign.any(), 4));
+        assert!(declined.expect("foreign account").is_none());
         hot.assert_idle();
         drop(reuse);
         source.try_consume(2).expect("consumed prefix");
         source.write_slice(b"ef").expect("second backing");
         assert_eq!(first.as_ref(), b"abcd");
         let view = View::new(&source);
-        let (declined, hot) = Tracker::activity(|| {
-            staging::Buf::try_share(
-                view,
-                retained,
-                Bound::new(8),
-                slot::Vacant::new(&mut unused),
-            )
-        });
-        assert!(declined.expect("full account table").is_break());
+        let (declined, hot) = Tracker::activity(|| unused.try_share(view, retained, 8));
+        assert!(declined.expect("full account table").is_none());
         hot.assert_idle();
-        let mut copy = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let (result, allocs) = Tracker::counts(|| {
-            staging::Buf::try_retain(view, retained, slot::Vacant::new(&mut copy))
-        });
+        let mut copy = Destination::uninit();
+        let (result, allocs) = Tracker::counts(|| copy.try_retain(view, retained));
         let copy = result.expect("mandatory copy fallback").into_inner();
         assert_eq!(allocs, [1, 0]);
         assert_eq!(copy.as_ref(), b"cdef");
@@ -222,14 +169,12 @@ fn staging_accounts() {
         drop(copy);
         drop(first);
         assert_eq!(retained.resident(), 0);
-        let mut last = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let (result, hot) = Tracker::activity(|| {
-            staging::Buf::try_share(view, retained, Bound::new(4), slot::Vacant::new(&mut last))
-        });
-        let last = match result.expect("released account") {
-            ControlFlow::Continue(last) => last.into_inner(),
-            ControlFlow::Break(_) => panic!("readmitted"),
-        };
+        let mut last = Destination::uninit();
+        let (result, hot) = Tracker::activity(|| last.try_share(view, retained, 4));
+        let last = result
+            .expect("released account")
+            .expect("readmitted")
+            .into_inner();
         hot.assert_idle();
         assert_eq!(last.as_ref().as_ptr(), source.as_ref().as_ptr());
         drop(last);
@@ -312,22 +257,14 @@ fn growth_owners() {
             source.write_slice(b"abcdefg").expect("initialized prefix");
             source.try_consume(2).expect("consumed prefix");
             let pointer = source.as_ref().as_ptr();
-            let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            let held = staging::Buf::try_retain(
-                View::new(&source),
-                retained,
-                slot::Vacant::new(&mut held),
-            )
-            .expect("retained suffix")
-            .into_inner();
-            let mut copy = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            let copy = <[u8]>::try_retain(
-                View::new(source.as_ref()),
-                copied.any(),
-                slot::Vacant::new(&mut copy),
-            )
-            .expect("foreign budget copy")
-            .into_inner();
+            let held = Destination::uninit()
+                .try_retain(View::new(&source), retained)
+                .expect("retained suffix")
+                .into_inner();
+            let copy = Destination::uninit()
+                .try_retain(View::new(source.as_ref()), copied.any())
+                .expect("foreign budget copy")
+                .into_inner();
             assert_eq!(copy.as_ref(), b"cdefg");
             assert_ne!(copy.as_ref().as_ptr(), pointer);
             assert_eq!(copied.resident(), 5);
@@ -370,14 +307,10 @@ fn growth_owners() {
             } else {
                 b"cdefg"
             };
-            let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            let held = staging::Buf::try_retain(
-                View::new(&source),
-                retained,
-                slot::Vacant::new(&mut held),
-            )
-            .expect("relocated account")
-            .into_inner();
+            let held = Destination::uninit()
+                .try_retain(View::new(&source), retained)
+                .expect("relocated account")
+                .into_inner();
             drop(source);
             drop(pool);
             assert_eq!(held.as_ref(), expected);
@@ -406,11 +339,10 @@ fn empty_retry() {
         let mut source = staging::Buf::try_from(&pool).expect("staging owner");
         source.try_reserve(12).expect("initial backing");
         source.write_slice(b"abcd").expect("initialized prefix");
-        let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let held =
-            staging::Buf::try_retain(View::new(&source), retained, slot::Vacant::new(&mut held))
-                .expect("retained input")
-                .into_inner();
+        let held = Destination::uninit()
+            .try_retain(View::new(&source), retained)
+            .expect("retained input")
+            .into_inner();
         source.try_consume(4).expect("complete input");
         assert!(matches!(
             source.try_reserve(16),
@@ -561,15 +493,11 @@ fn growth_retries() {
             let mut buf = fixture.try_buf(budget).expect("local staging fixture");
             {
                 let held = if shared {
-                    let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
                     Some(
-                        staging::Buf::try_retain(
-                            View::new(&buf),
-                            budget,
-                            slot::Vacant::new(&mut held),
-                        )
-                        .expect("local backing retention")
-                        .into_inner(),
+                        Destination::uninit()
+                            .try_retain(View::new(&buf), budget)
+                            .expect("local backing retention")
+                            .into_inner(),
                     )
                 } else {
                     None
@@ -636,18 +564,11 @@ fn grows_shifted_local() {
         assert_eq!((buf.resident(), budget.resident()), (8, 9));
         assert_eq!(buf.as_ref(), b"bcdefghi");
         let view = View::new(&buf).try_get(1..4).expect("staged range");
-        let mut retained = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let retained = match staging::Buf::try_share(
-            view,
-            budget,
-            Bound::new(budget.resident()),
-            slot::Vacant::new(&mut retained),
-        )
-        .expect("local account")
-        {
-            ControlFlow::Continue(retained) => retained.into_inner(),
-            ControlFlow::Break(_) => panic!("already charged"),
-        };
+        let retained = Destination::uninit()
+            .try_share(view, budget, budget.resident())
+            .expect("local account")
+            .expect("already charged")
+            .into_inner();
         assert_eq!(retained.as_ref().as_ptr(), buf.as_ref()[1..].as_ptr());
         drop(buf);
         assert_eq!(retained.as_ref(), b"cde");
@@ -664,9 +585,9 @@ fn growth_preserves_failure() {
         Capacity(fixture.0.resident().get()).scope(|budget| {
             let mut buf = fixture.try_buf(budget).expect("local staging fixture");
             let held = if shared {
-                let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
                 Some(
-                    staging::Buf::try_retain(View::new(&buf), budget, slot::Vacant::new(&mut held))
+                    Destination::uninit()
+                        .try_retain(View::new(&buf), budget)
                         .expect("local backing retention")
                         .into_inner(),
                 )
@@ -746,11 +667,10 @@ fn preserves_vectored_tail() {
             occupied
                 .write_slice(b"x")
                 .expect("occupy warm rotation slot");
-            let mut held = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-            let held =
-                staging::Buf::try_retain(View::new(&source), budget, slot::Vacant::new(&mut held))
-                    .expect("shared backing")
-                    .into_inner();
+            let held = Destination::uninit()
+                .try_retain(View::new(&source), budget)
+                .expect("shared backing")
+                .into_inner();
             source.try_consume(1).expect("consumed prefix");
             let pointer = source.as_ref().as_ptr();
             assert!(matches!(

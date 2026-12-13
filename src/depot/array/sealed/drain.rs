@@ -61,6 +61,14 @@ impl<'a, T> Drain<'a, T> {
             borrow: marker::PhantomData,
         }
     }
+
+    fn new<const N: usize>(mut source: Vacant<'a, [T; N]>, len: usize) -> Self {
+        Self {
+            first: ptr::NonNull::from_mut(source.get_mut()).cast(),
+            len,
+            borrow: marker::PhantomData,
+        }
+    }
 }
 
 impl<T> Iterator for Drain<'_, T> {
@@ -97,16 +105,6 @@ impl<'a, T, const N: usize, P> From<array::raw::Fill<Vacant<'a, [T; N]>, P>> for
     fn from(fill: array::raw::Fill<Vacant<'a, [T; N]>, P>) -> Self {
         let (source, len) = fill.into_parts();
         Self::new(source, len)
-    }
-}
-
-impl<'a, T> Drain<'a, T> {
-    fn new<const N: usize>(mut source: Vacant<'a, [T; N]>, len: usize) -> Self {
-        Self {
-            first: ptr::NonNull::from_mut(source.get_mut()).cast(),
-            len,
-            borrow: marker::PhantomData,
-        }
     }
 }
 

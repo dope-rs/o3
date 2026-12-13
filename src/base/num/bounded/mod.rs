@@ -113,11 +113,6 @@ impl<const MIN: usize, const MAX: usize> NonZeroUsize<MIN, MAX> {
     pub const fn get(self) -> usize {
         self.0.get()
     }
-
-    /// Retains the admitted count without checking its upper bound again.
-    pub const fn into_count(self) -> Usize<MAX> {
-        Usize(self.get())
-    }
 }
 
 /// The exact addition that exceeded its remaining bounded range.

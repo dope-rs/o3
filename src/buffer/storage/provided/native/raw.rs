@@ -6,7 +6,6 @@ use crate::{
         storage::provided::{self, native::timer, sealed, view},
     },
     depot::{self, heap::leased, index},
-    mem::Rejected,
 };
 use std::{cell::Cell, marker, mem, mem::size_of, num::NonZero, ptr, slice, time::Instant};
 
@@ -85,16 +84,6 @@ impl<R: Dependent, C> Retained<R, C> {
 
     pub fn release(self, _: R::Quiescent) -> (R, C) {
         (self.owner, self.backing)
-    }
-
-    pub fn try_release<E>(
-        self,
-        ended: Result<R::Quiescent, E>,
-    ) -> Result<(R, C), Rejected<Self, E>> {
-        match ended {
-            Ok(proof) => Ok(self.release(proof)),
-            Err(error) => Err(Rejected::new(self, error)),
-        }
     }
 }
 

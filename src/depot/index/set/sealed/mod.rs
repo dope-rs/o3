@@ -32,21 +32,7 @@ impl<Tag, Raw, const N: usize> Planes<bitmap::Shape, index::Domain<Tag, Raw>, N>
     pub(in crate::depot::index::set) const fn shape(&self) -> bitmap::Shape {
         self.source
     }
-}
 
-// SAFETY: try_new validates the exact immutable packed cell count.
-unsafe impl<D: Copy, const N: usize> alloc::raw::Extent for Planes<bitmap::Shape, D, N> {
-    fn len(&self) -> usize {
-        let shape = self.source;
-        if shape.bits() == 0 {
-            0
-        } else {
-            N + N * shape.words()
-        }
-    }
-}
-
-impl<Tag, Raw, const N: usize> Planes<bitmap::Shape, index::Domain<Tag, Raw>, N> {
     pub(in crate::depot::index::set) fn try_allocate(
         self,
         fill: [bitmap::Fill; N],
@@ -68,6 +54,18 @@ impl<Tag, Raw, const N: usize> Planes<bitmap::Shape, index::Domain<Tag, Raw>, N>
                     };
                 }
             }
+        }
+    }
+}
+
+// SAFETY: try_new validates the exact immutable packed cell count.
+unsafe impl<D: Copy, const N: usize> alloc::raw::Extent for Planes<bitmap::Shape, D, N> {
+    fn len(&self) -> usize {
+        let shape = self.source;
+        if shape.bits() == 0 {
+            0
+        } else {
+            N + N * shape.words()
         }
     }
 }

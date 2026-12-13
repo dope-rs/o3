@@ -2,8 +2,6 @@ use std::{mem, ptr};
 
 use crate::depot::arena::pool::{self, recycle};
 
-mod drop;
-
 pub struct Vacant<'a, T> {
     entry: ptr::NonNull<pool::raw::Entry<T>>,
     owner: &'a recycle::Header<T>,
@@ -62,5 +60,14 @@ impl<'a, T> Vacant<'a, T> {
             entry: slot.entry,
             owner,
         });
+    }
+}
+
+impl<T> Drop for Vacant<'_, T> {
+    fn drop(&mut self) {
+        let next = self.owner.free.replace(self.entry.as_ptr());
+        unsafe { self.entry.as_ref() }
+            .state
+            .set(mem::MaybeUninit::new(next.cast()));
     }
 }

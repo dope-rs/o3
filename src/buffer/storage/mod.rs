@@ -222,10 +222,7 @@ impl<'d, A: provided::raw::Bill, L: provided::raw::Layout> Shared<provided::raw:
     pub fn try_account(
         &self,
         budget: resident::Budget<'d, A::Payer>,
-    ) -> Result<
-        Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>,
-        account::Cause,
-    > {
+    ) -> Result<buffer::Accounted<'d, L>, account::Cause> {
         provided::raw::Slice::from_view(buffer::View::new(self)).try_account(budget)
     }
 
@@ -233,10 +230,7 @@ impl<'d, A: provided::raw::Bill, L: provided::raw::Layout> Shared<provided::raw:
         &self,
         range: ops::Range<usize>,
         budget: resident::Budget<'d, A::Payer>,
-    ) -> Result<
-        Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>,
-        account::Error,
-    > {
+    ) -> Result<buffer::Accounted<'d, L>, account::Error> {
         let view = buffer::View::new(self)
             .try_get(range)
             .map_err(account::Error::Range)?;
@@ -397,17 +391,12 @@ impl<'d> From<Shared<hold::Owner<'d>>> for Shared<resident::State<'d>> {
     }
 }
 
-impl<'d, L: provided::raw::Layout>
-    From<bounded::Value<Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>>>
+impl<'d, L: provided::raw::Layout> From<bounded::Value<buffer::Accounted<'d, L>>>
     for Shared<resident::State<'d>>
 where
     resident::Kind<'d>: From<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>,
 {
-    fn from(
-        bytes: bounded::Value<
-            Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>,
-        >,
-    ) -> Self {
+    fn from(bytes: bounded::Value<buffer::Accounted<'d, L>>) -> Self {
         bytes.0.into()
     }
 }

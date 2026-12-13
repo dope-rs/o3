@@ -180,6 +180,11 @@ impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
     pub fn limit(&self) -> usize {
         S::limit(self.limit, self.cells.count()) as usize
     }
+
+    pub(in crate::depot::map::keyed) fn seat(&mut self, at: At, cell: V) {
+        self.len += 1;
+        mem::forget(self.cells.wide().cell(at).replace(cell));
+    }
 }
 
 impl<'a, V, L> Occupied<'a, V, L> {
@@ -246,13 +251,6 @@ impl<'a, V, Q: Key<V>, L: Account> Vacant<'a, V, Q, L> {
             len: self.len,
             held: self.free.fill(self.key.make(rest)),
         }
-    }
-}
-
-impl<V: Cell, S: Store<Option<V>>> Table<V, S> {
-    pub(in crate::depot::map::keyed) fn seat(&mut self, at: At, cell: V) {
-        self.len += 1;
-        mem::forget(self.cells.wide().cell(at).replace(cell));
     }
 }
 

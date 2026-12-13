@@ -196,39 +196,18 @@ impl<S: ?Sized> AsRef<[u8]> for View<'_, S> {
     }
 }
 
-impl<'d, L: provided::raw::Layout>
-    View<'_, storage::Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>>
-{
+impl<'d, L: provided::raw::Layout> View<'_, Accounted<'d, L>> {
     /// Retains the proved extent using its existing registration, without admission.
-    pub fn try_retain(
-        self,
-    ) -> Result<
-        storage::Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>>,
-        rc::Error,
-    > {
+    pub fn try_retain(self) -> Result<Accounted<'d, L>, rc::Error> {
         if self.is_empty() {
-            return Ok(storage::Shared::<
-                Option<crate::mem::raw::Owner<provided::raw::Registration<'d, L>>>,
-            >::new());
+            return Ok(Accounted::<'d, L>::new());
         }
         self.try_clone()
     }
 }
 const _: () = {
-    assert!(
-        size_of::<
-            storage::Shared<Option<crate::mem::raw::Owner<provided::raw::Registration<'static>>>>,
-        >() == 3 * size_of::<usize>()
-    );
-    assert!(
-        size_of::<
-            Option<
-                storage::Shared<
-                    Option<crate::mem::raw::Owner<provided::raw::Registration<'static>>>,
-                >,
-            >,
-        >() == 3 * size_of::<usize>()
-    );
+    assert!(size_of::<Accounted<'static>>() == 3 * size_of::<usize>());
+    assert!(size_of::<Option<Accounted<'static>>>() == 3 * size_of::<usize>());
 };
 
 impl<S: raw::Retained> View<'_, S> {

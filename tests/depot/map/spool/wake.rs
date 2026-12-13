@@ -6,7 +6,7 @@ use o3::depot::map::{
     Entry, Plan,
     keyed::{
         Cells, inline,
-        pool::{Sided, Sight, fifo::Queued},
+        pool::{Sight, fifo::Queued},
         raw::Parked,
         spool::{Spool, Tie},
     },
@@ -14,12 +14,12 @@ use o3::depot::map::{
 use std::cell::Cell;
 
 type Seat = Option<Tie<Odd>>;
-type Table<'a> = Spool<Sided<Queued<Owner<'a>, Option<char>>, usize>, Odd, [Seat; 4], [Seat; 8]>;
+type Table<'a> = Spool<Queued<Owner<'a>, Option<char>, usize>, Odd, [Seat; 4], [Seat; 8]>;
 
 #[test]
 fn parks_and_reuses() {
     let plan = Plan::fixed::<4>();
-    let rows = Sided::try_new(plan, 0).expect("rows");
+    let rows = Queued::try_new(plan, 0).expect("rows");
     let drops = Cell::new(Some(0));
     let mut table: Table<'_> = Spool::new(rows, Cells::new(), inline::Table::new());
     for id in 0..4 {
@@ -44,7 +44,7 @@ fn parks_and_reuses() {
         .unlink((Some('a'), next))
         .slot();
     assert!(table.entry(Odd::nth(4)).is_err());
-    assert_eq!(table.pool().pool.len(), plan.capacity());
+    assert_eq!(table.pool().len(), plan.capacity());
     *table.occupied(Odd::nth(3)).expect("fourth").detach() = Owner {
         drops: Counted(&drops),
         value: 9,
