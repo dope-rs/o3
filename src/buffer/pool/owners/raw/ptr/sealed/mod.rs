@@ -368,6 +368,29 @@ impl<K: crate::buffer::raw::Backing> Slot<K> {
         // For a detached pool, zero means the last occupied slot has returned.
         unsafe { core.retire(balance) }
     }
+
+    pub(in crate::buffer::pool::owners) fn resident<M>(edge: &Edge<K, M>) -> usize {
+        // SAFETY: this owner retains the original published slot pointer.
+        unsafe { Self::capacity(edge.slot.as_ptr()) }.get() as usize
+    }
+
+    pub(in crate::buffer::pool::owners) fn share<M, S>(span: pool::Span<K, M, S>) -> Edge<K, M> {
+        use crate::mem::raw::Edge as _;
+
+        let span = ManuallyDrop::new(span);
+        let slot = Ptr::place(&span);
+        // SAFETY: a counted span transfers its live edge. An exclusive uncounted
+        // span establishes that edge before publishing the same slot and root mode.
+        unsafe {
+            if !K::COUNTED {
+                slot.as_ref().activate();
+            }
+            Edge {
+                slot: crate::mem::raw::Owner::from_raw(slot),
+                mode: marker::PhantomData,
+            }
+        }
+    }
 }
 
 // SAFETY: each slot retains the count embedded in its prefix.
@@ -395,30 +418,5 @@ unsafe impl<K: crate::buffer::raw::Backing, M> crate::buffer::raw::Retain for Ed
             slot: self.slot.try_clone()?,
             mode: marker::PhantomData,
         })
-    }
-}
-
-impl<K: crate::buffer::raw::Backing> Slot<K> {
-    pub(in crate::buffer::pool::owners) fn resident<M>(edge: &Edge<K, M>) -> usize {
-        // SAFETY: this owner retains the original published slot pointer.
-        unsafe { Self::capacity(edge.slot.as_ptr()) }.get() as usize
-    }
-
-    pub(in crate::buffer::pool::owners) fn share<M, S>(span: pool::Span<K, M, S>) -> Edge<K, M> {
-        use crate::mem::raw::Edge as _;
-
-        let span = ManuallyDrop::new(span);
-        let slot = Ptr::place(&span);
-        // SAFETY: a counted span transfers its live edge. An exclusive uncounted
-        // span establishes that edge before publishing the same slot and root mode.
-        unsafe {
-            if !K::COUNTED {
-                slot.as_ref().activate();
-            }
-            Edge {
-                slot: crate::mem::raw::Owner::from_raw(slot),
-                mode: marker::PhantomData,
-            }
-        }
     }
 }

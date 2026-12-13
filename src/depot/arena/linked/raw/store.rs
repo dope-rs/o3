@@ -236,9 +236,7 @@ impl<T> Store<T> {
             }
         }
     }
-}
 
-impl<T> Store<T> {
     /// # Safety
     /// The distinct source owns exactly count live slots. The target admits the run and next; PRIVATE retains fresh and publishes the prefix, otherwise the reservation debited it.
     /// Conversion returns normally without observing or changing either store.

@@ -65,39 +65,6 @@ pub(super) unsafe fn ordinal(handle: key::Handle) -> Index {
     unsafe { depot::raw::Compact::from_raw(handle.index()) }
 }
 
-impl<'d, P, T, H, I> Installed<'d, P, T, H, I> {
-    pub fn header(&self) -> &Header<'d, H> {
-        self.residents.header()
-    }
-
-    pub fn route(&self, key: links::raw::Key<'d, P>) -> Route<'_, 'd, P, T, H, I> {
-        Route {
-            owner: self,
-            index: key.index(),
-        }
-    }
-}
-
-impl<'p, 'd, P, T, H, I> Route<'p, 'd, P, T, H, I> {
-    pub fn installed(&self) -> &'p Installed<'d, P, T, H, I> {
-        self.owner
-    }
-    pub fn index(&self) -> links::Index {
-        self.index
-    }
-    pub fn key(&self) -> links::raw::Key<'d, P> {
-        unsafe { self.owner.scope.key(self.index) }
-    }
-    pub(in crate::depot::queue::pool::fair::credit::sealed) fn balance(
-        &self,
-    ) -> (&'p payload::Payloads, &'p payload::Account, &'p H) {
-        unsafe { self.owner.header().balance(self.index) }
-    }
-    pub fn data(&self) -> &'p H {
-        self.balance().2
-    }
-}
-
 impl<'d, T, H: Default, V, A: credit::Packed, const ONE: bool>
     Backing<'d, T, H, credit::Items<V, A, ONE>>
 {
@@ -138,6 +105,17 @@ impl<'d, T, H, I> Backing<'d, T, H, I> {
 }
 
 impl<'d, P, T, H, I> Installed<'d, P, T, H, I> {
+    pub fn header(&self) -> &Header<'d, H> {
+        self.residents.header()
+    }
+
+    pub fn route(&self, key: links::raw::Key<'d, P>) -> Route<'_, 'd, P, T, H, I> {
+        Route {
+            owner: self,
+            index: key.index(),
+        }
+    }
+
     pub fn capacity(&self) -> NonZero<u32> {
         self.scope.capacity()
     }
@@ -173,9 +151,52 @@ impl<'d, P, T, H, I> Installed<'d, P, T, H, I> {
         }
         .refund(Group::<0>::VALUE);
     }
+
+    pub fn pair<Q, S>(
+        &self,
+        queues: fair::Lanes<'d, Q, S>,
+    ) -> Result<Peers<'d, P, Q, S>, NonZero<u32>> {
+        let actual = queues.capacity();
+        if actual != self.capacity() {
+            return Err(actual);
+        }
+        Ok(Peers {
+            queues,
+            brand: PhantomData,
+        })
+    }
+
+    pub fn try_ready<'p, 'g>(
+        &'p self,
+        gate: &'g mut Gate<'d, 1>,
+    ) -> Result<Available<'g, 'p, 'd, P, T, H, I>, slab::Vacancy> {
+        self.slots.try_ready()?;
+        Ok(Available {
+            owner: self,
+            issue: Issuer::new(gate),
+        })
+    }
 }
 
 impl<'p, 'd, P, T, H, I> Route<'p, 'd, P, T, H, I> {
+    pub fn installed(&self) -> &'p Installed<'d, P, T, H, I> {
+        self.owner
+    }
+    pub fn index(&self) -> links::Index {
+        self.index
+    }
+    pub fn key(&self) -> links::raw::Key<'d, P> {
+        unsafe { self.owner.scope.key(self.index) }
+    }
+    pub(in crate::depot::queue::pool::fair::credit::sealed) fn balance(
+        &self,
+    ) -> (&'p payload::Payloads, &'p payload::Account, &'p H) {
+        unsafe { self.owner.header().balance(self.index) }
+    }
+    pub fn data(&self) -> &'p H {
+        self.balance().2
+    }
+
     pub(super) fn lane(&self) -> Lane<'p, 'd, H> {
         Lane {
             accounts: self.owner.header(),
@@ -207,33 +228,6 @@ impl<'p, 'd, P, T, H, const N: usize, I> Admitted<'p, 'd, P, T, H, N, I> {
         gate: &'g mut Gate<'d, 1>,
     ) -> Result<Grant<'g, 'p, 'd, P, T, H, N, I>, Denied> {
         Grant::reserve(self.route, Issuer::new(gate), self.amount)
-    }
-}
-
-impl<'d, P, T, H, I> Installed<'d, P, T, H, I> {
-    pub fn pair<Q, S>(
-        &self,
-        queues: fair::Lanes<'d, Q, S>,
-    ) -> Result<Peers<'d, P, Q, S>, NonZero<u32>> {
-        let actual = queues.capacity();
-        if actual != self.capacity() {
-            return Err(actual);
-        }
-        Ok(Peers {
-            queues,
-            brand: PhantomData,
-        })
-    }
-
-    pub fn try_ready<'p, 'g>(
-        &'p self,
-        gate: &'g mut Gate<'d, 1>,
-    ) -> Result<Available<'g, 'p, 'd, P, T, H, I>, slab::Vacancy> {
-        self.slots.try_ready()?;
-        Ok(Available {
-            owner: self,
-            issue: Issuer::new(gate),
-        })
     }
 }
 

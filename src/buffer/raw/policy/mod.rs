@@ -161,6 +161,23 @@ impl<P: buffer::raw::Policy> Header<P> {
         // SAFETY: data begins a live initialized capacity-byte allocation region.
         ptr::NonNull::slice_from_raw_parts(Self::data(pointer), capacity)
     }
+
+    pub(in crate::buffer) fn seed(&self) -> P {
+        self.policy
+    }
+
+    /// Transfers this edge and its initialized allocation range.
+    /// # Safety
+    /// `start..start + len` is initialized and within this unchanged allocation.
+    pub(in crate::buffer) unsafe fn into_range(
+        owner: crate::mem::raw::Owner<Self>,
+        start: u32,
+        len: u32,
+    ) -> storage::Shared<crate::mem::raw::Owner<Self>> {
+        // SAFETY: the caller retains the initialized range in this exact allocation.
+        let pointer = unsafe { Self::data(owner.as_ptr()).add(start as usize) };
+        unsafe { storage::raw::Extent::new(pointer, len as usize).bind(owner) }
+    }
 }
 
 const _: () = {
@@ -326,25 +343,6 @@ impl<'d> Heap<resident::Budget<'d>> {
                 .release((current.get() - capacity.get()) as usize);
         }
         Ok(())
-    }
-}
-
-impl<P: buffer::raw::Policy> Header<P> {
-    pub(in crate::buffer) fn seed(&self) -> P {
-        self.policy
-    }
-
-    /// Transfers this edge and its initialized allocation range.
-    /// # Safety
-    /// `start..start + len` is initialized and within this unchanged allocation.
-    pub(in crate::buffer) unsafe fn into_range(
-        owner: crate::mem::raw::Owner<Self>,
-        start: u32,
-        len: u32,
-    ) -> storage::Shared<crate::mem::raw::Owner<Self>> {
-        // SAFETY: the caller retains the initialized range in this exact allocation.
-        let pointer = unsafe { Self::data(owner.as_ptr()).add(start as usize) };
-        unsafe { storage::raw::Extent::new(pointer, len as usize).bind(owner) }
     }
 }
 

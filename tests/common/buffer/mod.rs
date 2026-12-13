@@ -1,10 +1,10 @@
-use std::{cell::Cell, collections::TryReserveError, num::NonZero, ops};
+use std::{cell::Cell, collections::TryReserveError, mem::MaybeUninit, num::NonZero, ops};
 
 use o3::alloc;
 use o3::buffer::{
     self,
     bytes::scope,
-    hold::{self, ranges},
+    hold::{self, limits::Bound, ranges},
     resident::{
         self,
         staging::{self, reserve},
@@ -16,11 +16,42 @@ use o3::buffer::{
         consume::{self, Consume},
     },
 };
+use o3::mem::{self, slot};
 
 pub mod domain;
 pub mod pool;
 pub mod provided;
 pub mod scatter;
+
+type Kept<'d> = storage::Shared<resident::State<'d>>;
+
+pub struct Destination<'d>(MaybeUninit<Kept<'d>>);
+
+impl<'d> Destination<'d> {
+    pub const fn uninit() -> Self {
+        Self(MaybeUninit::uninit())
+    }
+
+    pub fn try_retain<S: hold::raw::Retain<'d> + ?Sized>(
+        &mut self,
+        view: buffer::View<'_, S>,
+        budget: resident::Budget<'d, S::Payer>,
+    ) -> Result<slot::Occupied<'_, Kept<'d>>, hold::Error> {
+        S::try_retain(view, budget, slot::Vacant::new(&mut self.0))
+    }
+
+    pub fn try_share<S: hold::raw::Retain<'d> + ?Sized>(
+        &mut self,
+        view: buffer::View<'_, S>,
+        budget: resident::Budget<'d, S::Payer>,
+        limit: usize,
+    ) -> Result<Option<slot::Occupied<'_, Kept<'d>>>, hold::Error> {
+        let out = slot::Vacant::new(&mut self.0);
+        Ok(S::try_share(view, budget, Bound::new(limit), out)
+            .map_err(mem::Rejected::discard)?
+            .continue_value())
+    }
+}
 
 pub struct Label;
 

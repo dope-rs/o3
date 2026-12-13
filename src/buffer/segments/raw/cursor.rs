@@ -162,22 +162,7 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
         };
         bytes
     }
-}
 
-impl<'a, R: Copy> Iterator for Cursor<'a, '_, R> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.rest == 0 {
-            return None;
-        }
-        Some(self.advance_run(usize::MAX))
-    }
-}
-
-impl<R: Copy> iter::FusedIterator for Cursor<'_, '_, R> {}
-
-impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
     /// # Safety
     /// The checkpoint is fresh or rebased on this same live owner.
     pub(in crate::buffer::segments) unsafe fn select<I: Copy>(
@@ -306,6 +291,19 @@ impl<'a, 'd, R: Copy> Cursor<'a, 'd, R> {
         })
     }
 }
+
+impl<'a, R: Copy> Iterator for Cursor<'a, '_, R> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest == 0 {
+            return None;
+        }
+        Some(self.advance_run(usize::MAX))
+    }
+}
+
+impl<R: Copy> iter::FusedIterator for Cursor<'_, '_, R> {}
 
 unsafe fn resume<'a, 'd, const SAVE: bool>(
     owner: &'a ranges::Owned<'d>,

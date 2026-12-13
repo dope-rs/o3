@@ -12,7 +12,7 @@ use crate::{
                 Cell, Slab, Store,
                 pool::{
                     Allot, Cut, Gone, Held, Listed, Live, Lodging, Owner, Park, Planned, Pool,
-                    Room, Sided, Steady,
+                    Room, Split, Steady,
                 },
                 ring::Serial,
                 spool::{Spool, Tie},
@@ -24,31 +24,29 @@ use crate::{
 
 type Rows<T, M> = Slab<(T, Hook), (), 1, true, M>;
 
-type Table<T, M, X, K, F, S> = Spool<Sided<Queued<T, M>, X>, K, F, S>;
+type Table<T, M, X, K, F, S> = Spool<Queued<T, M, X>, K, F, S>;
 
-pub struct Queued<T, M: Copy + Eq> {
+pub struct Queued<T, M: Copy + Eq, X> {
     rows: Rows<T, M>,
     queue: links::raw::Chain,
+    pub side: X,
 }
 
-impl<T, M: Copy + Eq> Planned for Queued<T, M> {
-    fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
+impl<T, M: Copy + Eq, X> Queued<T, M, X> {
+    pub fn try_new(plan: Plan, side: X) -> Result<Self, alloc::Error> {
         Ok(Self {
             rows: Slab::try_new(plan)?,
             queue: links::raw::Chain::new(),
+            side,
         })
     }
-}
 
-impl<T, M: Copy + Eq> Queued<T, M> {
     pub fn len(&self) -> capacity::Count {
         self.rows.rows().len()
     }
 
-    pub fn push_back<X, K, F, S: Store<Option<Tie<K>>>>(
-        held: &mut Held<'_, Table<T, M, X, K, F, S>>,
-    ) {
-        let pool = &held.pool().pool;
+    pub fn push_back<K, F, S: Store<Option<Tie<K>>>>(held: &mut Held<'_, Table<T, M, X, K, F, S>>) {
+        let pool = held.pool();
         let index = Index::from(held.slot);
         let hook = &pool.rows.live(Live::new(held.slot)).1;
         if !index.is_linked(hook) {
@@ -56,13 +54,13 @@ impl<T, M: Copy + Eq> Queued<T, M> {
         }
     }
 
-    pub fn retire<X, K, F, S>(held: Held<'_, Table<T, M, X, K, F, S>, false>)
+    pub fn retire<K, F, S>(held: Held<'_, Table<T, M, X, K, F, S>, false>)
     where
         K: Cell + Serial + Eq,
         F: Store<Option<Tie<K>>>,
         S: Store<Option<Tie<K>>>,
     {
-        held.owner.pool_mut().pool.rows.shed(Live::new(held.slot));
+        held.owner.pool_mut().rows.shed(Live::new(held.slot));
     }
 
     fn detach<const KEEP: bool>(
@@ -85,21 +83,33 @@ impl<T, M: Copy + Eq> Queued<T, M> {
     }
 }
 
-unsafe impl<T, M: Copy + Eq> depot::raw::Hooks for Queued<T, M> {
+unsafe impl<T, M: Copy + Eq, X> depot::raw::Hooks for Queued<T, M, X> {
     unsafe fn hook_raw(&self, index: Index) -> &Hook {
         &self.rows.live(Live::new(index.position())).1
     }
 }
 
-impl<T, M: Copy + Eq> Steady for Queued<T, M> {}
+impl<T, M: Copy + Eq, X> Steady for Queued<T, M, X> {}
 
-impl<T, M: Copy + Eq> Allot for Queued<T, M> {
+impl<T, M: Copy + Eq, X> Allot for Queued<T, M, X> {
     fn room(&self) -> Option<NonZero<u32>> {
         self.rows.room()
     }
 }
 
-impl<T, M: Copy + Eq> Pool for Queued<T, M> {
+impl<T, M: Copy + Eq, X> Split for Queued<T, M, X> {
+    type Side<'a>
+        = &'a mut X
+    where
+        Self: 'a;
+
+    fn split(&mut self, slot: Live<Self>) -> (&mut T, &mut X) {
+        let row = &mut self.rows.live_mut(Live::new(slot.slot())).0;
+        (row, &mut self.side)
+    }
+}
+
+impl<T, M: Copy + Eq, X> Pool for Queued<T, M, X> {
     type Record = T;
     type Mark = (M, Option<NonZero<u32>>);
 
@@ -149,7 +159,7 @@ impl<T, M: Copy + Eq> Pool for Queued<T, M> {
     }
 }
 
-impl<T, M: Copy + Eq> Park for Queued<T, M> {
+impl<T, M: Copy + Eq, X> Park for Queued<T, M, X> {
     fn park(&mut self, slot: Live<Self>, (mark, next): Self::Mark) {
         let slot = self.detach::<true>(slot, next);
         self.rows.park(slot, mark);
@@ -173,7 +183,7 @@ impl<T, M: Copy + Eq> Park for Queued<T, M> {
 
 impl<T, M: Copy + Eq, X, K, F, S: Store<Option<Tie<K>>>> Table<T, M, X, K, F, S> {
     pub fn pop_front(&mut self) -> Option<Held<'_, Self>> {
-        let pool = &Owner::pool(self).pool;
+        let pool = Owner::pool(self);
         let index = pool.queue.first()?;
         unsafe { depot::raw::Hooks::detach::<true>(pool, &pool.queue, index) }.idle();
         Some(Held::of(self, index.position()))

@@ -3,8 +3,6 @@ use std::{marker::PhantomData, ptr};
 use crate::alloc::{self, tail};
 use crate::base::num;
 
-mod clone;
-
 /// A pointer-sized resident borrow retaining its complete allocation provenance.
 #[repr(transparent)]
 pub struct Resident<'a, H, T, N: alloc::raw::TailExtent = usize> {
@@ -44,6 +42,12 @@ impl<'a, H, T, N: alloc::raw::TailExtent> Resident<'a, H, T, N> {
         };
         // SAFETY: the exact original ordinal recovers this retained allocation's prefix.
         unsafe { tail::raw::View::from_raw(pointer) }
+    }
+}
+
+impl<H, T, N: alloc::raw::TailExtent> Clone for Resident<'_, H, T, N> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 

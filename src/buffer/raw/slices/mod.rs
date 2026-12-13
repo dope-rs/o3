@@ -29,6 +29,12 @@ impl<'a, const N: usize> Slices<'a, N> {
     pub(in crate::buffer) fn slices(&self) -> &[&'a [u8]; N] {
         &self.values
     }
+
+    /// Admits one exact slice set whose byte sum fits the allocation domain.
+    pub fn try_new(values: [&'a [u8]; N]) -> Result<Option<Self>, consume::Error> {
+        let capacity = consume::Error::checked_end(0, u32::MAX as usize, &values)?;
+        Ok(NonZero::new(capacity as u32).map(|capacity| Self { capacity, values }))
+    }
 }
 
 const _: () = {
@@ -37,14 +43,6 @@ const _: () = {
     assert!(size_of::<Slices<'static, 3>>() == 7 * size_of::<usize>());
     assert!(size_of::<Option<Slices<'static, 3>>>() == size_of::<Slices<'static, 3>>());
 };
-
-impl<'a, const N: usize> Slices<'a, N> {
-    /// Admits one exact slice set whose byte sum fits the allocation domain.
-    pub fn try_new(values: [&'a [u8]; N]) -> Result<Option<Self>, consume::Error> {
-        let capacity = consume::Error::checked_end(0, u32::MAX as usize, &values)?;
-        Ok(NonZero::new(capacity as u32).map(|capacity| Self { capacity, values }))
-    }
-}
 
 impl<const N: usize> Slices<'_, N> {
     pub(in crate::buffer) fn try_init<P: buffer::raw::Policy>(

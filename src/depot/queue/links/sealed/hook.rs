@@ -42,21 +42,7 @@ impl Hook {
             && self.previous.get() == index as u32
             && self.next.get() == Index::END
     }
-}
 
-const _: () = {
-    assert!(std::mem::size_of::<Hook>() == 2 * std::mem::size_of::<u32>());
-    assert!(std::mem::align_of::<Hook>() == std::mem::align_of::<u32>());
-    assert!(std::mem::size_of::<&'static Hook>() == std::mem::size_of::<usize>());
-};
-
-/// One observed link and its resolved neighbor under the original owner loan.
-pub(in crate::depot) enum Neighbor<'a, H> {
-    Node(Index, &'a Hook),
-    Head(u32, &'a H),
-}
-
-impl Hook {
     /// # Safety
     /// The hook is exclusively linked in this head's reciprocal lane.
     /// Only `Index::END` is an endpoint; other words resolve live nodes without topology changes.
@@ -160,4 +146,16 @@ impl Hook {
             }
         }
     }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Hook>() == 2 * std::mem::size_of::<u32>());
+    assert!(std::mem::align_of::<Hook>() == std::mem::align_of::<u32>());
+    assert!(std::mem::size_of::<&'static Hook>() == std::mem::size_of::<usize>());
+};
+
+/// One observed link and its resolved neighbor under the original owner loan.
+pub(in crate::depot) enum Neighbor<'a, H> {
+    Node(Index, &'a Hook),
+    Head(u32, &'a H),
 }

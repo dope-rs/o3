@@ -32,7 +32,8 @@ fn reuses_after_detach() {
     assert_eq!(*rows.head::<0>().expect("peek").get(), 2);
     rows.resident(first).expect("first").retire();
     assert!(rows.head::<1>().is_none());
-    assert_eq!(*rows.head::<0>().expect("remaining").pop().2, 1);
+    let row = rows.head::<0>().expect("remaining").pop_resident();
+    assert_eq!(*row.get(), 1);
     assert!(rows.get(first).is_none());
     let mut scan = rows.scan(0, u32::MAX);
     assert_eq!(scan.next(), Some(None));

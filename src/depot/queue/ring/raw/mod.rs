@@ -107,14 +107,6 @@ impl<'a, T> Scan<'a, T> {
     }
 }
 
-impl<'a, T> Front<'a, T> {
-    /// # Safety
-    /// The exclusively borrowed FIFO contains at least one value.
-    pub unsafe fn new(queue: &'a mut ring::Fifo<T>) -> Self {
-        Self(queue)
-    }
-}
-
 pub struct Batch<'a, T, const N: usize> {
     queue: &'a mut ring::Fifo<T>,
     left: u32,
@@ -160,6 +152,12 @@ impl<'a, T> Entry<'a, '_, T> {
 }
 
 impl<'a, T> Front<'a, T> {
+    /// # Safety
+    /// The exclusively borrowed FIFO contains at least one value.
+    pub unsafe fn new(queue: &'a mut ring::Fifo<T>) -> Self {
+        Self(queue)
+    }
+
     pub fn get(&self) -> &T {
         let queue = &*self.0;
         // SAFETY: the exclusive front keeps this exact slot initialized.
