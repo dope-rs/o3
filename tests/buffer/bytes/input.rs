@@ -6,21 +6,21 @@ use o3::buffer::{
     raw::Input,
     resident,
     storage::Shared,
-    write::consume::{Replay, Run},
+    write::consume::{Replay, Stored},
 };
 
 #[test]
 fn admits_run() {
     let mut bytes = *b"\x02\x08D\0\0\0\x05\x09D\0\0\0\x04D\0";
     let origin = bytes.as_ptr();
-    let first = Input::from(&mut bytes)
+    let mut first = Input::from(&mut bytes)
         .try_prefix::<14>(1, NonZero::new(2).expect("first"))
         .expect("admission");
-    let (run, count) = first.extend_be32(b'D', 6);
+    let (run, count) = Replay::extend_be32(&mut first, b'D', 6);
     assert_eq!(count.get(), 3);
     assert_eq!(run.view().as_slice().as_ptr(), origin);
     assert_eq!(run.view().as_slice(), b"\x02\x08D\0\0\0\x05\x09D\0\0\0\x04");
-    assert_eq!(run.left(), 2);
+    assert_eq!(first.left(), 2);
 }
 
 #[test]
@@ -33,25 +33,23 @@ fn replays_slices() {
         b"D\0\0\0\x05",
     ] {
         let mut source = [b"D\0\0\0\x05a".as_slice(), suffix].concat();
-        let first = Input::from(&mut source)
+        let mut first = Input::from(&mut source)
             .try_prefix::<32>(5, six)
             .expect("prefix");
-        let (run, count) = first.extend_be32(b'D', 6);
+        let (_, count) = Replay::extend_be32(&mut first, b'D', 6);
         assert_eq!(count.get(), 1);
-        assert_eq!(run.left(), suffix.len());
-        assert_eq!(run.into_inner().view().as_slice(), b"D\0\0\0\x05a");
+        assert_eq!(first.left(), suffix.len());
+        assert_eq!(first.view().as_slice(), b"D\0\0\0\x05a");
     }
 
     Capacity(11).scope(|budget| {
         let budget = budget.any();
         let mut source = Shared::try_copy(b"D\0\0\0\x05aD\0\0\0\x04D\0\0\0\x05z").expect("source");
         let origin = source.as_ref().as_ptr();
-        let first = Input::from(&mut source)
+        let mut first = Input::from(&mut source)
             .try_prefix::<16>(5, six)
             .expect("prefix");
-        let (run, count) = first.extend_be32(b'D', 6);
-        assert_eq!((count.get(), run.left()), (2, 6));
-        let replay = run.replay();
+        let (replay, count) = Replay::extend_be32(&mut first, b'D', 6);
         assert!(
             replay
                 .try_share(budget, Bound::new(0))
@@ -65,17 +63,17 @@ fn replays_slices() {
             replay.try_copy(budget),
             Err(hold::Error::Resident(resident::AllocError::Budget(_)))
         ));
+        assert_eq!((count.get(), first.left()), (2, 6));
         drop(source);
         assert_eq!(retained.as_ref().as_ptr(), origin.wrapping_add(5));
         assert_ne!(copy.as_ref().as_ptr(), retained.as_ref().as_ptr());
-        for stored in [retained, copy] {
-            assert!(
-                stored
-                    .slices()
-                    .map(|part| part.into_prefix().as_slice())
-                    .eq([b"a".as_slice(), b""])
-            );
-        }
+        assert!(
+            [retained, copy]
+                .iter()
+                .flat_map(Stored::slices)
+                .map(|part| part.into_prefix().as_slice())
+                .eq([b"a".as_slice(), b"", b"a", b""])
+        );
         assert_eq!(budget.resident(), 0);
 
         let mut single = b"\x01D\0\0\0\x04".as_slice();

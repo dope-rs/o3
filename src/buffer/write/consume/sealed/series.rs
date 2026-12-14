@@ -1,4 +1,4 @@
-use std::{iter, mem::MaybeUninit, num::NonZero, ops::Deref, ptr::NonNull};
+use std::{iter, mem::MaybeUninit, num::NonZero, ptr::NonNull};
 
 use crate::{
     buffer::{
@@ -12,72 +12,6 @@ use crate::{
     mem::{Rejected, slot},
 };
 
-pub trait Run: Sized {
-    fn extend_be32(self, tag: u8, limit: u32) -> (Series<Self>, NonZero<u32>);
-}
-
-pub struct Series<I> {
-    input: I,
-    start: u32,
-    first: u32,
-}
-
-impl<S: buffer::raw::Source, const MAX: u32> Run for buffer::raw::Input<&mut S, Prefix<MAX>> {
-    fn extend_be32(self, tag: u8, limit: u32) -> (Series<Self>, NonZero<u32>) {
-        let (source, first) = self.into_parts();
-        let bytes = source.as_ref();
-        let bytes = bytes.get(..MAX as usize).unwrap_or(bytes);
-        let mut tail = unsafe { bytes.get_unchecked(first.count().get() as usize..) };
-        let mut count = 1_u32;
-        while let Some(&[kind, a, b, c, d]) = tail.first_chunk::<5>()
-            && kind == tag
-        {
-            let declared = u32::from_be_bytes([a, b, c, d]);
-            if !(4..limit).contains(&declared) {
-                break;
-            }
-            let Some(rest) = tail.get(1 + declared as usize..) else {
-                break;
-            };
-            count += 1;
-            tail = rest;
-        }
-        let end = (bytes.len() - tail.len()) as u32;
-        let series = Series {
-            input: unsafe {
-                buffer::raw::Input::from(source).prefix(0, NonZero::new_unchecked(end))
-            },
-            start: first.start,
-            first: first.end.get() - first.start,
-        };
-        (series, unsafe { NonZero::new_unchecked(count) })
-    }
-}
-
-impl<I> Deref for Series<I> {
-    type Target = I;
-
-    fn deref(&self) -> &I {
-        &self.input
-    }
-}
-
-impl<I> Series<I> {
-    pub fn into_inner(self) -> I {
-        self.input
-    }
-}
-
-impl<S: buffer::raw::Source, const MAX: u32> Series<buffer::raw::Input<&mut S, Prefix<MAX>>> {
-    pub fn replay(&self) -> Replay<'_, S> {
-        Replay {
-            view: self.view(),
-            start: self.start,
-            first: self.first,
-        }
-    }
-}
-
 pub struct Replay<'a, S> {
     view: View<'a, S>,
     start: u32,
@@ -85,6 +19,20 @@ pub struct Replay<'a, S> {
 }
 
 impl<'a, S: buffer::raw::Source> Replay<'a, S> {
+    pub fn extend_be32<const MAX: u32>(
+        input: &'a mut buffer::raw::Input<&mut S, Prefix<MAX>>,
+        tag: u8,
+        limit: u32,
+    ) -> (Self, NonZero<u32>) {
+        let (view, first, count) = buffer::raw::extend_be32(input, tag, limit);
+        let replay = Self {
+            view,
+            start: first.start,
+            first: first.end.get() - first.start,
+        };
+        (replay, count)
+    }
+
     pub fn single<const MAX: u32>(input: &'a buffer::raw::Input<&mut S, Prefix<MAX>>) -> Self {
         let view = input.view();
         Self {
@@ -179,6 +127,8 @@ impl<'d> Stored<'d> {
     pub fn slices(
         &self,
     ) -> impl Iterator<Item = bounded::raw::Input<&[u8], { u32::MAX as usize }>> {
+        // SAFETY: the first body fits its retained group. Each nonempty
+        // suffix starts with a complete frame admitted by extend_be32.
         let (first, mut tail) = unsafe { self.as_ref().split_at_unchecked(self.first as usize) };
         iter::once(unsafe { bounded::raw::Input::new(first) }).chain(iter::from_fn(move || {
             if tail.is_empty() {

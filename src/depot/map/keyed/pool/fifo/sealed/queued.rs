@@ -56,7 +56,7 @@ impl<T, M: Copy + Eq, X> Queued<T, M, X> {
 
     pub fn retire<K, F, S>(held: Held<'_, Table<T, M, X, K, F, S>, false>)
     where
-        K: Cell + Serial + Eq,
+        K: Cell + Serial + for<'a> From<&'a T>,
         F: Store<Option<Tie<K>>>,
         S: Store<Option<Tie<K>>>,
     {

@@ -104,11 +104,12 @@ impl<const SHORT: bool, const PAD: bool> Digits<SHORT, PAD> {
         self.width
     }
 
-    pub fn try_group<const A: usize, const B: usize>(
+    pub fn try_frame<const A: usize, const B: usize>(
         &self,
         out: &mut write::raw::Slice<'_, impl BorrowMut<usize>>,
         before: [&[u8]; A],
         after: [&[u8]; B],
+        tail: impl buffer::raw::Initializer,
     ) -> Result<(), consume::Error> {
         use buffer::raw::Transfer as _;
         use write::raw::Writer as _;
@@ -116,13 +117,17 @@ impl<const SHORT: bool, const PAD: bool> Digits<SHORT, PAD> {
         let (len, spare) = out.parts();
         let start = extent(&before);
         let end = start.saturating_add(self.width.get());
-        let added = end.saturating_add(extent(&after));
+        let head = end.saturating_add(extent(&after));
+        let added = head.saturating_add(tail.len());
         consume::Error::check(added, spare.len())?;
         let base = spare.as_mut_ptr().cast::<u8>();
         unsafe {
             before.copy_to(base);
             self.emit(base.add(start));
             after.copy_to(base.add(end));
+            tail.initialize(write::Output::from_mut(
+                spare.get_unchecked_mut(head..added),
+            ));
         }
         *len += added;
         Ok(())

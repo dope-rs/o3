@@ -16,7 +16,6 @@ pub use sealed::{
         Join, Product,
         sum::{Arm, Empty, Fork, Leaf, Left, Path, Publish, Reserve, Right, Shape, Space, Sum},
     },
-    step::{Resume, Step},
 };
 
 type Grant<'p, T, C, B> = PhantomData<(&'p mut T, C, fn(B) -> B)>;

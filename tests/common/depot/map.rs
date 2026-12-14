@@ -1,3 +1,4 @@
+use crate::common::Owner;
 use o3::{
     base::num::bounded,
     depot::map::{
@@ -64,6 +65,31 @@ impl<M: ledger::Mode> ledger::Format for Map<M> {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Odd(pub NonZero<u32>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stream {
+    pub id: Odd,
+    pub slot: NonZero<u32>,
+    pub body: u64,
+}
+
+impl From<&Stream> for Odd {
+    fn from(row: &Stream) -> Self {
+        row.id
+    }
+}
+
+impl<T, const H: u64> From<&Record<T, H>> for Odd {
+    fn from(row: &Record<T, H>) -> Self {
+        Self::nth((row.id >> 1) as u32)
+    }
+}
+
+impl From<&Owner<'_>> for Odd {
+    fn from(row: &Owner<'_>) -> Self {
+        Self::nth(row.value as u32)
+    }
+}
 
 type Ties<const N: usize> = [Option<Tie<Odd>>; N];
 

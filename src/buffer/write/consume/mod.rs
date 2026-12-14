@@ -7,7 +7,7 @@ pub mod scope;
 
 pub use error::Error;
 pub use sealed::rewrite::Rewrite;
-pub use sealed::series::{Replay, Run, Series, Stored};
+pub use sealed::series::{Replay, Stored};
 
 /// Validates and consumes at the actual storage owner.
 pub trait Consume {
