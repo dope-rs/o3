@@ -301,8 +301,7 @@ fn exact_scope() {
 #[test]
 fn full_width() {
     let drops = Cell::new(Some(0));
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
-    let capacity = num::NonZero::new(cases.limit(65537) as u32).expect("capacity");
+    let capacity = num::NonZero::<u32>::MIN.saturating_add(u16::MAX as u32 + 1);
     let mut arena = provided::raw::Arena::<_>::try_allocate(capacity)
         .expect("arena")
         .initialize(());
@@ -319,17 +318,9 @@ fn full_width() {
 
 #[test]
 fn terminal_scope() {
-    use provided::{Roots, native::raw::Ring};
-    use std::cell::UnsafeCell;
+    use provided::Roots;
 
-    let mut arena = provided::raw::Arena::<(), _, Ring>::try_allocate(
-        num::NonZero::<u16>::MIN.saturating_add(1),
-    )
-    .expect("two native slots")
-    .initialize(Native([
-        UnsafeCell::new(*b"held"),
-        UnsafeCell::new(*b"live"),
-    ]));
+    let mut arena = Native::try_arena(*b"held", *b"live").expect("native slots");
     let mut external = provided::raw::Arena::try_allocate(num::NonZero::<u32>::MIN)
         .expect("external slot")
         .initialize(());

@@ -5,14 +5,13 @@ use crate::common::depot::map::Row;
 
 type Store = Table<Row<usize>, Box<[Option<Row<usize>>]>>;
 
-#[derive(Clone, Copy)]
-pub struct Scan<'a> {
+pub struct Scan<I> {
     hash: u64,
-    matches: &'a RefCell<Vec<usize>>,
-    visits: &'a Cell<usize>,
+    expected: RefCell<I>,
+    visits: Cell<usize>,
 }
 
-impl Probe<Row<usize>> for Scan<'_> {
+impl<I: Iterator<Item = usize>> Probe<Row<usize>> for &Scan<I> {
     fn hash(self) -> u64 {
         self.hash
     }
@@ -20,25 +19,21 @@ impl Probe<Row<usize>> for Scan<'_> {
     fn same(self, row: &Row<usize>) -> Option<&Row<usize>> {
         self.visits.set(self.visits.get() + 1);
         if row.key.0 == self.hash {
-            self.matches.borrow_mut().push(row.value);
+            assert_eq!(self.expected.borrow_mut().next(), Some(row.value));
         }
         None
     }
 }
 
-impl Scan<'_> {
-    pub fn run(table: &Store, hash: u64) -> (Vec<usize>, usize) {
-        let matches = RefCell::new(Vec::new());
-        let visits = Cell::new(0);
-        assert!(
-            table
-                .get(Scan {
-                    hash,
-                    matches: &matches,
-                    visits: &visits
-                })
-                .is_none()
-        );
-        (matches.into_inner(), visits.get())
+impl<I: Iterator<Item = usize>> Scan<I> {
+    pub fn run(table: &Store, hash: u64, expected: I) -> usize {
+        let mut scan = Self {
+            hash,
+            expected: RefCell::new(expected),
+            visits: Cell::new(0),
+        };
+        assert!(table.get(&scan).is_none());
+        assert_eq!(scan.expected.get_mut().next(), None);
+        scan.visits.get()
     }
 }

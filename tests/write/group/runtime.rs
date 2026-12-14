@@ -379,12 +379,15 @@ fn spare_room() {
     let mut spare = owner.spare();
     for (room, tail, need, left) in [(2, b"bc".as_slice(), 2, 1), (usize::MAX, b"bcd", 3, 2)] {
         assert_eq!(
-            spare.try_write([b"a", tail], room),
+            spare.limit(room).write_slices([b"a", tail]),
             Error::check(need, left)
         );
         assert_eq!(spare.len(), 0);
     }
-    spare.try_write([b"a", b"bc"], 3).expect("exact fit");
+    spare
+        .limit(3)
+        .write_slices([b"a", b"bc"])
+        .expect("exact fit");
     assert_eq!(spare.len(), 3);
     write::Commit::commit(spare);
     assert_eq!(owner.as_ref(), b"pabc");

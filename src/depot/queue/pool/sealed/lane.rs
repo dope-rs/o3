@@ -86,7 +86,7 @@ impl<'a, T, S> Lane<'a, T, S> {
     /// Appends the unread array suffix. A shortage leaves both owners unchanged.
     pub fn try_extend<const N: usize>(
         self,
-        source: &mut array::IntoIter<T, N>,
+        source: &mut array::IntoIter<impl Into<T>, N>,
     ) -> Result<(), credit::Error> {
         linked::raw::Reserve::try_extend(self.bound(), source)
     }

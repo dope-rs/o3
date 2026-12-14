@@ -94,6 +94,17 @@ pub enum Error {
 
 pub struct Native(pub [UnsafeCell<[u8; 4]>; 2]);
 
+impl Native {
+    pub fn try_arena(
+        first: [u8; 4],
+        second: [u8; 4],
+    ) -> Result<provided::raw::Arena<(), Self, native::raw::Ring>, Error> {
+        let arena = provided::raw::Arena::try_allocate(native::raw::Geometry::entries(Layout))
+            .map_err(Error::Allocation)?;
+        Ok(arena.initialize(Self([UnsafeCell::new(first), UnsafeCell::new(second)])))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Layout;
 

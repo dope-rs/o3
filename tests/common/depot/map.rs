@@ -23,6 +23,25 @@ pub struct Record<T, const HOMES: u64> {
     pub body: T,
 }
 
+#[derive(Clone, Copy)]
+pub struct Tag(pub u64);
+
+impl keyed::Homes<1> for Record<u64, 3> {
+    fn homes(&self) -> [u64; 1] {
+        [self.body % 3]
+    }
+}
+
+impl keyed::Probe<Record<u64, 3>, 1> for Tag {
+    fn hash(self) -> u64 {
+        self.0 % 3
+    }
+
+    fn same(self, item: &Record<u64, 3>) -> Option<&Record<u64, 3>> {
+        (item.body == self.0).then_some(item)
+    }
+}
+
 impl<T, const H: u64> keyed::Cell for Record<T, H> {
     fn home(&self) -> u64 {
         self.id % H
@@ -96,9 +115,9 @@ type Ties<const N: usize> = [Option<Tie<Odd>>; N];
 impl Odd {
     pub fn listed<P: Steady, const F: usize, const S: usize>(
         table: &Spool<P, Self, Ties<F>, Ties<S>>,
-        span: u32,
+        ordinals: impl Iterator<Item = u32>,
     ) -> usize {
-        (0..span)
+        ordinals
             .filter(|ordinal| table.get(Self::nth(*ordinal)).is_some())
             .count()
     }

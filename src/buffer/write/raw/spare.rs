@@ -1,8 +1,7 @@
 use crate::buffer::{
     self,
     pool::{Span, Width, owners},
-    write,
-    write::{Fill, consume, sealed::try_append},
+    write::{self, Fill, consume},
 };
 use std::{
     borrow::Borrow,
@@ -113,12 +112,13 @@ impl<'a, T> Spare<'a, 0, T> {
 
 impl<const N: usize, T, C: Borrow<u32>> Spare<'_, N, T, C> {
     pub fn slice(&mut self) -> super::Slice<'_, &mut u32, u32> {
+        self.limit(usize::MAX)
+    }
+
+    pub fn limit(&mut self, room: usize) -> super::Slice<'_, &mut u32, u32> {
         use crate::buffer::write::raw::slice::new_parts;
-        new_parts(
-            self.pointer.cast(),
-            &mut self.len,
-            *self.capacity.borrow() as usize,
-        )
+        let end = self.len() + room.min(self.remaining());
+        new_parts(self.pointer.cast(), &mut self.len, end)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -150,18 +150,6 @@ impl<const N: usize, T, C: Borrow<u32>> Spare<'_, N, T, C> {
     /// Appends the largest source prefix that fits and returns its length.
     pub fn write(&mut self, src: &[u8]) -> usize {
         src.len() - copy_prefix(buffer::raw::Exclusive::spare_parts(self), src).len()
-    }
-
-    /// Appends the complete write only if it fits the remaining range and `room`.
-    pub fn try_write<const M: usize>(
-        &mut self,
-        slices: [&[u8]; M],
-        room: usize,
-    ) -> Result<(), consume::Error> {
-        let (len, out) = buffer::raw::Exclusive::spare_parts(self);
-        let limit = room.min(out.len());
-        // SAFETY: narrowing the original suffix preserves its count and length bound.
-        unsafe { try_append((len, &mut out[..limit]), slices) }
     }
 }
 

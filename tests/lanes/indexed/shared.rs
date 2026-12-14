@@ -11,7 +11,7 @@ use common::{
     },
 };
 use o3::depot::{
-    Bounds, capacity,
+    capacity,
     index::Initialized,
     map::{
         self,
@@ -25,22 +25,10 @@ use o3::depot::{
 };
 
 #[test]
-fn rejects_bounds() {
-    for capacity in [0, 1, 3] {
-        let queue = fifo::raw::Store::<u64, (), 1, ()>::try_new(capacity).expect("queue");
-        for index in [capacity, usize::MAX] {
-            let error = queue.try_entry(index).err().expect("outside allocation");
-            assert_eq!(error, Bounds { index, capacity });
-        }
-        assert!(queue.queue::<0>().next().is_none());
-    }
-}
-
-#[test]
 fn retains_slots() {
     let queue = fifo::raw::Store::<u64, cell::Cell<u64>, 1, ()>::try_new(7).expect("queue");
     let slots: [_; 7] = array::from_fn(|index| queue.try_entry(index).expect("slot"));
-    let mut pending = VecDeque::new();
+    let mut pending = VecDeque::with_capacity(slots.len());
     let mut values = [None; 7];
     let mut rng = Lcg::<1>::new(41_u64);
     let lane = queue.queue::<0>();

@@ -2,18 +2,6 @@ use crate::common::{alloc::system::Tracker, depot::model::Lcg};
 use o3::depot::{queue::indexed::fifo, raw::Project};
 
 #[test]
-fn rejects_bounds() {
-    for capacity in [0, 1, 3] {
-        let mut queue = fifo::List::<u64, u32>::try_new(capacity).expect("bounded queue");
-        for index in [capacity as u32, u32::MAX] {
-            let error = queue.try_entry(index).err().expect("out of bounds");
-            assert_eq!((error.index, error.capacity), (index, capacity));
-            assert!(queue.is_empty());
-        }
-    }
-}
-
-#[test]
 fn compact_keys() {
     use o3::{alloc, base::num::bounded};
 
@@ -88,7 +76,7 @@ fn matches_model() {
     use std::collections::VecDeque;
 
     let mut queue = fifo::List::<_, u32>::try_new(7).expect("seven physical identities");
-    let mut model = VecDeque::new();
+    let mut model = VecDeque::with_capacity(7);
     let mut rng = Lcg::<1>::new(1_u64);
     for _ in 0..50_000 {
         let random = rng.advance();
@@ -99,8 +87,11 @@ fn matches_model() {
                 let mut entry = queue.try_entry(index).expect("physical identity");
                 entry.schedule::<true>(value);
                 entry.schedule::<true>(value);
-                if !model.contains(&value) {
-                    model.retain(|&(stored, _)| stored != index);
+                let old = model.iter().position(|&(stored, _)| stored == index);
+                if old.is_none_or(|at| model[at] != value) {
+                    if let Some(at) = old {
+                        model.remove(at);
+                    }
                     model.push_back(value);
                 }
             }

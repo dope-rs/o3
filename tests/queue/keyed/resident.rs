@@ -11,14 +11,14 @@ fn retains_active_successor() {
     assert_eq!(rows.set_active(a, true), Some(false));
     assert_eq!(rows.restart(), 3);
     assert!(rows.current().expect("first").advance().is_continue());
-    assert_eq!(rows.set_active(b, false), Some(true));
+    assert_eq!(rows.select(b).expect("indexed").set_active(false), Some(2));
     let mut tail = rows.current().expect("successor");
     assert_eq!(tail.index(), c);
     *tail.get_mut() = 4;
     assert!(tail.advance().is_break());
     assert_eq!(rows.front().expect("head").remove(), 1);
     assert_eq!(*rows.current().expect("tail").get(), 4);
-    assert_eq!(rows.set_active(b, true), Some(true));
+    assert_eq!(rows.select(b).expect("retained").set_active(true), Some(2));
     assert_eq!(rows.front().expect("retained").remove(), 1);
     assert_eq!(rows.front().expect("reused").index(), b);
 }

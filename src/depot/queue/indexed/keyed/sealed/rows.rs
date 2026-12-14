@@ -59,7 +59,7 @@ pub struct Rows<R, S: Schedule> {
     _bound: ThreadBound,
 }
 
-pub struct Row<'a, R, S: Schedule> {
+pub struct Row<'a, R, S: Schedule, const LINKED: bool = true> {
     rows: &'a mut Rows<R, S>,
     index: links::Index,
 }
@@ -104,17 +104,13 @@ impl<R, S: Schedule> Rows<R, S> {
         Some(&mut self.nodes.get_mut(index)?.value)
     }
 
+    pub fn select(&mut self, index: links::Index) -> Option<Row<'_, R, S, false>> {
+        self.nodes.get(index.get())?;
+        Some(Row { rows: self, index })
+    }
+
     pub fn set_active(&mut self, index: links::Index, active: bool) -> Option<bool> {
-        let hook = &self.nodes.get(index.get())?.hook;
-        if index.is_linked(hook) == active {
-            return Some(false);
-        }
-        if active {
-            unsafe { self.queue.link_back(&self.nodes, index, hook) };
-        } else {
-            unsafe { self.remove(index) };
-        }
-        Some(true)
+        Some(self.select(index)?.set_active(active).is_some())
     }
 
     unsafe fn remove(&mut self, index: links::Index) {
@@ -147,7 +143,7 @@ impl<R> Rows<R, Scan> {
     }
 }
 
-impl<R, S: Schedule> Row<'_, R, S> {
+impl<R, S: Schedule, const LINKED: bool> Row<'_, R, S, LINKED> {
     pub fn index(&self) -> links::Index {
         self.index
     }
@@ -163,7 +159,25 @@ impl<R, S: Schedule> Row<'_, R, S> {
     pub fn get_mut(&mut self) -> &mut R {
         &mut unsafe { self.rows.nodes.get_unchecked_mut(self.index.get()) }.value
     }
+}
 
+impl<R, S: Schedule> Row<'_, R, S, false> {
+    pub fn set_active(self, active: bool) -> Option<u32> {
+        let hook = &self.item().hook;
+        let index = self.index;
+        if index.is_linked(hook) == active {
+            return None;
+        }
+        if active {
+            unsafe { self.rows.queue.link_back(&self.rows.nodes, index, hook) };
+        } else {
+            unsafe { self.rows.remove(index) };
+        }
+        Some(self.rows.active_count())
+    }
+}
+
+impl<R, S: Schedule> Row<'_, R, S> {
     pub fn remove(self) -> u32 {
         unsafe { self.rows.remove(self.index) };
         self.rows.active_count()

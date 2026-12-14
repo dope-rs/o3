@@ -205,12 +205,25 @@ impl Local {
         staging::Layout::new(1, plan, 0, 12).map(Self)
     }
 
+    pub fn try_pool<'d>(
+        &self,
+        budget: resident::Budget<'d>,
+        account: bool,
+    ) -> Result<staging::Pool<'d, ()>, resident::AllocError> {
+        if account {
+            staging::Pool::try_account(budget, self.0)
+        } else {
+            staging::Pool::try_new(budget, self.0)
+        }
+    }
+
     pub fn try_buf<'d>(
         &self,
         budget: resident::Budget<'d, ()>,
     ) -> Result<staging::Buf<'d, ()>, reserve::Error> {
-        let pool =
-            staging::Pool::try_new(budget.any(), self.0).map_err(reserve::Error::Resident)?;
+        let pool = self
+            .try_pool(budget.any(), false)
+            .map_err(reserve::Error::Resident)?;
         let mut buf = staging::Buf::try_from(&pool)
             .map_err(resident::AllocError::Retain)
             .map_err(reserve::Error::Resident)?;

@@ -68,18 +68,6 @@ impl<A: provided::raw::Bill> Staged<'_, '_, A> {
         self.total
     }
 
-    pub fn select(&mut self) -> Option<hold::raw::Selected<'_, Self>> {
-        let len = self.staged.as_ref().map_or(self.total, Count::from);
-        hold::raw::Selected::new(self, len.get())
-    }
-
-    pub fn successor(&mut self) -> Option<hold::raw::Selected<'_, Self>> {
-        self.staged.take()?;
-        self.total = self.plain.as_ref().map_or(Count::exact::<0>(), Count::from);
-        let len = self.total.get();
-        hold::raw::Selected::new(self, len)
-    }
-
     fn debit(&mut self, used: usize) {
         self.total = unsafe { Count::from_proven(self.total.get() - used as u32) };
         if self
@@ -89,6 +77,13 @@ impl<A: provided::raw::Bill> Staged<'_, '_, A> {
         {
             self.staged = None;
         }
+    }
+}
+
+unsafe impl<A: provided::raw::Bill> hold::raw::Cursor for Staged<'_, '_, A> {
+    fn select(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        let len = self.staged.as_ref().map_or(self.total, Count::from);
+        Ok(hold::raw::Selected::new(self, len.get()))
     }
 }
 

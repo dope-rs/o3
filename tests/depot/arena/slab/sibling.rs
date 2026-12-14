@@ -55,7 +55,7 @@ fn selects_siblings() {
     let (events, credit) = pair.split();
     events
         .lane()
-        .try_extend(&mut array::Vec::from([2, 3]).into_iter())
+        .try_extend(&mut array::Vec::from([2u8, 3]).into_iter())
         .expect("two events");
     let (_, credit) = credit.lease().portion();
     assert!(ptr::eq(credit, &view.as_slice()[1]));

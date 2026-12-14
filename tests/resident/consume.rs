@@ -3,7 +3,7 @@ use std::{mem::MaybeUninit, num::NonZero};
 
 use crate::common::{
     alloc::system::Tracker,
-    buffer::{Local, domain::Capacity},
+    buffer::{Destination, Local, domain::Capacity},
 };
 use o3::buffer::{
     Residency as _, View,
@@ -18,33 +18,25 @@ use o3::buffer::{
 
 #[test]
 fn preserves_owner_policy() {
-    let plan = staging::Plan::new(1, 8).expect("valid staging capacity");
-    let layout = staging::Layout::new(1, plan, 0, 12).expect("valid staging layout");
+    let fixture = Local::try_new().expect("staging layout");
     for shared in [false, true] {
-        for capacity in [1, 4] {
-            for path in 0..3 {
-                Capacity(layout.resident().get()).scope(|budget| {
-                    let pool = if shared {
-                        staging::Pool::<()>::try_account(budget.any(), layout)
-                    } else {
-                        staging::Pool::try_new(budget.any(), layout)
-                    }
-                    .expect("staging pool allocation");
+        Capacity(fixture.0.resident().get()).scope(|budget| {
+            let pool = fixture.try_pool(budget.any(), shared).expect("pool");
+            for capacity in [1, 4] {
+                let input = &b"abcd"[..capacity];
+                for path in 0..3 {
                     let mut source = staging::Buf::try_from(&pool).expect("staging owner");
                     source.try_reserve(capacity).expect("exact reservation");
-                    source
-                        .write_slice(&b"abcd"[..capacity])
-                        .expect("source fits");
+                    source.write_slice(input).expect("source fits");
                     let before = budget.resident();
-                    let pointer = source.as_ref().as_ptr();
-                    let rejected = Tracker::assert_idle(|| source.try_consume(capacity + 1));
-                    assert!(matches!(rejected, Err(error)
-                    if error.into_parts() == (
-                        NonZero::new(capacity + 1).expect("positive excess"), capacity,
-                    )));
-                    assert_eq!(source.as_ref(), &b"abcd"[..capacity]);
-                    assert_eq!(source.as_ref().as_ptr(), pointer);
-                    assert_eq!(budget.resident(), before);
+                    if path == 0 {
+                        let pointer = source.as_ref().as_ptr();
+                        let rejected = Tracker::assert_idle(|| source.try_consume(capacity + 1));
+                        Capacity(capacity).rejects(rejected, capacity + 1);
+                        assert_eq!(source.as_ref(), input);
+                        assert_eq!(source.as_ref().as_ptr(), pointer);
+                        assert_eq!(budget.resident(), before);
+                    }
                     match path {
                         0 => source.try_consume(capacity).expect("complete prefix"),
                         1 => assert_eq!(source.consume_max(usize::MAX), capacity),
@@ -56,7 +48,7 @@ fn preserves_owner_policy() {
                                     NonZero::new(capacity).expect("nonempty source"),
                                 )
                                 .expect("complete prefix");
-                            assert_eq!(selected.view().as_slice(), &b"abcd"[start..capacity]);
+                            assert_eq!(selected.view().as_slice(), &input[start..]);
                             selected.commit();
                         }
                     }
@@ -78,115 +70,110 @@ fn preserves_owner_policy() {
                         .write_slice(&b"efgh"[..capacity])
                         .expect("restart fits");
                     assert_eq!(source.as_ref(), &b"efgh"[..capacity]);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn retains_ranges() {
+    use o3::buffer::hold;
+
+    let plan = staging::Plan::new(4, 8).expect("plan");
+    let fixture = Local(staging::Layout::new(1, plan, 1, 8).expect("layout"));
+    for account in [false, true] {
+        for capacity in [4, 8] {
+            for (input, start) in [(b"body", 0), (b"abcd", 2)] {
+                Capacity(64).scope(|budget| {
+                    let pool = fixture.try_pool(budget.any(), account).expect("pool");
+                    let mut source = staging::Buf::try_from(&pool).expect("buffer");
+                    if start != 0 {
+                        empty(&source, budget);
+                    }
+                    source.try_reserve(capacity).expect("capacity");
+                    if start != 0 {
+                        empty(&source, budget);
+                    }
+                    source.write_slice(input).expect("payload");
+                    let pointer = source.as_ref().as_ptr().wrapping_add(start);
+                    let view = View::new(&source);
+                    let retained = Tracker::assert_idle(|| {
+                        let selected = if start == 0 {
+                            view
+                        } else {
+                            let range = view.try_get(1..4).expect("range");
+                            let tail = range.get(1..range.len()).expect("nested");
+                            assert_eq!(&range.as_slice()[..1], b"b");
+                            assert_eq!(tail.as_slice(), b"cd");
+                            assert_eq!(tail.as_slice().as_ptr(), pointer);
+                            assert_eq!(tail.resident(), capacity);
+                            tail
+                        };
+                        Destination::uninit()
+                            .try_retain(selected, budget)
+                            .expect("retain")
+                            .into_inner()
+                    });
+                    assert_eq!(retained.as_ref().as_ptr(), pointer);
+                    if start != 0 {
+                        let tail = view.get(4..view.len()).expect("end");
+                        assert_eq!(view.as_slice(), b"abcd");
+                        assert!(tail.as_slice().is_empty());
+                        assert_eq!(tail.resident(), 0);
+                        let mut out = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
+                        let hot = Tracker::begin();
+                        {
+                            let empty = hold::raw::Retain::try_retain(
+                                tail,
+                                budget,
+                                slot::Vacant::new(&mut out),
+                            )
+                            .expect("empty tail")
+                            .into_inner();
+                            assert!(empty.as_ref().is_empty());
+                        }
+                        let first = Input::from(&mut source)
+                            .try_prefix::<1>(0, NonZero::<usize>::MIN)
+                            .expect("first");
+                        assert_eq!(first.view().as_slice(), b"a");
+                        first.commit();
+                        assert_eq!(source.as_ref(), b"bcd");
+                        let last = Input::from(&mut source)
+                            .try_prefix::<4>(0, NonZero::<usize>::MIN.saturating_add(2))
+                            .expect("rest");
+                        assert_eq!(last.view().as_slice(), b"bcd");
+                        last.commit();
+                        hot.finish().assert_idle();
+                        empty(&source, budget);
+                    }
+                    source.clear();
+                    if start != 0 {
+                        empty(&source, budget);
+                    }
+                    drop(source);
+                    drop(pool);
+                    assert_eq!(retained.as_ref(), &input[start..]);
+                    assert_eq!(retained.as_ref().as_ptr(), pointer);
+                    assert_eq!(retained.resident(), capacity);
+                    drop(retained);
+                    assert_eq!(budget.resident(), 0);
                 });
             }
         }
     }
 }
 
-#[test]
-fn retains_ranges() {
-    use std::num::NonZero;
-
-    use o3::buffer::hold;
-
-    for account in [false, true] {
-        for capacity in [4, 8] {
-            Capacity(64).scope(|budget| {
-                let (retained, pointer) = {
-                    let plan = (staging::Plan::new(4, 8)).expect("valid staging capacity");
-
-                    let layout =
-                        (staging::Layout::new(1, plan, 1, 8)).expect("valid staging capacity");
-
-                    let created = if account {
-                        staging::Pool::try_account(budget.any(), layout)
-                    } else {
-                        staging::Pool::try_new(budget.any(), layout)
-                    };
-                    let pool = (created).expect("staging pool");
-                    let mut source = (staging::Buf::try_from(&pool)).expect("staging buffer");
-                    empty(&source, budget);
-                    source
-                        .try_reserve(capacity)
-                        .expect("staging reservation fits");
-                    empty(&source, budget);
-                    source.write_slice(b"abcd").expect("staging append fits");
-                    let pointer = source.as_ref().as_ptr().wrapping_add(2);
-                    let mut retained =
-                        MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-                    let result = Tracker::assert_idle(|| {
-                        let view = View::new(&source)
-                            .try_get(1..4)
-                            .expect("checked source range");
-                        let tail = view.get(1..view.len()).expect("prefix fits source range");
-                        assert_eq!(&view.as_slice()[..1], b"b");
-                        assert_eq!(tail.as_slice(), b"cd");
-                        assert_eq!(tail.as_slice().as_ptr(), pointer);
-                        assert!(o3::buffer::Residency::resident(&tail) == capacity);
-                        hold::raw::Retain::try_retain(
-                            tail,
-                            budget,
-                            slot::Vacant::new(&mut retained),
-                        )
-                    });
-                    let retained = result
-                        .expect("retain checked backing without copying")
-                        .into_inner();
-                    let view = View::new(&source);
-                    let tail = view
-                        .get(4..view.len())
-                        .expect("split through the source end");
-                    assert_eq!(&view.as_slice()[..4], b"abcd");
-                    assert_eq!(tail.as_slice(), b"");
-                    assert!(o3::buffer::Residency::resident(&tail) == 0);
-                    let mut output = MaybeUninit::<storage::Shared<hold::Owner<'_>>>::uninit();
-                    let result = Tracker::assert_idle(|| {
-                        hold::raw::Retain::try_retain(tail, budget, slot::Vacant::new(&mut output))
-                    });
-                    assert!(match result {
-                        Ok(output) => output.into_inner().as_ref().is_empty(),
-                        Err(_) => false,
-                    });
-                    Tracker::assert_idle(|| {
-                        let selected = Input::from(&mut source)
-                            .try_prefix::<1>(0, NonZero::<usize>::MIN)
-                            .expect("source-bound partial consumption");
-                        assert_eq!(selected.view().as_slice(), b"a");
-                        selected.commit();
-                        assert_eq!(source.as_ref(), b"bcd");
-                        let selected = Input::from(&mut source)
-                            .try_prefix::<4>(0, NonZero::<usize>::MIN.saturating_add(2))
-                            .expect("source-bound consumption");
-                        assert_eq!(selected.view().as_slice(), b"bcd");
-                        selected.commit();
-                    });
-                    empty(&source, budget);
-                    source.clear();
-                    empty(&source, budget);
-                    (retained, pointer)
-                };
-                assert_eq!(retained.as_ref(), b"cd");
-                assert_eq!(retained.as_ref().as_ptr(), pointer);
-                assert_eq!(retained.resident(), capacity);
-            });
-        }
-    }
-}
-
 fn empty<'d>(source: &staging::Buf<'d, ()>, budget: resident::Budget<'d, ()>) {
-    use o3::buffer::hold;
-
     let before = budget.resident();
     Tracker::assert_idle(|| {
         let view = View::new(source);
         assert!(view.is_empty());
         assert_eq!(view.resident(), 0);
-        let mut retained = MaybeUninit::<storage::Shared<resident::State<'_>>>::uninit();
-        let retained =
-            hold::raw::Retain::try_retain(view, budget, slot::Vacant::new(&mut retained))
-                .expect("empty retention")
-                .into_inner();
+        let retained = Destination::uninit()
+            .try_retain(view, budget)
+            .expect("empty retention")
+            .into_inner();
         assert!(retained.is_empty());
         assert_eq!(retained.resident(), 0);
     });

@@ -1,18 +1,15 @@
 [package]
 name = "o3"
-version = "0.65.0"
+version = "0.66.0"
 edition = "2024"
 rust-version = "1.100"
 resolver = "3"
 license = "MIT"
 repository = "https://github.com/dope-rs/o3"
 description = "shared-nothing primitives"
-documentation = "https://docs.rs/o3/0.65.0/"
+documentation = "https://docs.rs/o3/0.66.0/"
 keywords = ["bytes", "buffer", "single-threaded", "no-share", "zero-copy"]
 categories = ["data-structures", "memory-management"]
-
-[dev-dependencies]
-clap = { version = "4.6.10", default-features = false, features = ["std", "env"] }
 
 [workspace.lints.clippy]
 err_expect = "allow"

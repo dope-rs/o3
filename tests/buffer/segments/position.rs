@@ -9,7 +9,7 @@ use o3::{
         segments::scatter::lanes::{Lanes, Member},
         storage,
     },
-    depot::{self, queue::pool},
+    depot::{self, array, queue::pool},
 };
 
 #[test]
@@ -19,15 +19,18 @@ fn retains_anchor() {
     let mut runs = Scatter::lane(&header, chunks.into_iter().map(Into::into)).expect("lane");
     let data = runs.try_take(0..8).expect("partition").expect("nonempty");
     let mut lanes = Lanes::try_new(pool::Plan::new(4, 1).expect("plan")).expect("lanes");
-    let mut lane = lanes.try_bind_mut(0).expect("lane");
-    for member in [
+    let members = array::Vec::from([
         Member::Owned(Vec::new()),
         Member::Retained(data),
         Member::Copied(Vec::new()),
         Member::Owned(b"ij".to_vec()),
-    ] {
-        lane.vacant().expect("slot").append(member);
-    }
+    ]);
+    lanes
+        .try_bind_mut(0)
+        .expect("lane")
+        .try_extend(&mut members.into_iter())
+        .expect("members");
+    let mut lane = lanes.try_bind_mut(0).expect("lane");
     assert!(lane.vacant().is_none());
 
     let whole = b"abcdefghij";
@@ -195,7 +198,7 @@ fn releases_members() {
 
 #[test]
 fn writes_spans() {
-    use o3::buffer::write::{Sink, raw::Slice};
+    use o3::buffer::write::{Sink, consume, raw::Slice};
     let mut lanes = Lanes::try_new(pool::Plan::new(2, 1).expect("plan")).expect("lanes");
     let mut lane = lanes.try_bind_mut(0).expect("lane");
     for row in [b"abc", b"def"] {
@@ -205,21 +208,18 @@ fn writes_spans() {
     }
     let mut bytes = [0; 8];
     let mut out = Slice::new(&mut bytes);
-    out.write_byte(b'!').expect("prefix");
+    out.write_slice(b"!a").expect("prefix");
     for (count, room) in [(7, 6), (6, 5)] {
         let need = NonZero::new(count).expect("count");
-        let err = lane
-            .seek(1)
-            .expect("seek")
-            .try_write(&mut out, [b"h"], need)
-            .err()
-            .expect("short");
-        assert_eq!(err.into_parts(), (need, room));
-        assert_eq!(out.as_ref(), b"!");
+        let spans = lane.seek(1).expect("seek");
+        let result = spans.try_copy(&mut out.reborrow(), need);
+        assert_eq!(result, Err(consume::Error::new(need, room)));
+        assert_eq!(out.as_ref(), b"!a");
     }
+    out.write_slice(b"bc").expect("head");
     lane.replay(1)
         .expect("replay")
-        .try_write(&mut out, [b"a", b"bc"], NonZero::new(4).expect("count"))
+        .try_copy(&mut out.reborrow(), NonZero::new(4).expect("count"))
         .expect("exact");
     assert_eq!(out.as_ref(), b"!abcbcde");
 }

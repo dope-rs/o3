@@ -155,10 +155,11 @@ fn retains_partial_drain() {
         "required fixture outcome"
     );
     let released = Tracker::assert_idle(|| {
-        let (policy, front) = ledger
+        let (policy, mut front) = ledger
             .select([(Index::at::<1>(), 17), (Index::at::<0>(), 29)])
             .expect("queued front");
         assert_eq!((policy, *front.get()), (17, 99));
+        *front.get_mut() = 100;
 
         let mut drain = drain::Drain::new(&mut ledger, 7, Index::at::<0>())
             .expect("the existing owner must bind once");
@@ -183,7 +184,7 @@ fn retains_partial_drain() {
         Some(released)
     );
     assert!(ledger.get(7, Index::at::<0>()) == Some(&11));
-    assert!(ledger.get(7, Index::at::<1>()) == Some(&99));
+    assert!(ledger.get(7, Index::at::<1>()) == Some(&100));
     {
         let mut drain = drain::Drain::new(&mut ledger, 7, Index::at::<0>()).expect("owner lane");
         assert_eq!(drain.next_entry().expect("entry").remove().into_inner(), 11);
@@ -191,6 +192,6 @@ fn retains_partial_drain() {
     }
     assert!(ledger.pop_front(Index::at::<0>(), 8) == Some(20));
     assert_eq!(ledger.pop_front(Index::at::<0>(), 9), Some(30));
-    assert!(ledger.pop_front(Index::at::<1>(), 7) == Some(99));
+    assert!(ledger.pop_front(Index::at::<1>(), 7) == Some(100));
     assert_eq!(ledger.available(), 4);
 }

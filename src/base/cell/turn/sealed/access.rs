@@ -1,9 +1,53 @@
-use std::{marker::PhantomData, mem, ptr::NonNull};
+use std::{
+    future::Future,
+    marker::PhantomData,
+    mem,
+    pin::Pin,
+    ptr::NonNull,
+    task::{Context, Poll, Waker},
+};
 
 use crate::base::{
-    cell::turn::{Family, Frame, Slot, Step},
+    cell::turn::{Family, Pair, Slot, Step},
     marker::ThreadBound,
 };
+
+struct Frame<'call, 'turn: 'call, C: Family + 'turn> {
+    input: &'call mut C::Input<'turn>,
+    first: bool,
+    loans: PhantomData<*mut (&'call (), &'turn (), C)>,
+}
+
+pub struct Publisher<'a, C: Family>(pub(in crate::base::cell::turn) &'a Pair<C>);
+
+struct Publication<'a>(&'a Slot);
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
+
+impl<C: Family> Publisher<'_, C> {
+    pub fn poll<'turn, F: Future>(
+        &mut self,
+        input: &mut C::Input<'turn>,
+        future: Pin<&mut F>,
+    ) -> Poll<F::Output>
+    where
+        C: 'turn,
+    {
+        let mut frame = Frame::<C> {
+            input,
+            first: true,
+            loans: PhantomData,
+        };
+        let slot = &self.0.slot;
+        slot.set(Some(NonNull::from(&mut frame).cast()));
+        let _active = Publication(slot);
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+}
 
 pub struct Access<'id, C: Family> {
     pub(in crate::base::cell::turn) slot: NonNull<Slot>,
@@ -23,17 +67,9 @@ impl<'id, C: Family> Access<'id, C> {
     pub fn step<S: Step<C>>(&mut self, step: S) -> Option<S::Output> {
         // SAFETY: The split loan fixes the slot's address. A pinned body dies before its pair.
         let slot = unsafe { self.slot.as_ref() };
-        let frame = slot.get()?;
-        Some(unsafe { run::<C, S>(frame.cast(), step) })
+        let mut frame = slot.get()?.cast::<Frame<'_, '_, C>>();
+        // SAFETY: Only this step borrows the published frame. Its fixed output cannot retain either loan.
+        let frame = unsafe { frame.as_mut() };
+        Some(step.run(frame.input, mem::take(&mut frame.first)))
     }
-}
-
-unsafe fn run<'call, 'turn: 'call, C: Family + 'turn, S: Step<C>>(
-    mut frame: NonNull<Frame<'call, 'turn, C>>,
-    step: S,
-) -> S::Output {
-    // SAFETY: This step alone borrows the active frame. Only the outer reborrow
-    // is shortened. The fixed output cannot retain either fresh loan.
-    let frame = unsafe { frame.as_mut() };
-    step.run(frame.input, mem::take(&mut frame.first))
 }

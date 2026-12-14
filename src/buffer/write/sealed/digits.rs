@@ -1,4 +1,4 @@
-use std::{borrow::BorrowMut, num::NonZero};
+use std::{borrow::BorrowMut, f64::consts::LOG10_2, num::NonZero};
 
 use crate::{
     base::num::bounded,
@@ -33,16 +33,9 @@ impl Digits {
     }
 
     pub fn new(value: u64) -> Self {
-        Self {
-            value,
-            width: NonZero::<usize>::MIN
-                .saturating_add((NonZero::<u64>::MIN | value).ilog10() as usize),
-        }
-    }
-
-    pub fn tabled(value: u64) -> Self {
-        const POWERS: [u64; 20] = {
-            let mut powers = [1; 20];
+        const LOG: u32 = (LOG10_2 * (1u32 << u16::BITS) as f64) as u32;
+        const POWERS: [u64; u64::MAX.ilog10() as usize] = {
+            let mut powers = [10; _];
             let mut i = 1;
             while i < powers.len() {
                 powers[i] = powers[i - 1] * 10;
@@ -50,11 +43,12 @@ impl Digits {
             }
             powers
         };
-        let least = value | 1;
-        let floor = (((u64::BITS - least.leading_zeros()) * 1233) >> 12) as usize;
+        let bin = u64::BITS - 1 - (value | 1).leading_zeros();
+        let lower = (bin * LOG) >> u16::BITS;
+        let exponent = lower + u32::from(value >= POWERS[lower as usize]);
         Self {
             value,
-            width: NonZero::<usize>::MIN.saturating_add(floor - usize::from(least < POWERS[floor])),
+            width: NonZero::<usize>::MIN.saturating_add(exponent as usize),
         }
     }
 

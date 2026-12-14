@@ -41,12 +41,7 @@ type Registered<'d> = Shared<resident::State<'d>>;
 
 #[test]
 fn native_returns() -> Result<(), Error> {
-    let mut arena = Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
-        .map_err(Error::Allocation)?
-        .initialize(Native([
-            UnsafeCell::new(*b"abcd"),
-            UnsafeCell::new(*b"wxyz"),
-        ]));
+    let mut arena = Native::try_arena(*b"abcd", *b"wxyz")?;
     let mut domain = resident::Domain::new();
     (&mut arena, 2).scope(&mut domain, |seed, Roots(root), domain| {
         let budget = domain.try_budget(8, seed).map_err(Error::Budget)?;
@@ -106,6 +101,7 @@ fn issues_timer_tickets() {
     use o3::mem::quota;
     use provided::native::raw::Context as _;
     use std::array;
+    use std::ops::ControlFlow::{Break, Continue};
     use std::time::{Duration, Instant};
 
     let mut arenas = [1, 2, 32].map(|slots| {
@@ -146,18 +142,14 @@ fn issues_timer_tickets() {
 
         second.set::<true>(now, 3);
         let mut quota = quota::Ledger::<()>::new(0);
-        assert!(right.first_due(now, &quota).is_none());
+        assert_eq!(right.poll_due(now, &mut quota), Break(Some(now)));
         quota.reset(3);
-        let (wake, mut budget) = right.first_due(now, &quota).expect("due");
-        assert_eq!(wake, 3);
+        assert_eq!(right.poll_due(now, &mut quota), Continue(3));
         assert!(second.is_armed());
         assert_eq!(second.clear(), State::Fired);
-        assert_eq!(right.next_due(now, budget.take().expect("permit")), None);
-        assert_eq!(
-            right.next_due(later, budget.take().expect("permit")),
-            Some(2)
-        );
-        drop(budget);
+        assert_eq!(right.poll_due(now, &mut quota), Break(Some(later)));
+        assert_eq!(right.poll_due(later, &mut quota), Continue(2));
+        assert_eq!(right.poll_due(later, &mut quota), Break(None));
         assert_eq!(quota.remaining(), 1);
         assert!(first.poll(later, 4, Duration::MAX).is_ready());
         assert_eq!(first.clear(), State::Idle);
@@ -197,8 +189,7 @@ fn issues_timer_tickets() {
                 }
                 _ => {
                     if let Some((due, index)) = earliest {
-                        let (wake, _) = schedule.first_due(due, &quota).expect("due");
-                        assert_eq!(usize::from(wake), index);
+                        assert_eq!(schedule.poll_due(due, &mut quota), Continue(index as u8));
                         model[index] = State::Fired;
                     }
                 }
@@ -588,12 +579,7 @@ fn keeps_registration() {
 #[test]
 fn reuses_last_registration() {
     let mut domain = resident::Domain::new();
-    let mut arena = Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
-        .expect("two independent slots")
-        .initialize(Native([
-            UnsafeCell::new(*b"held"),
-            UnsafeCell::new(*b"live"),
-        ]));
+    let mut arena = Native::try_arena(*b"held", *b"live").expect("native slots");
     (&mut arena, 1).scope(&mut domain, |seed, Roots(root), domain| {
         let budget = domain.try_budget(8, seed).expect("fresh budget");
         let [first, second] = [0, 1].map(|bid| {

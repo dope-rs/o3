@@ -1,7 +1,11 @@
 use o3::depot::{self, capacity, queue::indexed::fifo};
 
 #[test]
-fn splices_tapes() {
+fn resumes_archive() {
+    type Saved = (
+        fifo::raw::Marks<2>,
+        (fifo::raw::Marks<0>, fifo::raw::Marks<1>),
+    );
     let empty = fifo::raw::Pool::try_new(0, (0_u8, 0_u64)).expect("empty");
     assert_eq!(empty.chain().try_push(1, 1), Err(capacity::Full));
 
@@ -12,38 +16,7 @@ fn splices_tapes() {
     two.try_push(2, 20).expect("other");
     one.try_push(3, 30).expect("last");
     assert_eq!(one.try_push(4, 40), Err(capacity::Full));
-    let one = one.bind(String::from("value"));
-    let mut reader = one.cursor().with_state(2_u32);
-    let saved = reader;
-    let (tag, value) = reader.shift().expect("row");
-    assert_eq!((tag, value.replace(11)), (1, 10));
-    assert_eq!(reader.payload(), "value");
-    assert_eq!(reader.next(), Some((3, 30)));
-    assert_eq!(reader.next(), None);
-    assert!(saved.eq([(1, 11), (3, 30)]));
-    let (chain, payload) = one.into_parts();
-    drop(chain);
-    assert_eq!(payload, "value");
-    let mut fresh = pool.chain();
-    fresh.try_push(4, 40).expect("head");
-    fresh.try_push(5, 50).expect("tail");
-    assert_eq!(two.try_push(6, 60), Err(capacity::Full));
-    assert!(fresh.cursor().eq([(4, 40), (5, 50)]));
-    assert!(two.cursor().eq([(2, 20)]));
-}
 
-#[test]
-fn resumes_archive() {
-    type Saved = (
-        fifo::raw::Marks<2>,
-        (fifo::raw::Marks<0>, fifo::raw::Marks<1>),
-    );
-    let pool = fifo::raw::Pool::try_new(3, (0_u8, 0_u64)).expect("pool");
-    let mut one = pool.chain();
-    let mut two = pool.chain();
-    one.try_push(1, 10).expect("head");
-    two.try_push(2, 20).expect("other");
-    one.try_push(3, 30).expect("tail");
     let owner = fifo::raw::Archive::<_, Saved>::new(one.bind(4));
     let two = fifo::raw::Archive::<_, Saved>::new(two.bind(4));
     let (pair, tail) = owner.section().split();
@@ -84,6 +57,26 @@ fn resumes_archive() {
     assert_eq!(tail.split().1.resume::<0>().next(), None);
     pair.at::<0>().borrow().save::<1>();
     assert_eq!(pair.resume::<1>().next(), Some((1, 10)));
-    let ((_, count), ()) = owner.into_chain().into_parts();
+    let ((chain, count), ()) = owner.into_chain().into_parts();
     assert_eq!(count, 2);
+
+    let one = chain.into_parts().0.bind(String::from("value"));
+    let mut reader = one.cursor().with_state(2_u32);
+    let saved = reader;
+    let (tag, value) = reader.shift().expect("row");
+    assert_eq!((tag, value.replace(11)), (1, 10));
+    assert_eq!(reader.payload(), "value");
+    assert_eq!(reader.next(), Some((3, 30)));
+    assert_eq!(reader.next(), None);
+    assert!(saved.eq([(1, 11), (3, 30)]));
+    let (chain, payload) = one.into_parts();
+    drop(chain);
+    assert_eq!(payload, "value");
+    let mut fresh = pool.chain();
+    fresh.try_push(4, 40).expect("head");
+    fresh.try_push(5, 50).expect("tail");
+    let mut two = two.into_chain().into_parts().0;
+    assert_eq!(two.try_push(6, 60), Err(capacity::Full));
+    assert!(fresh.cursor().eq([(4, 40), (5, 50)]));
+    assert!(two.cursor().eq([(2, 20)]));
 }

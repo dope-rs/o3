@@ -8,10 +8,10 @@ use crate::{
         },
         write::{self, Sink as _, consume},
     },
-    depot::{self, arena::linked, capacity, queue::pool},
+    depot::{self, arena::linked, array, capacity, queue::pool},
     mem::{credit, slot},
 };
-use std::{borrow::BorrowMut, convert::Infallible, num::NonZero, ops::ControlFlow};
+use std::{convert::Infallible, num::NonZero, ops::ControlFlow};
 
 pub struct Trim<const N: usize> {
     pub front: usize,
@@ -46,6 +46,13 @@ impl<'d> Vacant<'_, 'd> {
 }
 
 impl<'a, 'd> Binding<'a, 'd> {
+    pub fn try_extend<const N: usize>(
+        self,
+        source: &mut array::IntoIter<impl Into<Member<'d>>, N>,
+    ) -> Result<(), credit::Error> {
+        self.0.try_extend(source)
+    }
+
     pub fn try_reserve(self, count: capacity::Count) -> Result<Reserve<'a, 'd>, credit::Error> {
         self.0.try_reserve(count).map(Reserve)
     }
@@ -87,32 +94,29 @@ pub struct Spans<'a, 'd: 'a> {
 }
 
 impl Spans<'_, '_> {
-    pub fn try_write<const H: usize, L: BorrowMut<N>, N: buffer::raw::Length>(
-        mut self,
-        target: &mut write::raw::Slice<'_, L, N>,
-        parts: [&[u8]; H],
+    pub fn try_copy(
+        self,
+        target: &mut write::raw::Slice<'_, &mut usize>,
         count: NonZero<usize>,
     ) -> Result<(), consume::Error> {
         use buffer::raw::Scatter as _;
         use write::raw::Writer as _;
         let (len, out) = target.parts();
-        let head = consume::Error::checked_end(0, out.len(), &parts)?;
-        consume::Error::check(count.get(), out.len() - head)?;
+        consume::Error::check(count.get(), out.len())?;
         let mut cursor = unsafe { write::raw::Cursor::new(out) };
-        cursor.write_slices(parts)?;
         let mut left = count.get();
-        while left != 0 {
-            let Some(mut span) = self.next() else {
-                return Err(consume::Error::new(count, count.get() - left));
-            };
+        for mut span in self {
             let chunks = span.take_bytes(left);
             left -= chunks.len();
             for chunk in chunks {
                 cursor.write_slice(chunk.bytes())?;
             }
+            if left == 0 {
+                *len += count.get();
+                return Ok(());
+            }
         }
-        *len = N::from_usize(len.into_usize() + head + count.get());
-        Ok(())
+        Err(consume::Error::new(count, count.get() - left))
     }
 }
 

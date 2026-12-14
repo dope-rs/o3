@@ -48,11 +48,15 @@ pub(in crate::buffer) unsafe trait Exclusive {
         (self.capacity() - self.prefix().1) as usize
     }
 
+    fn byte_ptr(&mut self) -> *mut u8 {
+        self.as_mut_ptr().cast()
+    }
+
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        let pointer = self.as_mut_ptr();
+        let pointer = self.byte_ptr();
         let len = self.len_mut();
         // SAFETY: this exclusive owner retains its exact initialized prefix.
-        unsafe { sealed::range_mut(pointer.cast(), 0, *len as usize) }
+        unsafe { sealed::range_mut(pointer, 0, *len as usize) }
     }
 
     fn spare_parts(&mut self) -> Parts<'_> {

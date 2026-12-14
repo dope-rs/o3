@@ -1,6 +1,5 @@
-use std::{borrow::Borrow, cell::Cell, num::NonZero, ops::ControlFlow};
+use std::{borrow::Borrow, cell::Cell, ops::ControlFlow};
 
-use clap::{Command, arg, value_parser};
 use o3::{alloc::array, buffer::storage::provided::native, mem::slot};
 
 pub mod alloc;
@@ -9,25 +8,6 @@ pub mod depot;
 pub mod erase;
 pub mod mem;
 pub mod turn;
-
-pub struct Cases(Option<NonZero<usize>>);
-
-impl Cases {
-    pub fn try_read() -> Result<Self, clap::Error> {
-        let mut args = Command::new("o3")
-            .arg(
-                arg!(--cases <COUNT>)
-                    .env("O3_TEST_CASES")
-                    .value_parser(value_parser!(NonZero<usize>)),
-            )
-            .try_get_matches_from(["o3"])?;
-        Ok(Self(args.remove_one("cases")))
-    }
-
-    pub fn limit(&self, full: usize) -> usize {
-        self.0.map_or(full, |n| n.get().min(full))
-    }
-}
 
 pub struct Owner<'a> {
     pub drops: Counted<&'a Cell<Option<usize>>>,

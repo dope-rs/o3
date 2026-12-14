@@ -190,7 +190,7 @@ fn matches_deque_model() {
     const CAPACITY: usize = 17;
     let mut queue = (slab::Slab::<u64, Domain>::try_from(capacity::Count::new(CAPACITY as u32)))
         .expect("the seventeen-slot model FIFO must allocate");
-    let mut model = VecDeque::new();
+    let mut model = VecDeque::with_capacity(CAPACITY);
     let mut rng = Lcg::<1_442_695_040_888_963_407>::new(0x9e37_79b9_7f4a_7c15u64);
 
     for step in 0..20_000u64 {

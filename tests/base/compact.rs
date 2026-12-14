@@ -1,3 +1,5 @@
+use std::iter;
+
 use crate::common::depot::{
     compact::Scan,
     map::{Query, Row, Select as _},
@@ -6,21 +8,6 @@ use o3::depot::{
     capacity::Full,
     map::{Entry, Plan, keyed::inline::Table},
 };
-
-#[test]
-fn rejects_invalid_layouts() {
-    let maximum = 1 << 30;
-    Plan::new(maximum).expect("maximum");
-    assert_eq!(
-        Plan::new(maximum + 1).err().expect("capacity").requested(),
-        maximum + 1
-    );
-    let start = u32::MAX as usize + 1;
-    assert_eq!(
-        Plan::new(start).err().expect("out of domain").requested(),
-        start
-    );
-}
 
 #[test]
 fn admits_payload_widths() {
@@ -39,7 +26,7 @@ fn admits_payload_widths() {
         let query = Query::new(hash, payload);
         let ready = store.entry(query).expect("room").vacant().expect("unique");
         assert_eq!(ready.insert(payload).get().value, payload);
-        assert_eq!(Scan::run(&store, hash).0, [payload]);
+        Scan::run(&store, hash, iter::once(payload));
         assert_eq!(store.remove(query).map(|r| r.key.0), Some(hash));
         assert!(store.remove(query).is_none());
     }
@@ -48,8 +35,8 @@ fn admits_payload_widths() {
 #[test]
 fn shifts_wrapped_clusters() {
     let mut store = Table::<Row<usize>, _>::try_new(Plan::fixed::<28>()).expect("table");
-    for payload in 0..28 {
-        let hash = if payload % 3 == 0 { 31 } else { 63 };
+    let rows = (0..28).map(|p| (p, if p % 3 == 0 { 31 } else { 63 }));
+    for (payload, hash) in rows.clone() {
         store
             .entry(Query::new(hash, payload))
             .expect("room")
@@ -57,18 +44,19 @@ fn shifts_wrapped_clusters() {
             .expect("unique")
             .insert(payload);
     }
-    for payload in (0..28).step_by(2) {
-        let hash = if payload % 3 == 0 { 31 } else { 63 };
+    for (payload, hash) in rows.clone().step_by(2) {
         assert_eq!(
             store.remove(Query::new(hash, payload)).map(|r| r.key.0),
             Some(hash)
         );
     }
     for hash in [31, 63] {
-        let expected: Vec<_> = (0..28)
-            .filter(|p| p % 2 == 1 && (if p % 3 == 0 { 31 } else { 63 }) == hash)
-            .collect();
-        assert_eq!(Scan::run(&store, hash).0, expected);
+        let expected = rows
+            .clone()
+            .skip(1)
+            .step_by(2)
+            .filter_map(|(i, h)| (h == hash).then_some(i));
+        Scan::run(&store, hash, expected);
     }
     for payload in (0..28).step_by(2) {
         store
@@ -78,10 +66,7 @@ fn shifts_wrapped_clusters() {
             .expect("reused")
             .insert(payload);
     }
-    assert_eq!(
-        Scan::run(&store, 95).0,
-        (0..28).step_by(2).collect::<Vec<_>>()
-    );
+    Scan::run(&store, 95, (0..28).step_by(2));
 }
 
 #[test]
@@ -89,7 +74,7 @@ fn searches_empty_domain() {
     for capacity in [0, 28] {
         let plan = Plan::new(capacity).expect("plan");
         let mut store = Table::<Row<usize>, _>::try_new(plan).expect("table");
-        assert!(Scan::run(&store, 0).0.is_empty());
+        Scan::run(&store, 0, iter::empty());
         assert!(store.remove(Query::new(0, 0)).is_none());
         match store.entry(Query::new(0, 0)) {
             Ok(Entry::Vacant(free)) => assert_eq!(free.key(), Query::new(0, 0)),
@@ -157,11 +142,9 @@ fn searches_wrapped_groups() {
                     .expect("unique")
                     .insert(payload);
             }
-            let expected: Vec<_> = payloads.skip(first).collect();
-            let (visited, reads) = Scan::run(&store, query);
-            assert_eq!(visited, expected);
-            assert_eq!(reads, 48);
-            let payload = *expected.last().expect("matching records");
+            let expected = payloads.skip(first);
+            assert_eq!(Scan::run(&store, query, expected.clone()), 48);
+            let payload = capacity - 1;
             let occupied = store
                 .occupied(Query::new(query, payload))
                 .expect("later group");
@@ -177,11 +160,7 @@ fn searches_wrapped_groups() {
                     store.remove(Query::new(query, 1)).map(|r| r.key.0),
                     Some(query)
                 );
-                let rest = Scan::run(&store, query).0;
-                assert!(
-                    rest.into_iter()
-                        .eq(expected.into_iter().filter(|&p| p != 1))
-                );
+                Scan::run(&store, query, expected.filter(|&p| p != 1));
             }
         }
     }

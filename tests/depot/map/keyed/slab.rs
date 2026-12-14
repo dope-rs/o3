@@ -5,7 +5,7 @@ use crate::common::{
         model::Lcg,
     },
 };
-use std::{cell, collections::HashMap, num::NonZero, rc::Rc};
+use std::{cell, num::NonZero, rc::Rc};
 
 use o3::depot::{
     arena::slab::{Lodged, Vacancy},
@@ -65,23 +65,30 @@ fn open<P: Allot<Record = Row>>(
 #[test]
 fn parking_matches_model() {
     let mut table = table::<Marked>();
-    let mut model: HashMap<u64, (u64, NonZero<u32>)> = HashMap::new();
-    let mut parked: Vec<(NonZero<u32>, u64, u64, u8)> = Vec::new();
+    let mut model = [None; 17];
+    let mut used = 0;
+    let mut parked = Vec::with_capacity(LIMIT);
     let mut rng = Lcg::new(11);
     for step in 0..60_000u64 {
-        let id = rng.upper() % 17;
+        let id = rng.upper() % model.len() as u64;
+        let index = id as usize;
         match rng.upper() % 6 {
             0 | 1 => match open(&mut table, id, step) {
-                Ok(Some(slot)) => assert_eq!(model.insert(id, (step, slot)), None),
-                Ok(None) => assert!(model.contains_key(&id)),
-                Err(Full) => assert_eq!(model.len() + parked.len(), LIMIT),
+                Ok(Some(slot)) => {
+                    assert_eq!(model[index].replace((step, slot)), None);
+                    used += 1;
+                }
+                Ok(None) => assert!(model[index].is_some()),
+                Err(Full) => assert_eq!(used, LIMIT),
             },
             2 => {
                 let gone = table.occupied(Id(id)).map(|found| found.into_inner().body);
-                assert_eq!(gone, model.remove(&id).map(|pair| pair.0));
+                used -= usize::from(model[index].is_some());
+                assert_eq!(gone, model[index].take().map(|pair| pair.0));
             }
             3 => {
-                if let Some((body, slot)) = model.remove(&id) {
+                if let Some((body, slot)) = model[index].take() {
+                    used -= 1;
                     let gone = table.held(slot).map(|held| held.into_inner());
                     assert_eq!(gone, Some(Row { id, body }));
                     assert!(table.held(slot).is_none());
@@ -89,7 +96,7 @@ fn parking_matches_model() {
                 }
             }
             4 => {
-                if let Some((body, slot)) = model.remove(&id) {
+                if let Some((body, slot)) = model[index].take() {
                     let mark = step as u8;
                     let loose = if step % 2 == 0 {
                         table.find(Id(id)).expect("listed").unlink(mark)
@@ -119,21 +126,21 @@ fn parking_matches_model() {
                     let Some(Entry::Vacant((loose, _))) = Sight::lodged(&mut table, slot) else {
                         panic!("a parked slot is loose");
                     };
-                    if model.contains_key(&id) || step % 3 == 0 {
+                    if model[id as usize].is_some() || step % 3 == 0 {
+                        used -= 1;
                         assert_eq!(loose.into_inner(), Row { id, body });
                         assert!(Sight::lodged(&mut table, slot).is_none());
                     } else {
                         let found = loose.entry(Id(id)).vacant().expect("vacant").link();
                         assert_eq!(found.slot(), slot);
                         assert_eq!(table.pool().seen(slot), Lodging::Listed);
-                        model.insert(id, (body, slot));
+                        model[id as usize] = Some((body, slot));
                     }
                 }
             }
         }
-        let rows = table.pool().rows();
-        assert_eq!(rows.len().get(), model.len() + parked.len());
-        let wanted = model.get(&id).copied();
+        assert_eq!(table.pool().rows().len().get(), used);
+        let wanted = model[index];
         assert_eq!(
             table.get(Id(id)).map(|row| row.body),
             wanted.map(|pair| pair.0)
@@ -210,7 +217,7 @@ fn discard_drops_in_slot() {
         assert_eq!(drops.get(), Some(step));
         assert!(streams.get(id).is_none());
     }
-    assert_eq!(Odd::listed(&streams, 3), 0);
+    assert_eq!(Odd::listed(&streams, 0..3), 0);
     assert_eq!(streams.pool().rows().len().get(), 0);
 }
 
@@ -304,15 +311,18 @@ fn spool_over_slab() {
     let pool = Aging::try_new(plan()).expect("memory");
     let mut streams: Spool<Aging, Odd, Ties, Spare> =
         Spool::new(pool, Cells::new(), inline::Table::new());
-    let mut model: HashMap<Odd, (NonZero<u32>, u64)> = HashMap::new();
+    let mut model: [Option<(NonZero<u32>, u64)>; 24] = [None; 24];
+    let mut listed = 0;
     let mut rng = Lcg::new(5);
     let mut opened = 0u32;
     for step in 0..2_000u64 {
-        let id = Odd::nth(rng.upper() as u32 % 24);
+        let ordinal = rng.upper() as u32 % model.len() as u32;
+        let id = Odd::nth(ordinal);
+        let expected = &mut model[ordinal as usize];
         match rng.upper() % 4 {
             0 | 1 => match streams.entry(id) {
                 Ok(Entry::Occupied(found)) => {
-                    assert_eq!(Some(found.slot()), model.get(&id).map(|pair| pair.0));
+                    assert_eq!(Some(found.slot()), expected.map(|pair| pair.0));
                 }
                 Ok(Entry::Vacant(free)) => {
                     let slot = free.slot();
@@ -321,25 +331,32 @@ fn spool_over_slab() {
                         body: step,
                     });
                     assert_eq!(found.slot(), slot);
-                    assert!(model.insert(id, (slot, step)).is_none());
+                    assert!(expected.replace((slot, step)).is_none());
+                    listed += 1;
                     opened += 1;
                 }
-                Err(Full) => assert!(!model.contains_key(&id)),
+                Err(Full) => assert!(expected.is_none()),
             },
             2 => {
                 let gone = streams.remove(id).map(|row| row.body);
-                assert_eq!(gone, model.remove(&id).map(|pair| pair.1));
+                listed -= usize::from(expected.is_some());
+                assert_eq!(gone, expected.take().map(|pair| pair.1));
             }
             _ => {
                 let gone = streams
                     .occupied(id)
                     .map(|found| (found.slot(), found.into_inner().body));
-                assert_eq!(gone, model.remove(&id));
+                listed -= usize::from(expected.is_some());
+                assert_eq!(gone, expected.take());
             }
         }
-        assert_eq!(Odd::listed(&streams, 24), model.len());
-        assert_eq!(streams.pool().rows().len().get(), model.len());
-        let wanted = model.get(&id).copied();
+        let wanted = *expected;
+        let others = (0..ordinal).chain(ordinal + 1..model.len() as u32);
+        assert_eq!(
+            Odd::listed(&streams, others) + usize::from(wanted.is_some()),
+            listed
+        );
+        assert_eq!(streams.pool().rows().len().get(), listed);
         assert_eq!(
             streams.get(id).map(|row| row.body),
             wanted.map(|pair| pair.1)

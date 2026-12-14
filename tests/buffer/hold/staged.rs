@@ -1,4 +1,4 @@
-use std::{cell::UnsafeCell, mem::MaybeUninit, num::NonZero};
+use std::{mem::MaybeUninit, num::NonZero};
 
 use crate::common::buffer::provided::{Error, Native};
 use o3::{
@@ -6,18 +6,14 @@ use o3::{
         self, View,
         hold::{
             limits::Bound,
-            raw::{Retain, Staged},
+            raw::{Cursor as _, Retain, Staged},
         },
         pool::{Pool, state::Uninit},
         raw::Freeze as _,
         resident,
         storage::{
             Shared,
-            provided::{
-                Arenas as _, Roots,
-                native::raw::Ring,
-                raw::{Arena, Paid},
-            },
+            provided::{Arenas as _, Roots, raw::Paid},
         },
         write::consume::Consume,
     },
@@ -27,12 +23,7 @@ use o3::{
 #[test]
 fn staged_heads() -> Result<(), Error> {
     let pool = Pool::<Uninit>::try_new(1, 4).expect("pool");
-    let mut arena = Arena::<(), _, Ring>::try_allocate(NonZero::<u16>::MIN.saturating_add(1))
-        .map_err(Error::Allocation)?
-        .initialize(Native([
-            UnsafeCell::new(*b"wxyz"),
-            UnsafeCell::new(*b"more"),
-        ]));
+    let mut arena = Native::try_arena(*b"wxyz", *b"more")?;
     let mut domain = resident::Domain::new();
     (&mut arena, 2).scope(&mut domain, |seed, Roots(root), domain| {
         let budget = domain.try_budget(8, seed).map_err(Error::Budget)?;
@@ -48,8 +39,8 @@ fn staged_heads() -> Result<(), Error> {
             .bill::<Paid<()>>();
         assert!(cursor.try_consume(5).is_err());
         assert_eq!(cursor.total().get(), 8);
-        let selected = cursor.select().expect("head");
-        let left = selected.consume_max(1).continue_value().expect("partial");
+        let selected = cursor.select().expect("bounded").expect("head");
+        let left = selected.consume_max(1).expect("partial");
         assert_eq!(left.source().as_ref(), b"bcd");
         assert_eq!(left.source().total().get(), 7);
         let range = View::new(left.source()).get(1..3).expect("range");
@@ -65,8 +56,7 @@ fn staged_heads() -> Result<(), Error> {
             .into_inner();
         assert_eq!(held.as_ref(), b"cd");
         assert_eq!(held.as_ref().as_ptr(), range.as_slice().as_ptr());
-        let source = left.consume_max(3).break_value().expect("complete");
-        let next = source.successor().expect("provided");
+        let next = left.consume_max(3).expect("provided");
         assert_eq!(next.source().as_ref(), b"wxyz");
         assert_eq!(next.source().total().get(), 4);
         assert_eq!(pool.available(), 0);
@@ -85,7 +75,14 @@ fn staged_heads() -> Result<(), Error> {
         assert_eq!(retained.as_ref(), b"z");
         assert_eq!(retained.as_ref().as_ptr(), range.as_slice().as_ptr());
         assert_eq!(budget.resident(), 4);
-        assert!(cursor.successor().is_none());
+        assert!(
+            cursor
+                .select()
+                .expect("bounded")
+                .expect("tail")
+                .finish()
+                .is_none()
+        );
         drop(cursor);
         assert!(!root.has_returned());
         drop(retained);

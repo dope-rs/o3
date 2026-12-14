@@ -25,13 +25,11 @@ const LARGE: usize = 262145;
 
 #[test]
 fn borrows_exact_planes() {
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
     for capacity in [0, 1, 64, 65, 4096, 4097, LARGE as u32] {
         let shape = bitmap::Shape::<u32>::new(capacity);
         let cells = vec![Cell::new(0); shape.words()];
         let source = unsafe { Borrowed::new(shape, &cells) };
-        let end = shape.bits();
-        let rows = end - cases.limit(end)..end;
+        let rows = 0..shape.bits();
         Tracker::assert_idle(|| {
             for index in rows.clone() {
                 let row = bitmap::raw::Row::try_new(&source, index).expect("bounded row");
@@ -61,8 +59,7 @@ fn sizes_boundary_levels() {
 
 #[test]
 fn traverses_summaries() {
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
-    for bits in [63, 255, 4095, cases.limit(LARGE) as u32] {
+    for bits in [63, 255, 4095, LARGE as u32] {
         let shape = bitmap::Shape::<u32>::new(bits);
         let mut owner = Bitmap::try_new(shape, bitmap::Fill::Full).expect("plane");
         assert_eq!(owner.check_full(), Ok(()));
@@ -141,16 +138,13 @@ fn retains_nonempty_domain() {
 
 #[test]
 fn preserves_summaries() {
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
-    let large = cases.limit(LARGE) as u32;
-    let steps = cases.limit(4096);
-    for capacity in [1, 63, 64, 65, 255, 4095, 4096, 4097, large] {
+    for capacity in [1, 63, 64, 65, 255, 4095, 4096, 4097, LARGE as u32] {
         let mut owner = Bitmap::try_new(bitmap::Shape::<u32>::new(capacity), bitmap::Fill::Empty)
             .expect("bitmap storage allocates");
         let mut model = vec![false; capacity as usize];
         let mut rng = Lcg::<1>::new(0xc37a_0b15_91d4_ee6du64);
         Tracker::assert_idle(|| {
-            for step in 0..steps {
+            for step in 0..4096 {
                 let seed = rng.advance();
                 let index = (seed >> 32) as usize % model.len();
                 let row = bitmap::raw::Row::try_new(&owner, index).expect("bounded row");

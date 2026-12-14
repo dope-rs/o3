@@ -1,15 +1,15 @@
 mod set;
 
-use std::{collections::HashMap, iter, num::NonZero, rc::Rc};
+use std::{iter, num::NonZero, rc::Rc};
 
 use crate::common::depot::{
-    map::{Id, Record, Select},
+    map::{Id, Record, Select, Tag},
     model::Lcg,
 };
 use o3::depot::map::{
     Entry, Plan,
     keyed::{
-        Cell, Cells, Dense, Fixed, Homes, Key, Probe, Slab, Store, exact, inline, linked,
+        Cells, Dense, Fixed, Slab, Store, exact, inline, linked,
         pool::{Live, Owner as _, Room, Sight},
         raw::Adopt,
         ring::Ring,
@@ -36,61 +36,7 @@ const _: () = assert!(size_of::<Option<linked::Link>>() == 3 * size_of::<u32>())
 const _: () = assert!(size_of::<Cells<[Option<Item>; 8]>>() == 8 * size_of::<Option<Item>>());
 
 type Item = Record<u64, 5>;
-
-#[derive(Clone, Copy)]
-struct Name(u64);
-
-#[derive(Clone, Copy)]
-struct Tag(u64);
-
-struct Node {
-    name: u64,
-    tag: u64,
-}
-
-impl Cell for Node {
-    fn home(&self) -> u64 {
-        self.name % 3
-    }
-}
-
-impl Homes<1> for Node {
-    fn homes(&self) -> [u64; 1] {
-        [self.tag % 3]
-    }
-}
-
-impl Probe<Node> for Name {
-    fn hash(self) -> u64 {
-        self.0 % 3
-    }
-
-    fn same(self, item: &Node) -> Option<&Node> {
-        (item.name == self.0).then_some(item)
-    }
-}
-
-impl Probe<Node, 1> for Tag {
-    fn hash(self) -> u64 {
-        self.0 % 3
-    }
-
-    fn same(self, item: &Node) -> Option<&Node> {
-        (item.tag == self.0).then_some(item)
-    }
-}
-
-impl Key<Node> for Name {
-    type Rest = u64;
-
-    fn make(self, rest: u64) -> Node {
-        Node {
-            name: self.0,
-            tag: rest,
-        }
-    }
-}
-
+type Node = Record<u64, 3>;
 type Guest = Record<(), 3>;
 type Links = Box<[Option<linked::Link>]>;
 type Nodes = linked::Table<Slab<Node, (), { u32::MAX }, false, u8>, Links, (), 1>;
@@ -148,48 +94,62 @@ fn lane(raw: u16) -> Lane {
     Lane(NonZero::new(raw).expect("a lane number is not zero"))
 }
 
+fn insert<A: inline::Account>(
+    entry: Entry<inline::Occupied<'_, Item, A>, inline::Vacant<'_, Item, Id, A>>,
+    id: u64,
+    body: u64,
+    expected: &mut Option<u64>,
+) -> usize {
+    let previous = expected.replace(body);
+    match entry {
+        Entry::Occupied(mut found) => {
+            assert_eq!(previous, Some(found.get().body));
+            found.get_mut().body = body;
+            0
+        }
+        Entry::Vacant(place) => {
+            assert!(previous.is_none());
+            assert_eq!(place.key().0, id);
+            assert_eq!(place.insert(body).get(), &Item { id, body });
+            1
+        }
+    }
+}
+
 fn drive<S: Store<Option<Item>>>(table: &mut inline::Table<Item, S>, seed: u64) {
     let mut rng = Lcg::new(seed);
-    let mut model = HashMap::new();
+    let mut model = [None; 23];
+    let mut len = 0;
     for step in 0..40_000u64 {
-        let id = rng.upper() % 23;
+        let id = rng.upper() % model.len() as u64;
+        let expected = &mut model[id as usize];
         match rng.upper() % 5 {
             0 | 1 => match table.entry(Id(id)) {
-                Ok(Entry::Occupied(mut found)) => {
-                    assert_eq!(model.insert(id, step), Some(found.get().body));
-                    found.get_mut().body = step;
-                }
-                Ok(Entry::Vacant(place)) => {
-                    assert_eq!(place.key().0, id);
-                    assert_eq!(place.insert(step).get().id, id);
-                    assert_eq!(model.insert(id, step), None);
-                }
+                Ok(entry) => len += insert(entry, id, step, expected),
                 Err(_) => {
-                    assert_eq!(model.len(), table.limit());
-                    assert!(!model.contains_key(&id));
+                    assert_eq!(len, table.limit());
+                    assert!(expected.is_none());
                 }
             },
-            2 => assert_eq!(
-                table.remove(Id(id)).map(|item| item.body),
-                model.remove(&id)
-            ),
-            3 => {
-                let gone = table.occupied(Id(id)).map(|found| found.into_inner().body);
-                assert_eq!(gone, model.remove(&id));
+            op @ (2 | 3) => {
+                let gone = if op == 2 {
+                    table.remove(Id(id))
+                } else {
+                    table.occupied(Id(id)).map(inline::Occupied::into_inner)
+                };
+                len -= usize::from(expected.is_some());
+                assert_eq!(gone.map(|item| item.body), expected.take());
             }
             _ => {
                 if let Some(item) = table.get_mut(Id(id)) {
                     item.body += 1;
-                    *model.get_mut(&id).expect("the model holds the same keys") += 1;
+                    *expected.as_mut().expect("listed") += 1;
                 }
             }
         }
-        assert_eq!(table.len(), model.len());
-        assert_eq!(table.is_empty(), model.is_empty());
-        assert_eq!(
-            table.get(Id(id)).map(|item| item.body),
-            model.get(&id).copied()
-        );
+        assert_eq!(table.len(), len);
+        assert_eq!(table.is_empty(), len == 0);
+        assert_eq!(table.get(Id(id)).map(|item| item.body), *expected);
     }
     table.clear();
     assert!(table.is_empty());
@@ -300,31 +260,28 @@ fn newest(rows: &[Option<Item>], id: u64) -> Option<u64> {
 fn plane_matches_model() {
     let mut rng = Lcg::new(17);
     let mut rows = [const { None::<Item> }; 16];
-    let mut model = HashMap::new();
+    let mut model = [None; 23];
+    let mut len = 0;
     for step in 0..40_000u64 {
-        let id = rng.upper() % 23;
+        let id = rng.upper() % model.len() as u64;
+        let expected = &mut model[id as usize];
         let mut plane = unsafe { rows.as_mut_slice().adopt() };
         match rng.upper() % 4 {
             0 | 1 => match plane.entry(Id(id)) {
-                Entry::Occupied(mut found) => {
-                    assert_eq!(model.insert(id, step), Some(found.get().body));
-                    found.get_mut().body = step;
-                }
-                Entry::Vacant(place) if model.len() < 15 => {
-                    assert_eq!(place.key().0, id);
-                    assert_eq!(place.insert(step).get().body, step);
-                    assert_eq!(model.insert(id, step), None);
-                }
-                Entry::Vacant(_) => assert_eq!(model.len(), 15),
+                Entry::Vacant(_) if len == 15 => assert!(expected.is_none()),
+                entry => len += insert(entry, id, step, expected),
             },
             _ => {
                 let gone = plane.remove(Id(id)).map(|item| item.body);
-                assert_eq!(gone, model.remove(&id));
+                len -= usize::from(expected.is_some());
+                assert_eq!(gone, expected.take());
             }
         }
-        assert_eq!(rows.iter().flatten().count(), model.len());
-        for (id, body) in &model {
-            assert_eq!(newest(&rows, *id), Some(*body));
+        assert_eq!(rows.iter().flatten().count(), len);
+        for (id, row) in model.iter().enumerate() {
+            if let Some(body) = row {
+                assert_eq!(newest(&rows, id as u64), Some(*body));
+            }
         }
     }
     let mut plane = unsafe { rows.as_mut_slice().adopt() };
@@ -347,141 +304,154 @@ fn plane_matches_model() {
 
 #[test]
 fn dense_matches_model() {
-    let mut rng = Lcg::new(11);
-    let mut table =
-        linked::Table::<Dense<Node>, Box<[Option<linked::Link>]>>::try_new(Plan::fixed::<12>())
-            .expect("a small table allocates");
-    let mut model = HashMap::new();
-    for step in 0..60_000u64 {
-        let name = rng.upper() % 31;
-        match rng.upper() % 4 {
-            0 | 1 => match table.entry(Name(name)) {
-                Ok(Entry::Occupied(mut found)) => {
-                    assert_eq!(model.insert(name, step), Some(found.get().tag));
-                    found.get_mut().tag = step;
+    fn check<const HOMES: u64, const LIMIT: usize, const KEYS: usize, const PUSH: bool>(
+        seed: u64,
+        steps: u64,
+    ) {
+        let mut rng = Lcg::new(seed);
+        let mut table =
+            linked::Table::<Dense<Record<u64, HOMES>>, Links>::try_new(Plan::fixed::<LIMIT>())
+                .expect("dense rows");
+        let mut model = [None; KEYS];
+        let mut len = 0;
+        for step in 0..steps {
+            let id = rng.upper() % KEYS as u64;
+            let expected = &mut model[id as usize];
+            match (PUSH, rng.upper() % if PUSH { 4 } else { 5 }) {
+                (true, 2) | (false, 0) => {
+                    let gone = table.occupied(Id(id)).map(|found| found.into_inner().body);
+                    assert_eq!(gone, expected.take());
                 }
-                Ok(Entry::Vacant(place)) => {
-                    let slot = place.slot();
-                    assert_eq!(place.insert(step).slot(), slot);
-                    assert_eq!(model.insert(name, step), None);
-                }
-                Err(_) => assert_eq!(model.len(), 12),
-            },
-            2 => {
-                let gone = table
-                    .occupied(Name(name))
-                    .map(|found| found.into_inner().tag);
-                assert_eq!(gone, model.remove(&name));
-            }
-            _ => {
-                let node = Node { name, tag: step };
-                if model.contains_key(&name) {
-                    continue;
-                }
-                match table.spare() {
-                    Some(spare) => {
-                        let place = spare.entry(Name(name)).vacant().expect("new");
-                        let slot = place.push(node).slot();
-                        let held = table.held(slot).expect("a pushed record is listed");
-                        assert_eq!((held.slot(), held.get().name), (slot, name));
-                        model.insert(name, step);
+                (false, 1) => assert_eq!(table.spare().is_some(), len < LIMIT),
+                (true, 3) => {
+                    if expected.is_some() {
+                        continue;
                     }
-                    None => assert_eq!(model.len(), 12),
+                    if let Some(spare) = table.spare() {
+                        let place = spare.entry(Id(id)).vacant().expect("new");
+                        let slot = place.push(Record { id, body: step }).slot();
+                        let held = table.held(slot).expect("listed");
+                        assert_eq!((held.slot(), held.get().id), (slot, id));
+                        *expected = Some(step);
+                    } else {
+                        assert_eq!(len, LIMIT);
+                    }
+                }
+                _ => match table.entry(Id(id)) {
+                    Ok(Entry::Occupied(mut found)) => {
+                        assert_eq!(expected.replace(step), Some(found.get().body));
+                        found.get_mut().body = step;
+                    }
+                    Ok(Entry::Vacant(place)) => {
+                        let slot = place.slot();
+                        assert_eq!(place.insert(step).slot(), slot);
+                        assert!(expected.replace(step).is_none());
+                    }
+                    Err(_) => assert!(len == LIMIT && expected.is_none()),
+                },
+            }
+            len = 0;
+            for (id, row) in model.iter().enumerate() {
+                if let Some(body) = row {
+                    len += 1;
+                    assert_eq!(table.get(Id(id as u64)).map(|row| row.body), Some(*body));
                 }
             }
-        }
-        assert_eq!(table.pool().rows().len(), model.len());
-        for (name, tag) in &model {
-            assert_eq!(table.get(Name(*name)).map(|node| node.tag), Some(*tag));
+            assert_eq!(table.pool().rows().len(), len);
         }
     }
+
+    check::<5, 9, 23, false>(41, 80_000);
+    check::<3, 12, 31, true>(11, 60_000);
 }
 
 #[test]
 fn two_boxed_planes() {
-    let mut table = linked::Table::<Dense<Node>, Box<[Option<linked::Link>]>, (), 1>::try_new(
-        Plan::fixed::<4>(),
-    )
-    .expect("a small table allocates");
+    let mut table = linked::Table::<Dense<Node>, Links, (), 1>::try_new(Plan::fixed::<4>())
+        .expect("dense rows");
     for name in 0..4u64 {
         table
-            .entry(Name(name))
+            .entry(Id(name))
             .expect("room")
             .vacant()
             .expect("new")
             .insert(40 + name);
     }
     assert!(table.spare().is_none());
-    assert_eq!(table.get(Tag(42)).map(|node| node.name), Some(2));
-    let name = table.get(Tag(41)).map(|node| node.name);
-    assert_eq!(name, Some(1));
-    let gone = table.occupied(Name(1)).map(|found| found.into_inner().tag);
+    for (tag, name) in [(42, 2), (41, 1)] {
+        assert_eq!(table.get(Tag(tag)).map(|node| node.id), Some(name));
+    }
+    let gone = table.occupied(Id(1)).map(|found| found.into_inner().body);
     assert_eq!(gone, Some(41));
     assert!(table.get(Tag(41)).is_none());
-    assert!(table.get(Name(1)).is_none());
-    assert_eq!(table.get(Name(3)).map(|node| node.tag), Some(43));
+    assert!(table.get(Id(1)).is_none());
+    assert_eq!(table.get(Id(3)).map(|node| node.body), Some(43));
 }
 
 #[test]
 fn two_indexes_stay_in_step() {
     let mut rng = Lcg::new(29);
     let mut table = Nodes::try_new(Plan::fixed::<6>()).expect("room");
-    let mut model: HashMap<u64, (u64, NonZero<u32>)> = HashMap::new();
-    let mut parked: Vec<(NonZero<u32>, u64, u64)> = Vec::new();
+    let mut model = [None; 17];
+    let mut len = 0;
+    let mut parked = Vec::with_capacity(6);
     for step in 0..60_000u64 {
-        let name = rng.upper() % 17;
+        let name = rng.upper() % model.len() as u64;
+        let index = name as usize;
         let tag = 100 + step;
         match rng.upper() % 6 {
-            0 | 1 => match table.entry(Name(name)) {
+            0 | 1 => match table.entry(Id(name)) {
                 Ok(Entry::Occupied(found)) => {
-                    let known = model.get(&name).expect("the model holds the same keys");
-                    assert_eq!((found.get().tag, found.slot()), *known);
+                    assert_eq!(Some((found.get().body, found.slot())), model[index]);
                 }
                 Ok(Entry::Vacant(place)) => {
                     assert!(place.get(Tag(tag)).is_none());
                     let slot = place.insert(tag).slot();
-                    assert_eq!(model.insert(name, (tag, slot)), None);
+                    assert!(model[index].replace((tag, slot)).is_none());
                 }
-                Err(_) => assert_eq!(model.len() + parked.len(), 6),
+                Err(_) => assert_eq!(len + parked.len(), 6),
             },
             2 => {
                 let gone = table
-                    .occupied(Name(name))
-                    .map(|found| found.into_inner().tag);
-                assert_eq!(gone, model.remove(&name).map(|pair| pair.0));
+                    .occupied(Id(name))
+                    .map(|found| found.into_inner().body);
+                assert_eq!(gone, model[index].take().map(|pair| pair.0));
             }
             3 => {
-                if let Some((tag, slot)) = model.remove(&name) {
-                    let gone = table.held(slot).map(|held| held.into_inner().tag);
+                if let Some((tag, slot)) = model[index].take() {
+                    let gone = table.held(slot).map(|held| held.into_inner().body);
                     assert_eq!(gone, Some(tag));
                     assert!(table.held(slot).is_none());
                     assert!(table.get(Tag(tag)).is_none());
                 } else if let Some(spare) = table.spare() {
-                    let loose = spare.park(Node { name, tag }, tag as u8);
+                    let loose = spare.park(
+                        Node {
+                            id: name,
+                            body: tag,
+                        },
+                        tag as u8,
+                    );
                     let slot = loose.slot();
                     assert!(matches!(
                         Sight::lodged(&mut table, slot),
                         Some(Entry::Vacant((_, mark))) if mark == tag as u8
                     ));
                     parked.push((slot, name, tag));
-                    assert!(table.get(Name(name)).is_none());
+                    assert!(table.get(Id(name)).is_none());
                     assert!(table.get(Tag(tag)).is_none());
                 }
             }
             4 => {
-                if let Some((tag, slot)) = model.remove(&name) {
+                if let Some((tag, slot)) = model[index].take() {
                     let loose = if step % 2 == 0 {
-                        table
-                            .find(Name(name))
-                            .expect("the table holds the same keys")
-                            .unlink(tag as u8)
+                        table.find(Id(name)).expect("listed").unlink(tag as u8)
                     } else {
                         table
                             .held(slot)
                             .expect("the table lists the same slots")
                             .unlink(tag as u8)
                     };
-                    assert_eq!((loose.get().tag, loose.slot()), (tag, slot));
+                    assert_eq!((loose.get().body, loose.slot()), (tag, slot));
                     assert!(matches!(
                         Sight::lodged(&mut table, slot),
                         Some(Entry::Vacant((_, mark))) if mark == tag as u8
@@ -497,7 +467,7 @@ fn two_indexes_stay_in_step() {
                     else {
                         panic!("a parked slot is loose");
                     };
-                    assert_eq!(loose.get_mut().name, name);
+                    assert_eq!(loose.get_mut().id, name);
                     assert_eq!(mark, tag as u8);
                     loose.set(7);
                     let Some(Entry::Vacant((loose, mark))) = Sight::lodged(&mut table, slot) else {
@@ -505,41 +475,46 @@ fn two_indexes_stay_in_step() {
                     };
                     assert_eq!(mark, 7);
                     if step % 3 == 0 {
-                        assert_eq!(loose.into_inner().tag, tag);
+                        assert_eq!(loose.into_inner().body, tag);
                         assert!(Sight::lodged(&mut table, slot).is_none());
                         continue;
                     }
-                    match loose.entry(Name(name)) {
+                    let row = &mut model[name as usize];
+                    match loose.entry(Id(name)) {
                         Entry::Occupied(other) => {
-                            assert_eq!(model.get(&name).map(|pair| pair.1), Some(other.slot()));
+                            assert_eq!(row.map(|pair| pair.1), Some(other.slot()));
                             let Some(Entry::Vacant((loose, mark))) =
                                 Sight::lodged(&mut table, slot)
                             else {
                                 panic!("a refused record stays parked");
                             };
-                            assert_eq!((mark, loose.into_inner().tag), (7, tag));
+                            assert_eq!((mark, loose.into_inner().body), (7, tag));
                         }
                         Entry::Vacant(mut stay) => {
-                            assert!(!model.contains_key(&name));
-                            assert_eq!(stay.get_mut().tag, tag);
+                            assert!(row.is_none());
+                            assert_eq!(stay.get_mut().body, tag);
                             assert_eq!(stay.link().slot(), slot);
                             assert!(matches!(
                                 Sight::lodged(&mut table, slot),
                                 Some(Entry::Occupied(_))
                             ));
-                            model.insert(name, (tag, slot));
+                            *row = Some((tag, slot));
                         }
                     }
                 }
             }
         }
-        for (name, (tag, slot)) in &model {
-            assert_eq!(table.get(Name(*name)).map(|node| node.tag), Some(*tag));
-            assert_eq!(table.get(Tag(*tag)).map(|node| node.name), Some(*name));
-            let held = table.held(*slot).map(|held| held.detach().name);
-            assert_eq!(held, Some(*name));
+        len = 0;
+        for (index, &row) in model.iter().enumerate() {
+            if let Some((tag, slot)) = row {
+                let name = index as u64;
+                len += 1;
+                assert_eq!(table.get(Id(name)).map(|node| node.body), Some(tag));
+                assert_eq!(table.get(Tag(tag)).map(|node| node.id), Some(name));
+                assert_eq!(table.held(slot).map(|held| held.detach().id), Some(name));
+            }
         }
-        assert!(table.get(Name(99)).is_none());
+        assert!(table.get(Id(99)).is_none());
     }
 }
 
@@ -630,43 +605,38 @@ fn exact_rows() {
 
 fn turn<F: Store<Option<Item>>>(ring: &mut Ring<Item, F, [Option<Item>; 16]>, seed: u64) {
     let mut rng = Lcg::new(seed);
-    let mut model = HashMap::new();
+    let mut model = [None; 40];
+    let mut len = 0;
     for step in 0..60_000u64 {
-        let id = rng.upper() % 40;
+        let id = rng.upper() % model.len() as u64;
+        let expected = &mut model[id as usize];
         match rng.upper() % 4 {
             0 => match ring.entry(Id(id)) {
-                Ok(Entry::Vacant(place)) => {
-                    assert_eq!(place.key().0, id);
-                    assert_eq!(place.insert(step).get().id, id);
-                    assert_eq!(model.insert(id, step), None);
-                }
-                Ok(Entry::Occupied(mut found)) => {
-                    assert_eq!(model.insert(id, step), Some(found.get().body));
-                    found.get_mut().body = step;
-                }
+                Ok(entry) => len += insert(entry, id, step, expected),
                 Err(_) => {
-                    assert!(!model.contains_key(&id));
+                    assert!(expected.is_none());
                     assert_eq!(ring.rest().len(), ring.rest().limit());
                 }
             },
-            1 => assert_eq!(ring.remove(Id(id)).map(|item| item.body), model.remove(&id)),
-            2 => {
-                let gone = ring.occupied(Id(id)).map(|found| found.into_inner().body);
-                assert_eq!(gone, model.remove(&id));
+            op @ (1 | 2) => {
+                let gone = if op == 1 {
+                    ring.remove(Id(id))
+                } else {
+                    ring.occupied(Id(id)).map(inline::Occupied::into_inner)
+                };
+                len -= usize::from(expected.is_some());
+                assert_eq!(gone.map(|item| item.body), expected.take());
             }
             _ => {
                 if let Some(item) = ring.get_mut(Id(id)) {
                     item.body += 1;
-                    *model.get_mut(&id).expect("the model holds the same keys") += 1;
+                    *expected.as_mut().expect("listed") += 1;
                 }
             }
         }
-        assert_eq!(ring.len(), model.len());
-        assert_eq!(ring.is_empty(), model.is_empty());
-        assert_eq!(
-            ring.get(Id(id)).map(|item| item.body),
-            model.get(&id).copied()
-        );
+        assert_eq!(ring.len(), len);
+        assert_eq!(ring.is_empty(), len == 0);
+        assert_eq!(ring.get(Id(id)).map(|item| item.body), *expected);
     }
     assert!(ring.rest_mut().get(Id(99)).is_none());
 }
@@ -685,41 +655,41 @@ fn unlink_link_keep_seats() {
     region::Seed::scope(&mut (), |seed, _| {
         let mut table = Nodes::try_new(Plan::fixed::<6>()).expect("room");
         for (name, tag) in [(10, 13), (7, 16)] {
-            let Ok(Entry::Vacant(place)) = table.entry(Name(name)) else {
+            let Ok(Entry::Vacant(place)) = table.entry(Id(name)) else {
                 unreachable!("vacant")
             };
             place.insert(tag);
         }
-        let first = table.occupied(Name(10)).expect("listed");
+        let first = table.occupied(Id(10)).expect("listed");
         let id = first.slot();
-        first.unlink(5).tag = 19;
-        assert!(table.get(Name(10)).is_none());
+        first.unlink(5).body = 19;
+        assert!(table.get(Id(10)).is_none());
         let Some(Entry::Vacant((loose, 5))) = Sight::lodged(&mut table, id) else {
             unreachable!("parked")
         };
         assert_eq!(loose.link().slot(), id);
-        assert_eq!(table.get(Tag(19)).map(|node| node.name), Some(10));
-        let row = table.find(Name(7)).expect("listed");
+        assert_eq!(table.get(Tag(19)).map(|node| node.id), Some(10));
+        let row = table.find(Id(7)).expect("listed");
         let slot = row.slot();
         assert_eq!(row.unlink(3).link().slot(), slot);
         let mut table = table.brand(seed.token());
         let first = table
-            .occupied(Name(10))
+            .occupied(Id(10))
             .expect("first row")
             .seat(NonZero::<u32>::MIN)
             .expect("first seat");
         let seat = table
-            .occupied(Name(7))
+            .occupied(Id(7))
             .expect("relisted row")
             .seat(NonZero::<u32>::MIN)
             .expect("second seat");
-        assert_eq!(table.leave(first).map(|node| node.name), Some(10));
-        let mut row = table.occupied(Name(7)).expect("shifted row");
-        assert_eq!((row.slot(), row.get().tag), (slot, 16));
+        assert_eq!(table.leave(first).map(|node| node.id), Some(10));
+        let mut row = table.occupied(Id(7)).expect("shifted row");
+        assert_eq!((row.slot(), row.get().body), (slot, 16));
         assert!(row.seat(NonZero::<u32>::MIN).is_none());
-        assert_eq!(table.get(Tag(16)).map(|node| node.name), Some(7));
-        assert_eq!(table.leave(seat).map(|node| node.name), Some(7));
-        assert!(table.get(Name(7)).is_none());
+        assert_eq!(table.get(Tag(16)).map(|node| node.id), Some(7));
+        assert_eq!(table.leave(seat).map(|node| node.id), Some(7));
+        assert!(table.get(Id(7)).is_none());
         assert!(table.get(Tag(16)).is_none());
     });
 }

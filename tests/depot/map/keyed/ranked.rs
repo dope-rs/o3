@@ -1,10 +1,5 @@
-use crate::common;
-
-use std::{
-    collections::{BTreeSet, HashMap},
-    num::NonZero,
-    rc::Rc,
-};
+use crate::common::depot::model::Random;
+use std::rc::Rc;
 
 use o3::depot::capacity::Full;
 use o3::depot::map::{
@@ -18,17 +13,6 @@ use o3::depot::map::{
 
 type Table<V> = linked::Table<Ranked<u32, u64, V>, Box<[Option<Link>]>>;
 
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
-
 fn hashed(key: u32) -> Hashed<u32> {
     Hashed {
         key,
@@ -40,58 +24,30 @@ fn table<V>(capacity: usize) -> Table<V> {
     linked::Table::try_new(Plan::new(capacity).expect("a small plan")).expect("a small table")
 }
 
-struct Model {
-    ranks: HashMap<u32, u64>,
-    order: BTreeSet<(u64, u32)>,
-    slots: HashMap<u32, NonZero<u32>>,
-}
-
-impl Model {
-    fn insert(&mut self, key: u32, rank: u64) {
-        assert_eq!(self.ranks.insert(key, rank), None);
-        assert!(self.order.insert((rank, key)));
-    }
-
-    fn remove(&mut self, key: u32) -> Option<u64> {
-        let rank = self.ranks.remove(&key)?;
-        assert!(self.order.remove(&(rank, key)));
-        self.slots.remove(&key);
-        Some(rank)
-    }
-
-    fn least(&self) -> Option<u64> {
-        self.order.first().map(|pair| pair.0)
-    }
-}
-
 #[test]
 fn ranked_matches_model() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut rng = Random::<u64, 13, 7, 17>::try_new(0x9E37_79B9_7F4A_7C15).expect("shifts");
     let mut table = table::<Rc<u32>>(24);
-    let mut model = Model {
-        ranks: HashMap::new(),
-        order: BTreeSet::new(),
-        slots: HashMap::new(),
-    };
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
-    for _ in 0..cases.limit(80_000) {
-        let key = (rng.next() % 40) as u32;
-        let rank = rng.next() % 64;
-        match rng.next() % 7 {
+    let mut model = [None; 40];
+    let mut least = None;
+    let mut len = 0;
+    for _ in 0..80_000 {
+        let index = (rng.advance() % model.len() as u64) as usize;
+        let key = index as u32;
+        let rank = rng.advance() % 64;
+        match rng.advance() % 7 {
             0 | 1 => match table.entry(hashed(key)) {
                 Ok(Entry::Occupied(found)) => {
-                    assert_eq!(model.ranks.get(&key), Some(found.get().rank()));
-                    assert_eq!(model.slots.get(&key), Some(&found.slot()));
+                    assert_eq!(model[index], Some((*found.get().rank(), found.slot())));
                 }
                 Ok(Entry::Vacant(place)) => {
                     let slot = place.slot();
                     assert_eq!(place.insert((rank, Rc::new(key))).slot(), slot);
-                    model.insert(key, rank);
-                    model.slots.insert(key, slot);
+                    assert!(model[index].replace((rank, slot)).is_none());
                 }
                 Err(Full) => {
-                    assert_eq!(model.ranks.len(), 24);
-                    assert!(!model.ranks.contains_key(&key));
+                    assert_eq!(len, 24);
+                    assert!(model[index].is_none());
                 }
             },
             2 => {
@@ -100,56 +56,59 @@ fn ranked_matches_model() {
                     assert_eq!((stored, *value), (key, key));
                     rank
                 });
-                assert_eq!(gone, model.remove(key));
+                assert_eq!(gone, model[index].take().map(|row| row.0));
             }
             3 => {
                 if let Some(mut found) = table.occupied(hashed(key)) {
+                    let (previous, slot) = model[index].as_mut().expect("listed");
                     found.set(rank);
-                    model.remove(key);
-                    model.insert(key, rank);
-                    model.slots.insert(key, found.slot());
+                    assert_eq!(found.slot(), *slot);
+                    *previous = rank;
                 }
             }
             4 => {
-                let slot = model.slots.get(&key).copied();
-                let gone = slot.and_then(|slot| table.held(slot)).map(Held::into_inner);
-                assert_eq!(gone.map(|node| *node.rank()), model.remove(key));
+                if let Some((rank, slot)) = model[index].take() {
+                    let node = table.held(slot).expect("listed").into_inner();
+                    assert_eq!(*node.rank(), rank);
+                }
             }
             5 => {
-                if !model.ranks.contains_key(&key)
+                if model[index].is_none()
                     && let Some(top) = table.peek_mut()
                 {
                     let node = hashed(key).make((rank, Rc::new(key)));
                     let (old, was, value) = top.replace(node).into_parts();
                     assert_eq!(*value, old);
-                    assert_eq!(Some(was), model.least());
-                    let slot = model.slots[&old];
-                    assert_eq!(model.remove(old), Some(was));
-                    model.insert(key, rank);
-                    model.slots.insert(key, slot);
+                    assert_eq!(Some(was), least);
+                    let (previous, slot) = model[old as usize].take().expect("replaced");
+                    assert_eq!(previous, was);
+                    model[index] = Some((rank, slot));
                 }
             }
             _ => {
-                let least = model.least();
                 let top = table.peek_mut().map(|top| {
                     let (key, rank, value) = top.into_inner().into_parts();
                     assert_eq!(*value, key);
-                    assert_eq!(model.remove(key), Some(rank));
+                    assert_eq!(model[key as usize].take().map(|row| row.0), Some(rank));
                     rank
                 });
                 assert_eq!(top, least);
             }
         }
-        assert_eq!(table.peek().map(|node| *node.rank()), model.least());
-        assert_eq!(table.pool().len(), model.ranks.len());
-        assert_eq!(table.pool().is_empty(), model.ranks.is_empty());
-        for (key, slot) in &model.slots {
-            assert_eq!(table.held(*slot).map(|held| *held.get().key()), Some(*key));
-            assert_eq!(
-                table.get(hashed(*key)).map(|node| node.rank()),
-                model.ranks.get(key)
-            );
+        len = 0;
+        least = None;
+        for (index, &row) in model.iter().enumerate() {
+            if let Some((rank, slot)) = row {
+                let key = index as u32;
+                len += 1;
+                least = Some(rank.min(least.unwrap_or(rank)));
+                assert_eq!(table.held(slot).map(|held| *held.get().key()), Some(key));
+                assert_eq!(table.get(hashed(key)).map(|node| *node.rank()), Some(rank));
+            }
         }
+        assert_eq!(table.peek().map(|node| *node.rank()), least);
+        assert_eq!(table.pool().len(), len);
+        assert_eq!(table.pool().is_empty(), len == 0);
     }
 }
 

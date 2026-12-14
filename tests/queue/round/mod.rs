@@ -2,7 +2,7 @@ mod packed;
 
 use crate::common;
 
-use std::{cell, collections::VecDeque, mem::forget};
+use std::{array, cell, collections::VecDeque, mem::forget};
 
 use common::{
     Counted,
@@ -65,10 +65,9 @@ fn matches_model() {
         };
         keys.push(entry.insert(index as u32).key());
     }
-    let mut model = VecDeque::new();
+    let mut model = VecDeque::with_capacity(CAPACITY);
     let mut rng = Random::<u64, 7, 9, 8>::try_new(0xa076_1d64_78bd_642f_u64).expect("shifts");
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
-    for _ in 0..cases.limit(STEPS) {
+    for _ in 0..STEPS {
         let random = rng.advance();
         let index = (random % CAPACITY as u64) as usize;
         let key = keys[index];
@@ -203,27 +202,27 @@ fn matches_striped_lanes() {
 
     let queue = values::Values::<usize, GROUPS, LANES>::try_fixed(CAPACITY)
         .expect("the striped lane model must allocate");
-    let mut model = vec![VecDeque::new(); LANES];
+    let lanes: [_; LANES] = array::from_fn(|index| {
+        let admitted = Lane::from_usize(index).expect("lane");
+        (admitted, queue.lane(admitted))
+    });
+    let slots: [_; CAPACITY] = array::from_fn(|index| queue.try_slot(index).expect("resident"));
+    let mut model = [const { VecDeque::new() }; LANES];
     let mut used = [None; CAPACITY];
     let mut random = Random::<u64, 7, 9, 8>::try_new(0x94d0_49bb_1331_11eb).expect("shifts");
 
-    let cases = common::Cases::try_read().expect("O3_TEST_CASES");
-    for _ in 0..cases.limit(STEPS) {
+    for _ in 0..STEPS {
         let bits = random.advance();
         let index = bits as usize % CAPACITY;
         let track = (bits >> 8) as usize % LANES;
-        let admitted = Lane::from_usize(track).expect("lane");
-        let lane = queue.lane(admitted);
-
         match (bits >> 16) % 6 {
             0 | 1 if used[index].is_none() => {
-                let slot = queue.try_slot(index).expect("resident");
-                slot.lane(admitted).push(index);
+                slots[index].lane(lanes[track].0).push(index);
                 model[track].push_back(index);
                 used[index] = Some(track);
             }
             2 => {
-                let actual = lane.pop_front();
+                let actual = lanes[track].1.pop_front();
                 let want = model[track].pop_front();
                 assert_eq!(actual, want);
                 if let Some(index) = want {
@@ -232,29 +231,27 @@ fn matches_striped_lanes() {
             }
             3 => {
                 if let Some(owner) = used[index].take() {
-                    let gone = queue.try_slot(index).expect("resident").take();
-                    let pos = (model[owner].iter().position(|item| *item == index))
-                        .expect("an occupied striped entry is in its lane model");
-                    assert_eq!(model[owner].remove(pos), gone);
+                    let gone = slots[index].take();
+                    let values = &mut model[owner];
+                    let pos = values
+                        .iter()
+                        .position(|&item| item == index)
+                        .expect("listed");
+                    assert_eq!(values.remove(pos), gone);
                 }
             }
             _ => {}
         }
 
-        for (lane, values) in model.iter().enumerate() {
-            let lane = queue.lane(Lane::from_usize(lane).expect("lane"));
+        for ((_, lane), values) in lanes.iter().zip(&model) {
             assert_eq!(lane.front(), values.front().copied());
         }
-        for (index, lane) in used.iter().enumerate() {
-            assert_eq!(
-                queue.try_slot(index).expect("resident").get(),
-                lane.map(|_| index)
-            );
+        for (index, (slot, lane)) in slots.iter().zip(&used).enumerate() {
+            assert_eq!(slot.get(), lane.map(|_| index));
         }
     }
-    for (track, mut values) in model.into_iter().enumerate() {
-        let lane = queue.lane(Lane::from_usize(track).expect("lane"));
-        while let Some(want) = values.pop_front() {
+    for ((_, lane), values) in lanes.iter().zip(model) {
+        for want in values {
             assert_eq!(lane.pop_front(), Some(want));
         }
         assert_eq!(lane.pop_front(), None);

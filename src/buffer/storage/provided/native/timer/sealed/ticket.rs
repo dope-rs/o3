@@ -1,4 +1,4 @@
-use std::{cell::Cell, task::Poll, time::Instant};
+use std::{cell::Cell, ops::ControlFlow, task::Poll, time::Instant};
 
 use crate::{
     buffer::storage::provided::{
@@ -11,7 +11,6 @@ use crate::{
 
 type Wake<W> = Cell<Option<W>>;
 type Active<'d, C, W> = provided::raw::Root<'d, (), Clock<C, W>, native::raw::Ring>;
-type Budget<'q, Tag> = mem::Lease<quota::Return<'q, Tag, usize>>;
 
 struct ReturnRoot<'d, C, W: Copy>(Active<'d, C, W>);
 
@@ -49,36 +48,30 @@ impl<'d, C, W: Copy> Active<'d, C, W> {
         self.context().earliest()
     }
 
-    unsafe fn due(&self, now: Instant) -> Option<leased::Minimum<'_, Instant, Wake<W>>> {
-        let first = unsafe { &mut *self.context().timers.get() }.minimum()?;
-        (*first.priority() <= now).then_some(first)
-    }
-
-    pub fn first_due<'q, Tag>(
+    pub fn poll_due<Tag>(
         self,
         now: Instant,
-        quota: &'q quota::Ledger<Tag>,
-    ) -> Option<(W, Budget<'q, Tag>)> {
-        // SAFETY: only Instant ordering and built-in quota operations run under
-        // the exclusive loan. Activation happens after returning the copied wake.
-        let first = unsafe { self.due(now) }?;
-        let mut budget = quota.lease_up::<Tag>(usize::MAX);
-        let wake = fire(first, budget.take()?);
-        Some((wake, budget))
+        quota: &mut quota::Ledger<Tag>,
+    ) -> ControlFlow<Option<Instant>, W> {
+        // SAFETY: only Instant comparison and the exclusive quota debit run
+        // under this loan. The returned deadline or wake is copied out.
+        let timers = unsafe { &mut *self.context().timers.get() };
+        let Some(first) = timers.minimum() else {
+            return ControlFlow::Break(None);
+        };
+        let at = *first.priority();
+        if at <= now
+            && let Some(permit) = quota.admit()
+        {
+            permit.commit();
+            let Some(wake) = first.fire().take() else {
+                unreachable!("wake")
+            };
+            ControlFlow::Continue(wake)
+        } else {
+            ControlFlow::Break(Some(at))
+        }
     }
-
-    pub fn next_due(self, now: Instant, permit: quota::Take<'_>) -> Option<W> {
-        // SAFETY: this new turn owns the only loan until the wake is taken.
-        Some(fire(unsafe { self.due(now) }?, permit))
-    }
-}
-
-fn fire<W: Copy>(first: leased::Minimum<'_, Instant, Wake<W>>, permit: quota::Take<'_>) -> W {
-    permit.commit();
-    let Some(wake) = first.fire().take() else {
-        unreachable!("wake")
-    };
-    wake
 }
 
 impl<'d, C, W: Copy> Ticket<'d, C, W> {

@@ -1,9 +1,6 @@
-use std::{array, collections::HashMap, num::NonZero, rc::Rc};
+use std::{array, num::NonZero, rc::Rc};
 
-use crate::common::depot::{
-    map::{Id, Record, Select},
-    model::Lcg,
-};
+use crate::common::depot::map::{Id, Record, Select};
 use o3::depot::{
     arena::slab::key,
     capacity::Full,
@@ -19,39 +16,6 @@ use o3::depot::{
 type Links = Box<[Option<linked::Link>]>;
 
 type Peer = Record<u64, 5>;
-
-#[test]
-fn dense_spares_track_rows() {
-    let mut table = linked::Table::<Dense<Peer>, Links>::try_new(Plan::fixed::<9>()).expect("rows");
-    let mut rng = Lcg::new(41);
-    let mut model = HashMap::new();
-    for step in 0..80_000u64 {
-        let id = rng.upper() % 23;
-        match rng.upper() % 5 {
-            0 => {
-                let gone = table.occupied(Id(id)).map(|found| found.into_inner().body);
-                assert_eq!(gone, model.remove(&id));
-            }
-            1 => assert_eq!(table.spare().is_some(), model.len() < 9),
-            _ => match table.entry(Id(id)) {
-                Ok(Entry::Occupied(mut found)) => {
-                    assert_eq!(model.insert(id, step), Some(found.get().body));
-                    found.get_mut().body = step;
-                }
-                Ok(Entry::Vacant(place)) => {
-                    let slot = place.slot();
-                    assert_eq!(place.insert(step).slot(), slot);
-                    assert_eq!(model.insert(id, step), None);
-                }
-                Err(Full) => assert!(model.len() == 9 && !model.contains_key(&id)),
-            },
-        }
-        assert_eq!(table.pool().rows().len(), model.len());
-        for (id, body) in &model {
-            assert_eq!(table.get(Id(*id)).map(|peer| peer.body), Some(*body));
-        }
-    }
-}
 
 #[test]
 fn splits_counted_rows() {

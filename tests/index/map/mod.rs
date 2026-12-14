@@ -30,18 +30,17 @@ fn keeps_element_bounds() {
     let limit = 1_usize << 30;
     let plan = Plan::new(limit).expect("inclusive upper bound");
     assert_eq!(plan.capacity().get(), limit);
-    for excess in [limit + 1, usize::MAX] {
+    for excess in [limit + 1, u32::MAX as usize + 1, usize::MAX] {
         assert_eq!(
             Plan::new(excess).err().expect("outside domain").requested(),
             excess
         );
     }
     type Bucket = Option<Row<[u8; 1 << (usize::BITS / 2 + 2)]>>;
-    let (rows, counts) = Tracker::activity(|| {
+    let rows = Tracker::assert_idle(|| {
         array::raw::Block::<mem::MaybeUninit<Bucket>, usize>::try_new(plan.buckets(), ())
     });
     assert!(matches!(rows, Err(alloc::Error::Overflow)));
-    counts.assert_idle();
     let table = Tracker::fail_after(0, || Table::<u64>::try_new(plan));
     assert!(matches!(table, Err(alloc::Error::Exhausted)));
 }
@@ -368,11 +367,10 @@ fn matches_collision_churn() {
     const CAPACITY: usize = 23;
     const STEPS: usize = 50_000;
 
-    let result = Plan::new(CAPACITY);
-    let plan = result.expect("churn capacity must fit the priority-map storage layout");
-    let result = Priority::<u64, (u64, u64), u64>::try_new(plan);
-    let mut map = result.expect("the 23-entry collision map must allocate");
+    let plan = Plan::new(CAPACITY).expect("churn capacity");
+    let mut map = Priority::<u64, (u64, u64), u64>::try_new(plan).expect("priority map");
     let mut model = Vec::<Model>::with_capacity(CAPACITY);
+    let mut least = None;
     let mut rng = Random::<u64, 7, 9, 8>::try_new(0xa076_1d64_78bd_642f_u64).expect("shifts");
 
     for step in 0..STEPS {
@@ -419,34 +417,21 @@ fn matches_collision_churn() {
                 );
             }
             2 => {
-                let expected = model
-                    .iter_mut()
-                    .find(|entry| entry.key == key)
-                    .map(|entry| {
-                        let next = (random.rotate_left(11), step as u64);
-                        mem::replace(&mut entry.priority, next)
-                    });
                 let occupied = map
                     .entry(Query::collision(key))
                     .ok()
                     .and_then(Select::occupied);
-                if let Some(expected) = expected {
-                    let mut entry = occupied
-                        .expect("a key present in the churn model must be occupied in the map");
-                    let next = (random.rotate_left(11), step as u64);
-                    assert_eq!(entry.get().rank(), &expected);
-                    entry.set(next);
+                if let Some(row) = model.iter_mut().find(|row| row.key == key) {
+                    let mut entry = occupied.expect("listed");
+                    assert_eq!(entry.get().rank(), &row.priority);
+                    row.priority = (random.rotate_left(11), step as u64);
+                    entry.set(row.priority);
                 } else {
                     assert!(occupied.is_none());
                 }
             }
             3 => {
-                let index = model
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|entry| entry.1.priority)
-                    .map(|entry| entry.0);
-                let expected = index.map(|index| model.swap_remove(index));
+                let expected = least.map(|index| model.swap_remove(index));
                 assert_eq!(
                     map.peek_mut().map(|e| e.into_inner().into_parts()),
                     expected.map(|entry| (entry.key, entry.priority, entry.value))
@@ -461,10 +446,12 @@ fn matches_collision_churn() {
             ),
         }
         assert_eq!(map.pool().len(), model.len());
+        let first = model.iter().enumerate().min_by_key(|(_, row)| row.priority);
         assert_eq!(
             map.peek().map(|entry| entry.rank()),
-            model.iter().map(|entry| &entry.priority).min()
+            first.map(|(_, row)| &row.priority)
         );
+        least = first.map(|(index, _)| index);
     }
 }
 

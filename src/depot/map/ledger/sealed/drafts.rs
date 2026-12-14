@@ -281,11 +281,13 @@ impl<'a, F: Format<Mode = Direct>> Draft<'a, F> {
         self.table.limit()
     }
 
-    pub fn newest(&self) -> Option<Parts<'_>> {
-        match self.store.block.lines().iter().next_back() {
-            Some(line) => Some(parts(line)),
-            None => Some(self.table.get(0)?.parts()),
+    pub fn latest(&self, field: [&[u8]; 2], prefix: u32) -> Option<usize> {
+        if !self.store.is_empty() {
+            return None;
         }
+        let source = self.table.read();
+        let plane = self.table.block.view().cell::<1>();
+        source.newest(plane, field, prefix, 0, source.head.live.len as usize)
     }
 
     pub fn base<const N: usize>(&self, field: [&[u8]; N], tag: u32, first: usize) -> Option<usize> {

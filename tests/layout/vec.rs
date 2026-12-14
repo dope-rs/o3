@@ -157,15 +157,7 @@ fn check_vacancy<const GEOMETRIC: bool>(capacity: usize) {
         assert_eq!(drops.get(), Some(0));
     }
     assert_eq!(drops.get(), Some(12));
-}
 
-#[test]
-fn vacancy_zero_sized() {
-    check_zst::<true>();
-    check_zst::<false>();
-}
-
-fn check_zst<const GEOMETRIC: bool>() {
     let mut values = vec![(); usize::MAX - 1];
     let error = Tracker::assert_idle(|| {
         Vacant::try_one::<GEOMETRIC>(&mut values)

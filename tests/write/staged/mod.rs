@@ -6,6 +6,7 @@ use o3::{
     alloc::Global,
     base::num::bounded::Usize,
     buffer::{
+        raw::Length,
         storage::Owned,
         write::{self, Reserved, Sink as _, SpareExt as _, Staged, consume::Error},
     },
@@ -171,21 +172,30 @@ fn empty_stage() {
 
 #[test]
 fn unpublished_stages() {
-    let mut bytes = Global.try_vec(8).expect("reserved backing");
-    bytes.extend_from_slice(b"old");
-    {
-        let mut staged = Reserved::<u32>::try_new(&mut bytes, 5)
-            .expect("reserved suffix")
+    fn retry<L: Length>(first: L, limit: L) {
+        let mut bytes = Global.try_vec(8).expect("reserved backing");
+        bytes.extend_from_slice(b"old");
+        let reserved = Reserved::try_new(&mut bytes, first);
+        if first == limit {
+            reserved
+                .expect("suffix")
+                .into_staged()
+                .write_slice(b"lost")
+                .expect("unpublished");
+        } else {
+            let error = reserved.err().expect("maximum extent");
+            assert_eq!(error.into_parts(), (NonZero::<usize>::MAX, 5));
+        }
+        assert_eq!(bytes, b"old");
+        let mut staged = Reserved::try_new(&mut bytes, limit)
+            .expect("retry")
             .into_staged();
-        staged.write_slice(b"lost").expect("staged bytes");
+        staged.write_slice(b"new").expect("replacement");
+        assert_eq!(staged.commit(), b"new");
+        assert_eq!(bytes, b"oldnew");
     }
-    assert_eq!(bytes, b"old");
-    let mut staged = Reserved::<u32>::try_new(&mut bytes, 5)
-        .expect("reused suffix")
-        .into_staged();
-    staged.write_slice(b"new").expect("replacement bytes");
-    assert_eq!(staged.commit(), b"new");
-    assert_eq!(bytes, b"oldnew");
+    retry(5u32, 5);
+    retry(usize::MAX, 5);
 }
 
 #[test]
@@ -209,22 +219,6 @@ fn discards_spare() {
     spare.try_complete().expect("full suffix");
     staged.commit();
     assert_eq!(bytes, b"abxxxxxx");
-}
-
-#[test]
-fn stages_native_extent() {
-    let mut bytes = Global.try_vec(8).expect("reserved backing");
-    bytes.extend_from_slice(b"old");
-    assert_eq!(
-        Reserved::try_new(&mut bytes, usize::MAX).err(),
-        Error::check(usize::MAX, 5).err()
-    );
-    let mut staged = Reserved::<usize>::try_new(&mut bytes, 5)
-        .expect("native suffix")
-        .into_staged();
-    staged.write_slice(b"new").expect("native write");
-    assert_eq!(staged.commit(), b"new");
-    assert_eq!(bytes, b"oldnew");
 }
 
 #[test]

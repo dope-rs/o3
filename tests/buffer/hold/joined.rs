@@ -22,11 +22,8 @@ fn commits_selected_owner() {
         stage.write_slice(b"abcd").expect("stage fits");
         chunk.write_slice(b"1234").expect("chunk fits");
         let mut source = hold::raw::Duplex::new(stage);
-        source.choice = hold::raw::Choice::Staged {
-            proof: (),
-            pending: Some(chunk),
-            target: Some(4),
-        };
+        source.try_preserve((), NonZero::new(4)).expect("stage");
+        assert!(matches!(source.try_receive(chunk), Ok(true)));
 
         let prefix = buffer::raw::Input::from(&mut source)
             .try_prefix::<4>(1, NonZero::new(3).expect("prefix"))
@@ -39,26 +36,18 @@ fn commits_selected_owner() {
                 .into_inner();
         prefix.commit();
         assert_eq!(source.as_ref(), b"d");
-        let hold::raw::Choice::Staged {
-            target: None,
-            pending: Some(chunk),
-            ..
-        } = source.choice
-        else {
-            panic!("staged commit lost the pending chunk or kept the fulfilled target");
-        };
-        assert_eq!(chunk.as_ref(), b"1234");
-        source.choice = hold::raw::Choice::Chunk {
-            chunk,
-            active: true,
-        };
+        buffer::raw::Input::from(&mut source)
+            .try_prefix::<4>(0, NonZero::<usize>::MIN)
+            .expect("final staged byte")
+            .commit();
+        assert!(source.try_prepare(false).expect("promote chunk"));
         let direct = buffer::raw::Input::from(&mut source)
             .try_prefix::<4>(0, NonZero::<usize>::MIN)
             .expect("direct prefix");
         assert_eq!(direct.view().as_slice(), b"1");
         let source = direct.commit();
         assert_eq!(source.as_ref(), b"234");
-        assert_eq!(source.stage.as_ref(), b"d");
+        assert!(source.stage.is_empty());
         assert_eq!(retained.as_ref(), b"bc");
         assert_eq!(retained.as_ref().as_ptr(), pointer);
     });

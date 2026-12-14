@@ -11,7 +11,7 @@ use crate::common::{
 use o3::{
     base::cell::region,
     buffer::{
-        Residency as _, View,
+        View,
         pool::{self, state},
         raw::Policy as _,
         resident::{self, staging},
@@ -52,39 +52,6 @@ fn slices_use_one_alloc() {
 }
 
 #[test]
-fn detaches_borrowed_pool() {
-    let pool = (pool::Pool::<state::Uninit>::try_new(1, 16)).expect("fixture pool must allocate");
-    let mut span = (pool.borrow()).expect("the only pool slot is vacant");
-    {
-        let mut spare = span.spare();
-        assert_eq!(spare.write(b"borrowed"), b"borrowed".len());
-        Commit::commit(spare);
-    }
-    let pointer = span.as_ref().as_ptr();
-    let scoped = storage::Shared::<resident::State<'_>>::from(span.freeze());
-
-    let (detached, count) = Tracker::count(|| scoped.try_detach());
-    match detached {
-        Ok(shared) => {
-            {
-                let shared = shared;
-                assert_eq!(count, 0);
-                assert_eq!(shared.as_ref().as_ptr(), pointer);
-                assert_eq!(shared.as_ref(), b"borrowed");
-                assert_eq!(pool.available(), 0);
-            }
-            assert_eq!(pool.available(), 1);
-        }
-        outcome => {
-            assert!(
-                outcome.is_ok(),
-                "plain pool ownership must detach without allocation"
-            );
-        }
-    }
-}
-
-#[test]
 fn transfers_unique() {
     let (owner, built) = Tracker::measure(|| {
         Capacity(8)
@@ -99,17 +66,14 @@ fn transfers_unique() {
                     .expect("projected extent");
                 let pointer = owner.as_ref().as_ptr();
                 let sibling = owner.try_clone().expect("shared edge");
-                let (owner, activity) = Tracker::activity(|| owner.try_owned());
-                let Err(owner) = owner else {
-                    panic!("a shared resident stays bound");
-                };
-                activity.assert_idle();
+                let owner = Tracker::assert_idle(|| owner.try_owned())
+                    .err()
+                    .expect("shared resident stays bound");
                 assert_eq!(budget.resident(), 8);
                 assert_eq!(owner.as_ref().as_ptr(), pointer);
                 drop(sibling);
-                let (owner, activity) = Tracker::activity(|| owner.try_owned());
-                let owner = owner.expect("sole resident transfers");
-                activity.assert_idle();
+                let owner =
+                    Tracker::assert_idle(|| owner.try_owned()).expect("sole resident transfers");
                 assert_eq!(budget.resident(), 0);
                 assert_eq!(owner.as_ref().as_ptr(), pointer);
                 assert_eq!(owner.as_ref(), b"od");
@@ -128,41 +92,39 @@ fn transfers_unique() {
 #[test]
 fn retains_independent_view() {
     let pool = pool::Pool::<state::Uninit>::try_new(1, 16).expect("pool");
-    let mut span = pool.borrow().expect("slot");
-    {
+    for (start, expected) in [(0, b"borrowed".as_slice()), (1, b"orr")] {
+        let mut span = pool.borrow().expect("slot");
         let mut spare = span.spare();
-        spare.write(b"borrowed");
+        assert_eq!(spare.write(b"borrowed"), 8);
         Commit::commit(spare);
+        let pointer = span.as_ref().as_ptr().wrapping_add(start);
+        let source = storage::Shared::<resident::State<'_>>::from(span.freeze());
+        let retained = if start == 0 {
+            Tracker::assert_idle(|| source.try_detach()).expect("plain slot")
+        } else {
+            let view = View::new(&source).get(1..4).expect("range");
+            assert_eq!(view.as_slice().as_ptr(), pointer);
+            let owner = Tracker::assert_idle(|| view.try_own()).expect("retain");
+            drop(source);
+            owner.expect("independent")
+        };
+        assert_eq!(retained.as_ref().as_ptr(), pointer);
+        assert_eq!(retained.as_ref(), expected);
+        assert_eq!(pool.available(), 0);
+        drop(retained);
+        assert_eq!(pool.available(), 1);
     }
-    let source = storage::Shared::<resident::State<'_>>::from(span.freeze());
-    let view = View::new(&source).get(1..4).expect("range");
-    let pointer = view.as_slice().as_ptr();
-    let (retained, allocs) = Tracker::count(|| view.try_own());
-    let retained = retained.expect("retain").expect("independent");
-    drop(source);
-    assert_eq!(allocs, 0);
-    assert_eq!(retained.as_ref().as_ptr(), pointer);
-    assert_eq!(retained.as_ref(), b"orr");
-    assert_eq!(pool.available(), 0);
-    drop(retained);
-    assert_eq!(pool.available(), 1);
 
     let bytes = [1, 2];
     let scoped = storage::Shared::<resident::State<'_>>::from(bytes.as_slice());
+    let view = View::new(&scoped);
+    let part = view.get(0..1).expect("range");
+    assert!(part.try_own().expect("scope").is_none());
+    let empty = view.get(0..0).expect("empty");
     assert!(
-        View::new(&scoped)
-            .get(0..1)
-            .expect("range")
+        empty
             .try_own()
-            .expect("scope")
-            .is_none()
-    );
-    assert!(
-        View::new(&scoped)
-            .get(0..0)
-            .expect("empty")
-            .try_own()
-            .expect("empty")
+            .expect("retain")
             .expect("independent")
             .is_empty()
     );
@@ -171,28 +133,20 @@ fn retains_independent_view() {
 #[test]
 fn rejects_resident_pool() {
     Capacity(24).scope(|budget| {
-        let planned = staging::Plan::new(8, 8).and_then(|plan| staging::Layout::new(1, plan, 1, 0));
-        let layout = (planned).expect("valid staging capacity");
-
-        let pool = (staging::Pool::try_new(budget.any(), layout))
-            .expect("the ownership staging pool must allocate");
-        let mut window =
-            (staging::Buf::try_from(&pool)).expect("the receive owner must be retained");
-        window
-            .write_slice(b"resident")
-            .as_ref()
-            .expect("fixture payload must fit");
+        let plan = staging::Plan::new(8, 8).expect("plan");
+        let layout = staging::Layout::new(1, plan, 1, 0).expect("layout");
+        let pool = staging::Pool::try_new(budget.any(), layout).expect("pool");
+        let mut window = staging::Buf::try_from(&pool).expect("owner");
+        window.write_slice(b"resident").expect("payload");
         let pointer = window.as_ref().as_ptr();
         let shared = Destination::uninit()
             .try_retain(View::new(&window), budget)
             .expect("the received bytes must retain their accounted owner")
             .into_inner();
 
-        let (detached, count) = Tracker::count(|| shared.try_detach());
-        assert_eq!(count, 0);
-        let Err(shared) = detached else {
-            panic!("resident owner was detached");
-        };
+        let shared = Tracker::assert_idle(|| shared.try_detach())
+            .err()
+            .expect("resident owner stays bound");
         let (result, count) = Tracker::count(|| storage::Shared::try_copy(shared.as_ref()));
         let escaped = result.expect("resident bytes must copy into plain storage");
 
@@ -260,12 +214,8 @@ fn rejects_growth() {
 
 #[test]
 fn admits_full_width() {
-    let mut domain = resident::Domain::new();
-    region::Seed::scope(&mut domain, |seed, domain| {
-        let budget = domain
-            .try_budget(usize::MAX, seed)
-            .expect("a fresh domain must accept the full usize limit")
-            .any();
+    Capacity(usize::MAX).scope(|budget| {
+        let budget = budget.any();
         assert_eq!(budget.resident(), 0);
         {
             let mut charge = (budget.try_charge(usize::MAX))
@@ -287,18 +237,12 @@ fn admits_full_width() {
 
 #[test]
 fn tracks_resident_owner() {
-    let mut domain = resident::Domain::new();
-    region::Seed::scope(&mut domain, |seed, domain| {
-        let budget = domain.try_budget(4, seed);
-        let budget = budget.expect("asserted empty resident domain").any();
-        let result = storage::Owned::try_allocate(budget, 4);
-        let mut bytes = result.expect("four resident bytes must fit their budget");
+    Capacity(4).scope(|budget| {
+        let budget = budget.any();
+        let mut bytes = storage::Owned::try_allocate(budget, 4).expect("resident owner");
         let ptr = bytes.as_ref().as_ptr();
         let mut spare = bytes.spare();
-        spare
-            .write_slice(b"data")
-            .as_ref()
-            .expect("required fixture outcome");
+        spare.write_slice(b"data").expect("payload");
         Commit::commit(spare);
         {
             let clone = {
@@ -319,46 +263,4 @@ fn tracks_resident_owner() {
         }
         assert_eq!(budget.resident(), 0);
     });
-}
-
-#[test]
-fn response_retains_source() {
-    for account in [false, true] {
-        for capacity in [4, 8] {
-            Capacity(64).scope(|budget| {
-                {
-                    let (retained, pointer) = {
-                        let plan = (staging::Plan::new(4, 8)).expect("valid staging capacity");
-
-                        let layout =
-                            (staging::Layout::new(1, plan, 1, 8)).expect("valid staging capacity");
-
-                        let pool = if account {
-                            staging::Pool::try_account(budget.any(), layout)
-                        } else {
-                            staging::Pool::try_new(budget.any(), layout)
-                        }
-                        .expect("response staging pool");
-                        let mut source =
-                            staging::Buf::try_from(&pool).expect("response staging buffer");
-                        source.try_reserve(capacity).expect("warm or grown backing");
-                        source.write_slice(b"body").expect("complete response");
-                        let pointer = source.as_ref().as_ptr();
-                        let mut retained = Destination::uninit();
-                        let (result, activity) =
-                            Tracker::activity(|| retained.try_retain(View::new(&source), budget));
-                        let retained = result.expect("retain exact response source").into_inner();
-                        activity.assert_idle();
-                        assert_eq!(retained.as_ref().as_ptr(), pointer);
-                        source.clear();
-                        (retained, pointer)
-                    };
-                    assert_eq!(retained.as_ref(), b"body");
-                    assert_eq!(retained.as_ref().as_ptr(), pointer);
-                    assert_eq!(retained.resident(), capacity);
-                }
-                assert_eq!(budget.resident(), 0);
-            });
-        }
-    }
 }

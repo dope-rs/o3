@@ -4,7 +4,7 @@ use crate::{
         hold::{self, Owner, limits},
         resident::Budget,
         storage::{Owned, Shared},
-        write::consume::scope::Prefix,
+        write::consume::scope::{self, Prefix},
     },
     mem::slot,
 };
@@ -39,6 +39,16 @@ impl<S: AsRef<[u8]>, G> AsRef<[u8]> for Guarded<S, G> {
 impl<S: Residency, G> Residency for Guarded<S, G> {
     fn resident(&self) -> usize {
         self.source.resident()
+    }
+}
+
+unsafe impl<S: hold::raw::Cursor, G> hold::raw::Cursor for Guarded<S, G> {
+    fn select(&mut self) -> Result<Option<hold::raw::Selected<'_, Self>>, scope::Error> {
+        let Some(head) = self.source.select()? else {
+            return Ok(None);
+        };
+        let len = head.len;
+        Ok(Some(hold::raw::Selected { source: self, len }))
     }
 }
 

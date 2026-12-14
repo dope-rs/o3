@@ -75,7 +75,7 @@ fn move_keeps_address() {
 fn admission_is_atomic() {
     for (slots, lanes, count) in [(1, 1, 1), (4, 2, 3)] {
         let plan = pool::Plan::new(slots, lanes).expect("lane plan");
-        let mut queues = pool::Lanes::<_>::try_new(plan).expect("queue allocation");
+        let mut queues = pool::Lanes::<i32>::try_new(plan).expect("queue allocation");
         let count = capacity::Count::new(count);
         assert_eq!(queues.available(), slots);
         let first = queues.try_bind_mut(0).expect("first lane");
@@ -91,7 +91,8 @@ fn admission_is_atomic() {
         first
             .try_extend(&mut initial)
             .expect("cancellation refunded the first flight");
-        let mut input = array::Vec::from([20, 21]).into_iter();
+        let mut input = array::Vec::from([19u8, 20, 21]).into_iter();
+        assert_eq!(input.next(), Some(19));
         assert!(matches!(
             queues.try_bind_mut(1).expect("second lane").try_extend(&mut input),
             Err(cause) if cause.requested.get() == 2 && cause.available == 1
@@ -104,6 +105,7 @@ fn admission_is_atomic() {
             .expect("second lane")
             .try_extend(&mut input)
             .expect("released slot admits the flight");
+        assert_eq!(input.len(), 0);
         for (index, values) in [(0, [11, 12]), (1, [20, 21])] {
             let mut lane = queues.try_bind_mut(index).expect("admitted lane");
             assert_eq!([lane.pop_front(), lane.pop_front()], values.map(Some));

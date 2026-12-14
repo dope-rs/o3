@@ -86,6 +86,10 @@ impl<'a, V, const LANES: usize> Front<'a, V, LANES> {
         &sealed::front(self).0
     }
 
+    pub fn get_mut(&mut self) -> &mut V {
+        &mut sealed::linked(self).into_mut().0
+    }
+
     pub fn unlink(self) -> Detached<'a, V, LANES> {
         Detached(Lease::open(sealed::unlink(self), ()))
     }

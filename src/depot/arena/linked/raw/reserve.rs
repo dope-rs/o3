@@ -88,10 +88,11 @@ impl<'a, T> Reserve<T, linked::raw::Bound<'a, T>> {
 
     pub(in crate::depot) fn try_extend<const N: usize>(
         owner: linked::raw::Bound<'a, T>,
-        source: &mut array::IntoIter<T, N>,
+        source: &mut array::IntoIter<impl Into<T>, N>,
     ) -> Result<(), credit::Error> {
         let mut reserve = mem::ManuallyDrop::new(Self::try_new(owner, source.remaining())?);
         for value in source {
+            let value = value.into();
             linked::raw::Live::claim::<0>(reserve.debit(), value).publish::<false>();
         }
         Ok(())

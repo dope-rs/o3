@@ -4,13 +4,14 @@ use crate::{
     base::{Either, marker::ThreadBound},
     buffer::{
         self, Residency,
-        bytes::bounded::Value,
+        bytes::bounded::{MAX, Value},
         hold::{
             self, Owner, limits,
             ranges::{self, retain::Error},
         },
         resident, segments,
         storage::{self, Owned, Shared, provided},
+        write::consume::scope,
     },
     mem::{Rejected, slot},
 };
@@ -34,23 +35,25 @@ mod selected;
 mod stage;
 mod staged;
 
+/// # Safety
+/// Selection borrows this exact head. After a full commit every successor fits MAX.
+pub unsafe trait Cursor: buffer::raw::Consume + Sized {
+    fn select(&mut self) -> Result<Option<Selected<'_, Self>>, scope::Error> {
+        let len = self.as_ref().len();
+        if len > MAX {
+            return Err(scope::Error::Maximum {
+                count: unsafe { NonZero::new_unchecked(len) },
+                maximum: MAX as u32,
+            });
+        }
+        Ok(Selected::new(self, len as u32))
+    }
+}
+
 pub struct Empty<'d, P>(PhantomData<(*mut &'d (), P)>);
 
 impl<P> Empty<'_, P> {
     pub const NEW: Self = Self(PhantomData);
-}
-
-pub enum Choice<'d, P, C, T> {
-    Vacant(&'d [u8; 0]),
-    Staged {
-        proof: P,
-        pending: Option<C>,
-        target: Option<T>,
-    },
-    Chunk {
-        chunk: C,
-        active: bool,
-    },
 }
 
 type Projection<'a, A, B> = Either<buffer::View<'a, A>, buffer::View<'a, B>>;

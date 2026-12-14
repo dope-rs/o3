@@ -61,7 +61,7 @@ fn matches_fifo_churn() {
     const CAPACITY: usize = 32;
     let links = [const { Cell::new(NONE) }; CAPACITY];
     let queue = ends::Cell::empty();
-    let mut model = VecDeque::new();
+    let mut model = VecDeque::with_capacity(CAPACITY);
     let mut free = (0..CAPACITY as u32).rev().collect::<Vec<_>>();
     let mut rng = Random::<u32, 13, 17, 5>::try_new(0x9e37_79b9_u32).expect("shifts");
 
@@ -117,14 +117,10 @@ fn matches_fifo_churn() {
 
 #[test]
 fn retains_appended_front() {
-    Slots::appended(0_u32, 1);
-}
-
-#[test]
-fn keeps_branded_layout() {
     type Slot = Branded<'static, 7>;
     assert_eq!(size_of::<Slot>(), size_of::<u32>());
     assert_eq!(size_of::<ends::Cell<Slot>>(), 2 * size_of::<u32>());
+    Slots::appended(0_u32, 1);
     Slots::appended(
         Slot::try_new(1).expect("first"),
         Slot::try_new(6).expect("last"),

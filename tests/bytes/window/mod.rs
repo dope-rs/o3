@@ -242,13 +242,18 @@ fn transfers_reserved_tail() {
 
 #[test]
 fn rejects_capacity() {
-    let cap = num::NonZero::<usize>::MIN.saturating_add(8);
-    let built = Tracker::assert_idle(|| Snapshot::<8>::try_copy(&[], cap));
-    assert!(matches!(built, Err(storage::AllocError::Capacity(error))
-        if error.into_parts() == (cap, 8)));
-    let result = Tracker::assert_idle(|| Snapshot::<0>::try_copy(&[], num::NonZero::<usize>::MIN));
-    assert!(matches!(result, Err(storage::AllocError::Capacity(error))
-            if error.into_parts() == (num::NonZero::<usize>::MIN, 0)));
+    fn check<const MAX: usize>(src: &[u8], floor: num::NonZero<usize>) {
+        let built = Tracker::assert_idle(|| Snapshot::<MAX>::try_copy(src, floor));
+        assert!(matches!(built, Err(storage::AllocError::Capacity(error))
+            if error.into_parts() == (num::NonZero::<usize>::MIN.saturating_add(MAX), MAX)));
+    }
+    let one = num::NonZero::<usize>::MIN;
+    let over = one.saturating_add(16);
+    check::<0>(b"", one);
+    check::<8>(b"", one.saturating_add(8));
+    check::<16>(b"", over);
+    check::<16>(b"abcdefghijklmnopq", one.saturating_add(3));
+    check::<16>(b"abcdefghijklmnopqr", over);
 }
 
 #[test]
@@ -274,14 +279,4 @@ fn initializes_capacity() {
         Err(storage::AllocError::Alloc(Allocation(_)))
     ));
     assert_eq!(allocs, 0);
-    let over = num::NonZero::<usize>::MIN.saturating_add(16);
-    for (src, initial) in [
-        (&b""[..], over),
-        (&b"abcdefghijklmnopq"[..], floor),
-        (&b"abcdefghijklmnopqr"[..], over),
-    ] {
-        let built = Tracker::assert_idle(|| Snapshot::<16>::try_copy(src, initial));
-        assert!(matches!(built, Err(storage::AllocError::Capacity(error))
-            if error.into_parts() == (over, 16)));
-    }
 }

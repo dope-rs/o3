@@ -1,4 +1,4 @@
-use std::{marker, num};
+use std::{cell::Cell, marker, num};
 
 use crate::{
     base::marker::ThreadBound,
@@ -8,13 +8,14 @@ use crate::{
 /// A single-threaded counter from which refundable reservations are drawn.
 #[repr(transparent)]
 pub struct Ledger<Tag = ()> {
-    remaining: mem::raw::Account,
+    remaining: Cell<usize>,
+    thread: ThreadBound,
     tag: marker::PhantomData<*mut Tag>,
 }
 
 #[repr(transparent)]
 pub struct Return<'source, Tag = (), A = ()> {
-    source: &'source mem::raw::Account,
+    source: &'source Cell<usize>,
     tag: marker::PhantomData<*mut (Tag, A)>,
 }
 
@@ -57,7 +58,8 @@ impl<'a> Take<'a> {
 impl<Tag> Ledger<Tag> {
     pub const fn new(left: usize) -> Self {
         Self {
-            remaining: mem::raw::Account::new(left),
+            remaining: Cell::new(left),
+            thread: ThreadBound::NEW,
             tag: marker::PhantomData,
         }
     }
@@ -77,17 +79,38 @@ impl<Tag> Ledger<Tag> {
         &self,
         amount: num::NonZeroUsize,
     ) -> Result<mem::Lease<Return<'_, Tag, num::NonZeroUsize>>, credit::Error> {
-        self.remaining.try_acquire(amount)?;
+        self.debit(amount.get())
+            .map_err(|spare| credit::Error::new(amount, spare))?;
         Ok(mem::Lease::new(self.sink(), amount))
     }
 
     /// Replaces the available quota after every reservation has ended.
     pub fn reset(&mut self, left: usize) {
-        self.remaining = mem::raw::Account::new(left);
+        *self.remaining.get_mut() = left;
+    }
+
+    /// Loans one debit until the exclusive consumer acquires an item.
+    pub fn admit(&mut self) -> Option<Take<'_>> {
+        Take::new(self.remaining.get_mut())
     }
 
     pub fn take(&self) -> Result<(), Exhausted> {
-        self.remaining.reserve(1)
+        self.debit(1).map_err(|_spare| Exhausted)
+    }
+
+    fn debit(&self, amount: usize) -> Result<(), usize> {
+        let spare = self.remaining();
+        self.remaining.set(spare.checked_sub(amount).ok_or(spare)?);
+        Ok(())
+    }
+
+    fn reserve_up(&self, limit: usize) -> usize {
+        let spare = self.remaining();
+        let amount = spare.min(limit);
+        if amount != 0 {
+            self.remaining.set(spare - amount);
+        }
+        amount
     }
 
     /// Reserves one refundable unit whose owner may consume its parts.
@@ -97,11 +120,11 @@ impl<Tag> Ledger<Tag> {
     }
 
     pub fn lease_up<T>(&self, limit: usize) -> mem::Lease<Return<'_, T, usize>> {
-        mem::Lease::new(self.sink(), self.remaining.reserve_up(limit))
+        mem::Lease::new(self.sink(), self.reserve_up(limit))
     }
 
     pub fn share_up<T>(&self, limit: usize) -> mem::Lease<Return<'_, T, Ledger<T>>> {
-        mem::Lease::new(self.sink(), Ledger::new(self.remaining.reserve_up(limit)))
+        mem::Lease::new(self.sink(), Ledger::new(self.reserve_up(limit)))
     }
 
     pub fn reserve<T>(
@@ -110,7 +133,7 @@ impl<Tag> Ledger<Tag> {
         debit: bool,
     ) -> Option<mem::Lease<Return<'_, T, Ledger<T>>, mem::raw::Batch>> {
         let unused = limit.get() - 1;
-        self.remaining.reserve(unused + usize::from(debit)).ok()?;
+        self.debit(unused + usize::from(debit)).ok()?;
         Some(mem::Lease::from_parts((self.sink(), Ledger::new(unused))))
     }
 }
@@ -147,7 +170,10 @@ impl<Tag, A: Refund> mem::Return for Return<'_, Tag, A> {
     type Item = A;
 
     fn return_item(self, item: A) {
-        self.source.refund_spare(item.amount());
+        let amount = item.amount();
+        if amount != 0 {
+            self.source.set(self.source.get().wrapping_add(amount));
+        }
     }
 }
 

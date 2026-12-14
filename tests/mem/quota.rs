@@ -56,7 +56,9 @@ fn preserves_reservations() {
 
 #[test]
 fn debits_before_reentry() {
-    let ledger = Ledger::<Root>::new(2);
+    let mut ledger = Ledger::<Root>::new(3);
+    assert!(ledger.admit().is_some());
+    ledger.admit().expect("item acquired").commit();
     let first = ledger.open().expect("outer reservation");
     assert_eq!(ledger.remaining(), 1);
     let second = ledger.open().expect("nested reservation");
@@ -70,6 +72,7 @@ fn debits_before_reentry() {
     let (_, ()) = ledger.open().expect("refunded outer unit").into_parts();
     assert_eq!(ledger.remaining(), 0);
     assert!(ledger.open().is_none());
+    assert!(ledger.admit().is_none());
 }
 
 #[test]

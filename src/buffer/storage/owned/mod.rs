@@ -52,6 +52,23 @@ impl<P: buffer::raw::Policy> AsMut<[u8]> for Owned<P> {
 }
 
 impl<P: buffer::raw::Policy> Owned<P> {
+    pub fn capacity(&self) -> usize {
+        buffer::raw::Target::capacity(self)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns the allocation pointer without borrowing its initialized prefix.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        buffer::raw::Exclusive::byte_ptr(self)
+    }
+
     pub(in crate::buffer) const EMPTY: Self = Self {
         allocation: None,
         len: 0,
@@ -155,27 +172,6 @@ impl<P: buffer::raw::Policy> ops::Deref for Owned<P> {
 impl<P: buffer::raw::Policy> ops::DerefMut for Owned<P> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         buffer::raw::Exclusive::as_mut_slice(self)
-    }
-}
-
-impl<P: buffer::raw::Policy> Owned<P> {
-    pub fn capacity(&self) -> usize {
-        match &self.allocation {
-            None => 0,
-            Some(heap) => heap.capacity().get() as usize,
-        }
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    /// Returns the allocation pointer without borrowing its initialized prefix.
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        buffer::raw::Exclusive::as_mut_ptr(self).cast()
     }
 }
 

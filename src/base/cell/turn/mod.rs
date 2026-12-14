@@ -4,7 +4,7 @@ use std::{
     marker::{PhantomData, PhantomPinned},
     pin::Pin,
     ptr::NonNull,
-    task::{Context, Poll, Waker},
+    task::Poll,
 };
 
 use crate::base::marker::ThreadBound;
@@ -12,7 +12,7 @@ use crate::base::marker::ThreadBound;
 mod sealed;
 
 pub(crate) use sealed::Sealed;
-pub use sealed::access::Access;
+pub use sealed::access::{Access, Publisher};
 
 pub trait Family {
     type Input<'turn>
@@ -29,43 +29,6 @@ pub trait Step<C: Family> {
 }
 
 type Slot = Cell<Option<NonNull<()>>>;
-
-struct Frame<'call, 'turn: 'call, C: Family + 'turn> {
-    input: &'call mut C::Input<'turn>,
-    first: bool,
-    loans: PhantomData<*mut (&'call (), &'turn (), C)>,
-}
-
-pub struct Publisher<'a, C: Family>(&'a Pair<C>);
-
-struct Publication<'a>(&'a Slot);
-
-impl Drop for Publication<'_> {
-    fn drop(&mut self) {
-        self.0.set(None);
-    }
-}
-
-impl<C: Family> Publisher<'_, C> {
-    pub fn poll<'turn, F: Future>(
-        &mut self,
-        input: &mut C::Input<'turn>,
-        future: Pin<&mut F>,
-    ) -> Poll<F::Output>
-    where
-        C: 'turn,
-    {
-        let mut frame = Frame::<C> {
-            input,
-            first: true,
-            loans: PhantomData,
-        };
-        let slot = &self.0.slot;
-        slot.set(Some(NonNull::from(&mut frame).cast()));
-        let _active = Publication(slot);
-        future.poll(&mut Context::from_waker(Waker::noop()))
-    }
-}
 
 pub struct Pair<C: Family> {
     slot: Slot,

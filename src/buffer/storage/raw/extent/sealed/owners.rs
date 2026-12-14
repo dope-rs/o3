@@ -50,7 +50,9 @@ unsafe impl<P: buffer::raw::Policy> buffer::raw::Exclusive for storage::Owned<P>
     }
 
     fn capacity(&self) -> u32 {
-        storage::Owned::capacity(self) as u32
+        self.allocation
+            .as_ref()
+            .map_or(0, |heap| heap.capacity().get())
     }
 }
 

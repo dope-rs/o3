@@ -181,15 +181,12 @@ fn retains_rows() {
 #[test]
 fn matches_partition() {
     let ids = [Id::<3>::at::<0>(), Id::at::<1>(), Id::at::<2>()];
-    let steps = common::Cases::try_read()
-        .expect("O3_TEST_CASES")
-        .limit(5000);
     for capacity in [0, 1, 63, 64, 65, 4097] {
         let domain = Domain::<(), u16>::try_new(capacity).expect("domain");
         let pool = State::try_disjoint(domain, ids[0]).expect("pool");
         let mut model = vec![0; capacity];
         Tracker::assert_idle(|| {
-            for step in 0..steps {
+            for step in 0..5000 {
                 let source = step % 3;
                 let start = (step * 811 + 31) % 65536;
                 let found = pool.take_from(ids[source], Ordinal::new(start as u16));
