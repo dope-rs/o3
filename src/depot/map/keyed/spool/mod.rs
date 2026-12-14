@@ -65,6 +65,22 @@ impl<K: Cell> Cell for Tie<K> {
     }
 }
 
+impl<K: Serial> Serial for &Tie<K> {
+    fn ordinal(self) -> u64 {
+        self.key.ordinal()
+    }
+}
+
+impl<K: Cell> Probe<Tie<K>> for &Tie<K> {
+    fn hash(self) -> u64 {
+        self.home()
+    }
+
+    fn same(self, item: &Tie<K>) -> Option<&Tie<K>> {
+        (item.slot == self.slot).then_some(item)
+    }
+}
+
 impl<K: Cell + Copy + Eq> Probe<Tie<K>> for Seek<K> {
     fn hash(self) -> u64 {
         self.0.home()
@@ -165,7 +181,7 @@ where
 impl<P, K, F, S> Cut for Spool<P, K, F, S>
 where
     P: Steady,
-    K: Serial + Cell + Eq,
+    K: Serial + Cell + for<'a> From<&'a P::Record>,
     F: Store<Option<Tie<K>>>,
     S: Store<Option<Tie<K>>>,
 {
@@ -173,8 +189,12 @@ where
         &mut self.pool
     }
 
-    fn cut(&mut self, slot: Listed<P>) {
-        self.ring.cut(slot.slot());
+    fn cut(&mut self, listed: Listed<P>) {
+        let key = K::from(self.pool.live(listed.live()));
+        let slot = listed.slot();
+        if self.ring.remove(&Tie { key, slot }).is_none() {
+            self.ring.cut(slot);
+        }
     }
 
     fn take(&mut self, slot: Live<P>) -> P::Record {

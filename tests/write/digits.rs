@@ -28,24 +28,24 @@ fn decimal_width() {
 
 #[test]
 fn groups_digits() {
-    let mut bytes = [b'#'; 8];
-    let mut out = write::raw::Slice::new(&mut bytes[1..7]);
+    let mut bytes = [b'#'; 9];
+    let mut out = write::raw::Slice::new(&mut bytes[1..8]);
     out.write_slice(b"p").expect("prefix");
     let short = Digits::short(bounded::raw::U32::exact::<9>());
     assert_eq!(
-        short.try_group(&mut out, [b"a", b"b"], [b"c", b"de"]),
-        consume::Error::check(6, 5)
+        short.try_frame(&mut out, [b"a", b"b"], [b"c", b"de"], &short),
+        consume::Error::check(7, 6)
     );
     assert_eq!(out.as_ref(), b"p");
-    assert_eq!(&bytes, b"#p######");
+    assert_eq!(&bytes, b"#p#######");
 
-    let mut backing = [MaybeUninit::uninit(); 27];
+    let mut backing = [MaybeUninit::uninit(); 28];
     let mut out = write::raw::Slice::uninit(&mut backing[1..]);
-    short
-        .try_group(&mut out.reborrow(), [b"a", b"b"], [b"c", b"de"])
-        .expect("group");
     Digits::padded(42)
-        .try_group(&mut out, [], [])
+        .try_frame(&mut out, [], [], b"")
         .expect("padded");
-    assert_eq!(out.as_ref(), b"ab9cde00000000000000000042");
+    short
+        .try_frame(&mut out.reborrow(), [b"a", b"b"], [b"c", b"de"], &short)
+        .expect("group");
+    assert_eq!(out.as_ref(), b"00000000000000000042ab9cde9");
 }

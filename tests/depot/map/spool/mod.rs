@@ -1,6 +1,9 @@
 mod wake;
 
-use crate::common::depot::{map::Odd, model::Lcg};
+use crate::common::depot::{
+    map::{Odd, Stream},
+    model::Lcg,
+};
 use std::{collections::BTreeMap, num::NonZero};
 
 use o3::depot::{
@@ -23,7 +26,7 @@ const LIMIT: u32 = 12;
 type Ties = [Option<Tie<Odd>>; FRONT];
 type Spare = [Option<Tie<Odd>>; REST];
 type Streams = Spool<Marked, Odd, Ties, Spare>;
-type Marked = Slab<Row, (), { u32::MAX }, false, u8>;
+type Marked = Slab<Stream, (), { u32::MAX }, false, u8>;
 
 const _: () = assert!(size_of::<Option<Tie<Odd>>>() == 2 * size_of::<u32>());
 const _: () = assert!(size_of::<Held<'static, Streams, false>>() == 2 * size_of::<usize>());
@@ -31,13 +34,6 @@ const _: () = assert!(size_of::<Option<Held<'static, Streams>>>() == 2 * size_of
 const _: () = assert!(size_of::<Held<'static, Streams>>() == 2 * size_of::<usize>());
 const _: () =
     assert!(size_of::<Vacant<'static, Marked, Odd, Ties, Spare>>() == 4 * size_of::<usize>());
-
-#[derive(Debug, PartialEq, Eq)]
-struct Row {
-    id: Odd,
-    slot: NonZero<u32>,
-    body: u64,
-}
 
 fn streams() -> Streams {
     let pool = Marked::try_new(Plan::new(LIMIT as usize).expect("plan")).expect("memory");
@@ -50,7 +46,7 @@ fn open(table: &mut Streams, id: Odd, body: u64) -> Result<Option<NonZero<u32>>,
         Entry::Vacant(vacant) => {
             assert_eq!(vacant.key(), id);
             let slot = vacant.slot();
-            let found = vacant.insert(Row { id, slot, body });
+            let found = vacant.insert(Stream { id, slot, body });
             assert_eq!(found.slot(), slot);
             assert_eq!(found.get().body, body);
             Ok(Some(slot))
@@ -116,7 +112,7 @@ fn resumes_parked_row() {
         unreachable!("room")
     };
     let slot = room.slot();
-    room.insert(Row { id, slot, body: 29 });
+    room.insert(Stream { id, slot, body: 29 });
     assert!(raw::Parked::from(&mut table).get_mut(slot).is_none());
     let mut owner = raw::Parked::from(table.occupied(id).expect("listed").unlink(7));
     let (row, mark) = owner.get_mut(slot).expect("parked");
@@ -140,7 +136,7 @@ fn parking_matches_model() {
                 Ok(Entry::Vacant(free)) => {
                     let slot = free.slot();
                     let body = step;
-                    assert_eq!(free.insert(Row { id, slot, body }).slot(), slot);
+                    assert_eq!(free.insert(Stream { id, slot, body }).slot(), slot);
                     assert!(model.insert(id, (slot, body)).is_none());
                 }
                 Err(Full) => {
@@ -189,7 +185,7 @@ fn parking_matches_model() {
                         panic!("a parked slot is loose");
                     };
                     assert_eq!(seen, mark);
-                    assert_eq!(*loose.get(), Row { id, slot, body });
+                    assert_eq!(*loose.get(), Stream { id, slot, body });
                     loose.get_mut().body += 1;
                     loose.set(mark.wrapping_add(1));
                     assert_eq!(
@@ -284,7 +280,7 @@ fn seat_spill(table: &mut Streams) -> (Odd, Odd, NonZero<u32>, NonZero<u32>) {
         panic!("vacant")
     };
     let slot = vacant.slot();
-    vacant.insert(Row {
+    vacant.insert(Stream {
         id: first,
         slot,
         body: 9,
@@ -333,7 +329,7 @@ fn tie_by_slot() {
             assert_eq!(row.map(|row| (row.slot, row.body)), model.remove(&id));
         } else if let Ok(Entry::Vacant(vacant)) = table.entry(id) {
             let slot = vacant.slot();
-            vacant.insert(Row {
+            vacant.insert(Stream {
                 id,
                 slot,
                 body: step,

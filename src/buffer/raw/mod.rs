@@ -1,4 +1,5 @@
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops};
+use std::mem::{MaybeUninit, replace};
+use std::{convert::Infallible, num::NonZero, ops};
 
 use crate::{
     base::num::bounded::{self, sealed::nonzero_usize},
@@ -223,6 +224,40 @@ pub(in crate::buffer) fn select_max<const SUFFIX: bool, S: Store>(
         source,
         proof: (start, end - start),
     })
+}
+
+pub(in crate::buffer) fn extend_be32<'a, R: Source, const MAX: u32>(
+    input: &'a mut Input<&mut R, scope::Prefix<MAX>>,
+    tag: u8,
+    limit: u32,
+) -> (buffer::View<'a, R>, scope::Prefix<MAX>, NonZero<u32>) {
+    let source = &*input.source;
+    let bytes = source.as_ref();
+    let bytes = bytes.get(..MAX as usize).unwrap_or(bytes);
+    // SAFETY: the first prefix is admitted against both this source and MAX.
+    let mut tail = unsafe { bytes.get_unchecked(input.proof.end.get() as usize..) };
+    let mut count = 1_u32;
+    while let Some(&[kind, a, b, c, d]) = tail.first_chunk::<5>()
+        && kind == tag
+    {
+        let declared = u32::from_be_bytes([a, b, c, d]);
+        if !(4..limit).contains(&declared) {
+            break;
+        }
+        let Some(rest) = tail.get(1 + declared as usize..) else {
+            break;
+        };
+        count += 1;
+        tail = rest;
+    }
+    // SAFETY: tail only shrinks. The positive prefix fits MAX, and each
+    // additional frame consumes at least five bytes of that prefix.
+    let end = bytes.len() - tail.len();
+    let proof = unsafe { bytes.get_unchecked(..end) };
+    let end = unsafe { NonZero::new_unchecked(end as u32) };
+    let first = replace(&mut input.proof, scope::Prefix { start: 0, end });
+    let count = unsafe { NonZero::new_unchecked(count) };
+    (buffer::View { source, proof }, first, count)
 }
 
 pub(in crate::buffer) fn strict_prefix<S: Retained>(
