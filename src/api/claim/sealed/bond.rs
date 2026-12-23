@@ -1,0 +1,43 @@
+use crate::claim;
+use std::{mem, ops};
+
+#[must_use]
+pub struct Bond<T, D: claim::Annul<T>> {
+    live: mem::ManuallyDrop<T>,
+    duty: mem::ManuallyDrop<D>,
+}
+
+impl<T, D: claim::Annul<T>> Bond<T, D> {
+    pub const fn arm(live: T, duty: D) -> Self {
+        const { assert!(size_of::<Self>() == size_of::<(T, D)>()) }
+        Self {
+            live: mem::ManuallyDrop::new(live),
+            duty: mem::ManuallyDrop::new(duty),
+        }
+    }
+}
+
+impl<T, D: claim::Annul<T>> Drop for Bond<T, D> {
+    fn drop(&mut self) {
+        // SAFETY: the end of this value, nobody reads its halves after it
+        let (live, duty) = unsafe {
+            let live = mem::ManuallyDrop::take(&mut self.live);
+            (live, mem::ManuallyDrop::take(&mut self.duty))
+        };
+        duty.annul(live);
+    }
+}
+
+impl<T, D: claim::Annul<T>> ops::Deref for Bond<T, D> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.live
+    }
+}
+
+impl<T, D: claim::Annul<T>> ops::DerefMut for Bond<T, D> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.live
+    }
+}
