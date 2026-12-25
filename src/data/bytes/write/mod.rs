@@ -30,7 +30,7 @@ static FLAGS: [Fixed<16>; 2] = [Fixed::new(b"false"), Fixed::new(b"true")];
 /// ```compile_fail,E0080
 /// use o3::data::bytes::write::Scribe as _;
 ///
-/// let _ = String::new().put([0xff]);
+/// let _ = String::new().put(("text", [0xff]));
 /// ```
 pub trait Phrase {
     const TEXT: store::Utf8;

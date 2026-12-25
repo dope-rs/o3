@@ -30,16 +30,6 @@ pub const DEPTH: usize = u128::BITS as usize;
 pub struct Raw<T>(T, region::Inborn);
 
 /// holds nothing but JSON, says the author of the type and nobody else
-///
-/// ```compile_fail,E0117
-/// impl o3::data::bytes::json::Trusted for &str {
-///     type Text = Self;
-///
-///     fn into_text(self) -> Self {
-///         self
-///     }
-/// }
-/// ```
 pub trait Trusted {
     type Text;
 

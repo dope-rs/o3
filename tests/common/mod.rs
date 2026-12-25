@@ -1,3 +1,25 @@
+/// every text of up to `most` of these pieces, between which a `|` stands
+pub struct Texts(pub Vec<String>);
+
+impl Texts {
+    pub fn new(pieces: &str, most: usize) -> Self {
+        let (mut all, mut from) = (vec![String::new()], 0);
+        for _ in 0..most {
+            let last = all.len();
+            for at in from..last {
+                all.extend(
+                    pieces
+                        .split('|')
+                        .map(|piece| [&all[at], piece].concat())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            from = last;
+        }
+        Self(all)
+    }
+}
+
 /// numbers by chance, others in every run; a test that fails shows the first one
 pub struct Dice(pub u64);
 

@@ -17,7 +17,16 @@ impl Inborn {
     pub const NEW: Self = Self(marker::PhantomData);
 }
 
-/// the `K`th seed that came of splitting `P`
+/// the `K`th seed that came of splitting `P`, of another type than its twin
+///
+/// ```compile_fail,E0308
+/// use o3::proof::region;
+///
+/// fn same(seed: region::Sprout<'_, ()>) {
+///     let (mut one, two) = seed.split();
+///     one = two;
+/// }
+/// ```
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Graft<P, const K: u8>(marker::PhantomData<P>);
 

@@ -6,6 +6,7 @@
 /// assert!(Bits(0b1010).eq([1, 3]));
 /// assert_eq!(Bits(0b1010).after(2), Some(3));
 /// assert_eq!(Bits(0b1010).after(4), Some(1));
+/// assert_eq!(Bits(0).after(4), None);
 /// ```
 #[derive(Debug)]
 pub struct Bits(pub u128);

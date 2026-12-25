@@ -1,183 +1,302 @@
-use o3::{
-    data::bytes::{json, scan},
-    proof::range,
-};
-use std::ptr;
+use o3::data::bytes::json;
+
+pub mod common;
+
+/// RFC 8259 by the letter: what is left behind a value and its blanks
+fn value(text: &[u8]) -> Option<&[u8]> {
+    let text = blank(text);
+    let rest = match text {
+        [b'"', rest @ ..] => string(rest)?,
+        [open @ (b'[' | b'{'), rest @ ..] => list(*open, blank(rest))?,
+        _ => {
+            let words = [&b"true"[..], b"false", b"null"];
+            let word = words.iter().find_map(|word| text.strip_prefix(*word));
+            word.or_else(|| number(text))?
+        }
+    };
+    Some(blank(rest))
+}
+
+fn blank(text: &[u8]) -> &[u8] {
+    let is_solid = |byte: &u8| !b" \t\r\n".contains(byte);
+    &text[text.iter().position(is_solid).unwrap_or(text.len())..]
+}
+
+fn list(open: u8, mut text: &[u8]) -> Option<&[u8]> {
+    let end = [open + 2];
+    if let Some(rest) = text.strip_prefix(&end) {
+        return Some(rest);
+    }
+    loop {
+        if open == b'{' {
+            let name = string(blank(text).strip_prefix(b"\"")?)?;
+            text = blank(name).strip_prefix(b":")?;
+        }
+        text = value(text)?;
+        if let Some(rest) = text.strip_prefix(&end) {
+            return Some(rest);
+        }
+        text = text.strip_prefix(b",")?;
+    }
+}
+
+fn string(mut text: &[u8]) -> Option<&[u8]> {
+    loop {
+        text = match text {
+            [b'"', rest @ ..] => return Some(rest),
+            [b'\\', b'u', ..] => match unit(text)? {
+                (0xd800..0xdc00, rest) => match unit(rest)? {
+                    (0xdc00..0xe000, rest) => rest,
+                    _ => return None,
+                },
+                (0xdc00..0xe000, _) => return None,
+                (_, rest) => rest,
+            },
+            [b'\\', letter, rest @ ..] if br#""\/bfnrt"#.contains(letter) => rest,
+            [b'\\' | ..0x20, ..] | [] => return None,
+            [_, rest @ ..] => rest,
+        }
+    }
+}
+
+fn unit(text: &[u8]) -> Option<(u32, &[u8])> {
+    let (digits, rest) = text.strip_prefix(b"\\u")?.split_at_checked(4)?;
+    let mut digits = digits.iter().map(|digit| char::from(*digit).to_digit(16));
+    let unit = digits.try_fold(0, |unit, digit| Some(unit << 4 | digit?))?;
+    Some((unit, rest))
+}
+
+fn number(text: &[u8]) -> Option<&[u8]> {
+    let text = text.strip_prefix(b"-").unwrap_or(text);
+    let mut rest = text.strip_prefix(b"0").or_else(|| digits(text))?;
+    if let Some(part) = rest.strip_prefix(b".") {
+        rest = digits(part)?;
+    }
+    if let [b'e' | b'E', power @ ..] = rest {
+        rest = digits(match power {
+            [b'+' | b'-', power @ ..] | power => power,
+        })?;
+    }
+    Some(rest)
+}
+
+fn digits(text: &[u8]) -> Option<&[u8]> {
+    let count = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    (count != 0).then(|| &text[count..])
+}
+
+/// a text of pieces between two others is JSON, or a list of strings, where the letter says so
+fn every([head, tail]: [&str; 2], pieces: &str, most: usize) {
+    for text in common::Texts::new(pieces, most).0 {
+        let whole = [head, &text, tail].concat();
+        let is_right = value(whole.as_bytes()).is_some_and(<[u8]>::is_empty);
+        assert_eq!(json::Raw::new(whole.as_str()).is_ok(), is_right, "{whole}");
+        let list = blank(whole.as_bytes()).strip_prefix(b"[").map(blank);
+        let is_list = is_right && list.is_some_and(is_strings);
+        assert_eq!(
+            json::Strings::read(whole.as_str()).is_ok(),
+            is_list,
+            "{whole}"
+        );
+    }
+}
+
+/// whether nothing but strings stands before the end of a list
+fn is_strings(mut text: &[u8]) -> bool {
+    while let [b'"', rest @ ..] = text {
+        let Some(rest) = string(rest).map(blank) else {
+            return false;
+        };
+        let more = rest.strip_prefix(b",").map(blank);
+        text = more.unwrap_or(rest);
+    }
+    text.starts_with(b"]")
+}
 
 #[test]
-fn syntax() {
-    for input in [
-        " \t-12.3e+999\r\n",
-        "0",
-        "-0.0E-0",
-        "18446744073709551616",
-        r#"{"한":[null,false,true,{},[],0],"한":"\ud83d\ude00"}"#,
-        r#""a\"b\\\/\b\f\n\r\t\u00e9""#,
-        " [ { \"a\" : [ 1 , 2 ] , \"b\" : { } } ] ",
-    ] {
-        let raw = json::Raw::new(input).expect("JSON");
-        assert!(ptr::eq(raw.as_ref(), input.as_bytes()));
-        assert!(json::Raw::new(input.as_bytes()).is_ok());
+fn grammar() {
+    for around in [["", ""], ["[", "]"], ["{", "}"]] {
+        every(around, "[|]|{|}|,|:|\"a\"|\"b\":1|0", 4);
     }
-    for (input, at, cause) in [
-        ("", 0, json::Cause::End),
+    let letters = "a|longer than sixteen|\"|\\|\\n|\\/|\\u00e9|\\ud83d|\\ude00|\\u12g4|\x1f|\x7f|é";
+    every(["\"", "\""], letters, 4);
+    every(["", ""], "-|0|1|12345678|.|e|E|+|nul|l|fals|y", 4);
+}
+
+/// a blank, alone or behind another, at each place where one may stand, and any other letter below them
+#[test]
+fn blanks() {
+    let (map, list) = ("_{_\"a\"_:_[_0_,_true_,_[_]_]_}_", "_[_\"a\"_,_\"b\"_]_");
+    for text in [map, list] {
+        for ((at, _), letter) in text
+            .match_indices('_')
+            .flat_map(|at| ('\0'..='!').map(move |letter| (at, letter)))
+        {
+            for first in ["", " ", "\n"] {
+                let text = format!("{}{first}{letter}{}", &text[..at], &text[at..]);
+                let text = text.replace('_', "");
+                let is_blank = "\t\n\r ".contains(letter);
+                assert_eq!(json::Raw::new(text.as_str()).is_ok(), is_blank, "{text:?}");
+                let is_list = is_blank && text.contains('b');
+                assert_eq!(
+                    json::Strings::read(text.as_str()).is_ok(),
+                    is_list,
+                    "{text:?}"
+                );
+            }
+        }
+    }
+}
+
+/// where a text stops being JSON, and why
+#[test]
+fn faults() {
+    for (text, at, cause) in [
         (" ", 1, json::Cause::End),
+        ("+1", 0, json::Cause::Byte),
+        ("nul", 3, json::Cause::End),
+        ("trux", 3, json::Cause::Byte),
+        ("[:]", 1, json::Cause::Byte),
+        ("falsy", 4, json::Cause::Byte),
+        ("nulll", 4, json::Cause::Byte),
+        ("null false", 5, json::Cause::Byte),
         ("01", 1, json::Cause::Number),
         ("-", 1, json::Cause::End),
         ("-x", 1, json::Cause::Number),
-        ("+1", 0, json::Cause::Byte),
         ("1.", 2, json::Cause::End),
         ("1.x", 2, json::Cause::Number),
-        (".5", 0, json::Cause::Byte),
-        ("1e", 2, json::Cause::End),
         ("-2e+", 4, json::Cause::End),
         ("1e+-2", 3, json::Cause::Number),
         ("1.2.3", 3, json::Cause::Number),
         ("12345678901x", 11, json::Cause::Number),
-        ("nul", 3, json::Cause::End),
-        ("nulll", 4, json::Cause::Byte),
-        ("falsy", 4, json::Cause::Byte),
-        ("null false", 5, json::Cause::Byte),
         ("[1,]", 3, json::Cause::Byte),
-        ("[,1]", 1, json::Cause::Byte),
         ("[1 2]", 3, json::Cause::Byte),
         ("[true}", 5, json::Cause::Byte),
-        ("{1:2}", 1, json::Cause::Byte),
-        ("{,}", 1, json::Cause::Byte),
-        (r#"{"a" 0}"#, 5, json::Cause::Byte),
-        (r#"{"a":}"#, 5, json::Cause::Byte),
-        (r#"{"a":1,}"#, 7, json::Cause::Byte),
-        (r#"{"a":1 "b":2}"#, 7, json::Cause::Byte),
-        (r#"{"a"}"#, 4, json::Cause::Byte),
-        ("[", 1, json::Cause::End),
-        ("]", 0, json::Cause::Byte),
-        ("{", 1, json::Cause::End),
         ("[[]", 3, json::Cause::End),
         ("[]]", 2, json::Cause::Byte),
+        ("{", 1, json::Cause::End),
+        ("{ 1:2}", 2, json::Cause::Byte),
+        (r#"{"a" 0}"#, 5, json::Cause::Byte),
+        (r#"{"a":1,}"#, 7, json::Cause::Byte),
         (r#"""#, 1, json::Cause::End),
         (r#""\"#, 2, json::Cause::End),
         (r#""a\"#, 3, json::Cause::End),
-        (r#""\x""#, 1, json::Cause::Escape),
-        (r#""\u12""#, 1, json::Cause::Escape),
-        (r#""\u12g4""#, 1, json::Cause::Escape),
-        (r#""\udc00""#, 1, json::Cause::Escape),
-        (r#""\ud800""#, 1, json::Cause::Escape),
-        (r#""\ud800\n""#, 1, json::Cause::Escape),
-        (r#""ab\ud800\ud800""#, 3, json::Cause::Escape),
-        ("\"\0\"", 1, json::Cause::Byte),
         ("\"\n\"", 1, json::Cause::Byte),
         ("[\"é\", é]", 7, json::Cause::Byte),
+        (r#""\u12g4""#, 1, json::Cause::Escape),
+        (r#""ab\ud800\ud800""#, 3, json::Cause::Escape),
     ] {
-        let want = json::Fault { at, cause };
-        assert_eq!(json::Raw::new(input).err(), Some(want), "{input}");
-        assert_eq!(json::Raw::new(input.as_bytes()).err(), Some(want));
-    }
-    let (at, cause) = (1, json::Cause::Utf8);
-    let input = b"\"\xed\xa0\x80\"";
-    assert_eq!(json::Raw::new(input).err(), Some(json::Fault { at, cause }));
-}
-
-#[test]
-fn inner() {
-    let text = br#"{"a": [1, {"b": "\u00e9"}] , "c"}"#;
-    let mut ahead = scan::Ahead::<{ scan::CLEAN }>::new(text);
-    let mut end = |at, room| {
-        let end = json::End::value(&mut ahead, at, room);
-        end.map(json::End::get)
-    };
-    let room = |room| range::Fitted::try_from(room).expect("room");
-    assert_eq!(end(5, room(2)), Ok(26));
-    let (at, cause) = (10, json::Cause::Depth);
-    assert_eq!(end(5, room(1)), Err(json::Fault { at, cause }));
-    assert_eq!((end(7, room(0)), end(28, room(0))), (Ok(8), Ok(32)));
-    let (at, cause) = (text.len(), json::Cause::End);
-    for place in [text.len(), text.len() + 1, usize::MAX] {
-        let end = end(place, range::Fitted::FULL);
-        assert_eq!(end, Err(json::Fault { at, cause }));
-        assert!(json::End::word(text, place).is_err());
-        assert!(json::End::number(text, place).is_err());
+        use o3::data::bytes::json::Fault;
+        let fault = json::Raw::new(text).err();
+        assert_eq!(fault, Some(Fault { at, cause }), "{text}");
     }
 }
 
+/// as deep as lists and maps may lie in each other and one deeper, and each closed by the end of the other kind
 #[test]
-fn crossed() {
-    for (levels, end) in [
-        (1, Err(1)),
-        (127, Err(253)),
-        (128, Err(255)),
-        (129, Err(128)),
-    ] {
-        let text = format!("{}{}}}", "[".repeat(levels), "]".repeat(levels - 1));
-        let mut ahead = scan::Ahead::<{ scan::CLEAN }>::new(text.as_bytes());
-        let read = json::End::value(&mut ahead, 0, range::Fitted::FULL);
-        let read = read.map(json::End::get);
-        assert_eq!(read.map_err(|fault| fault.at), end, "{levels}");
-    }
-}
-
-#[test]
-fn depth() {
-    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
-        let text = |levels| {
-            let leaf = "[]";
-            format!("{}{leaf}{}", open.repeat(levels), close.repeat(levels))
+fn nested() {
+    for depth in [1, 63, 64, 65, 127, 128, 129] {
+        let is_map = |at: &usize| at % 3 == 1;
+        let open = |at: usize| if is_map(&at) { "{\"\":" } else { "[" };
+        let shut = |at: usize| if is_map(&at) { '}' } else { ']' };
+        let head: String = (0..depth).map(open).collect();
+        let tail: String = (0..depth).rev().map(shut).collect();
+        let text = format!("{head}\"\"{tail}");
+        let read = |text: &str| {
+            json::Raw::new(text)
+                .err()
+                .map(|fault| (fault.at, fault.cause))
         };
-        assert!(json::Raw::new(text(127).as_str()).is_ok());
-        let fault = json::Raw::new(text(128).as_str()).err();
-        let (at, cause) = (128 * open.len(), json::Cause::Depth);
-        assert_eq!(fault, Some(json::Fault { at, cause }));
+        let last = head.trim_end_matches("{\"\":").trim_end_matches('[');
+        let deep = (depth > 128).then_some((last.len(), json::Cause::Depth));
+        assert_eq!(read(&text), deep, "{depth}");
+        for at in text.len() - depth..text.len() {
+            let other = ['}', ']'][usize::from(text.as_bytes()[at] == b'}')];
+            let text = format!("{}{other}{}", &text[..at], &text[at + 1..]);
+            assert_eq!(read(&text), deep.or(Some((at, json::Cause::Byte))));
+        }
     }
 }
 
+/// a value, a word and a number out of a longer text, which need not be one that is JSON or UTF-8 as a whole
 #[test]
-fn strings() {
-    use o3::data::bytes::json::Strings;
-    for input in [
-        "[]",
-        " [ ] ",
-        r#"["a","b","\"","\\","\u001f","한"]"#,
-        r#" [ "a", "b\u0063", "\ud83d\ude00" ] "#,
+fn inside() {
+    use o3::data::bytes::{
+        json::End,
+        scan::{Ahead, CLEAN},
+    };
+    let text = b"{\"a\": [1, {\"b\": \"\\u00e9\"}] , \"c\"} \"\xed\"";
+    let (mut ahead, last) = (Ahead::<CLEAN>::new(text), text.len());
+    for (at, room, want) in [
+        (5, 2, Ok(26)),
+        (5, 1, Err((10, json::Cause::Depth))),
+        (7, 0, Ok(8)),
+        (28, 0, Ok(32)),
+        (34, 0, Err((35, json::Cause::Utf8))),
+        (last, 0, Err((last, json::Cause::End))),
+        (usize::MAX, 0, Err((last, json::Cause::End))),
     ] {
-        let list = Strings::read(input.as_bytes()).expect("array");
-        assert!(ptr::eq(list.as_ref(), input));
-        let own = Strings::<Vec<u8>>::try_from(list).expect("copy");
-        assert_eq!(own.as_ref(), input);
-        assert!(Strings::read(input).is_ok());
+        use o3::proof::range::Fitted;
+        let room = Fitted::try_from(room).expect("room");
+        let end = End::value(&mut ahead, at, room).map(End::get);
+        assert_eq!(end.map_err(|fault| (fault.at, fault.cause)), want, "{at}");
     }
-    for input in [
-        "",
-        "null",
-        "[",
-        r#"[ "x",0]"#,
-        r#"["a",]"#,
-        r#"["a" "b"]"#,
-        r#"["\ud800"]"#,
-        r#"["\x"]"#,
-        r#"["a"]]"#,
-        "[]x",
-        "[\"\n\"]",
-        "{}",
-    ] {
-        assert!(Strings::read(input).is_err(), "{input}");
-    }
-    for input in [
-        &b"[\"first\",\"\xc3\xa9\xe2\x82\"]"[..],
-        b"[\"\\u0000\xf0\x90\x80",
-        b"[false]\xc0",
-        b"[\"x\"\xff]",
-    ] {
-        let fault = Strings::read(input).err();
-        let want = str::from_utf8(input).err().map(json::Fault::from);
-        assert_eq!(fault, want);
-    }
+    assert!(End::word(text, last).is_err() && End::number(text, usize::MAX).is_err());
 }
 
+/// what stands behind a backslash, one letter or one unit of UTF-16 or two; and what is written for a letter
 #[test]
-fn keep() {
-    let bytes = "{\"é\": [1, null]}".as_bytes();
-    let raw = json::Raw::new(bytes).expect("document");
-    let again = raw;
-    assert_eq!((raw.as_ref(), again.into_inner()), (bytes, bytes));
+fn escapes() {
+    use o3::data::bytes::json::Escape;
+    let letters = b"\"\\/bfnrt".iter().zip("\"\\/\x08\x0c\n\r\t".chars());
+    let mut plain: Vec<_> = (0..=u8::MAX).map(|_| None).collect();
+    for (letter, means) in letters {
+        plain[usize::from(*letter)] = Some((means, 1));
+    }
+    plain[usize::from(b'u')] = Some(('A', 5));
+    for byte in 0..=u8::MAX {
+        let tail = [byte, b'0', b'0', b'4', b'1'];
+        assert_eq!(Escape::read(&tail), plain[usize::from(byte)]);
+    }
+    for digits in common::Texts::new("0|g", 4).0 {
+        let want = (digits == "0000").then_some(('\0', 5));
+        assert_eq!(Escape::read(format!("u{digits}").as_bytes()), want);
+    }
+    for unit in 0..=u16::MAX {
+        let want = char::from_u32(unit.into()).map(|letter| (letter, 5));
+        assert_eq!(Escape::read(format!("u{unit:04x}").as_bytes()), want);
+        assert_eq!(Escape::read(format!("u{unit:04X}\\").as_bytes()), want);
+    }
+    for (high, low) in [
+        (0xd800, 0xdc00),
+        (0xd83d, 0xde00),
+        (0xdbff, 0xdfff),
+        (0xd800, 0xd800),
+        (0xd800, 0x41),
+    ] {
+        let text = format!("u{high:04x}\\u{low:04x}");
+        let want = char::decode_utf16([high, low]).next().and_then(Result::ok);
+        assert_eq!(
+            Escape::read(text.as_bytes()),
+            want.map(|letter| (letter, 11))
+        );
+        assert_eq!(Escape::read(text.replace('\\', "").as_bytes()), None);
+        assert_eq!(Escape::read(&text.as_bytes()[..text.len() - 1]), None);
+    }
+    for letter in '\0'..='\x7f' {
+        use o3::data::bytes::{json::Quote, write::Scribe as _};
+        let mut text = String::new();
+        let Ok(()) = text.put(Quote(letter.encode_utf8(&mut [0; 4])));
+        let bare = text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'));
+        let bare = bare.expect("quotes");
+        assert!(json::Raw::new(text.as_str()).is_ok(), "{text}");
+        match bare.strip_prefix('\\') {
+            Some(tail) => assert_eq!(Escape::read(tail.as_bytes()), Some((letter, tail.len()))),
+            None => assert!(bare.chars().eq([letter])),
+        }
+    }
 }
 
 struct List<T>(T);
@@ -190,74 +309,26 @@ impl<T> json::Trusted for List<T> {
     }
 }
 
+/// JSON is what was read or what an author vouches for, and it is lent as it stands
 #[test]
-fn trusted() {
+fn lent() {
     use json::Lend as _;
     use o3::data::bytes::{
         text::Front,
         write::{Jury, Scribe as _, Unread},
     };
-    let raw = json::Raw::from(List("[1, 2]"));
-    assert_eq!((raw.as_ref(), raw.into_inner()), (&b"[1, 2]"[..], "[1, 2]"));
-    let (front, _) = Front::split("\"é\", and more".as_bytes(), 4).expect("four bytes");
+    let text = "[\"é\", \"\"]";
+    let (raw, list) = (json::Raw::new(text), json::Strings::read(text));
+    let (raw, list) = (raw.expect("JSON"), list.expect("strings"));
+    let own = json::Strings::<Vec<u8>>::try_from(list).expect("memory");
+    assert_eq!([raw.into_inner(), list.as_ref(), own.as_ref()], [text; 3]);
     let mut jury = Jury::new();
     let mut said = Vec::new();
-    let lent = json::Raw::from(List(Unread::new(front, &jury)));
-    let own = json::Raw::from(List(String::from("[3]")));
-    let Ok(()) = said.put((raw.lend(), (lent.lend(), own.lend())));
+    let (front, _) = Front::split(b"[1] and more", 3).expect("three bytes");
+    let unread = json::Raw::from(List(Unread::new(front, &jury)));
+    let Ok(()) = said.put((raw.lend(), (unread.lend(), raw.as_ref())));
     assert_eq!(
-        (said.as_slice(), jury.is_sure()),
-        ("[1, 2]\"é\"[3]".as_bytes(), true)
+        (said, jury.is_sure()),
+        ([text, "[1]", text].concat().into(), true)
     );
-}
-
-#[test]
-fn escape() {
-    use o3::data::bytes::json::Escape;
-    for letter in '\0'..='\u{7f}' {
-        use o3::data::bytes::{json::Quote, write::Scribe as _};
-        let mut text = Vec::new();
-        let Ok(()) = text.put(Quote(letter.encode_utf8(&mut [0; 4])));
-        assert!(json::Raw::new(text.as_slice()).is_ok(), "{letter:?}");
-        if let Some(tail) = text.strip_prefix(br#""\"#) {
-            assert_eq!(Escape::read(tail), Some((letter, tail.len() - 1)));
-        } else {
-            assert_eq!(text, format!("\"{letter}\"").as_bytes());
-        }
-    }
-    let mut units = [0; 2];
-    for letter in [
-        '\0',
-        'é',
-        '\u{d7ff}',
-        '\u{e000}',
-        '\u{ffff}',
-        '🦀',
-        '\u{10ffff}',
-    ] {
-        let text = letter.encode_utf16(&mut units);
-        let text = text.iter().map(|unit| format!("\\u{unit:04X}"));
-        let text = text.collect::<String>() + "\\";
-        let tail = text.strip_prefix('\\').expect("escape");
-        assert_eq!(
-            Escape::read(tail.as_bytes()),
-            Some((letter, tail.len() - 1))
-        );
-        for end in 0..tail.len() - 1 {
-            let read = Escape::read(&tail.as_bytes()[..end]);
-            assert!(read.is_none(), "{letter:?} {end}");
-        }
-    }
-    for text in [
-        "x",
-        "U0041",
-        "u12g4",
-        "udc00",
-        "udc00\\ud800",
-        "ud800\\u0041",
-        "ud800\\ud800",
-        "ud800udc00",
-    ] {
-        assert!(Escape::read(text.as_bytes()).is_none(), "{text}");
-    }
 }

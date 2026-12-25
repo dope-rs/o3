@@ -7,9 +7,8 @@ use std::cell;
 /// use o3::data::set::Marks;
 ///
 /// let marks = Marks::<2>::new()?;
-/// marks.put(3);
-/// marks.put(70);
-/// assert_eq!([marks.take(0), marks.take(1), marks.take(1)], [1 << 3, 1 << 6, 0]);
+/// for at in [63, 64, 64] { marks.put(at) }
+/// assert_eq!([marks.take(0), marks.take(1), marks.take(1)], [1 << 63, 1, 0]);
 /// # Ok::<(), o3::store::layout::Starved>(())
 /// ```
 pub struct Marks<const W: usize>(Box<[cell::Cell<u64>; W]>);

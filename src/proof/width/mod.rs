@@ -223,6 +223,30 @@ impl<const N: u64> Given<N> for usize {
         N as Self
     };
 }
+impl<const N: u64> Given<N> for i8 {
+    const GIVEN: Self = {
+        assert!(N <= Self::MAX as u64);
+        N as Self
+    };
+}
+impl<const N: u64> Given<N> for i16 {
+    const GIVEN: Self = {
+        assert!(N <= Self::MAX as u64);
+        N as Self
+    };
+}
+impl<const N: u64> Given<N> for i32 {
+    const GIVEN: Self = {
+        assert!(N <= Self::MAX as u64);
+        N as Self
+    };
+}
+impl<const N: u64> Given<N> for isize {
+    const GIVEN: Self = {
+        assert!(N <= Self::MAX as u64);
+        N as Self
+    };
+}
 impl<const N: u64> Given<N> for i64 {
     const GIVEN: Self = {
         assert!(N <= Self::MAX as u64);
